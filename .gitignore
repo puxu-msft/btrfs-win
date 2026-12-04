@@ -1,0 +1,25 @@
+# Build outputs
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+go/bin/
+bin/
+dist/
+
+# Test disk images & temporary mounts
+*.img
+*.raw
+*.btrfs
+tests/fixtures/
+tests/.tmp/
+.tmp/
+
+# IDE & OS
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+.DS_Store
