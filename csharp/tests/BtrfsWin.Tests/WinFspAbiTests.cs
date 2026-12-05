@@ -1,0 +1,128 @@
+using System.Runtime.InteropServices;
+using BtrfsWin.Core.BlockDev;
+using BtrfsWin.Core.Btrfs;
+using BtrfsWin.Core.WinFsp;
+using Xunit;
+
+namespace BtrfsWin.Tests;
+
+public sealed unsafe class WinFspAbiTests
+{
+    [Fact]
+    public void WinFsp22_X64StructSizesAndOffsets_MatchHeaders()
+    {
+        Assert.Equal(8, IntPtr.Size);
+
+        // FSP_FSCTL_VOLUME_PARAMS = 504 bytes
+        Assert.Equal(504, sizeof(FspVolumeParams));
+        Assert.Equal(504, Marshal.SizeOf<FspVolumeParams>());
+        Assert.Equal((nint)0x24, Marshal.OffsetOf<FspVolumeParams>(nameof(FspVolumeParams.Flags)));
+        Assert.Equal((nint)0x28, Marshal.OffsetOf<FspVolumeParams>(nameof(FspVolumeParams.Prefix)));
+        Assert.Equal((nint)0x1A8, Marshal.OffsetOf<FspVolumeParams>(nameof(FspVolumeParams.FileSystemName)));
+        Assert.Equal((nint)456, Marshal.OffsetOf<FspVolumeParams>(nameof(FspVolumeParams.FlagsV1)));
+
+        // FSP_FSCTL_VOLUME_INFO = 88 bytes
+        Assert.Equal(88, sizeof(FspVolumeInfo));
+        Assert.Equal(88, Marshal.SizeOf<FspVolumeInfo>());
+        Assert.Equal((nint)16, Marshal.OffsetOf<FspVolumeInfo>(nameof(FspVolumeInfo.VolumeLabelLength)));
+        Assert.Equal((nint)18, Marshal.OffsetOf<FspVolumeInfo>(nameof(FspVolumeInfo.VolumeLabel)));
+
+        // FSP_FSCTL_FILE_INFO = 72 bytes
+        Assert.Equal(72, sizeof(FspFileInfo));
+        Assert.Equal(72, Marshal.SizeOf<FspFileInfo>());
+        Assert.Equal((nint)8, Marshal.OffsetOf<FspFileInfo>(nameof(FspFileInfo.AllocationSize)));
+        Assert.Equal((nint)56, Marshal.OffsetOf<FspFileInfo>(nameof(FspFileInfo.IndexNumber)));
+
+        // FSP_FSCTL_OPEN_FILE_INFO = 88 bytes
+        Assert.Equal(88, sizeof(FspOpenFileInfo));
+        Assert.Equal(88, Marshal.SizeOf<FspOpenFileInfo>());
+        Assert.Equal((nint)72, Marshal.OffsetOf<FspOpenFileInfo>(nameof(FspOpenFileInfo.NormalizedName)));
+        Assert.Equal((nint)80, Marshal.OffsetOf<FspOpenFileInfo>(nameof(FspOpenFileInfo.NormalizedNameSize)));
+
+        // FSP_FSCTL_DIR_INFO = 104 bytes (with 6B padding after Size before FileInfo)
+        Assert.Equal(104, sizeof(FspDirInfoHeader));
+        Assert.Equal(104, Marshal.SizeOf<FspDirInfoHeader>());
+        Assert.Equal((nint)0, Marshal.OffsetOf<FspDirInfoHeader>(nameof(FspDirInfoHeader.Size)));
+        Assert.Equal((nint)8, Marshal.OffsetOf<FspDirInfoHeader>(nameof(FspDirInfoHeader.FileInfo)));
+        Assert.Equal((nint)80, Marshal.OffsetOf<FspDirInfoHeader>(nameof(FspDirInfoHeader.Padding)));
+
+        // FSP_FILE_SYSTEM = 792 bytes
+        Assert.Equal(792, sizeof(FspFileSystem));
+        Assert.Equal(792, Marshal.SizeOf<FspFileSystem>());
+        Assert.Equal((nint)8, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.UserContext)));
+        Assert.Equal((nint)16, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.VolumeName)));
+        Assert.Equal((nint)528, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.VolumeHandle)));
+        Assert.Equal((nint)552, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.Operations)));
+        Assert.Equal((nint)728, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.Interface)));
+        Assert.Equal((nint)752, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.MountPoint)));
+        Assert.Equal((nint)784, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.UmFileContextIsUserContext2)));
+
+        // FSP_FILE_SYSTEM_INTERFACE = 512 bytes (64 pointers)
+        Assert.Equal(512, sizeof(FspFileSystemInterface));
+        Assert.Equal(512, Marshal.SizeOf<FspFileSystemInterface>());
+        Assert.Equal((nint)(18 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.ReadDirectory)));
+        Assert.Equal((nint)(32 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.DispatcherStopped)));
+    }
+
+    [Fact]
+    public void WinFspHelpers_FileTimePathsErrorsAndDefaultSD()
+    {
+        var dt = new DateTime(2026, 12, 4, 10, 20, 30, DateTimeKind.Utc).AddTicks(1234567);
+        ulong ft = WinFspAbi.DateTimeToFileTime(dt);
+        var rt = WinFspAbi.FileTimeToDateTime(ft);
+        Assert.Equal(dt, rt);
+
+        Assert.Null(WinFspAbi.FileTimeToDateTime(0));
+        Assert.Null(WinFspAbi.FileTimeToDateTime(ulong.MaxValue));
+        Assert.Null(WinFspAbi.FileTimeToDateTime(ulong.MaxValue - 1));
+
+        Assert.Equal("/", WinFspAbi.WinPathToBtrfs(@"\"));
+        Assert.Equal("/a/b/c.txt", WinFspAbi.WinPathToBtrfs(@"\a\b\c.txt"));
+        Assert.Equal("/dir", WinFspAbi.WinPathToBtrfs(@"\dir\"));
+        Assert.Equal("/relative/file", WinFspAbi.WinPathToBtrfs(@"relative\file"));
+        Assert.Equal(@"\a\b", WinFspAbi.BtrfsPathToWin("/a/b"));
+        Assert.Equal(@"\", WinFspAbi.BtrfsPathToWin("/"));
+
+        Assert.Equal(WinFspAbi.StatusObjectNameNotFound, WinFspAbi.MapErrorToNtStatus(new BtrfsException(BtrfsErrorKind.NotFound, "x")));
+        Assert.Equal(WinFspAbi.StatusDirectoryNotEmpty, WinFspAbi.MapErrorToNtStatus(new BtrfsException(BtrfsErrorKind.NotEmpty, "x")));
+        Assert.Equal(WinFspAbi.StatusMediaWriteProtected, WinFspAbi.MapErrorToNtStatus(new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "x")));
+
+        byte[] sd = WinFspApi.BuildDefaultSecurityDescriptor();
+        Assert.True(sd.Length >= 20, $"Security descriptor unexpectedly short: {sd.Length}");
+
+        FspFileSystemInterface* tbl = WinFspHost.GetOrCreateInterface();
+        Assert.NotEqual(0, tbl->GetVolumeInfo);
+        Assert.NotEqual(0, tbl->GetSecurityByName);
+        Assert.NotEqual(0, tbl->Create);
+        Assert.NotEqual(0, tbl->Open);
+        Assert.NotEqual(0, tbl->Read);
+        Assert.NotEqual(0, tbl->Write);
+        Assert.NotEqual(0, tbl->ReadDirectory);
+        Assert.NotEqual(0, tbl->Rename);
+        Assert.NotEqual(0, tbl->CanDelete);
+        Assert.NotEqual(0, tbl->Cleanup);
+        Assert.NotEqual(0, tbl->DispatcherStopped);
+    }
+
+    [Fact]
+    public void WinFspHost_CaseInsensitiveLookupAndPathStatuses()
+    {
+        string imgPath = Path.Combine(TestPaths.FixturesDir, "default_crc32c.img");
+        using var dev = BlockDeviceFactory.Open(imgPath, readOnly: true);
+        using var fs = BtrfsFileSystem.Open(dev);
+        using var host = new WinFspHost(fs, dev, 4096);
+
+        var (resolved, fi, status) = host.ResolveCaseInsensitive(@"\DIR1\DIR2\DIR3\DEEP.TXT");
+        Assert.Equal(WinFspAbi.StatusSuccess, status);
+        Assert.Equal("/dir1/dir2/dir3/deep.txt", resolved);
+        Assert.True(fi.IsRegular);
+
+        // Missing leaf inside existing parent -> STATUS_OBJECT_NAME_NOT_FOUND
+        var (_, _, leafStatus) = host.ResolveCaseInsensitive(@"\dir1\no_such_file.txt");
+        Assert.Equal(WinFspAbi.StatusObjectNameNotFound, leafStatus);
+
+        // Missing intermediate parent -> STATUS_OBJECT_PATH_NOT_FOUND
+        var (_, _, parentStatus) = host.ResolveCaseInsensitive(@"\no_such_dir\file.txt");
+        Assert.Equal(WinFspAbi.StatusObjectPathNotFound, parentStatus);
+    }
+}

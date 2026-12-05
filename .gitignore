@@ -16,6 +16,9 @@ dist/
 tests/fixtures/
 tests/.tmp/
 .tmp/
+/tmp/
+/var/
+/refs/
 
 # IDE & OS
 .vscode/
