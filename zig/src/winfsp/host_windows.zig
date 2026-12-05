@@ -77,6 +77,7 @@ pub const MountOptions = struct {
     read_only: bool = false,
     writeback: bool = true,
     sync_mode: bool = false,
+    discard: bool = false,
     compress: u8 = btrfs.constants.compress_none,
     flush_interval_ms: u64 = 1000,
     debug_log: bool = false,
@@ -326,6 +327,7 @@ pub const Host = struct {
     read_only: bool,
     writeback: bool,
     sync_mode: bool,
+    discard_on_unmount: bool = false,
     flush_interval_ms: u64,
     sector_size: u64,
     vol_label: []u8,
@@ -420,6 +422,7 @@ pub const Host = struct {
             .read_only = read_only,
             .writeback = writeback,
             .sync_mode = sync_mode,
+            .discard_on_unmount = opts.discard and !read_only,
             .flush_interval_ms = if (opts.flush_interval_ms == 0) 1000 else opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
@@ -599,9 +602,12 @@ pub const Host = struct {
             self.flusher_thread = null;
         }
 
-        // 4. Atomically commit and sync all remaining buffered writeback data to disk.
+        // 4. Atomically commit and sync all remaining buffered writeback data to disk (plus optional discard).
         if (!self.read_only) {
             self.fs.flush(true) catch {};
+            if (self.discard_on_unmount) {
+                _ = self.fs.discard() catch {};
+            }
         }
 
         // 5. Remove mount point and free WinFsp object.

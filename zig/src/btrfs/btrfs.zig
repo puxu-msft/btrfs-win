@@ -15,6 +15,12 @@ pub const btree_cow = @import("btree_cow.zig");
 pub const tx = @import("tx.zig");
 pub const write = @import("write.zig");
 pub const subvol = @import("subvol.zig");
+pub const ops = @import("ops.zig");
+
+pub const ScrubReport = ops.ScrubReport;
+pub const BalanceOptions = ops.BalanceOptions;
+pub const BalanceReport = ops.BalanceReport;
+pub const DiscardReport = ops.DiscardReport;
 
 pub fn freeXattrNames(allocator: std.mem.Allocator, names: [][]u8) void {
     for (names) |n| allocator.free(n);
@@ -46,4 +52,5 @@ test {
     _ = @import("rw_test.zig");
     _ = @import("perf_test.zig");
     _ = @import("modern_test.zig");
+    _ = @import("raid_test.zig");
 }

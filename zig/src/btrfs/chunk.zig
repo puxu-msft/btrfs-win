@@ -8,26 +8,61 @@ pub const ChunkError = error{
     UnmappedLogical,
     InvalidSysChunkArray,
     NoStripes,
+    MissingDevice,
     OutOfMemory,
 };
 
-pub const PhysicalMapping = struct {
-    offsets: [2]u64 = .{ 0, 0 },
-    count: usize = 0,
+pub const max_copies: usize = 4;
 
-    pub fn slice(self: *const PhysicalMapping) []const u64 {
-        return self.offsets[0..self.count];
+pub const PhysicalCopy = struct {
+    devid: u64 = 0,
+    offset: u64 = 0,
+};
+
+pub const SegmentMapping = struct {
+    copies: [max_copies]PhysicalCopy = @splat(.{}),
+    count: usize = 0,
+    length: u64 = 0,
+
+    pub fn slice(self: *const SegmentMapping) []const PhysicalCopy {
+        return self.copies[0..self.count];
     }
 };
 
-/// Translates Btrfs logical byte addresses to physical byte offsets on a single device (SINGLE / DUP).
+/// Lightweight multi-device lookup handle passed to ChunkMap I/O methods.
+pub const DevicePool = struct {
+    ctx: *anyopaque,
+    getFn: *const fn (ctx: *anyopaque, devid: u64) ?blockdev.Device,
+    read_only: bool = false,
+    healed_counter: ?*std.atomic.Value(u64) = null,
+
+    pub fn get(self: DevicePool, devid: u64) ?blockdev.Device {
+        return self.getFn(self.ctx, devid);
+    }
+
+    pub fn fromSingle(dev: *const blockdev.Device) DevicePool {
+        return .{
+            .ctx = @constCast(@ptrCast(dev)),
+            .getFn = singleGet,
+            .read_only = dev.readOnly(),
+            .healed_counter = null,
+        };
+    }
+
+    fn singleGet(ctx: *anyopaque, _: u64) ?blockdev.Device {
+        const d: *const blockdev.Device = @ptrCast(@alignCast(ctx));
+        return d.*;
+    }
+};
+
+/// Translates Btrfs logical byte addresses across SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, and RAID1C4
+/// chunks across multiple devices, supporting cross-stripe I/O, mirror failover, and read-time self-healing.
 pub const ChunkMap = struct {
     allocator: std.mem.Allocator,
-    devid: u64,
     chunks: std.ArrayList(ondisk.ChunkItem) = .empty,
 
-    pub fn init(allocator: std.mem.Allocator, devid: u64) ChunkMap {
-        return .{ .allocator = allocator, .devid = devid };
+    pub fn init(allocator: std.mem.Allocator) ChunkMap {
+        return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *ChunkMap) void {
@@ -73,6 +108,26 @@ pub const ChunkMap = struct {
         try self.addOwned(dup);
     }
 
+    /// Removes the chunk starting at `logical` (used after balance relocates a block group).
+    pub fn removeChunk(self: *ChunkMap, logical: u64) bool {
+        var lo: usize = 0;
+        var hi: usize = self.chunks.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.chunks.items[mid].logical < logical) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo < self.chunks.items.len and self.chunks.items[lo].logical == logical) {
+            self.chunks.items[lo].deinit(self.allocator);
+            _ = self.chunks.orderedRemove(lo);
+            return true;
+        }
+        return false;
+    }
+
     pub fn loadSysChunkArray(self: *ChunkMap, raw: []const u8) !void {
         var pos: usize = 0;
         while (pos < raw.len) {
@@ -106,78 +161,285 @@ pub const ChunkMap = struct {
         return ch;
     }
 
-    pub fn mapPhysical(self: *const ChunkMap, logical: u64, length: u64) ChunkError!PhysicalMapping {
-        const ch = try self.findChunk(logical, length);
-        const profile = ch.chunk_type & c.block_group_profile_mask;
-        if (profile != 0 and profile != c.block_group_dup) {
-            return ChunkError.UnsupportedProfile;
-        }
-        if (ch.stripes.len == 0) return ChunkError.NoStripes;
-        if (ch.stripes.len > 2) return ChunkError.UnsupportedProfile;
-
-        const rel = logical - ch.logical;
-        var mapping: PhysicalMapping = .{};
-        for (ch.stripes) |s| {
-            if (self.devid != 0 and s.devid != self.devid) {
-                return ChunkError.UnsupportedProfile;
-            }
-            mapping.offsets[mapping.count] = s.offset + rel;
-            mapping.count += 1;
-        }
-        return mapping;
+    /// Maps the largest contiguous stripe segment starting at `logical` (up to `rem_len` bytes)
+    /// into 1..4 physical `(devid, offset)` copies.
+    pub fn mapSegment(self: *const ChunkMap, logical: u64, rem_len: u64) ChunkError!SegmentMapping {
+        if (rem_len == 0) return .{};
+        const ch = try self.findChunk(logical, rem_len);
+        return mapChunkSegment(ch, logical, rem_len);
     }
 
-    /// Reads `buf.len` bytes from `logical`, trying redundant DUP stripes if `validate` fails.
-    pub fn readLogical(
-        self: *const ChunkMap,
-        dev: blockdev.Device,
-        logical: u64,
-        buf: []u8,
+    pub fn mapChunkSegment(ch: *const ondisk.ChunkItem, logical: u64, rem_len: u64) ChunkError!SegmentMapping {
+        if (rem_len == 0) return .{};
+        if (ch.stripes.len == 0) return ChunkError.NoStripes;
+        const rel = logical - ch.logical;
+        const stripe_len: u64 = if (ch.stripe_len > 0) ch.stripe_len else 65536;
+        const profile = ch.chunk_type & c.block_group_profile_mask;
+
+        var seg: SegmentMapping = .{};
+        switch (profile) {
+            0 => { // SINGLE
+                seg.copies[0] = .{ .devid = ch.stripes[0].devid, .offset = ch.stripes[0].offset + rel };
+                seg.count = 1;
+                seg.length = rem_len;
+                return seg;
+            },
+            c.block_group_dup, c.block_group_raid1, c.block_group_raid1c3, c.block_group_raid1c4 => {
+                if (ch.stripes.len > max_copies) return ChunkError.UnsupportedProfile;
+                for (ch.stripes, 0..) |s, i| {
+                    seg.copies[i] = .{ .devid = s.devid, .offset = s.offset + rel };
+                }
+                seg.count = ch.stripes.len;
+                seg.length = rem_len;
+                return seg;
+            },
+            c.block_group_raid0 => {
+                const n_stripes: u64 = ch.stripes.len;
+                const stripe_nr = rel / stripe_len;
+                const stripe_off = rel % stripe_len;
+                const stripe_idx: usize = @intCast(stripe_nr % n_stripes);
+                const stripe_row = stripe_nr / n_stripes;
+                const s = ch.stripes[stripe_idx];
+                seg.copies[0] = .{
+                    .devid = s.devid,
+                    .offset = s.offset + stripe_row * stripe_len + stripe_off,
+                };
+                seg.count = 1;
+                seg.length = @min(rem_len, stripe_len - stripe_off);
+                return seg;
+            },
+            c.block_group_raid10 => {
+                const sub: usize = if (ch.sub_stripes >= 2) ch.sub_stripes else 2;
+                if (sub > max_copies or ch.stripes.len < sub or ch.stripes.len % sub != 0) {
+                    return ChunkError.UnsupportedProfile;
+                }
+                const num_groups: u64 = ch.stripes.len / sub;
+                const stripe_nr = rel / stripe_len;
+                const stripe_off = rel % stripe_len;
+                const group_idx: usize = @intCast(stripe_nr % num_groups);
+                const stripe_row = stripe_nr / num_groups;
+                const base = group_idx * sub;
+                for (0..sub) |i| {
+                    const s = ch.stripes[base + i];
+                    seg.copies[i] = .{
+                        .devid = s.devid,
+                        .offset = s.offset + stripe_row * stripe_len + stripe_off,
+                    };
+                }
+                seg.count = sub;
+                seg.length = @min(rem_len, stripe_len - stripe_off);
+                return seg;
+            },
+            else => return ChunkError.UnsupportedProfile,
+        }
+    }
+
+    /// Reads one mapped segment with mirror failover and automatic RW self-healing of corrupted mirrors.
+    pub fn readSegmentWithHeal(
+        pool: DevicePool,
+        seg: SegmentMapping,
+        rel_off: usize,
+        seg_buf: []u8,
         ctx: anytype,
-        comptime validateFn: ?fn (@TypeOf(ctx), []const u8) anyerror!void,
+        comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
     ) anyerror!void {
-        const mapping = try self.mapPhysical(logical, buf.len);
         var last_err: anyerror = error.IoFailed;
-        for (mapping.slice()) |phys| {
-            _ = dev.readAt(buf, phys) catch |err| {
+        var failed_mask: u8 = 0;
+        var good_found = false;
+
+        for (seg.slice(), 0..) |copy, idx| {
+            const dev = pool.get(copy.devid) orelse {
+                last_err = ChunkError.MissingDevice;
+                failed_mask |= @as(u8, 1) << @intCast(idx);
+                continue;
+            };
+            _ = dev.readAt(seg_buf, copy.offset) catch |err| {
                 last_err = err;
+                failed_mask |= @as(u8, 1) << @intCast(idx);
                 continue;
             };
             if (validateFn) |vf| {
-                vf(ctx, buf) catch |err| {
+                vf(ctx, rel_off, seg_buf) catch |err| {
                     last_err = err;
+                    failed_mask |= @as(u8, 1) << @intCast(idx);
                     continue;
                 };
             }
-            return;
+            good_found = true;
+            break;
         }
-        return last_err;
+
+        if (!good_found) return last_err;
+
+        // Read-time self-healing: in RW mode, repair every mirror that failed verification!
+        if (failed_mask != 0 and !pool.read_only) {
+            for (seg.slice(), 0..) |copy, idx| {
+                const bit: u8 = @as(u8, 1) << @intCast(idx);
+                if ((failed_mask & bit) == 0) continue;
+                const dev = pool.get(copy.devid) orelse continue;
+                if (dev.readOnly()) continue;
+                if (dev.writeAt(seg_buf, copy.offset)) |_| {
+                    dev.sync() catch {};
+                    if (pool.healed_counter) |hc| {
+                        _ = hc.fetchAdd(1, .monotonic);
+                    }
+                } else |_| {}
+            }
+        }
     }
 
-    /// Writes `data` to every physical mirror of `logical` (both stripes for DUP).
-    pub fn writeLogical(self: *const ChunkMap, dev: blockdev.Device, logical: u64, data: []const u8) !void {
-        const mapping = try self.mapPhysical(logical, data.len);
-        for (mapping.slice()) |phys| {
-            _ = try dev.writeAt(data, phys);
+    /// Reads `buf.len` bytes from `logical` across stripe boundaries, with mirror failover & RW self-healing.
+    pub fn readLogical(
+        self: *const ChunkMap,
+        pool: DevicePool,
+        logical: u64,
+        buf: []u8,
+        ctx: anytype,
+        comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
+    ) anyerror!void {
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const seg = try self.mapSegment(logical + pos, buf.len - pos);
+            const seg_len: usize = @intCast(seg.length);
+            try readSegmentWithHeal(pool, seg, pos, buf[pos .. pos + seg_len], ctx, validateFn);
+            pos += seg_len;
+        }
+    }
+
+    /// Writes `data` across stripe boundaries to every physical mirror of `logical`.
+    pub fn writeLogical(self: *const ChunkMap, pool: DevicePool, logical: u64, data: []const u8) anyerror!void {
+        var pos: usize = 0;
+        while (pos < data.len) {
+            const seg = try self.mapSegment(logical + pos, data.len - pos);
+            const seg_len: usize = @intCast(seg.length);
+            try writeSegment(pool, seg, data[pos .. pos + seg_len]);
+            pos += seg_len;
+        }
+    }
+
+    pub fn writeSegment(pool: DevicePool, seg: SegmentMapping, seg_data: []const u8) anyerror!void {
+        for (seg.slice()) |copy| {
+            const dev = pool.get(copy.devid) orelse return ChunkError.MissingDevice;
+            _ = try dev.writeAt(seg_data, copy.offset);
         }
     }
 };
 
-test "ChunkMap rejects RAID5 profile" {
-    var cm = ChunkMap.init(std.testing.allocator, 1);
+test "ChunkMap supports SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, RAID1C4, rejects RAID5, and self-heals 2 bad mirrors on RAID1C3" {
+    const alloc = std.testing.allocator;
+    var cm = ChunkMap.init(alloc);
     defer cm.deinit();
 
-    const stripes = try std.testing.allocator.alloc(ondisk.Stripe, 3);
-    stripes[0] = .{ .devid = 1, .offset = 0 };
-    stripes[1] = .{ .devid = 2, .offset = 0 };
-    stripes[2] = .{ .devid = 3, .offset = 0 };
-    try cm.addOwned(.{
-        .logical = 0x1000000,
-        .length = 0x1000000,
-        .chunk_type = c.block_group_data | c.block_group_raid5,
-        .num_stripes = 3,
-        .stripes = stripes,
-    });
+    // 1. Reject RAID5
+    {
+        const s = try alloc.alloc(ondisk.Stripe, 3);
+        s[0] = .{ .devid = 1, .offset = 0 };
+        s[1] = .{ .devid = 2, .offset = 0 };
+        s[2] = .{ .devid = 3, .offset = 0 };
+        try cm.addOwned(.{
+            .logical = 0x1000000,
+            .length = 0x1000000,
+            .stripe_len = 65536,
+            .chunk_type = c.block_group_data | c.block_group_raid5,
+            .num_stripes = 3,
+            .stripes = s,
+        });
+        try std.testing.expectError(ChunkError.UnsupportedProfile, cm.mapSegment(0x1000000, 4096));
+    }
 
-    try std.testing.expectError(ChunkError.UnsupportedProfile, cm.mapPhysical(0x1000000, 4096));
+    // 2. RAID10 (4 stripes, sub_stripes=2) cross-64KiB-stripe mapping
+    {
+        const s = try alloc.alloc(ondisk.Stripe, 4);
+        s[0] = .{ .devid = 1, .offset = 0x100000 };
+        s[1] = .{ .devid = 2, .offset = 0x200000 };
+        s[2] = .{ .devid = 3, .offset = 0x300000 };
+        s[3] = .{ .devid = 4, .offset = 0x400000 };
+        try cm.addOwned(.{
+            .logical = 0x4000000,
+            .length = 0x1000000,
+            .stripe_len = 65536,
+            .chunk_type = c.block_group_data | c.block_group_raid10,
+            .num_stripes = 4,
+            .sub_stripes = 2,
+            .stripes = s,
+        });
+
+        // Stripe 0 -> group 0 (devid 1 & 2)
+        const m0 = try cm.mapSegment(0x4000000 + 61440, 16384);
+        try std.testing.expectEqual(@as(u64, 4096), m0.length);
+        try std.testing.expectEqual(@as(usize, 2), m0.count);
+        try std.testing.expectEqual(@as(u64, 1), m0.copies[0].devid);
+        try std.testing.expectEqual(@as(u64, 0x100000 + 61440), m0.copies[0].offset);
+        try std.testing.expectEqual(@as(u64, 2), m0.copies[1].devid);
+        try std.testing.expectEqual(@as(u64, 0x200000 + 61440), m0.copies[1].offset);
+
+        // Stripe 1 -> group 1 (devid 3 & 4)
+        const m1 = try cm.mapSegment(0x4000000 + 65536, 12288);
+        try std.testing.expectEqual(@as(u64, 12288), m1.length);
+        try std.testing.expectEqual(@as(u64, 3), m1.copies[0].devid);
+        try std.testing.expectEqual(@as(u64, 0x300000), m1.copies[0].offset);
+        try std.testing.expectEqual(@as(u64, 4), m1.copies[1].devid);
+        try std.testing.expectEqual(@as(u64, 0x400000), m1.copies[1].offset);
+
+        // Stripe 2 -> group 0 row 1 (devid 1 & 2, +65536)
+        const m2 = try cm.mapSegment(0x4000000 + 131072, 4096);
+        try std.testing.expectEqual(@as(u64, 1), m2.copies[0].devid);
+        try std.testing.expectEqual(@as(u64, 0x100000 + 65536), m2.copies[0].offset);
+    }
+
+    // 3. RAID1C3 write + corrupt 2 mirrors -> read must succeed from mirror 3 and self-heal mirrors 1 & 2!
+    {
+        var b1: [8192]u8 = @splat(0);
+        var b2: [8192]u8 = @splat(0);
+        var b3: [8192]u8 = @splat(0);
+        var md1 = blockdev.MemoryDevice.init(&b1, 512, false);
+        var md2 = blockdev.MemoryDevice.init(&b2, 512, false);
+        var md3 = blockdev.MemoryDevice.init(&b3, 512, false);
+
+        const PoolCtx = struct {
+            devs: [3]blockdev.Device,
+            fn get(ctx: *anyopaque, devid: u64) ?blockdev.Device {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (devid >= 1 and devid <= 3) return self.devs[@intCast(devid - 1)];
+                return null;
+            }
+        };
+        var pctx: PoolCtx = .{ .devs = .{ md1.device(), md2.device(), md3.device() } };
+        var healed: std.atomic.Value(u64) = .init(0);
+        const pool: DevicePool = .{ .ctx = &pctx, .getFn = PoolCtx.get, .read_only = false, .healed_counter = &healed };
+
+        const s = try alloc.alloc(ondisk.Stripe, 3);
+        s[0] = .{ .devid = 1, .offset = 0 };
+        s[1] = .{ .devid = 2, .offset = 0 };
+        s[2] = .{ .devid = 3, .offset = 0 };
+        try cm.addOwned(.{
+            .logical = 0x8000000,
+            .length = 8192,
+            .stripe_len = 65536,
+            .chunk_type = c.block_group_data | c.block_group_raid1c3,
+            .num_stripes = 3,
+            .stripes = s,
+        });
+
+        var orig: [4096]u8 = undefined;
+        for (&orig, 0..) |*x, i| x.* = @truncate((i *% 37) +% 11);
+        try cm.writeLogical(pool, 0x8000000, &orig);
+
+        // Corrupt mirrors 1 and 2!
+        b1[0] ^= 0xFF;
+        b2[100] ^= 0xAA;
+
+        const ValCtx = struct {
+            expected: []const u8,
+            fn check(ctx: @This(), _: usize, cand: []const u8) anyerror!void {
+                if (!std.mem.eql(u8, ctx.expected, cand)) return error.ChecksumMismatch;
+            }
+        };
+        var out: [4096]u8 = @splat(0);
+        try cm.readLogical(pool, 0x8000000, &out, ValCtx{ .expected = &orig }, ValCtx.check);
+        try std.testing.expectEqualSlices(u8, &orig, &out);
+        try std.testing.expectEqual(@as(u64, 2), healed.load(.monotonic));
+        try std.testing.expectEqualSlices(u8, &orig, b1[0..4096]);
+        try std.testing.expectEqualSlices(u8, &orig, b2[0..4096]);
+    }
 }

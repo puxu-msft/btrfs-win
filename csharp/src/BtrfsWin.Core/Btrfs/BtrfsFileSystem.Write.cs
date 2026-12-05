@@ -136,6 +136,10 @@ public sealed partial class BtrfsFileSystem
                 HasBlockGroup = _committedSnap.HasBlockGroup,
                 UuidRoot = _committedSnap.UuidRoot,
                 HasUuidTree = _committedSnap.HasUuidTree,
+                RaidStripeRoot = _committedSnap.RaidStripeRoot,
+                HasRaidStripeTree = _committedSnap.HasRaidStripeTree,
+                ExtraRoots = _committedSnap.ExtraRoots,
+                DevItems = _committedSnap.DevItems,
                 Subvols = stagedSubvols,
                 SubvolLinks = _committedSnap.SubvolLinks,
                 DefaultSubvol = _committedSnap.DefaultSubvol,
@@ -170,7 +174,7 @@ public sealed partial class BtrfsFileSystem
         {
             if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
             {
-                Dev.Sync();
+                Devices.SyncAll();
                 Volatile.Write(ref _needsDiskSync, 0);
             }
             return;
@@ -1063,7 +1067,7 @@ public sealed partial class BtrfsFileSystem
             ulong physLogical = fe.DiskBytenr + fe.Offset + inExtOff;
             int dataOff = checked((int)(ovStart - winStart));
             int len = checked((int)(ovEnd - ovStart));
-            tx.ActiveChunks.WriteLogical(Dev, physLogical, alignedData.Slice(dataOff, len));
+            tx.ActiveChunks.WriteLogical(Devices, physLogical, alignedData.Slice(dataOff, len));
         }
         return true;
     }
@@ -1655,7 +1659,7 @@ public sealed partial class BtrfsFileSystem
         {
             // Extents written earlier in this same tx are already on disk but their csums are not yet in BaseSnap.CsumRoot.
             if (extentGen == tx.Gen)
-                tx.ActiveChunks.ReadLogical(Dev, logical, buf);
+                tx.ActiveChunks.ReadLogical(Devices, logical, buf);
             else
                 ReadExtentVerifiedSnap(tx.BaseSnap, logical, buf, verifyCsum);
         }
@@ -1732,7 +1736,7 @@ public sealed partial class BtrfsFileSystem
         try
         {
             Span<byte> s = rented.AsSpan(0, len);
-            tx.ActiveChunks.ReadLogical(Dev, fe.DiskBytenr, s);
+            tx.ActiveChunks.ReadLogical(Devices, fe.DiskBytenr, s);
             return Compression.DecompressExtent(fe.Compression, s, checked((int)fe.RamBytes), (int)tx.BaseSnap.Sb.SectorSize);
         }
         finally

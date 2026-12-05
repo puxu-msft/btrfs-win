@@ -55,7 +55,6 @@ public sealed unsafe class WinFspHost : IDisposable
 
     private readonly WinFspApi? _api;
     private readonly BtrfsFileSystem _fs;
-    private readonly IBlockDevice _dev;
     private readonly WinFspMountOptions _opts;
     private readonly ulong _sectorSize;
     private readonly string _volLabel;
@@ -74,18 +73,16 @@ public sealed unsafe class WinFspHost : IDisposable
     internal WinFspHost(BtrfsFileSystem fs, IBlockDevice dev, ulong sectorSize)
     {
         _fs = fs;
-        _dev = dev;
         _opts = new WinFspMountOptions { ReadOnly = dev.ReadOnly };
         _sectorSize = sectorSize;
         _volLabel = "Btrfs";
         _defaultSd = [];
     }
 
-    private WinFspHost(WinFspApi api, BtrfsFileSystem fs, IBlockDevice dev, WinFspMountOptions opts, ulong sectorSize, string volLabel, byte[] defaultSd, nint fsPtr)
+    private WinFspHost(WinFspApi api, BtrfsFileSystem fs, WinFspMountOptions opts, ulong sectorSize, string volLabel, byte[] defaultSd, nint fsPtr)
     {
         _api = api;
         _fs = fs;
-        _dev = dev;
         _opts = opts;
         _sectorSize = sectorSize;
         _volLabel = volLabel;
@@ -129,13 +126,22 @@ public sealed unsafe class WinFspHost : IDisposable
         }
     }
 
-    public static WinFspHost Mount(BtrfsFileSystem fs, IBlockDevice dev, WinFspMountOptions opts)
+    public static WinFspHost Mount(BtrfsFileSystem fs, IBlockDevice dev, WinFspMountOptions opts) =>
+        Mount(fs, dev.ReadOnly, opts);
+
+    public static WinFspHost Mount(BtrfsFileSystem fs, DeviceSet devices, WinFspMountOptions opts) =>
+        Mount(fs, devices.ReadOnly, opts);
+
+    public static WinFspHost Mount(BtrfsFileSystem fs, WinFspMountOptions opts) =>
+        Mount(fs, fs.ReadOnly, opts);
+
+    private static WinFspHost Mount(BtrfsFileSystem fs, bool devReadOnly, WinFspMountOptions opts)
     {
         var api = WinFspApi.Load();
         byte[] sdBytes = WinFspApi.BuildDefaultSecurityDescriptor();
 
         var sb = fs.Superblock;
-        bool readOnly = opts.ReadOnly || dev.ReadOnly;
+        bool readOnly = opts.ReadOnly || devReadOnly;
         bool syncMode = opts.SyncMode || fs.Options.SyncMode;
         string volLabel = !string.IsNullOrEmpty(opts.VolumeName)
             ? opts.VolumeName
@@ -189,7 +195,7 @@ public sealed unsafe class WinFspHost : IDisposable
             SyncMode = syncMode,
             DebugLog = opts.DebugLog,
         };
-        var host = new WinFspHost(api, fs, dev, effectiveOpts, sb.SectorSize, volLabel, sdBytes, fsPtr);
+        var host = new WinFspHost(api, fs, effectiveOpts, sb.SectorSize, volLabel, sdBytes, fsPtr);
         ActiveHosts[fsPtr] = host;
 
         // Fine-grained guard strategy enables full multi-threaded concurrent I/O dispatch!

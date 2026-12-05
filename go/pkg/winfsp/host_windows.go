@@ -284,7 +284,7 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 	}
 
 	sb := fs.Superblock()
-	readOnly := opts.ReadOnly || dev.ReadOnly()
+	readOnly := opts.ReadOnly || fs.ReadOnly() || (dev != nil && dev.ReadOnly())
 	volLabel := opts.VolumeName
 	if volLabel == "" {
 		volLabel = sb.LabelString()

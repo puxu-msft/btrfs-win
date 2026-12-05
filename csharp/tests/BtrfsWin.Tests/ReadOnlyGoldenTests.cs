@@ -213,12 +213,22 @@ public sealed class ReadOnlyGoldenTests
             var bad = orig.Select(b => (byte)(b ^ 0xFF)).ToArray();
             mem.WriteAt(bad, offsets[0] + 128);
 
+            // Read-only open fails over to stripe 1 without modifying stripe 0
+            using (var memRo = new MemoryBlockDevice(raw, 512, readOnly: true))
+            using (var fsRo = BtrfsFileSystem.Open(memRo))
+            {
+                Assert.NotEmpty(fsRo.ReadFile("/small.txt"));
+            }
+
+            // Read-write open fails over AND self-heals stripe 0 from stripe 1!
             using (var fs3 = BtrfsFileSystem.Open(mem))
             {
                 Assert.NotEmpty(fs3.ReadFile("/small.txt"));
+                Assert.True(fs3.SelfHealedBlocks >= 1);
             }
 
-            // Corrupt stripe 1 too -> must fail with checksum error
+            // Corrupt BOTH stripes -> must fail with checksum error
+            mem.WriteAt(bad, offsets[0] + 128);
             mem.WriteAt(bad, offsets[1] + 128);
             Assert.Throws<BtrfsException>(() => BtrfsFileSystem.Open(mem));
         }

@@ -15,8 +15,36 @@ public sealed unsafe class WindowsRawBlockDevice : IBlockDevice
     private const uint FileFlagWriteThrough = 0x80000000u;
     private const uint IoctlDiskGetDriveGeometryEx = 0x000700A0u;
     private const uint IoctlDiskGetLengthInfo = 0x0007405Cu;
+    private const uint IoctlStorageManageDataSetAttributes = 0x002D5104u;
+    private const uint DeviceDsmActionTrim = 1u;
     private const uint FileBegin = 0u;
     private static readonly nint InvalidHandleValue = new(-1);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceManageDataSetAttributes
+    {
+        public uint Size;
+        public uint Action;
+        public uint Flags;
+        public uint ParameterBlockOffset;
+        public uint ParameterBlockLength;
+        public uint DataSetRangesOffset;
+        public uint DataSetRangesLength;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DeviceDataSetRange
+    {
+        public long StartingOffset;
+        public ulong LengthInBytes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct TrimRequest
+    {
+        public DeviceManageDataSetAttributes Header;
+        public DeviceDataSetRange Range;
+    }
 
     private readonly Lock _gate = new();
     private nint _handle;
@@ -215,6 +243,48 @@ public sealed unsafe class WindowsRawBlockDevice : IBlockDevice
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (!FlushFileBuffers(_handle))
                 throw new IOException("blockdev: FlushFileBuffers failed", new Win32Exception(Marshal.GetLastPInvokeError()));
+        }
+    }
+
+    public bool Discard(long offset, long length)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (ReadOnly)
+            throw new InvalidOperationException("blockdev: device is read-only");
+        if (length <= 0)
+            return false;
+        if (offset < 0 || offset + length > Size)
+            throw new ArgumentOutOfRangeException(nameof(offset), $"blockdev: discard out of bounds (off={offset}, len={length}, size={Size})");
+
+        long ss = SectorSize;
+        long alignedStart = ((offset + ss - 1) / ss) * ss;
+        long alignedEnd = ((offset + length) / ss) * ss;
+        if (alignedEnd <= alignedStart)
+            return false;
+
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var req = new TrimRequest
+            {
+                Header = new DeviceManageDataSetAttributes
+                {
+                    Size = (uint)sizeof(DeviceManageDataSetAttributes),
+                    Action = DeviceDsmActionTrim,
+                    Flags = 0,
+                    ParameterBlockOffset = 0,
+                    ParameterBlockLength = 0,
+                    DataSetRangesOffset = (uint)sizeof(DeviceManageDataSetAttributes),
+                    DataSetRangesLength = (uint)sizeof(DeviceDataSetRange),
+                },
+                Range = new DeviceDataSetRange
+                {
+                    StartingOffset = alignedStart,
+                    LengthInBytes = (ulong)(alignedEnd - alignedStart),
+                },
+            };
+            uint returned = 0;
+            return DeviceIoControl(_handle, IoctlStorageManageDataSetAttributes, &req, (uint)sizeof(TrimRequest), null, 0, &returned, null);
         }
     }
 

@@ -563,7 +563,7 @@ public sealed partial class BtrfsFileSystem
                         try
                         {
                             Span<byte> span = buf.AsSpan(0, len);
-                            tx.ActiveChunks.ReadLogical(Dev, fe.DiskBytenr, span);
+                            tx.ActiveChunks.ReadLogical(Devices, fe.DiskBytenr, span);
                             tx.QueueCsums(fe.DiskBytenr, span, (int)sectorSize);
                         }
                         finally
@@ -736,7 +736,7 @@ public sealed partial class BtrfsFileSystem
                     try
                     {
                         Span<byte> rawSpan = rawBuf.AsSpan(0, diskLen);
-                        tx.ActiveChunks.ReadLogical(Dev, fe.DiskBytenr, rawSpan);
+                        tx.ActiveChunks.ReadLogical(Devices, fe.DiskBytenr, rawSpan);
 
                         // Trim overlapping old extents in fsTree.
                         var curExts = ListInodeExtentsTx(fsTree, ino);

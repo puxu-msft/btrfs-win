@@ -51,19 +51,33 @@ type tx struct {
 	trees map[uint64]*cowTree
 
 	// Pending extent tree updates & data csum updates
-	delayedRefs     []delayedRef
-	csumWrites      []csumWrite
-	csumRemoves     []interval // logical [start, end) ranges whose data extents reached refcount 0
-	pendingDataIO   []dataWrite
-	freedTreeBlocks []uint64
+	delayedRefs      []delayedRef
+	csumWrites       []csumWrite
+	csumRemoves      []interval // logical [start, end) ranges whose data extents reached refcount 0
+	rstInserts       []RaidStripeExtent
+	rstRemoves       []interval // logical [start, end) ranges whose data extents reached refcount 0
+	freedDataExtents []interval // for post-commit online discard (mount -discard)
+	pendingDataIO    []dataWrite
+	freedTreeBlocks  []uint64
 
-	// Track chunk tree changes when a dynamic chunk is allocated
+	// Track chunk tree changes when a dynamic chunk is allocated or removed
 	chunkTreeDirty bool
+	sysChunkDirty  bool
 	newChunks      []ChunkItem
+
+	// Optional profile override used during balance (-dconvert / -mconvert)
+	hasOverrideDataProfile bool
+	overrideDataProfile    uint64
+	hasOverrideMetaProfile bool
+	overrideMetaProfile    uint64
+
+	// Optional metadata block group range to evacuate during balance commit convergence
+	evacuateMetaRange *interval
 
 	// Feature flag / metadata updates accumulated in this tx
 	usedCompressMask uint8 // bitmask of (1 << CompressAlgo)
 	usedExtRef       bool
+	usedRAID1C34     bool
 	clearLogRoot     bool
 	uuidTreeDirty    bool
 }
@@ -91,6 +105,14 @@ func (fs *FS) beginTxLocked() (*tx, error) {
 }
 
 func (t *tx) tree(owner uint64) (*cowTree, error) {
+	return t.openTree(owner, false)
+}
+
+func (t *tx) treeForReloc(owner uint64) (*cowTree, error) {
+	return t.openTree(owner, true)
+}
+
+func (t *tx) openTree(owner uint64, allowROSubvol bool) (*cowTree, error) {
 	if ct, ok := t.trees[owner]; ok {
 		return ct, nil
 	}
@@ -140,17 +162,50 @@ func (t *tx) tree(owner uint64) (*cowTree, error) {
 		root = t.fs.blockGroupRoot.Bytenr
 		level = t.fs.blockGroupRoot.Level
 		bytesUsed = t.fs.blockGroupRoot.BytesUsed
+	case RaidStripeTreeObjectID:
+		if !t.fs.hasRaidStripe {
+			return nil, fmt.Errorf("btrfs: filesystem has no RAID_STRIPE_TREE")
+		}
+		root = t.fs.raidStripeRoot.Bytenr
+		level = t.fs.raidStripeRoot.Level
+		bytesUsed = t.fs.raidStripeRoot.BytesUsed
 	default:
-		ri, ok := t.fs.subvols[owner]
-		if !ok {
+		if ri, ok := t.fs.subvols[owner]; ok {
+			if !allowROSubvol && ri.Flags&RootSubvolReadOnly != 0 {
+				return nil, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, owner)
+			}
+			root = ri.Bytenr
+			level = ri.Level
+			bytesUsed = ri.BytesUsed
+		} else if allowROSubvol {
+			// Discover auxiliary roots stored in ROOT_TREE (e.g. DATA_RELOC_TREE -7, QUOTA_TREE 8).
+			minK := DiskKey{ObjectID: owner, Type: RootItemKey, Offset: 0}
+			maxK := DiskKey{ObjectID: owner, Type: RootItemKey, Offset: math.MaxUint64}
+			var found bool
+			var ri RootItem
+			if err := t.fs.ScanRange(t.fs.sb.Root, minK, maxK, func(item LeafItem) error {
+				if item.Key.Type != RootItemKey {
+					return nil
+				}
+				parsed, perr := ParseRootItem(item.Data)
+				if perr != nil {
+					return perr
+				}
+				ri = parsed
+				found = true
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			if !found {
+				return nil, fmt.Errorf("%w: root %d", ErrNotFound, owner)
+			}
+			root = ri.Bytenr
+			level = ri.Level
+			bytesUsed = ri.BytesUsed
+		} else {
 			return nil, fmt.Errorf("%w: subvolume %d", ErrNotFound, owner)
 		}
-		if ri.Flags&RootSubvolReadOnly != 0 {
-			return nil, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, owner)
-		}
-		root = ri.Bytenr
-		level = ri.Level
-		bytesUsed = ri.BytesUsed
 	}
 
 	ct := &cowTree{
@@ -170,26 +225,70 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 	if owner == ChunkTreeObjectID {
 		reqType = BlockGroupSystem
 	}
-	addr, err := t.alloc.allocRange(reqType, nodeSize, nodeSize)
-	if err != nil && errors.Is(err, ErrNoSpace) && reqType == BlockGroupMetadata {
-		if cerr := t.allocateNewChunk(BlockGroupMetadata); cerr == nil {
-			addr, err = t.alloc.allocRange(reqType, nodeSize, nodeSize)
+	filterProfile := reqType == BlockGroupMetadata && t.hasOverrideMetaProfile
+	targetProfile := t.overrideMetaProfile
+	addr, err := t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
+	if err != nil && errors.Is(err, ErrNoSpace) {
+		if reqType == BlockGroupMetadata {
+			var cerr error
+			if filterProfile {
+				_, cerr = t.allocateNewChunkWithProfile(BlockGroupMetadata, targetProfile)
+			} else {
+				cerr = t.allocateNewChunk(BlockGroupMetadata)
+			}
+			if cerr == nil {
+				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
+			} else {
+				err = cerr
+			}
+		} else if reqType == BlockGroupSystem {
+			if cerr := t.allocateNewChunk(BlockGroupSystem); cerr == nil {
+				addr, err = t.alloc.allocRangeWithProfile(reqType, false, 0, nodeSize, nodeSize)
+			} else {
+				err = cerr
+			}
 		}
 	}
 	return addr, err
 }
 
 func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsum bool) (uint64, error) {
+	addr, length, err := t.allocRawDataExtent(data, withCsum)
+	if err != nil {
+		return 0, err
+	}
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:       refDataAlloc,
+		bytenr:     addr,
+		length:     length,
+		owner:      owner,
+		dataObjID:  ino,
+		dataOffset: origOffset,
+	})
+	return addr, nil
+}
+
+// allocRawDataExtent allocates space, queues disk write, CSUMs, and RAID_STRIPE_TREE entries
+// without adding an EXTENT_TREE backref (caller queues per-FileExtent refs).
+func (t *tx) allocRawDataExtent(data []byte, withCsum bool) (uint64, uint64, error) {
 	sectorSize := uint64(t.fs.sb.SectorSize)
 	length := alignUp(uint64(len(data)), sectorSize)
-	addr, err := t.alloc.allocRange(BlockGroupData, length, sectorSize)
+	addr, err := t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
 	if err != nil && errors.Is(err, ErrNoSpace) {
-		if cerr := t.allocateNewChunk(BlockGroupData); cerr == nil {
-			addr, err = t.alloc.allocRange(BlockGroupData, length, sectorSize)
+		var cerr error
+		if t.hasOverrideDataProfile {
+			_, cerr = t.allocateNewChunkWithProfile(BlockGroupData, t.overrideDataProfile)
+		} else {
+			cerr = t.allocateNewChunk(BlockGroupData)
+		}
+		if cerr == nil {
+			addr, err = t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
+		} else {
+			err = cerr
 		}
 	}
 	if err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 
 	var padded []byte
@@ -200,32 +299,29 @@ func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsu
 		copy(padded, data)
 	}
 	t.pendingDataIO = append(t.pendingDataIO, dataWrite{logical: addr, data: padded})
-	t.delayedRefs = append(t.delayedRefs, delayedRef{
-		kind:       refDataAlloc,
-		bytenr:     addr,
-		length:     length,
-		owner:      owner,
-		dataObjID:  ino,
-		dataOffset: origOffset,
-	})
+	if t.fs.hasRaidStripe {
+		if err := t.queueRaidStripeInsert(addr, length); err != nil {
+			return 0, 0, err
+		}
+	}
 
 	if withCsum {
 		csumSz, err := CsumSize(t.fs.sb.CsumType)
 		if err != nil {
-			return 0, err
+			return 0, 0, err
 		}
 		numSectors := int(length / sectorSize)
 		csums := make([]byte, numSectors*csumSz)
 		for i := 0; i < numSectors; i++ {
 			sum, _, err := ComputeCsum(t.fs.sb.CsumType, padded[uint64(i)*sectorSize:uint64(i+1)*sectorSize])
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
 			copy(csums[i*csumSz:(i+1)*csumSz], sum[:csumSz])
 		}
 		t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: csums})
 	}
-	return addr, nil
+	return addr, length, nil
 }
 
 func (t *tx) queueDataFree(bytenr, length, owner, ino, origOffset uint64) {
@@ -400,70 +496,57 @@ func (t *tx) inspectDataExtentRefs(bytenr, length uint64) (uint64, error) {
 	return ei.Refs, nil
 }
 
-// allocateNewChunk allocates a fresh DATA (SINGLE) or METADATA (DUP or SINGLE) chunk on the single device.
+// allocateNewChunk allocates a fresh chunk matching the latest existing profile for kind.
 func (t *tx) allocateNewChunk(kind uint64) error {
-	devTree, err := t.tree(DevTreeObjectID)
-	if err != nil {
-		return err
-	}
-	chunkTree, err := t.tree(ChunkTreeObjectID)
-	if err != nil {
-		return err
-	}
-
-	devID := t.fs.sb.DevItem.DevID
-	// Gather all existing DEV_EXTENTs on devID.
-	var usedPhys []interval
-	minKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: 0}
-	maxKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: math.MaxUint64}
-	if err := devTree.ScanRange(minKey, maxKey, func(item LeafItem) error {
-		de, err := ParseDevExtent(item.Data)
-		if err != nil {
-			return err
-		}
-		usedPhys = insertInterval(usedPhys, interval{start: item.Key.Offset, end: item.Key.Offset + de.Length})
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	// Determine stripe count & profile matching existing chunks of this kind.
-	numStripes := 1
-	chunkType := kind
-	if kind == BlockGroupMetadata {
-		for _, c := range t.fs.chunks.Chunks() {
-			if c.Type&BlockGroupMetadata != 0 && c.Type&BlockGroupDUP != 0 {
-				numStripes = 2
-				chunkType = BlockGroupMetadata | BlockGroupDUP
-				break
+	profile := uint64(0)
+	var latestLogical uint64
+	found := false
+	for _, c := range t.fs.chunks.Chunks() {
+		if c.Type&kind != 0 {
+			if !found || c.Logical >= latestLogical {
+				profile = c.Type & BlockGroupProfileMask
+				latestLogical = c.Logical
+				found = true
 			}
 		}
 	}
+	_, err := t.allocateNewChunkWithProfile(kind, profile)
+	return err
+}
 
-	const oneMiB = 1024 * 1024
-	desiredLen := uint64(32 * oneMiB)
-	if kind == BlockGroupMetadata {
-		desiredLen = uint64(16 * oneMiB)
+// allocateNewChunkWithProfile allocates a new chunk of type (kind|profile) across the multi-device pool,
+// choosing devices with the largest available unallocated space and updating CHUNK_TREE, DEV_TREE, and DeviceSet.
+func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error) {
+	devTree, err := t.tree(DevTreeObjectID)
+	if err != nil {
+		return ChunkItem{}, err
 	}
-	minLen := uint64(4 * oneMiB)
-	devTotal := t.fs.sb.DevItem.TotalBytes
+	chunkTree, err := t.tree(ChunkTreeObjectID)
+	if err != nil {
+		return ChunkItem{}, err
+	}
 
-	// Reserve [0, 1 MiB) on device.
-	usedPhys = insertInterval(usedPhys, interval{start: 0, end: oneMiB})
+	const oneMiB uint64 = 1024 * 1024
+	const stripeAlign uint64 = 65536
 
-	findPhysStripe := func(targetLen uint64) (uint64, uint64, bool) {
-		cur := uint64(oneMiB)
+	type devGap struct {
+		member    *DeviceMember
+		usedPhys  []interval
+		bestStart uint64
+		bestLen   uint64
+		totalFree uint64
+	}
+
+	findBestGap := func(used []interval, totalBytes uint64, align uint64) (uint64, uint64) {
+		cur := oneMiB
 		var bestOff, bestLen uint64
-		for _, iv := range usedPhys {
+		for _, iv := range used {
 			if iv.start > cur {
-				gapStart := alignUp(cur, oneMiB)
-				if iv.start > gapStart {
-					gapLen := ((iv.start - gapStart) / oneMiB) * oneMiB
-					if gapLen >= targetLen {
-						return gapStart, targetLen, true
-					}
-					if gapLen > bestLen {
-						bestOff, bestLen = gapStart, gapLen
+				gs := alignUp(cur, align)
+				if iv.start > gs {
+					gl := ((iv.start - gs) / align) * align
+					if gl > bestLen {
+						bestOff, bestLen = gs, gl
 					}
 				}
 			}
@@ -471,50 +554,234 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 				cur = iv.end
 			}
 		}
-		gapStart := alignUp(cur, oneMiB)
-		if devTotal > gapStart {
-			gapLen := ((devTotal - gapStart) / oneMiB) * oneMiB
-			if gapLen >= targetLen {
-				return gapStart, targetLen, true
-			}
-			if gapLen > bestLen {
-				bestOff, bestLen = gapStart, gapLen
+		gs := alignUp(cur, align)
+		if totalBytes > gs {
+			gl := ((totalBytes - gs) / align) * align
+			if gl > bestLen {
+				bestOff, bestLen = gs, gl
 			}
 		}
-		if bestLen >= minLen {
-			return bestOff, bestLen, true
+		return bestOff, bestLen
+	}
+
+	members := t.fs.devices.Members()
+	candidates := make([]*devGap, 0, len(members))
+	for _, m := range members {
+		devID := m.DevItem.DevID
+		usedPhys := []interval{{start: 0, end: oneMiB}} // always protect [0, 1 MiB)
+		minKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: 0}
+		maxKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: math.MaxUint64}
+		if err := devTree.ScanRange(minKey, maxKey, func(item LeafItem) error {
+			de, err := ParseDevExtent(item.Data)
+			if err != nil {
+				return err
+			}
+			usedPhys = insertInterval(usedPhys, interval{start: item.Key.Offset, end: item.Key.Offset + de.Length})
+			return nil
+		}); err != nil {
+			return ChunkItem{}, err
 		}
-		return 0, 0, false
+		devTotal := m.DevItem.TotalBytes
+		if sz := uint64(m.Dev.Size()); sz < devTotal {
+			devTotal = sz
+		}
+		bs, bl := findBestGap(usedPhys, devTotal, oneMiB)
+		if bl < oneMiB {
+			// Fall back to 64 KiB alignment on very tight disks.
+			bs, bl = findBestGap(usedPhys, devTotal, stripeAlign)
+		}
+		var totalFree uint64
+		if devTotal > m.DevItem.BytesUsed {
+			totalFree = devTotal - m.DevItem.BytesUsed
+		}
+		candidates = append(candidates, &devGap{
+			member:    m,
+			usedPhys:  usedPhys,
+			bestStart: bs,
+			bestLen:   bl,
+			totalFree: totalFree,
+		})
+	}
+
+	// Sort candidates by largest contiguous gap descending, then totalFree descending, then DevID ascending.
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].bestLen != candidates[j].bestLen {
+			return candidates[i].bestLen > candidates[j].bestLen
+		}
+		if candidates[i].totalFree != candidates[j].totalFree {
+			return candidates[i].totalFree > candidates[j].totalFree
+		}
+		return candidates[i].member.DevItem.DevID < candidates[j].member.DevItem.DevID
+	})
+
+	desiredStripe := uint64(32 * oneMiB)
+	minStripe := uint64(1 * oneMiB)
+	switch kind {
+	case BlockGroupMetadata:
+		desiredStripe = uint64(16 * oneMiB)
+		minStripe = uint64(1 * oneMiB)
+	case BlockGroupSystem:
+		desiredStripe = uint64(8 * oneMiB)
+		minStripe = uint64(1 * oneMiB)
+	}
+	// Cap desiredStripe proportionally on smaller devices so balance keeps headroom.
+	if len(candidates) > 0 {
+		capLen := alignUp(candidates[0].member.DevItem.TotalBytes/8, oneMiB)
+		if capLen < 4*oneMiB {
+			capLen = 4 * oneMiB
+		}
+		if desiredStripe > capLen {
+			desiredStripe = capLen
+		}
 	}
 
 	var stripes []Stripe
-	var chunkLen uint64
-	if numStripes == 1 {
-		off, l, ok := findPhysStripe(desiredLen)
-		if !ok {
-			return fmt.Errorf("%w: no free device space for new chunk", ErrNoSpace)
+	var stripeSize uint64
+	var logicalLen uint64
+	var subStripes uint16 = 1
+
+	switch profile {
+	case 0: // SINGLE
+		if len(candidates) < 1 || candidates[0].bestLen < minStripe {
+			return ChunkItem{}, fmt.Errorf("%w: no free device space for SINGLE chunk", ErrNoSpace)
 		}
-		chunkLen = l
-		stripes = []Stripe{{DevID: devID, Offset: off, DevUUID: t.fs.sb.DevItem.UUID}}
-		usedPhys = insertInterval(usedPhys, interval{start: off, end: off + chunkLen})
-	} else {
-		off1, l1, ok := findPhysStripe(desiredLen)
-		if !ok {
-			return fmt.Errorf("%w: no free device space for DUP stripe 0", ErrNoSpace)
+		c := candidates[0]
+		stripeSize = min(desiredStripe, c.bestLen)
+		logicalLen = stripeSize
+		stripes = []Stripe{{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID}}
+
+	case BlockGroupDUP:
+		// Needs 2 non-overlapping physical stripes on one device.
+		var chosen *devGap
+		var off1, off2, sLen uint64
+		for _, c := range candidates {
+			if c.bestLen < minStripe {
+				continue
+			}
+			// Try allocating stripe 0 of up to desiredStripe (or half of bestLen if only 1 gap exists).
+			tryLen := min(desiredStripe, c.bestLen)
+			devTotal := c.member.DevItem.TotalBytes
+			if sz := uint64(c.member.Dev.Size()); sz < devTotal {
+				devTotal = sz
+			}
+			used2 := insertInterval(c.usedPhys, interval{start: c.bestStart, end: c.bestStart + tryLen})
+			o2, l2 := findBestGap(used2, devTotal, oneMiB)
+			if l2 < minStripe {
+				// Split best gap in half!
+				half := ((c.bestLen / 2) / oneMiB) * oneMiB
+				if half < minStripe {
+					half = ((c.bestLen / 2) / stripeAlign) * stripeAlign
+				}
+				if half >= minStripe {
+					tryLen = min(desiredStripe, half)
+					used2 = insertInterval(c.usedPhys, interval{start: c.bestStart, end: c.bestStart + tryLen})
+					o2, l2 = findBestGap(used2, devTotal, oneMiB)
+					if l2 < tryLen {
+						o2, l2 = findBestGap(used2, devTotal, stripeAlign)
+					}
+				}
+			}
+			if l2 >= minStripe {
+				chosen = c
+				sLen = min(tryLen, l2)
+				off1 = c.bestStart
+				off2 = o2
+				break
+			}
 		}
-		usedPhys = insertInterval(usedPhys, interval{start: off1, end: off1 + l1})
-		off2, l2, ok := findPhysStripe(l1)
-		if !ok {
-			return fmt.Errorf("%w: no free device space for DUP stripe 1", ErrNoSpace)
+		if chosen == nil {
+			return ChunkItem{}, fmt.Errorf("%w: no free device space for DUP chunk", ErrNoSpace)
 		}
-		chunkLen = min(l1, l2)
+		stripeSize = sLen
+		logicalLen = stripeSize
 		stripes = []Stripe{
-			{DevID: devID, Offset: off1, DevUUID: t.fs.sb.DevItem.UUID},
-			{DevID: devID, Offset: off2, DevUUID: t.fs.sb.DevItem.UUID},
+			{DevID: chosen.member.DevItem.DevID, Offset: off1, DevUUID: chosen.member.DevItem.UUID},
+			{DevID: chosen.member.DevItem.DevID, Offset: off2, DevUUID: chosen.member.DevItem.UUID},
 		}
+
+	case BlockGroupRAID0:
+		var usable []*devGap
+		for _, c := range candidates {
+			if c.bestLen >= minStripe {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < 2 {
+			return ChunkItem{}, fmt.Errorf("%w: RAID0 requires at least 2 devices with free space (have %d)", ErrNoSpace, len(usable))
+		}
+		stripeSize = desiredStripe
+		for _, c := range usable {
+			if c.bestLen < stripeSize {
+				stripeSize = c.bestLen
+			}
+		}
+		stripeSize = (stripeSize / stripeAlign) * stripeAlign
+		logicalLen = stripeSize * uint64(len(usable))
+		for _, c := range usable {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID})
+		}
+
+	case BlockGroupRAID1, BlockGroupRAID1C3, BlockGroupRAID1C4:
+		need := 2
+		if profile == BlockGroupRAID1C3 {
+			need = 3
+		} else if profile == BlockGroupRAID1C4 {
+			need = 4
+		}
+		if len(candidates) < need {
+			return ChunkItem{}, fmt.Errorf("%w: %s requires %d devices (have %d)", ErrNoSpace, BlockGroupFlagsString(profile), need, len(candidates))
+		}
+		chosen := candidates[:need]
+		stripeSize = desiredStripe
+		for _, c := range chosen {
+			if c.bestLen < minStripe {
+				return ChunkItem{}, fmt.Errorf("%w: insufficient free space on devid=%d for %s", ErrNoSpace, c.member.DevItem.DevID, BlockGroupFlagsString(profile))
+			}
+			if c.bestLen < stripeSize {
+				stripeSize = c.bestLen
+			}
+		}
+		stripeSize = (stripeSize / stripeAlign) * stripeAlign
+		logicalLen = stripeSize
+		for _, c := range chosen {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID})
+		}
+		if profile == BlockGroupRAID1C3 || profile == BlockGroupRAID1C4 {
+			t.usedRAID1C34 = true
+		}
+
+	case BlockGroupRAID10:
+		var usable []*devGap
+		for _, c := range candidates {
+			if c.bestLen >= minStripe {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < 4 {
+			return ChunkItem{}, fmt.Errorf("%w: RAID10 requires at least 4 devices with free space (have %d)", ErrNoSpace, len(usable))
+		}
+		// RAID10 uses an even number of stripes >= 4 with sub_stripes = 2.
+		if len(usable)%2 != 0 {
+			usable = usable[:len(usable)-1]
+		}
+		stripeSize = desiredStripe
+		for _, c := range usable {
+			if c.bestLen < stripeSize {
+				stripeSize = c.bestLen
+			}
+		}
+		stripeSize = (stripeSize / stripeAlign) * stripeAlign
+		subStripes = 2
+		logicalLen = stripeSize * uint64(len(usable)/2)
+		for _, c := range usable {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID})
+		}
+
+	default:
+		return ChunkItem{}, fmt.Errorf("%w: cannot allocate chunk with profile %s", ErrUnsupportedProfile, BlockGroupFlagsString(profile))
 	}
 
-	// Next logical address beyond all existing chunks.
+	// Next logical address beyond all existing chunks (aligned to 1 MiB).
 	var newLogical uint64 = oneMiB
 	for _, c := range t.fs.chunks.Chunks() {
 		if end := c.Logical + c.Length; end > newLogical {
@@ -522,9 +789,10 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 		}
 	}
 
+	chunkType := kind | profile
 	newChunk := ChunkItem{
 		Logical:    newLogical,
-		Length:     chunkLen,
+		Length:     logicalLen,
 		Owner:      ExtentTreeObjectID,
 		StripeLen:  65536,
 		Type:       chunkType,
@@ -532,52 +800,68 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 		IOWidth:    65536,
 		SectorSize: t.fs.sb.SectorSize,
 		NumStripes: uint16(len(stripes)),
-		SubStripes: 1,
+		SubStripes: subStripes,
 		Stripes:    stripes,
 	}
 
-	// Update CHUNK_TREE: CHUNK_ITEM + DEV_ITEM.BytesUsed
-	chunkKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: newLogical}
-	if err := chunkTree.Put(chunkKey, MarshalChunkItem(newChunk)); err != nil {
-		return err
-	}
-	devKey := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}
-	devItem := t.fs.sb.DevItem
-	devItem.BytesUsed += chunkLen * uint64(len(stripes))
-	devBuf := make([]byte, DevItemSize)
-	PutDevItem(devBuf, devItem)
-	if err := chunkTree.Put(devKey, devBuf); err != nil {
-		return err
-	}
-	t.fs.sb.DevItem.BytesUsed = devItem.BytesUsed
-
-	// Update DEV_TREE: DEV_EXTENT for each stripe
-	for _, s := range stripes {
-		deKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: s.Offset}
-		de := DevExtent{
-			ChunkTree:     ChunkTreeObjectID,
-			ChunkObjectID: FirstChunkTreeObjectID,
-			ChunkOffset:   newLogical,
-			Length:        chunkLen,
-			ChunkTreeUUID: t.fs.chunkTreeUUID,
-		}
-		if err := devTree.Put(deKey, MarshalDevExtent(de)); err != nil {
-			return err
-		}
-	}
-
-	// Register chunk in live ChunkMap & spaceAllocator
+	// Register new chunk in live ChunkMap & spaceAllocator BEFORE updating CHUNK_TREE/DEV_TREE
+	// so COWing DEV_TREE (which lives in METADATA) can allocate immediately from the new chunk.
 	t.fs.chunks.Add(newChunk)
 	t.newChunks = append(t.newChunks, newChunk)
 	t.chunkTreeDirty = true
+	if kind == BlockGroupSystem {
+		t.sysChunkDirty = true
+	}
 	t.alloc.addBG(BlockGroupItem{
 		Start:         newLogical,
-		Length:        chunkLen,
+		Length:        logicalLen,
 		Used:          0,
 		ChunkObjectID: FirstChunkTreeObjectID,
 		Flags:         chunkType,
 	})
-	return nil
+
+	// Update CHUNK_TREE: CHUNK_ITEM + DEV_ITEM.BytesUsed for every touched device.
+	chunkKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: newLogical}
+	if err := chunkTree.Put(chunkKey, MarshalChunkItem(newChunk)); err != nil {
+		return ChunkItem{}, err
+	}
+	touchedDevs := make(map[uint64]uint64, len(stripes))
+	for _, s := range stripes {
+		touchedDevs[s.DevID] += stripeSize
+	}
+	for devID, added := range touchedDevs {
+		m, ok := t.fs.devices.Member(devID)
+		if !ok {
+			return ChunkItem{}, fmt.Errorf("btrfs: missing member devid=%d", devID)
+		}
+		m.DevItem.BytesUsed += added
+		devKey := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}
+		devBuf := make([]byte, DevItemSize)
+		PutDevItem(devBuf, m.DevItem)
+		if err := chunkTree.Put(devKey, devBuf); err != nil {
+			return ChunkItem{}, err
+		}
+		if devID == t.fs.sb.DevItem.DevID {
+			t.fs.sb.DevItem.BytesUsed = m.DevItem.BytesUsed
+		}
+	}
+
+	// Update DEV_TREE: DEV_EXTENT for each stripe (Length = stripeSize!).
+	for _, s := range stripes {
+		deKey := DiskKey{ObjectID: s.DevID, Type: DevExtentKey, Offset: s.Offset}
+		de := DevExtent{
+			ChunkTree:     ChunkTreeObjectID,
+			ChunkObjectID: FirstChunkTreeObjectID,
+			ChunkOffset:   newLogical,
+			Length:        stripeSize,
+			ChunkTreeUUID: t.fs.chunkTreeUUID,
+		}
+		if err := devTree.Put(deKey, MarshalDevExtent(de)); err != nil {
+			return ChunkItem{}, err
+		}
+	}
+
+	return newChunk, nil
 }
 
 // commit executes the complete COW commit pipeline:
@@ -591,13 +875,16 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 func (t *tx) commit() error {
 	// 1. Write all new file data blocks to disk (unreferenced by committed superblock -> safe COW).
 	for _, dw := range t.pendingDataIO {
-		if err := t.fs.chunks.WriteLogical(t.fs.dev, dw.logical, dw.data); err != nil {
+		if err := t.fs.chunks.WriteLogical(t.fs.devices, dw.logical, dw.data); err != nil {
 			return err
 		}
 	}
 
-	// 2. Apply pending CSUM_TREE additions.
+	// 2. Apply pending CSUM_TREE & RAID_STRIPE_TREE additions.
 	if err := t.flushCsumWrites(); err != nil {
+		return err
+	}
+	if err := t.flushRaidStripeWrites(); err != nil {
 		return err
 	}
 
@@ -648,11 +935,19 @@ func (t *tx) commit() error {
 			changed = true
 		}
 
-		// 3b. Remove CSUMs for any data extents that reached refcount 0 in step 3a.
+		// 3b. Remove CSUMs & RAID_STRIPE_TREE entries for any data extents that reached refcount 0 in step 3a.
 		if len(t.csumRemoves) > 0 {
 			rems := t.csumRemoves
 			t.csumRemoves = nil
 			if err := t.applyCsumRemoves(rems); err != nil {
+				return err
+			}
+			changed = true
+		}
+		if len(t.rstRemoves) > 0 {
+			rems := t.rstRemoves
+			t.rstRemoves = nil
+			if err := t.applyRaidStripeRemoves(rems); err != nil {
 				return err
 			}
 			changed = true
@@ -755,7 +1050,33 @@ func (t *tx) commit() error {
 			changed = true
 		}
 
-		if !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 {
+		// 3g. When evacuating a metadata block group during balance, ensure all system trees
+		// (EXTENT_TREE, BLOCK_GROUP_TREE, FREE_SPACE_TREE, ROOT_TREE) have zero remaining nodes in that range.
+		if t.evacuateMetaRange != nil && !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 && len(t.rstRemoves) == 0 {
+			sysTrees := []uint64{ExtentTreeObjectID}
+			if hasBGT {
+				sysTrees = append(sysTrees, BlockGroupTreeObjectID)
+			}
+			if hasFST {
+				sysTrees = append(sysTrees, FreeSpaceTreeObjectID)
+			}
+			sysTrees = append(sysTrees, RootTreeObjectID)
+			for _, owner := range sysTrees {
+				ct, err := t.tree(owner)
+				if err != nil {
+					return err
+				}
+				moved, err := ct.relocateNodesInRange(t.evacuateMetaRange.start, t.evacuateMetaRange.end)
+				if err != nil {
+					return err
+				}
+				if moved {
+					changed = true
+				}
+			}
+		}
+
+		if !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 && len(t.rstRemoves) == 0 {
 			break
 		}
 		if iter == maxIters-1 {
@@ -763,7 +1084,7 @@ func (t *tx) commit() error {
 		}
 	}
 
-	// 4. Serialize and write all dirty tree blocks (to every stripe for DUP chunks).
+	// 4. Serialize and write all dirty tree blocks (to every physical stripe/mirror).
 	nodeSize := int(t.fs.sb.NodeSize)
 	csumType := t.fs.sb.CsumType
 	for bytenr, node := range t.dirtyNodes {
@@ -771,17 +1092,17 @@ func (t *tx) commit() error {
 		if err != nil {
 			return fmt.Errorf("btrfs: marshal tree block 0x%x: %w", bytenr, err)
 		}
-		if err := t.fs.chunks.WriteLogical(t.fs.dev, bytenr, raw); err != nil {
+		if err := t.fs.chunks.WriteLogical(t.fs.devices, bytenr, raw); err != nil {
 			return fmt.Errorf("btrfs: write tree block 0x%x: %w", bytenr, err)
 		}
 	}
 
-	// 5. Barrier sync before updating superblocks (true COW crash-consistency ordering).
-	if err := t.fs.dev.Sync(); err != nil {
+	// 5. Barrier sync all member devices before updating superblocks (true COW crash-consistency ordering).
+	if err := t.fs.devices.SyncAll(); err != nil {
 		return fmt.Errorf("btrfs: sync data/metadata before superblock write: %w", err)
 	}
 
-	// 6. Prepare updated superblock and write all mirrors.
+	// 6. Prepare updated superblock and write all mirrors on EVERY member device with each device's own DevItem.
 	newSB := *t.fs.sb
 	newSB.Generation = t.gen
 	newSB.BytesUsed = t.alloc.totalUsedBytes()
@@ -794,6 +1115,14 @@ func (t *tx) commit() error {
 		newSB.ChunkRootLevel = ct.level
 		newSB.ChunkRootGeneration = t.gen
 	}
+	if t.sysChunkDirty {
+		arr, sz, err := RebuildSysChunkArray(t.fs.chunks.Chunks())
+		if err != nil {
+			return err
+		}
+		newSB.SysChunkArray = arr
+		newSB.SysChunkArraySize = sz
+	}
 	if t.usedCompressMask&(1<<CompressZstd) != 0 {
 		newSB.IncompatFlags |= IncompatCompressZstd
 	}
@@ -802,6 +1131,9 @@ func (t *tx) commit() error {
 	}
 	if t.usedExtRef {
 		newSB.IncompatFlags |= IncompatExtendedIref
+	}
+	if t.usedRAID1C34 {
+		newSB.IncompatFlags |= IncompatRAID1C34
 	}
 	if t.uuidTreeDirty {
 		newSB.UUIDTreeGeneration = t.gen
@@ -819,26 +1151,36 @@ func (t *tx) commit() error {
 	// Update super_roots backup ring buffer.
 	t.updateSuperRoots(&newSB)
 
-	for _, sbOff := range SuperblockOffsets {
-		if sbOff+SuperblockSize > t.fs.dev.Size() {
-			continue
+	for _, m := range t.fs.devices.Members() {
+		devSB := newSB
+		devSB.DevItem = m.DevItem
+		for _, sbOff := range SuperblockOffsets {
+			if sbOff+SuperblockSize > m.Dev.Size() {
+				continue
+			}
+			rawSB, err := devSB.Marshal(uint64(sbOff))
+			if err != nil {
+				return fmt.Errorf("btrfs: marshal superblock devid=%d at 0x%x: %w", m.DevItem.DevID, sbOff, err)
+			}
+			if _, err := m.Dev.WriteAt(rawSB, sbOff); err != nil {
+				return fmt.Errorf("btrfs: write superblock devid=%d at 0x%x: %w", m.DevItem.DevID, sbOff, err)
+			}
 		}
-		rawSB, err := newSB.Marshal(uint64(sbOff))
-		if err != nil {
-			return fmt.Errorf("btrfs: marshal superblock at 0x%x: %w", sbOff, err)
-		}
-		if _, err := t.fs.dev.WriteAt(rawSB, sbOff); err != nil {
-			return fmt.Errorf("btrfs: write superblock at 0x%x: %w", sbOff, err)
-		}
+		cp := devSB
+		cp.Bytenr = SuperblockOffset0
+		m.Superblock = &cp
 	}
 
-	// 7. Final barrier sync.
-	if err := t.fs.dev.Sync(); err != nil {
+	// 7. Final barrier sync across all member devices.
+	if err := t.fs.devices.SyncAll(); err != nil {
 		return fmt.Errorf("btrfs: sync superblocks: %w", err)
 	}
 
 	// 8. Commit in-memory FS state incrementally (no full ROOT_TREE rescan).
 	newSB.Bytenr = SuperblockOffset0
+	if primaryM, ok := t.fs.devices.Member(newSB.DevItem.DevID); ok {
+		newSB.DevItem = primaryM.DevItem
+	}
 	t.fs.sb = &newSB
 	for _, oldBytenr := range t.freedTreeBlocks {
 		t.fs.nodeCache.Delete(oldBytenr)
@@ -883,6 +1225,11 @@ func (t *tx) commit() error {
 			t.fs.blockGroupRoot.Level = ct.level
 			t.fs.blockGroupRoot.BytesUsed = ct.bytesUsed
 			t.fs.blockGroupRoot.Generation = t.gen
+		case RaidStripeTreeObjectID:
+			t.fs.raidStripeRoot.Bytenr = ct.root
+			t.fs.raidStripeRoot.Level = ct.level
+			t.fs.raidStripeRoot.BytesUsed = ct.bytesUsed
+			t.fs.raidStripeRoot.Generation = t.gen
 		default:
 			if ri, ok := t.fs.subvols[owner]; ok {
 				ri.Bytenr = ct.root
@@ -898,6 +1245,11 @@ func (t *tx) commit() error {
 		}
 	}
 	t.alloc.unpinAll()
+
+	// 9. Online discard/TRIM of newly freed data extents (only AFTER superblocks are safely synced!).
+	if t.fs.discardOnCommit && len(t.freedDataExtents) > 0 {
+		t.fs.discardLogicalIntervalsLocked(t.freedDataExtents)
+	}
 	return nil
 }
 
@@ -1457,7 +1809,14 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				if t.fs.compCache != nil {
 					t.fs.compCache.EvictBytenr(ref.bytenr)
 				}
-				t.csumRemoves = append(t.csumRemoves, interval{start: ref.bytenr, end: ref.bytenr + ref.length})
+				iv := interval{start: ref.bytenr, end: ref.bytenr + ref.length}
+				t.csumRemoves = append(t.csumRemoves, iv)
+				if t.fs.hasRaidStripe {
+					t.rstRemoves = append(t.rstRemoves, iv)
+				}
+				if t.fs.discardOnCommit {
+					t.freedDataExtents = append(t.freedDataExtents, iv)
+				}
 			}
 		}
 	}

@@ -123,6 +123,19 @@ internal sealed class SpaceAllocator
         return bg;
     }
 
+    public bool RemoveBg(ulong start)
+    {
+        for (int i = 0; i < Groups.Count; i++)
+        {
+            if (Groups[i].Item.Start == start)
+            {
+                Groups.RemoveAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
     public ulong TotalUsedBytes()
     {
         ulong total = 0;
@@ -131,38 +144,26 @@ internal sealed class SpaceAllocator
         return total;
     }
 
-    private bool OverlapsSuperblock(ChunkMap chunks, ulong logical, ulong length)
-    {
-        Span<long> offsets = stackalloc long[4];
-        int count;
-        try
-        {
-            count = chunks.MapPhysical(logical, length, offsets);
-        }
-        catch
-        {
-            return true;
-        }
-        for (int i = 0; i < count; i++)
-        {
-            long pStart = offsets[i];
-            long pEnd = pStart + (long)length;
-            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
-            {
-                long sbEnd = sbOff + BtrfsConstants.SuperblockSize;
-                if (pStart < sbEnd && pEnd > sbOff)
-                    return true;
-            }
-        }
-        return false;
-    }
+    private static bool OverlapsSuperblock(ChunkMap chunks, ulong logical, ulong length) =>
+        chunks.OverlapsSuperblock(logical, length);
 
-    public ulong AllocRange(ChunkMap chunks, ulong requiredType, ulong length, ulong align, uint sectorSize)
+    public ulong AllocRange(
+        ChunkMap chunks,
+        ulong requiredType,
+        ulong length,
+        ulong align,
+        uint sectorSize,
+        HashSet<ulong>? excludedBgs = null,
+        ulong? requiredProfile = null)
     {
         if (align == 0) align = sectorSize;
         foreach (var bg in Groups)
         {
             if ((bg.Item.Flags & requiredType) == 0)
+                continue;
+            if (excludedBgs is not null && excludedBgs.Contains(bg.Item.Start))
+                continue;
+            if (requiredProfile.HasValue && (bg.Item.Flags & BtrfsConstants.BlockGroupProfileMask) != requiredProfile.Value)
                 continue;
             if (bg.Item.Length - bg.Item.Used < length)
                 continue;

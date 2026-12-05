@@ -10,6 +10,10 @@ public interface IBlockDevice : IDisposable
     int ReadAt(Span<byte> buffer, long offset);
     int WriteAt(ReadOnlySpan<byte> buffer, long offset);
     void Sync();
+    /// <summary>
+    /// Best-effort discard/TRIM/hole-punch of a free physical range. Returns true if the backend performed a discard.
+    /// </summary>
+    bool Discard(long offset, long length);
 }
 
 public static class BlockDeviceFactory
@@ -25,6 +29,19 @@ public static class BlockDeviceFactory
             return WindowsRawBlockDevice.Open(path, readOnly);
         }
         return FileBlockDevice.Open(path, readOnly);
+    }
+
+    /// <summary>
+    /// Parses a comma-separated device specification (e.g. "d1.img,d2.img") into individual paths.
+    /// </summary>
+    public static string[] SplitDeviceSpec(string spec)
+    {
+        if (string.IsNullOrWhiteSpace(spec))
+            throw new ArgumentException("blockdev: empty device path specification", nameof(spec));
+        var parts = spec.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (parts.Length == 0)
+            throw new ArgumentException("blockdev: empty device path specification", nameof(spec));
+        return parts;
     }
 
     public static bool IsRawDevicePath(string path)

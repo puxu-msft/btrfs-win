@@ -57,6 +57,12 @@ func main() {
 		err = cmdXattr(args)
 	case "chattr":
 		err = cmdChattr(args)
+	case "scrub":
+		err = cmdScrub(args)
+	case "balance":
+		err = cmdBalance(args)
+	case "discard":
+		err = cmdDiscard(args)
 	case "mount":
 		err = cmdMount(args)
 	default:
@@ -91,45 +97,71 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  reflink <image> <src> <dst> [src_off dst_off len]  Zero-copy COW clone file or range")
 	fmt.Fprintln(os.Stderr, "  ln <image> <existing_path> <new_link_path>         Create hard link")
 	fmt.Fprintln(os.Stderr, "  xattr ls|get|set|rm <image> <path> [name] [value]  Manage extended attributes")
-	fmt.Fprintln(os.Stderr, "  chattr <image> <path> <+C|-C|+m|-m>                Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file P] [-stop-file P] [-debug] <image-or-dev> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "  chattr <devices> <path> <+C|-C|+m|-m>              Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
+	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-scan-dir DIR] <devices>          Verify all metadata/data replicas and optionally repair")
+	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
+	fmt.Fprintln(os.Stderr, "  discard [-scan-dir DIR] <devices>                  Discard/TRIM unused device and block-group free space")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
-func openRW(imagePath string) (*btrfs.FS, blockdev.Device, error) {
-	dev, err := blockdev.Open(imagePath, false)
-	if err != nil {
-		return nil, nil, err
+func closeDevices(devs []blockdev.Device) {
+	for _, d := range devs {
+		if d != nil {
+			_ = d.Close()
+		}
 	}
-	fs, err := btrfs.Open(dev)
-	if err != nil {
-		_ = dev.Close()
-		return nil, nil, err
-	}
-	return fs, dev, nil
 }
 
-func openRO(imagePath string) (*btrfs.FS, blockdev.Device, error) {
-	dev, err := blockdev.Open(imagePath, true)
+func openRW(deviceSpec string) (*btrfs.FS, []blockdev.Device, error) {
+	return openRWWithScan(deviceSpec, "")
+}
+
+func openRWWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, error) {
+	devs, err := btrfs.OpenDevices(deviceSpec, scanDir, false)
 	if err != nil {
 		return nil, nil, err
 	}
-	fs, err := btrfs.Open(dev)
+	fs, err := btrfs.OpenMulti(devs)
 	if err != nil {
-		_ = dev.Close()
+		closeDevices(devs)
 		return nil, nil, err
 	}
-	return fs, dev, nil
+	return fs, devs, nil
+}
+
+func openRO(deviceSpec string) (*btrfs.FS, []blockdev.Device, error) {
+	return openROWithScan(deviceSpec, "")
+}
+
+func openROWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, error) {
+	devs, err := btrfs.OpenDevices(deviceSpec, scanDir, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	fs, err := btrfs.OpenMulti(devs)
+	if err != nil {
+		closeDevices(devs)
+		return nil, nil, err
+	}
+	return fs, devs, nil
 }
 
 func cmdInspect(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: inspect <image>")
+	fl := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	fs, dev, err := openRO(args[0])
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: inspect [-scan-dir DIR] <devices>")
+	}
+	fs, devs, err := openROWithScan(rest[0], *scanDir)
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 	defer fs.Close()
 
 	sb := fs.Superblock()
@@ -139,11 +171,18 @@ func cmdInspect(args []string) error {
 	fmt.Printf("CsumType:        %d (%s)\n", sb.CsumType, btrfs.CsumTypeName(sb.CsumType))
 	fmt.Printf("SectorSize:      %d\n", sb.SectorSize)
 	fmt.Printf("NodeSize:        %d\n", sb.NodeSize)
+	fmt.Printf("NumDevices:      %d\n", sb.NumDevices)
 	fmt.Printf("TotalBytes:      %d\n", sb.TotalBytes)
 	fmt.Printf("BytesUsed:       %d\n", sb.BytesUsed)
 	fmt.Printf("CompatROFlags:   0x%x\n", sb.CompatROFlags)
 	fmt.Printf("IncompatFlags:   0x%x\n", sb.IncompatFlags)
 	fmt.Printf("DefaultSubvol:   %d\n", fs.DefaultSubvolID())
+
+	devItems := fs.Devices()
+	fmt.Printf("\nDevices (%d):\n", len(devItems))
+	for _, di := range devItems {
+		fmt.Printf("  devid=%d total=%d used=%d uuid=%s\n", di.DevID, di.TotalBytes, di.BytesUsed, btrfs.FormatUUID(di.UUID))
+	}
 
 	chunks := fs.Chunks()
 	fmt.Printf("\nChunks (%d):\n", len(chunks))
@@ -192,11 +231,11 @@ func cmdLS(args []string) error {
 		p = rest[1]
 	}
 
-	fs, dev, err := openRO(rest[0])
+	fs, devs, err := openRO(rest[0])
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 	defer fs.Close()
 
 	sv := *subvol
@@ -254,11 +293,11 @@ func cmdCat(args []string) error {
 		return fmt.Errorf("usage: cat [-subvol ID] <image> <path>")
 	}
 
-	fs, dev, err := openRO(rest[0])
+	fs, devs, err := openRO(rest[0])
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 	defer fs.Close()
 
 	sv := *subvol
@@ -274,14 +313,20 @@ func cmdCat(args []string) error {
 }
 
 func cmdVerify(args []string) error {
-	if len(args) != 1 {
-		return fmt.Errorf("usage: verify <image>")
+	fl := flag.NewFlagSet("verify", flag.ContinueOnError)
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	fs, dev, err := openRO(args[0])
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: verify [-scan-dir DIR] <devices>")
+	}
+	fs, devs, err := openROWithScan(rest[0], *scanDir)
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 	defer fs.Close()
 
 	rep, err := fs.Verify()
@@ -293,12 +338,16 @@ func cmdVerify(args []string) error {
 	return nil
 }
 
-func withRW(imagePath string, fn func(*btrfs.FS) error) error {
-	fs, dev, err := openRW(imagePath)
+func withRW(deviceSpec string, fn func(*btrfs.FS) error) error {
+	return withRWScan(deviceSpec, "", fn)
+}
+
+func withRWScan(deviceSpec, scanDir string, fn func(*btrfs.FS) error) error {
+	fs, devs, err := openRWWithScan(deviceSpec, scanDir)
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 	if err := fn(fs); err != nil {
 		_ = fs.Close()
 		return err
@@ -400,13 +449,13 @@ func cmdSubvol(args []string) error {
 	switch sub {
 	case "list":
 		if len(rest) != 1 {
-			return fmt.Errorf("usage: subvol list <image>")
+			return fmt.Errorf("usage: subvol list <devices>")
 		}
-		fs, dev, err := openRO(rest[0])
+		fs, devs, err := openRO(rest[0])
 		if err != nil {
 			return err
 		}
-		defer dev.Close()
+		defer closeDevices(devs)
 		defer fs.Close()
 		svs, err := fs.ListSubvolumes()
 		if err != nil {
@@ -526,13 +575,13 @@ func cmdXattr(args []string) error {
 	switch sub {
 	case "ls":
 		if len(rest) != 2 {
-			return fmt.Errorf("usage: xattr ls <image> <path>")
+			return fmt.Errorf("usage: xattr ls <devices> <path>")
 		}
-		fs, dev, err := openRO(rest[0])
+		fs, devs, err := openRO(rest[0])
 		if err != nil {
 			return err
 		}
-		defer dev.Close()
+		defer closeDevices(devs)
 		defer fs.Close()
 		names, err := fs.ListXattrs(rest[1])
 		if err != nil {
@@ -545,13 +594,13 @@ func cmdXattr(args []string) error {
 
 	case "get":
 		if len(rest) != 3 {
-			return fmt.Errorf("usage: xattr get <image> <path> <name>")
+			return fmt.Errorf("usage: xattr get <devices> <path> <name>")
 		}
-		fs, dev, err := openRO(rest[0])
+		fs, devs, err := openRO(rest[0])
 		if err != nil {
 			return err
 		}
-		defer dev.Close()
+		defer closeDevices(devs)
 		defer fs.Close()
 		val, err := fs.GetXattr(rest[1], rest[2])
 		if err != nil {
@@ -605,12 +654,128 @@ func cmdChattr(args []string) error {
 	})
 }
 
+func cmdScrub(args []string) error {
+	fl := flag.NewFlagSet("scrub", flag.ContinueOnError)
+	repair := fl.Bool("repair", false, "repair corrupted replicas from healthy mirrors")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: scrub [-repair] [-scan-dir DIR] <devices>")
+	}
+
+	devs, err := btrfs.OpenDevices(rest[0], *scanDir, !*repair)
+	if err != nil {
+		return err
+	}
+	defer closeDevices(devs)
+
+	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{SuppressSelfHeal: true})
+	if err != nil {
+		return err
+	}
+	defer fs.Close()
+
+	rep, err := fs.Scrub(*repair)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("scrub: tree_blocks=%d tree_copies=%d tree_errors=%d tree_repaired=%d data_extents=%d data_sectors=%d data_errors=%d data_repaired=%d unrepairable=%d\n",
+		rep.TreeBlocksScanned, rep.TreeCopiesChecked, rep.TreeErrorsFound, rep.TreeErrorsRepaired,
+		rep.DataExtentsScanned, rep.DataSectorsChecked, rep.DataErrorsFound, rep.DataErrorsRepaired,
+		rep.TotalUnrepairable())
+
+	if *repair {
+		if rep.TotalUnrepairable() > 0 {
+			return fmt.Errorf("scrub -repair finished with %d unrepairable errors", rep.TotalUnrepairable())
+		}
+		return nil
+	}
+	if rep.TotalErrors() > 0 {
+		return fmt.Errorf("scrub found %d errors (run with -repair to fix)", rep.TotalErrors())
+	}
+	return nil
+}
+
+func cmdBalance(args []string) error {
+	fl := flag.NewFlagSet("balance", flag.ContinueOnError)
+	dconvert := fl.String("dconvert", "", "convert DATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
+	mconvert := fl.String("mconvert", "", "convert METADATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
+	dusage := fl.Int("dusage", -1, "only balance DATA block groups with usage <= PCT (0..100)")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: balance [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
+	}
+	var opts btrfs.BalanceOptions
+	if *dconvert != "" {
+		p, err := btrfs.ParseBlockGroupProfile(*dconvert)
+		if err != nil {
+			return err
+		}
+		opts.HasDataConvert = true
+		opts.DataProfile = p
+	}
+	if *mconvert != "" {
+		p, err := btrfs.ParseBlockGroupProfile(*mconvert)
+		if err != nil {
+			return err
+		}
+		opts.HasMetaConvert = true
+		opts.MetaProfile = p
+	}
+	if *dusage >= 0 {
+		opts.HasDataUsage = true
+		opts.DataUsageMax = *dusage
+	}
+	var rep btrfs.BalanceReport
+	if err := withRWScan(rest[0], *scanDir, func(fs *btrfs.FS) error {
+		var err error
+		rep, err = fs.Balance(opts)
+		return err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("balance: data_chunks=%d meta_chunks=%d extents_moved=%d chunks_removed=%d\n",
+		rep.DataChunksRelocated, rep.MetaChunksRelocated, rep.ExtentsMoved, rep.ChunksRemoved)
+	return nil
+}
+
+func cmdDiscard(args []string) error {
+	fl := flag.NewFlagSet("discard", flag.ContinueOnError)
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: discard [-scan-dir DIR] <devices>")
+	}
+	var rep btrfs.DiscardReport
+	if err := withRWScan(rest[0], *scanDir, func(fs *btrfs.FS) error {
+		var err error
+		rep, err = fs.Discard()
+		return err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("discard: devices=%d ranges=%d bytes=%d\n", rep.DevicesProcessed, rep.RangesDiscarded, rep.BytesDiscarded)
+	return nil
+}
+
 func cmdMount(args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
 	ro := fl.Bool("ro", false, "mount read-only")
 	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
+	discardMode := fl.Bool("discard", false, "enable online discard/TRIM of freed extents after commit")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	volName := fl.String("volname", "", "override Windows volume label")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	debugLog := fl.Bool("debug", false, "enable WinFsp debug log")
 	readyFile := fl.String("ready-file", "", "write effective mountpoint to this file once mounted")
 	stopFile := fl.String("stop-file", "", "unmount cleanly and exit when this file appears")
@@ -619,7 +784,7 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-compress none|zlib|zstd|lzo] [-volname NAME] [-debug] [-ready-file PATH] [-stop-file PATH] <image-or-dev> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
 	}
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
 	if err != nil {
@@ -631,13 +796,13 @@ func cmdMount(args []string) error {
 		mountPoint = rest[1]
 	}
 
-	dev, err := blockdev.Open(src, *ro)
+	devs, err := btrfs.OpenDevices(src, *scanDir, *ro)
 	if err != nil {
 		return err
 	}
-	defer dev.Close()
+	defer closeDevices(devs)
 
-	fs, err := btrfs.Open(dev)
+	fs, err := btrfs.OpenMulti(devs)
 	if err != nil {
 		return err
 	}
@@ -649,6 +814,9 @@ func cmdMount(args []string) error {
 				return err
 			}
 		}
+		if *discardMode {
+			fs.SetDiscard(true)
+		}
 		if compAlgo != btrfs.CompressNone {
 			if err := fs.SetCompression(compAlgo); err != nil {
 				return err
@@ -656,7 +824,7 @@ func cmdMount(args []string) error {
 		}
 	}
 
-	host, err := winfsp.Mount(fs, dev, winfsp.MountOptions{
+	host, err := winfsp.Mount(fs, devs[0], winfsp.MountOptions{
 		MountPoint: mountPoint,
 		VolumeName: *volName,
 		ReadOnly:   *ro,

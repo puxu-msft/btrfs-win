@@ -566,6 +566,73 @@ internal sealed class CowTree
     }
 
     /// <summary>
+    /// Relocates every node in this B-tree whose logical bytenr lies inside any excluded block group
+    /// by forcing a COW copy into the transaction's target block group profile (used by online balance).
+    /// Returns the number of tree blocks relocated.
+    /// </summary>
+    public int ForceRelocateNodesInExcludedBgs(HashSet<ulong> excludedBgStarts)
+    {
+        int relocated = 0;
+        var newRoot = RelocateNodeRec(Root, excludedBgStarts, ref relocated);
+        if (relocated > 0)
+        {
+            Root = newRoot.Header.Bytenr;
+            Level = newRoot.Header.Level;
+            Dirty = true;
+        }
+        return relocated;
+    }
+
+    private TreeNode RelocateNodeRec(ulong bytenr, HashSet<ulong> excludedBgStarts, ref int relocated)
+    {
+        var orig = ReadNode(bytenr);
+        bool selfExcluded = IsNodeInExcludedBg(bytenr, excludedBgStarts);
+
+        if (orig.Header.Level == 0)
+        {
+            if (!selfExcluded)
+                return orig;
+            var cowed = CowNode(bytenr);
+            relocated++;
+            return cowed;
+        }
+
+        // First inspect children to see if any descendant needs relocation.
+        TreeNode? cowParent = null;
+        if (selfExcluded)
+        {
+            cowParent = CowNode(bytenr);
+            relocated++;
+        }
+
+        int ptrCount = (cowParent ?? orig).KeyPtrs.Count;
+        for (int i = 0; i < ptrCount; i++)
+        {
+            var curParent = cowParent ?? orig;
+            ulong childPtr = curParent.KeyPtrs[i].BlockPtr;
+            int before = relocated;
+            var newChild = RelocateNodeRec(childPtr, excludedBgStarts, ref relocated);
+            if (relocated != before || newChild.Header.Bytenr != childPtr)
+            {
+                if (cowParent is null)
+                {
+                    cowParent = CowNode(bytenr);
+                    relocated++;
+                }
+                cowParent.KeyPtrs[i] = new KeyPtr(newChild.FirstKey(), newChild.Header.Bytenr, newChild.Header.Generation);
+            }
+        }
+
+        return cowParent ?? orig;
+    }
+
+    private bool IsNodeInExcludedBg(ulong bytenr, HashSet<ulong> excludedBgStarts)
+    {
+        var bg = Tx.Alloc.FindBg(bytenr);
+        return bg is not null && excludedBgStarts.Contains(bg.Item.Start);
+    }
+
+    /// <summary>
     /// Returns the leaf node holding <paramref name="target"/> without mutating the tree (used by NOCOW exclusivity check).
     /// </summary>
     public bool TryGetLeafNode(DiskKey target, out TreeNode leaf)

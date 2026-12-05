@@ -28,11 +28,22 @@ pub const FsError = error{
     CorruptFilesystem,
     EndOfFile,
     OutOfMemory,
+    MismatchedFsid,
+    DuplicateDeviceId,
+    MissingDevice,
+};
+
+pub const DeviceSlot = struct {
+    devid: u64,
+    dev: blockdev.Device,
+    dev_item: ondisk.DevItem,
+    sb_gen: u64 = 0,
 };
 
 pub const OpenOptions = struct {
     writeback: bool = false,
     compress: u8 = c.compress_none,
+    discard: bool = false,
     dirty_threshold_bytes: usize = 16 * 1024 * 1024, // 16 MiB batch commit threshold
     node_cache_entries: usize = cache.ShardedNodeCache.default_max_entries,
     comp_cache_bytes: usize = cache.CompressedExtentCache.default_max_bytes,
@@ -302,7 +313,9 @@ pub const ScanError = error{StopScan};
 pub const FS = struct {
     allocator: std.mem.Allocator,
     lock: blockdev.RwLock = .{},
-    dev: blockdev.Device,
+    dev: blockdev.Device, // primary device (first/lowest-devid member)
+    devices: std.ArrayList(DeviceSlot) = .empty,
+    dev_by_id: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     read_only: bool,
 
     sb: ondisk.Superblock,
@@ -318,8 +331,12 @@ pub const FS = struct {
     has_block_group: bool = false,
     uuid_root: ondisk.RootItem = .{},
     has_uuid_tree: bool = false,
+    raid_stripe_root: ondisk.RootItem = .{},
+    has_raid_stripe: bool = false,
     default_compress: u8 = c.compress_none,
+    discard_enabled: bool = false,
     recovered_dirty_log: bool = false,
+    healed_blocks: std.atomic.Value(u64) = .init(0),
 
     subvols: std.AutoHashMapUnmanaged(u64, ondisk.RootItem) = .empty,
     subvol_links: std.HashMapUnmanaged(SubvolLinkKey, u64, SubvolLinkContext, 80) = .empty,
@@ -345,23 +362,64 @@ pub const FS = struct {
     dirty_since_ms: std.atomic.Value(u64) = .init(0),
 
     pub fn open(allocator: std.mem.Allocator, dev: blockdev.Device) !*FS {
-        return openWithOptions(allocator, dev, .{});
+        return openMulti(allocator, &.{dev}, .{});
     }
 
     pub fn openWithOptions(allocator: std.mem.Allocator, dev: blockdev.Device, opts: OpenOptions) !*FS {
-        const sb = try readBestSuperblock(dev);
-        if (sb.num_devices != 1) return FsError.Unsupported;
+        return openMulti(allocator, &.{dev}, opts);
+    }
 
+    /// Opens a single-device or multi-device Btrfs volume, assembling all members sharing the same FSID.
+    pub fn openMulti(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts: OpenOptions) !*FS {
+        if (devs.len == 0) return FsError.MissingDevice;
+
+        var slots: std.ArrayList(DeviceSlot) = .empty;
+        var moved = false;
+        errdefer if (!moved) slots.deinit(allocator);
+        try slots.ensureTotalCapacity(allocator, devs.len);
+
+        var best_sb: ?ondisk.Superblock = null;
+        var any_ro = false;
+
+        for (devs) |d| {
+            if (d.readOnly()) any_ro = true;
+            const d_sb = try readBestSuperblock(d);
+            if (best_sb) |bsb| {
+                if (!std.mem.eql(u8, &bsb.fsid, &d_sb.fsid)) return FsError.MismatchedFsid;
+                for (slots.items) |existing| {
+                    if (existing.devid == d_sb.dev_item.devid) return FsError.DuplicateDeviceId;
+                }
+                if (d_sb.generation > bsb.generation) {
+                    best_sb = d_sb;
+                }
+            } else {
+                best_sb = d_sb;
+            }
+            slots.appendAssumeCapacity(.{
+                .devid = d_sb.dev_item.devid,
+                .dev = d,
+                .dev_item = d_sb.dev_item,
+                .sb_gen = d_sb.generation,
+            });
+        }
+
+        const sb = best_sb orelse return FsError.NoValidSuperblock;
+        // Sort member devices stably by devid ascending.
+        std.mem.sort(DeviceSlot, slots.items, {}, struct {
+            fn lt(_: void, a: DeviceSlot, b: DeviceSlot) bool {
+                return a.devid < b.devid;
+            }
+        }.lt);
+
+        // Unlock RAID1C34 (0x800) and RAID_STRIPE_TREE (0x4000)! Keep RAID5/6, Zoned, and ExtentTreeV2 rejected.
         const unsupported_incompat =
-            c.incompat_raid56 | c.incompat_raid1c34 | c.incompat_zoned |
-            c.incompat_extent_tree_v2 | c.incompat_raid_stripe_tree;
+            c.incompat_raid56 | c.incompat_zoned | c.incompat_extent_tree_v2;
         if ((sb.incompat_flags & unsupported_incompat) != 0) return FsError.Unsupported;
 
         const self = try allocator.create(FS);
         errdefer allocator.destroy(self);
 
         var node_cache = try cache.ShardedNodeCache.init(allocator, opts.node_cache_entries);
-        var moved = false;
         errdefer if (!moved) node_cache.deinit();
 
         var comp_cache = try cache.CompressedExtentCache.init(allocator, opts.comp_cache_bytes);
@@ -369,18 +427,24 @@ pub const FS = struct {
 
         self.* = .{
             .allocator = allocator,
-            .dev = dev,
-            .read_only = dev.readOnly(),
+            .dev = slots.items[0].dev,
+            .devices = slots,
+            .read_only = any_ro,
             .sb = sb,
-            .chunks = chunk.ChunkMap.init(allocator, sb.dev_item.devid),
+            .chunks = chunk.ChunkMap.init(allocator),
             .node_cache = node_cache,
             .comp_cache = comp_cache,
             .default_compress = opts.compress,
-            .writeback_enabled = opts.writeback and !dev.readOnly(),
+            .discard_enabled = opts.discard,
+            .writeback_enabled = opts.writeback and !any_ro,
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
         };
         moved = true;
         errdefer self.deinitInner();
+
+        for (self.devices.items, 0..) |slot, idx| {
+            try self.dev_by_id.put(allocator, slot.devid, idx);
+        }
 
         try self.chunks.loadSysChunkArray(sb.sys_chunk_array[0..sb.sys_chunk_array_size]);
         try self.loadChunkTreeLocked();
@@ -390,6 +454,41 @@ pub const FS = struct {
             self.recovered_dirty_log = true;
         }
         return self;
+    }
+
+    pub fn devicePool(self: *FS) chunk.DevicePool {
+        return .{
+            .ctx = self,
+            .getFn = lookupDeviceById,
+            .read_only = self.read_only,
+            .healed_counter = &self.healed_blocks,
+        };
+    }
+
+    fn lookupDeviceById(ctx: *anyopaque, devid: u64) ?blockdev.Device {
+        const self: *FS = @ptrCast(@alignCast(ctx));
+        if (self.dev_by_id.get(devid)) |idx| {
+            return self.devices.items[idx].dev;
+        }
+        return null;
+    }
+
+    pub fn getDeviceSlot(self: *FS, devid: u64) ?*DeviceSlot {
+        if (self.dev_by_id.get(devid)) |idx| {
+            return &self.devices.items[idx];
+        }
+        return null;
+    }
+
+    pub fn syncAllDevices(self: *FS) !void {
+        if (self.read_only) return;
+        for (self.devices.items) |slot| {
+            try slot.dev.sync();
+        }
+    }
+
+    pub fn healedBlocks(self: *const FS) u64 {
+        return self.healed_blocks.load(.monotonic);
     }
 
     pub fn setWriteback(self: *FS, enabled: bool) void {
@@ -434,6 +533,8 @@ pub const FS = struct {
         self.comp_cache.deinit();
         self.node_cache.deinit();
         self.chunks.deinit();
+        self.dev_by_id.deinit(self.allocator);
+        self.devices.deinit(self.allocator);
     }
 
     fn lowerAsciiBuf(src: []const u8, dst: []u8) []const u8 {
@@ -761,6 +862,22 @@ pub const FS = struct {
         defer root_node.release();
         self.chunk_tree_uuid = root_node.header.chunk_tree_uuid;
 
+        // 1. Load authoritative DEV_ITEM records for every member device (synchronizes bytes_used, uuid, total_bytes).
+        const dev_min: ondisk.DiskKey = .{ .objectid = c.dev_items_objectid, .key_type = c.dev_item_key, .offset = 0 };
+        const dev_max: ondisk.DiskKey = .{ .objectid = c.dev_items_objectid, .key_type = c.dev_item_key, .offset = std.math.maxInt(u64) };
+        const DevCtx = struct {
+            fs: *FS,
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                const di = try ondisk.DevItem.parse(item.data);
+                if (ctx.fs.getDeviceSlot(di.devid)) |slot| {
+                    slot.dev_item = di;
+                }
+            }
+        };
+        var dctx: DevCtx = .{ .fs = self };
+        try self.scanRange(self.sb.chunk_root, dev_min, dev_max, &dctx, DevCtx.onItem);
+
+        // 2. Load all CHUNK_ITEM records into ChunkMap.
         const min_key: ondisk.DiskKey = .{ .objectid = c.first_chunk_tree_objectid, .key_type = c.chunk_item_key, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = c.first_chunk_tree_objectid, .key_type = c.chunk_item_key, .offset = std.math.maxInt(u64) };
 
@@ -781,6 +898,7 @@ pub const FS = struct {
         self.has_free_space = false;
         self.has_block_group = false;
         self.has_uuid_tree = false;
+        self.has_raid_stripe = false;
 
         const min_key: ondisk.DiskKey = .{ .objectid = 0, .key_type = 0, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = std.math.maxInt(u64), .key_type = std.math.maxInt(u8), .offset = std.math.maxInt(u64) };
@@ -819,6 +937,10 @@ pub const FS = struct {
                     c.uuid_tree_objectid => {
                         ctx.fs.uuid_root = ri;
                         ctx.fs.has_uuid_tree = true;
+                    },
+                    c.raid_stripe_tree_objectid => {
+                        ctx.fs.raid_stripe_root = ri;
+                        ctx.fs.has_raid_stripe = true;
                     },
                     else => {
                         if (item.key.objectid == c.fs_tree_objectid or
@@ -867,11 +989,11 @@ pub const FS = struct {
             meta_uuid: [16]u8,
             logical: u64,
 
-            fn validate(ctx: @This(), _: []const u8) anyerror!void {
+            fn validate(ctx: @This(), _: usize, _: []const u8) anyerror!void {
                 try ctx.blk.validateInPlace(ctx.csum_type, ctx.meta_uuid, ctx.logical);
             }
         };
-        try self.chunks.readLogical(self.dev, logical, blk.rawBufMut(), ValCtx{
+        try self.chunks.readLogical(self.devicePool(), logical, blk.rawBufMut(), ValCtx{
             .blk = blk,
             .csum_type = self.sb.csum_type,
             .meta_uuid = self.sb.effectiveMetadataUuid(),
@@ -1463,10 +1585,68 @@ pub const FS = struct {
         return blk;
     }
 
+    /// Looks up a physical stripe segment in RAID_STRIPE_TREE (tree 12, key 230) covering `logical` (up to `rem_len`),
+    /// returning null if no RST entry exists for `logical` (caller then falls back to ChunkMap formula).
+    pub fn lookupRaidStripeSegmentLocked(self: *FS, logical: u64, rem_len: u64) !?chunk.SegmentMapping {
+        if (!self.has_raid_stripe or self.raid_stripe_root.bytenr == 0 or rem_len == 0) return null;
+        const hit = (try self.searchLower(self.raid_stripe_root.bytenr, .{
+            .objectid = logical,
+            .key_type = c.raid_stripe_key,
+            .offset = std.math.maxInt(u64),
+        })) orelse return null;
+        defer hit.deinit();
+
+        if (hit.key.key_type != c.raid_stripe_key) return null;
+        const item_start = hit.key.objectid;
+        const item_len = hit.key.offset;
+        if (logical < item_start or logical >= item_start + item_len) return null;
+
+        var se = try ondisk.StripeExtent.parse(self.allocator, hit.data);
+        defer se.deinit(self.allocator);
+        if (se.strides.len == 0 or se.strides.len > chunk.max_copies) return null;
+
+        const delta = logical - item_start;
+        const avail = (item_start + item_len) - logical;
+        var seg: chunk.SegmentMapping = .{
+            .count = se.strides.len,
+            .length = @min(rem_len, avail),
+        };
+        for (se.strides, 0..) |st, i| {
+            seg.copies[i] = .{ .devid = st.devid, .offset = st.physical + delta };
+        }
+        return seg;
+    }
+
+    /// Reads data range `[logical, logical + buf.len)` preferring RAID_STRIPE_TREE mappings when active,
+    /// falling back to ChunkMap formula, with per-segment validation & RW mirror self-healing.
+    pub fn readDataRangeLocked(
+        self: *FS,
+        logical: u64,
+        buf: []u8,
+        ctx: anytype,
+        comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
+    ) anyerror!void {
+        const pool = self.devicePool();
+        if (!self.has_raid_stripe) {
+            try self.chunks.readLogical(pool, logical, buf, ctx, validateFn);
+            return;
+        }
+        var pos: usize = 0;
+        while (pos < buf.len) {
+            const cur_logical = logical + pos;
+            const rem: u64 = buf.len - pos;
+            const seg = (try self.lookupRaidStripeSegmentLocked(cur_logical, rem)) orelse
+                try self.chunks.mapSegment(cur_logical, rem);
+            const seg_len: usize = @intCast(seg.length);
+            try chunk.ChunkMap.readSegmentWithHeal(pool, seg, pos, buf[pos .. pos + seg_len], ctx, validateFn);
+            pos += seg_len;
+        }
+    }
+
     pub fn readExtentVerifiedLocked(self: *FS, logical: u64, buf: []u8, verify_csum: bool) !void {
         const sector_size: u64 = self.sb.sectorsize;
         if (!verify_csum or self.csum_root.bytenr == 0) {
-            try self.chunks.readLogical(self.dev, logical, buf, {}, null);
+            try self.readDataRangeLocked(logical, buf, {}, null);
             return;
         }
         const csum_sz = try csum.csumSize(self.sb.csum_type);
@@ -1486,17 +1666,17 @@ pub const FS = struct {
             csum_sz: usize,
             expected: []const u8,
 
-            fn validate(ctx: @This(), candidate: []const u8) anyerror!void {
+            fn validate(ctx: @This(), rel_off: usize, candidate: []const u8) anyerror!void {
                 var off: usize = 0;
                 while (off < candidate.len) : (off += ctx.sector_size) {
-                    const sec_idx = off / ctx.sector_size;
+                    const sec_idx = (rel_off + off) / ctx.sector_size;
                     const exp = ctx.expected[sec_idx * ctx.csum_sz .. (sec_idx + 1) * ctx.csum_sz];
                     const end = @min(off + ctx.sector_size, candidate.len);
                     try csum.verifyCsum(ctx.csum_type, candidate[off..end], exp);
                 }
             }
         };
-        try self.chunks.readLogical(self.dev, logical, buf, ValCtx{
+        try self.readDataRangeLocked(logical, buf, ValCtx{
             .csum_type = self.sb.csum_type,
             .sector_size = @intCast(sector_size),
             .csum_sz = csum_sz,
@@ -1504,7 +1684,7 @@ pub const FS = struct {
         }, ValCtx.validate);
     }
 
-    fn lookupDataCsumsIntoLocked(self: *FS, logical: u64, num_sectors: usize, csum_sz: usize, out: []u8) !void {
+    pub fn lookupDataCsumsIntoLocked(self: *FS, logical: u64, num_sectors: usize, csum_sz: usize, out: []u8) !void {
         const sector_size: u64 = self.sb.sectorsize;
         @memset(out, 0);
 
@@ -1841,6 +2021,7 @@ pub const FS = struct {
         if (self.has_free_space) try checkRoot(self, &visited, &report, self.free_space_root.bytenr);
         if (self.has_block_group) try checkRoot(self, &visited, &report, self.block_group_root.bytenr);
         if (self.has_uuid_tree) try checkRoot(self, &visited, &report, self.uuid_root.bytenr);
+        if (self.has_raid_stripe) try checkRoot(self, &visited, &report, self.raid_stripe_root.bytenr);
 
         const sector_size: u64 = self.sb.sectorsize;
         var sv_it = self.subvols.iterator();
@@ -2085,6 +2266,17 @@ pub const FS = struct {
 
     const write_ops = @import("write.zig");
     const subvol_ops = @import("subvol.zig");
+    const maint_ops = @import("ops.zig");
+
+    pub fn scrub(self: *FS, repair: bool) !maint_ops.ScrubReport {
+        return maint_ops.scrub(self, repair);
+    }
+    pub fn balance(self: *FS, opts: maint_ops.BalanceOptions) !maint_ops.BalanceReport {
+        return maint_ops.balance(self, opts);
+    }
+    pub fn discard(self: *FS) !maint_ops.DiscardReport {
+        return maint_ops.discard(self);
+    }
 
     pub fn createFile(self: *FS, p: []const u8, mode: u32) !void {
         return write_ops.createFile(self, p, mode);

@@ -12,10 +12,12 @@ import (
 )
 
 const (
-	ioctlDiskGetDriveGeometryEx = 0x000700a0
-	ioctlDiskGetLengthInfo      = 0x0007405c
-	fileFlagNoBuffering         = 0x20000000
-	fileFlagWriteThrough        = 0x80000000
+	ioctlDiskGetDriveGeometryEx           = 0x000700a0
+	ioctlDiskGetLengthInfo                = 0x0007405c
+	ioctlStorageManageDataSetAttributes   = 0x002d9404 // CTL_CODE(IOCTL_STORAGE_BASE=0x2d, 0x0501, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+	deviceDsmActionTrim                   = 1
+	fileFlagNoBuffering                   = 0x20000000
+	fileFlagWriteThrough                  = 0x80000000
 )
 
 // WindowsRawDevice provides sector-aligned I/O on Windows raw disks or volumes (\\.\PhysicalDriveN, \\.\X:).
@@ -211,6 +213,38 @@ func (d *WindowsRawDevice) Sync() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return windows.FlushFileBuffers(d.handle)
+}
+
+func (d *WindowsRawDevice) Discard(off, length int64) error {
+	if d.readOnly {
+		return ErrReadOnly
+	}
+	if length <= 0 {
+		return nil
+	}
+	if off < 0 || off+length > d.size {
+		return fmt.Errorf("%w: discard off=%d len=%d size=%d", ErrOutOfBounds, off, length, d.size)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.handle == windows.InvalidHandle {
+		return fmt.Errorf("blockdev: device closed")
+	}
+	// DEVICE_MANAGE_DATA_SET_ATTRIBUTES (28B + 4B pad = 32B) followed by DEVICE_DATA_SET_RANGE (16B).
+	var buf [48]byte
+	binary.LittleEndian.PutUint32(buf[0:4], 28) // Size = sizeof(DEVICE_MANAGE_DATA_SET_ATTRIBUTES)
+	binary.LittleEndian.PutUint32(buf[4:8], deviceDsmActionTrim)
+	binary.LittleEndian.PutUint32(buf[8:12], 0)   // Flags
+	binary.LittleEndian.PutUint32(buf[12:16], 0)  // ParameterBlockOffset
+	binary.LittleEndian.PutUint32(buf[16:20], 0)  // ParameterBlockLength
+	binary.LittleEndian.PutUint32(buf[20:24], 32) // DataSetRangesOffset (8-byte aligned)
+	binary.LittleEndian.PutUint32(buf[24:28], 16) // DataSetRangesLength
+	binary.LittleEndian.PutUint64(buf[32:40], uint64(off))
+	binary.LittleEndian.PutUint64(buf[40:48], uint64(length))
+	var returned uint32
+	// Ignore unsupported TRIM errors on devices without UNMAP/TRIM capability.
+	_ = windows.DeviceIoControl(d.handle, ioctlStorageManageDataSetAttributes, &buf[0], uint32(len(buf)), nil, 0, &returned, nil)
+	return nil
 }
 func (d *WindowsRawDevice) Close() error {
 	d.mu.Lock()

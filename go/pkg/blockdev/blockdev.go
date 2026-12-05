@@ -19,6 +19,7 @@ type Device interface {
 	SectorSize() int
 	ReadOnly() bool
 	Sync() error
+	Discard(off, length int64) error
 	Close() error
 }
 
@@ -85,4 +86,19 @@ func (m *MemoryDevice) Size() int64     { return int64(len(m.data)) }
 func (m *MemoryDevice) SectorSize() int { return m.sectorSize }
 func (m *MemoryDevice) ReadOnly() bool  { return m.readOnly }
 func (m *MemoryDevice) Sync() error     { return nil }
-func (m *MemoryDevice) Close() error    { return nil }
+func (m *MemoryDevice) Discard(off, length int64) error {
+	if m.readOnly {
+		return ErrReadOnly
+	}
+	if length <= 0 {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if off < 0 || off+length > int64(len(m.data)) {
+		return fmt.Errorf("%w: discard off=%d len=%d size=%d", ErrOutOfBounds, off, length, len(m.data))
+	}
+	clear(m.data[off : off+length])
+	return nil
+}
+func (m *MemoryDevice) Close() error { return nil }

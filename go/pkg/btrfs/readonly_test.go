@@ -255,8 +255,17 @@ func TestDUPMirrorRecoveryAndCorruptDetection(t *testing.T) {
 		if _, err := fs3.ReadFile("/small.txt"); err != nil {
 			t.Fatalf("ReadFile after DUP stripe 0 corruption failed: %v", err)
 		}
+		_ = fs3.Close()
 
-		// Now corrupt stripe 1 too -> must detect checksum error!
+		// Verify RW read-time self-healing restored stripe 0!
+		healed := make([]byte, 64)
+		_, _ = mem.ReadAt(healed, offsets[0]+128)
+		if !bytes.Equal(healed, orig) {
+			t.Fatalf("expected RW self-healing to restore corrupted DUP stripe 0")
+		}
+
+		// Now corrupt BOTH stripe 0 and stripe 1 -> must detect checksum error!
+		_, _ = mem.WriteAt(bad, offsets[0]+128)
 		_, _ = mem.WriteAt(bad, offsets[1]+128)
 		if _, err := Open(mem); err == nil {
 			t.Fatalf("expected checksum error when both DUP stripes are corrupted")

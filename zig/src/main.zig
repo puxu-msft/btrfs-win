@@ -45,35 +45,41 @@ pub fn main(init: std.process.Init) !void {
 
     const result: anyerror!void = blk: {
         if (std.mem.eql(u8, cmd, "inspect")) {
-            break :blk cmdInspect(allocator, stdout, rest);
+            break :blk cmdInspect(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "ls")) {
-            break :blk cmdLs(allocator, stdout, rest);
+            break :blk cmdLs(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "cat")) {
             break :blk cmdCat(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "verify")) {
-            break :blk cmdVerify(allocator, stdout, rest);
+            break :blk cmdVerify(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "write")) {
             break :blk cmdWrite(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "mkdir")) {
-            break :blk cmdMkdir(allocator, rest);
+            break :blk cmdMkdir(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "rm")) {
-            break :blk cmdRm(allocator, rest);
+            break :blk cmdRm(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "mv")) {
-            break :blk cmdMv(allocator, rest);
+            break :blk cmdMv(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "truncate")) {
-            break :blk cmdTruncate(allocator, rest);
+            break :blk cmdTruncate(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "symlink")) {
-            break :blk cmdSymlink(allocator, rest);
+            break :blk cmdSymlink(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "subvol")) {
-            break :blk cmdSubvol(allocator, stdout, rest);
+            break :blk cmdSubvol(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "reflink")) {
-            break :blk cmdReflink(allocator, rest);
+            break :blk cmdReflink(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "ln")) {
-            break :blk cmdLn(allocator, rest);
+            break :blk cmdLn(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "xattr")) {
             break :blk cmdXattr(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "chattr")) {
-            break :blk cmdChattr(allocator, rest);
+            break :blk cmdChattr(allocator, io, rest);
+        } else if (std.mem.eql(u8, cmd, "scrub")) {
+            break :blk cmdScrub(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "balance")) {
+            break :blk cmdBalance(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "discard")) {
+            break :blk cmdDiscard(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "mount")) {
             break :blk cmdMount(allocator, io, stdout, rest);
         } else {
@@ -94,29 +100,64 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage(w: *Io.Writer) !void {
     try w.writeAll(
         \\Usage: btrfs-win-zig <command> [args...]
+        \\  (<devices> accepts a single path or comma-separated multi-device list d1.img,d2.img,...)
         \\Commands:
-        \\  inspect <image>                                      Show superblock, chunks, block groups, and subvolumes
-        \\  ls [-subvol ID] <image> [path]                       List directory entries
-        \\  cat [-subvol ID] <image> <path>                      Print file contents to stdout
-        \\  verify <image>                                       Verify all tree blocks, checksums, and compressed extents
-        \\  write [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]
-        \\  mkdir <image> <path>                                 Create directory on image
-        \\  rm <image> <path>                                    Remove file, symlink, or empty directory
-        \\  mv <image> <oldpath> <newpath>                       Rename file or directory
-        \\  truncate <image> <path> <size>                       Truncate file to <size> bytes
-        \\  symlink <image> <target> <linkpath>                  Create symbolic link
-        \\  subvol list <image>                                  List subvolumes
-        \\  subvol create <image> <path>                         Create subvolume
-        \\  subvol snapshot [-r] <image> <src_path> <dst_path>   Create COW snapshot
-        \\  subvol delete <image> <path>                         Delete subvolume or snapshot
-        \\  subvol set-ro <image> <path> <true|false>            Toggle subvolume read-only flag
-        \\  reflink <image> <src> <dst> [src_off dst_off len]    Zero-copy clone file or byte range
-        \\  ln <image> <existing_path> <new_link_path>           Create hard link
-        \\  xattr ls|get|set|rm <image> <path> [name] [value]    Manage extended attributes
-        \\  chattr <image> <path> <+C|-C|+m|-m>                  Toggle NOCOW/NODATASUM or NOCOMPRESS flags
-        \\  mount [-ro] [-sync] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <image-or-dev> [mountpoint]
+        \\  inspect [-scan-dir DIR] <devices>                    Show superblock, devices, chunks, block groups, and subvolumes
+        \\  ls [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
+        \\  cat [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
+        \\  verify [-scan-dir DIR] <devices>                     Verify all tree blocks, checksums, and compressed extents
+        \\  write [-compress none|zlib|zstd|lzo] [-nocow] [-scan-dir DIR] <devices> <path> [srcfile]
+        \\  mkdir [-scan-dir DIR] <devices> <path>               Create directory
+        \\  rm [-scan-dir DIR] <devices> <path>                  Remove file, symlink, or empty directory
+        \\  mv [-scan-dir DIR] <devices> <oldpath> <newpath>     Rename file or directory
+        \\  truncate [-scan-dir DIR] <devices> <path> <size>     Truncate file to <size> bytes
+        \\  symlink [-scan-dir DIR] <devices> <target> <link>    Create symbolic link
+        \\  subvol list|create|snapshot [-r]|delete|set-ro ...   Manage subvolumes and COW snapshots
+        \\  reflink <devices> <src> <dst> [src_off dst_off len]  Zero-copy clone file or byte range
+        \\  ln <devices> <existing_path> <new_link_path>         Create hard link
+        \\  xattr ls|get|set|rm <devices> <path> [name] [value]  Manage extended attributes
+        \\  chattr <devices> <path> <+C|-C|+m|-m>                Toggle NOCOW/NODATASUM or NOCOMPRESS flags
+        \\  scrub [-repair] [-scan-dir DIR] <devices>            Verify (and optionally repair) all mirrors
+        \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-scan-dir DIR] <devices>
+        \\  discard [-scan-dir DIR] <devices>                    Discard/TRIM unallocated and free disk regions
+        \\  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\
     );
+}
+
+const OpenedVolume = struct {
+    dev_set: blockdev.OpenedDeviceSet,
+    fs: *btrfs.FS,
+
+    fn open(allocator: std.mem.Allocator, io: Io, spec: []const u8, scan_dir: []const u8, read_only: bool, opts: btrfs.OpenOptions) !OpenedVolume {
+        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDir(allocator, io, spec, scan_dir, read_only);
+        errdefer dev_set.close();
+        const fs = try btrfs.FS.openMulti(allocator, dev_set.devices(), opts);
+        return .{ .dev_set = dev_set, .fs = fs };
+    }
+
+    fn close(self: *OpenedVolume) void {
+        self.fs.close();
+        self.dev_set.close();
+    }
+};
+
+fn extractScanDir(allocator: std.mem.Allocator, args: []const []const u8, pos: *std.ArrayList([]const u8)) ![]const u8 {
+    var scan_dir: []const u8 = "";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    return scan_dir;
 }
 
 fn isFlag(arg: []const u8, name: []const u8) bool {
@@ -177,18 +218,21 @@ fn readFilePathAlloc(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]
     return Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(256 * 1024 * 1024));
 }
 
-fn cmdInspect(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
-    if (args.len != 1) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], true);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 1) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
+    const fs = vol.fs;
 
     const sb = fs.superblock();
     var uuid_buf: [36]u8 = undefined;
     try out.print("Label:           \"{s}\"\n", .{sb.labelSlice()});
     try out.print("FSID:            {s}\n", .{btrfs.ondisk.formatUuid(sb.fsid, &uuid_buf)});
     try out.print("Generation:      {d}\n", .{sb.generation});
+    try out.print("NumDevices:      {d} (mounted={d})\n", .{ sb.num_devices, fs.devices.items.len });
     try out.print("CsumType:        {d} ({s})\n", .{ sb.csum_type, btrfs.csum.csumTypeName(sb.csum_type) });
     try out.print("SectorSize:      {d}\n", .{sb.sectorsize});
     try out.print("NodeSize:        {d}\n", .{sb.nodesize});
@@ -197,6 +241,16 @@ fn cmdInspect(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []con
     try out.print("CompatROFlags:   0x{x}\n", .{sb.compat_ro_flags});
     try out.print("IncompatFlags:   0x{x}\n", .{sb.incompat_flags});
     try out.print("DefaultSubvol:   {d}\n", .{fs.defaultSubvolId()});
+
+    try out.print("\nDevices ({d}):\n", .{fs.devices.items.len});
+    for (fs.devices.items) |slot| {
+        try out.print("  devid={d} total={d} used={d} uuid={s}\n", .{
+            slot.devid,
+            slot.dev_item.total_bytes,
+            slot.dev_item.bytes_used,
+            btrfs.ondisk.formatUuid(slot.dev_item.uuid, &uuid_buf),
+        });
+    }
 
     const chunks = try fs.chunksCopy(allocator);
     defer {
@@ -250,8 +304,9 @@ fn fileTypeChar(ft: u8) u8 {
     };
 }
 
-fn cmdLs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
+fn cmdLs(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var subvol: u64 = 0;
+    var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
@@ -261,6 +316,14 @@ fn cmdLs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
             subvol = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (flagValueEq(args[i], "subvol")) |v| {
+            subvol = try std.fmt.parseInt(u64, v, 10);
+        } else if (isFlag(args[i], "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(args[i], "scan-dir")) |v| {
+            scan_dir = v;
         } else {
             try pos.append(allocator, args[i]);
         }
@@ -268,10 +331,9 @@ fn cmdLs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
     if (pos.items.len < 1 or pos.items.len > 2) return error.InvalidArguments;
     const p = if (pos.items.len == 2) pos.items[1] else "/";
 
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, pos.items[0], true);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
+    const fs = vol.fs;
 
     const sv = if (subvol == 0) fs.defaultSubvolId() else subvol;
     const entries = try fs.readDirInSubvol(allocator, sv, p);
@@ -303,6 +365,7 @@ fn cmdLs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
 
 fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     var subvol: u64 = 0;
+    var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
@@ -312,16 +375,23 @@ fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void 
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
             subvol = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (flagValueEq(args[i], "subvol")) |v| {
+            subvol = try std.fmt.parseInt(u64, v, 10);
+        } else if (isFlag(args[i], "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(args[i], "scan-dir")) |v| {
+            scan_dir = v;
         } else {
             try pos.append(allocator, args[i]);
         }
     }
     if (pos.items.len != 2) return error.InvalidArguments;
 
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, pos.items[0], true);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
+    const fs = vol.fs;
 
     const sv = if (subvol == 0) fs.defaultSubvolId() else subvol;
     const data = try fs.readFileInSubvol(allocator, sv, pos.items[1]);
@@ -330,14 +400,15 @@ fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void 
     try Io.File.stdout().writeStreamingAll(io, data);
 }
 
-fn cmdVerify(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
-    if (args.len != 1) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], true);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+fn cmdVerify(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 1) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
 
-    const rep = try fs.verify();
+    const rep = try vol.fs.verify();
     try out.print("OK: roots={d} tree_blocks={d} files={d} data_sectors={d}\n", .{
         rep.roots_checked,
         rep.tree_blocks_checked,
@@ -349,6 +420,7 @@ fn cmdVerify(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []cons
 fn cmdWrite(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     var comp_algo: ?u8 = null;
     var nocow = false;
+    var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
@@ -363,6 +435,12 @@ fn cmdWrite(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !voi
             comp_algo = btrfs.compress.parseCompressAlgo(args[i]) orelse return error.InvalidArguments;
         } else if (flagValueEq(a, "compress")) |v| {
             comp_algo = btrfs.compress.parseCompressAlgo(v) orelse return error.InvalidArguments;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
         } else {
             try pos.append(allocator, a);
         }
@@ -381,79 +459,83 @@ fn cmdWrite(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !voi
     };
     defer allocator.free(data);
 
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, pos.items[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
 
     if (comp_algo != null or nocow) {
-        try fs.writeFileWithOptions(pos.items[1], data, 0o644, .{
+        try vol.fs.writeFileWithOptions(pos.items[1], data, 0o644, .{
             .compress = comp_algo,
             .nocow = nocow,
         });
     } else {
-        try fs.writeFile(pos.items[1], data, 0o644);
+        try vol.fs.writeFile(pos.items[1], data, 0o644);
     }
 }
 
-fn cmdMkdir(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 2) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.mkdir(args[1], 0o755);
+fn cmdMkdir(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 2) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.mkdir(pos.items[1], 0o755);
 }
 
-fn cmdRm(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 2) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.remove(args[1]);
+fn cmdRm(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 2) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.remove(pos.items[1]);
 }
 
-fn cmdMv(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.rename(args[1], args[2]);
+fn cmdMv(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.rename(pos.items[1], pos.items[2]);
 }
 
-fn cmdTruncate(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3) return error.InvalidArguments;
-    const sz = try std.fmt.parseInt(u64, args[2], 10);
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.truncate(args[1], sz);
+fn cmdTruncate(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+    const sz = try std.fmt.parseInt(u64, pos.items[2], 10);
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.truncate(pos.items[1], sz);
 }
 
-fn cmdSymlink(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.symlink(args[1], args[2]);
+fn cmdSymlink(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.symlink(pos.items[1], pos.items[2]);
 }
 
-fn cmdSubvol(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
+fn cmdSubvol(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     if (args.len < 2) return error.InvalidArguments;
     const sub = args[0];
     const rest = args[1..];
 
     if (std.mem.eql(u8, sub, "list")) {
-        if (rest.len != 1) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], true);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        const svs = try fs.listSubvolumes(allocator);
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 1) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+        const svs = try vol.fs.listSubvolumes(allocator);
         defer btrfs.freeSubvolInfos(allocator, svs);
         for (svs) |sv| {
             const ro_str = if (sv.read_only) "ro" else "rw";
@@ -469,105 +551,118 @@ fn cmdSubvol(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []cons
     }
 
     if (std.mem.eql(u8, sub, "create")) {
-        if (rest.len != 2) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        const id = try fs.createSubvolume(rest[1]);
-        try out.print("Created subvolume {s} (id={d})\n", .{ rest[1], id });
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 2) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        const id = try vol.fs.createSubvolume(pos.items[1]);
+        try out.print("Created subvolume {s} (id={d})\n", .{ pos.items[1], id });
         return;
     }
 
     if (std.mem.eql(u8, sub, "snapshot")) {
         var read_only = false;
+        var scan_dir: []const u8 = "";
         var pos: std.ArrayList([]const u8) = .empty;
         defer pos.deinit(allocator);
-        for (rest) |a| {
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
             if (isFlag(a, "r") or isFlag(a, "readonly") or isFlag(a, "ro")) {
                 read_only = true;
+            } else if (isFlag(a, "scan-dir")) {
+                if (i + 1 >= rest.len) return error.InvalidArguments;
+                i += 1;
+                scan_dir = rest[i];
+            } else if (flagValueEq(a, "scan-dir")) |v| {
+                scan_dir = v;
             } else {
                 try pos.append(allocator, a);
             }
         }
         if (pos.items.len != 3) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, pos.items[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        const id = try fs.createSnapshot(pos.items[1], pos.items[2], read_only);
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        const id = try vol.fs.createSnapshot(pos.items[1], pos.items[2], read_only);
         try out.print("Created snapshot {s} of {s} (id={d}, ro={})\n", .{ pos.items[2], pos.items[1], id, read_only });
         return;
     }
 
     if (std.mem.eql(u8, sub, "delete")) {
-        if (rest.len != 2) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        try fs.deleteSubvolume(rest[1]);
-        try out.print("Deleted subvolume {s}\n", .{rest[1]});
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 2) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        try vol.fs.deleteSubvolume(pos.items[1]);
+        try out.print("Deleted subvolume {s}\n", .{pos.items[1]});
         return;
     }
 
     if (std.mem.eql(u8, sub, "set-ro")) {
-        if (rest.len != 3) return error.InvalidArguments;
-        const ro_val: bool = if (std.ascii.eqlIgnoreCase(rest[2], "true") or std.mem.eql(u8, rest[2], "1"))
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 3) return error.InvalidArguments;
+        const ro_val: bool = if (std.ascii.eqlIgnoreCase(pos.items[2], "true") or std.mem.eql(u8, pos.items[2], "1"))
             true
-        else if (std.ascii.eqlIgnoreCase(rest[2], "false") or std.mem.eql(u8, rest[2], "0"))
+        else if (std.ascii.eqlIgnoreCase(pos.items[2], "false") or std.mem.eql(u8, pos.items[2], "0"))
             false
         else
             return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        try fs.setSubvolumeReadOnly(rest[1], ro_val);
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        try vol.fs.setSubvolumeReadOnly(pos.items[1], ro_val);
         return;
     }
 
     return error.InvalidArguments;
 }
 
-fn cmdReflink(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3 and args.len != 6) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
+fn cmdReflink(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3 and pos.items.len != 6) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
 
-    if (args.len == 3) {
-        try fs.cloneFile(args[1], args[2]);
+    if (pos.items.len == 3) {
+        try vol.fs.cloneFile(pos.items[1], pos.items[2]);
     } else {
-        const src_off = try std.fmt.parseInt(u64, args[3], 10);
-        const dst_off = try std.fmt.parseInt(u64, args[4], 10);
-        const length = try std.fmt.parseInt(u64, args[5], 10);
-        try fs.cloneRange(args[1], args[2], src_off, dst_off, length);
+        const src_off = try std.fmt.parseInt(u64, pos.items[3], 10);
+        const dst_off = try std.fmt.parseInt(u64, pos.items[4], 10);
+        const length = try std.fmt.parseInt(u64, pos.items[5], 10);
+        try vol.fs.cloneRange(pos.items[1], pos.items[2], src_off, dst_off, length);
     }
 }
 
-fn cmdLn(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.link(args[1], args[2]);
+fn cmdLn(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.link(pos.items[1], pos.items[2]);
 }
 
 fn cmdXattr(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     if (args.len < 3) return error.InvalidArguments;
     const sub = args[0];
     const rest = args[1..];
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, rest, &pos);
 
     if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
-        if (rest.len != 2) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], true);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        const names = try fs.listXattrs(allocator, rest[1]);
+        if (pos.items.len != 2) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+        const names = try vol.fs.listXattrs(allocator, pos.items[1]);
         defer btrfs.freeXattrNames(allocator, names);
         for (names) |n| {
             try out.print("{s}\n", .{n});
@@ -576,57 +671,168 @@ fn cmdXattr(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     }
 
     if (std.mem.eql(u8, sub, "get")) {
-        if (rest.len != 3) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], true);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        const val = try fs.getXattr(allocator, rest[1], rest[2]);
+        if (pos.items.len != 3) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+        const val = try vol.fs.getXattr(allocator, pos.items[1], pos.items[2]);
         defer allocator.free(val);
         try Io.File.stdout().writeStreamingAll(io, val);
         return;
     }
 
     if (std.mem.eql(u8, sub, "set")) {
-        if (rest.len != 4) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        try fs.setXattr(rest[1], rest[2], rest[3]);
+        if (pos.items.len != 4) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        try vol.fs.setXattr(pos.items[1], pos.items[2], pos.items[3]);
         return;
     }
 
     if (std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "remove") or std.mem.eql(u8, sub, "del")) {
-        if (rest.len != 3) return error.InvalidArguments;
-        var dev_holder = try blockdev.OpenedDevice.open(allocator, rest[0], false);
-        defer dev_holder.close();
-        const fs = try btrfs.FS.open(allocator, dev_holder.device());
-        defer fs.close();
-        try fs.removeXattr(rest[1], rest[2]);
+        if (pos.items.len != 3) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        try vol.fs.removeXattr(pos.items[1], pos.items[2]);
         return;
     }
 
     return error.InvalidArguments;
 }
 
-fn cmdChattr(allocator: std.mem.Allocator, args: []const []const u8) !void {
-    if (args.len != 3) return error.InvalidArguments;
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, args[0], false);
-    defer dev_holder.close();
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
-    defer fs.close();
-    try fs.chattr(args[1], args[2]);
+fn cmdChattr(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    try vol.fs.chattr(pos.items[1], pos.items[2]);
+}
+
+fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var repair = false;
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "repair")) {
+            repair = true;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (pos.items.len != 1) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, !repair, .{});
+    defer vol.close();
+
+    const rep = try vol.fs.scrub(repair);
+    try out.print("scrub: meta_blocks={d} data_extents={d} mirrors={d} bytes={d} corrupt={d} repaired={d} unrepairable={d}\n", .{
+        rep.meta_blocks_checked,
+        rep.data_extents_checked,
+        rep.mirrors_checked,
+        rep.bytes_scrubbed,
+        rep.corrupt_mirrors,
+        rep.repaired_mirrors,
+        rep.unrepairable_errors,
+    });
+
+    if (repair) {
+        if (rep.unrepairable_errors > 0) return error.ScrubUnrepairableErrors;
+    } else {
+        if (rep.corrupt_mirrors > 0 or rep.unrepairable_errors > 0) return error.ScrubErrorsFound;
+    }
+}
+
+fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var opts: btrfs.BalanceOptions = .{};
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "dconvert")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.data_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
+        } else if (flagValueEq(a, "dconvert")) |v| {
+            opts.data_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
+        } else if (isFlag(a, "mconvert")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.meta_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
+        } else if (flagValueEq(a, "mconvert")) |v| {
+            opts.meta_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
+        } else if (isFlag(a, "dusage")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            const pct = try std.fmt.parseInt(u8, args[i], 10);
+            if (pct > 100) return error.InvalidArguments;
+            opts.data_usage_max_pct = pct;
+        } else if (flagValueEq(a, "dusage")) |v| {
+            const pct = try std.fmt.parseInt(u8, v, 10);
+            if (pct > 100) return error.InvalidArguments;
+            opts.data_usage_max_pct = pct;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (pos.items.len != 1) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+
+    const rep = try vol.fs.balance(opts);
+    try out.print("balance: data_chunks={d} meta_chunks={d} data_extents_moved={d}\n", .{
+        rep.data_chunks_relocated,
+        rep.meta_chunks_relocated,
+        rep.data_extents_moved,
+    });
+}
+
+fn cmdDiscard(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 1) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+
+    const rep = try vol.fs.discard();
+    try out.print("discard: extents={d} bytes={d}\n", .{
+        rep.extents_discarded,
+        rep.bytes_discarded,
+    });
 }
 
 fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var ro = false;
     var strict_sync = false;
+    var enable_discard = false;
     var debug_log = false;
     var comp_algo: u8 = btrfs.constants.compress_none;
     var vol_name: []const u8 = "";
     var ready_file: []const u8 = "";
     var stop_file: []const u8 = "";
+    var scan_dir: []const u8 = "";
 
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
@@ -638,6 +844,8 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             ro = true;
         } else if (isFlag(a, "sync")) {
             strict_sync = true;
+        } else if (isFlag(a, "discard")) {
+            enable_discard = true;
         } else if (isFlag(a, "debug")) {
             debug_log = true;
         } else if (isFlag(a, "compress")) {
@@ -664,6 +872,12 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             stop_file = args[i];
         } else if (flagValueEq(a, "stop-file")) |v| {
             stop_file = v;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
         } else {
             try pos.append(allocator, a);
         }
@@ -673,22 +887,21 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     const src = pos.items[0];
     const mount_point = if (pos.items.len == 2) pos.items[1] else "";
 
-    var dev_holder = try blockdev.OpenedDevice.open(allocator, src, ro);
-    defer dev_holder.close();
-
     const use_writeback = !ro and !strict_sync;
-    const fs = try btrfs.FS.openWithOptions(allocator, dev_holder.device(), .{
+    var vol = try OpenedVolume.open(allocator, io, src, scan_dir, ro, .{
         .writeback = use_writeback,
         .compress = comp_algo,
+        .discard = enable_discard,
     });
-    defer fs.close();
+    defer vol.close();
 
-    const host = try winfsp.Host.mount(allocator, fs, dev_holder.device(), .{
+    const host = try winfsp.Host.mount(allocator, vol.fs, vol.dev_set.devices()[0], .{
         .mount_point = mount_point,
         .volume_name = vol_name,
         .read_only = ro,
         .writeback = use_writeback,
         .sync_mode = strict_sync,
+        .discard = enable_discard,
         .compress = comp_algo,
         .debug_log = debug_log,
     });

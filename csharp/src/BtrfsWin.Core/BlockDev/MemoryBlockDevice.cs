@@ -52,6 +52,26 @@ public sealed class MemoryBlockDevice : IBlockDevice
 
     public void Sync() { }
 
+    public bool Discard(long offset, long length)
+    {
+        if (ReadOnly)
+            throw new InvalidOperationException("blockdev: device is read-only");
+        if (length <= 0)
+            return false;
+        if (offset < 0 || offset + length > _data.Length)
+            throw new ArgumentOutOfRangeException(nameof(offset), $"blockdev: discard out of bounds (off={offset}, len={length}, size={_data.Length})");
+        _lock.EnterWriteLock();
+        try
+        {
+            _data.AsSpan((int)offset, (int)length).Clear();
+            return true;
+        }
+        finally
+        {
+            _lock.ExitWriteLock();
+        }
+    }
+
     public void Dispose()
     {
         _lock.Dispose();

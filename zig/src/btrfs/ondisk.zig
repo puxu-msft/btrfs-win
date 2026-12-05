@@ -1009,6 +1009,77 @@ pub const RootRef = struct {
     }
 };
 
+/// One btrfs_raid_stride entry (16 bytes LE) inside a RAID_STRIPE_KEY (230) item.
+pub const RaidStride = struct {
+    devid: u64 = 0,
+    physical: u64 = 0,
+};
+
+/// btrfs_stripe_extent (8B header + N * 16B RaidStride) matching Linux 6.7+ uapi/linux/btrfs_tree.h.
+pub const StripeExtent = struct {
+    encoding: u8 = 0,
+    strides: []RaidStride = &.{},
+
+    pub fn deinit(self: *StripeExtent, allocator: std.mem.Allocator) void {
+        if (self.strides.len > 0) allocator.free(self.strides);
+        self.strides = &.{};
+    }
+
+    pub fn parse(allocator: std.mem.Allocator, b: []const u8) ParseError!StripeExtent {
+        if (b.len < c.raid_stripe_hdr_size) return ParseError.TooShort;
+        const payload = b.len - c.raid_stripe_hdr_size;
+        if (payload % c.raid_stride_size != 0) return ParseError.TooShort;
+        const count = payload / c.raid_stride_size;
+        const strides = try allocator.alloc(RaidStride, count);
+        for (0..count) |i| {
+            const off = c.raid_stripe_hdr_size + i * c.raid_stride_size;
+            strides[i] = .{
+                .devid = std.mem.readInt(u64, b[off..][0..8], .little),
+                .physical = std.mem.readInt(u64, b[off + 8 ..][0..8], .little),
+            };
+        }
+        return .{
+            .encoding = b[0],
+            .strides = strides,
+        };
+    }
+
+    pub fn marshal(self: StripeExtent, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        const out = try allocator.alloc(u8, c.raid_stripe_hdr_size + self.strides.len * c.raid_stride_size);
+        @memset(out[0..c.raid_stripe_hdr_size], 0);
+        out[0] = self.encoding;
+        for (self.strides, 0..) |st, i| {
+            const off = c.raid_stripe_hdr_size + i * c.raid_stride_size;
+            std.mem.writeInt(u64, out[off..][0..8], st.devid, .little);
+            std.mem.writeInt(u64, out[off + 8 ..][0..8], st.physical, .little);
+        }
+        return out;
+    }
+};
+
+pub fn parseRaidProfile(name: []const u8) ?u64 {
+    if (std.ascii.eqlIgnoreCase(name, "single")) return 0;
+    if (std.ascii.eqlIgnoreCase(name, "dup")) return c.block_group_dup;
+    if (std.ascii.eqlIgnoreCase(name, "raid0")) return c.block_group_raid0;
+    if (std.ascii.eqlIgnoreCase(name, "raid1")) return c.block_group_raid1;
+    if (std.ascii.eqlIgnoreCase(name, "raid10")) return c.block_group_raid10;
+    if (std.ascii.eqlIgnoreCase(name, "raid1c3")) return c.block_group_raid1c3;
+    if (std.ascii.eqlIgnoreCase(name, "raid1c4")) return c.block_group_raid1c4;
+    return null;
+}
+
+pub fn stripeEncodingFromChunkType(chunk_type: u64) u8 {
+    return switch (chunk_type & c.block_group_profile_mask) {
+        c.block_group_raid0 => c.stripe_encoding_raid0,
+        c.block_group_raid1 => c.stripe_encoding_raid1,
+        c.block_group_dup => c.stripe_encoding_dup,
+        c.block_group_raid10 => c.stripe_encoding_raid10,
+        c.block_group_raid1c3 => c.stripe_encoding_raid1c3,
+        c.block_group_raid1c4 => c.stripe_encoding_raid1c4,
+        else => c.stripe_encoding_none,
+    };
+}
+
 pub fn formatUuid(u: [16]u8, buf: *[36]u8) []const u8 {
     return std.fmt.bufPrint(
         buf,

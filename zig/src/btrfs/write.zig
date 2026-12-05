@@ -65,7 +65,7 @@ pub fn flush(fs: *FS, do_sync: bool) !void {
 pub fn flushLocked(fs: *FS, do_sync: bool) !void {
     if (fs.read_only) return;
     if (fs.dirty_files.count() == 0) {
-        if (do_sync) try fs.dev.sync();
+        if (do_sync) try fs.syncAllDevices();
         return;
     }
 
@@ -788,7 +788,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
                     const is_shared = (refs > 1) or (fe.generation <= last_snap);
                     if (is_shared) {
                         const raw = try t.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
-                        try t.fs.chunks.readLogical(t.fs.dev, fe.disk_bytenr, raw, {}, null);
+                        try t.fs.readDataRangeLocked(fe.disk_bytenr, raw, {}, null);
                         const orig_off = fe.file_offset -% fe.offset;
                         const new_addr = try t.allocDataExtent(raw, target.subvol_id, target.ino, orig_off, !new_nodatasum);
                         try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, target.subvol_id, target.ino, orig_off);
@@ -801,7 +801,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
                         try t.queueCsumRemove(fe.disk_bytenr, fe.disk_bytenr + fe.disk_num_bytes);
                     } else {
                         const raw = try t.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
-                        try t.fs.chunks.readLogical(t.fs.dev, fe.disk_bytenr, raw, {}, null);
+                        try t.fs.readDataRangeLocked(fe.disk_bytenr, raw, {}, null);
                         const num_sectors: usize = @intCast(fe.disk_num_bytes / sector_size);
                         const csums = try t.allocator.alloc(u8, num_sectors * csum_sz);
                         const ss: usize = @intCast(sector_size);

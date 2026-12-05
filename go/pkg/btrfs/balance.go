@@ -1,0 +1,675 @@
+package btrfs
+
+import (
+	"fmt"
+	"math"
+	"sort"
+)
+
+// BalanceOptions controls which block groups are relocated and their target RAID profiles.
+type BalanceOptions struct {
+	HasDataConvert bool
+	DataProfile    uint64 // BlockGroupProfileMask bits (0 = single)
+	HasMetaConvert bool
+	MetaProfile    uint64 // BlockGroupProfileMask bits (0 = single)
+	HasDataUsage   bool
+	DataUsageMax   int // 0..100 (only relocate DATA BGs with usage <= DataUsageMax%)
+}
+
+// BalanceReport summarizes the completed balance operation.
+type BalanceReport struct {
+	DataChunksRelocated int
+	MetaChunksRelocated int
+	ExtentsMoved        int
+	ChunksRemoved       int
+}
+
+// Balance performs full COW online block-group relocation and/or RAID profile conversion.
+// Every relocated chunk is evacuated atomically in one COW transaction (updating all FS trees,
+// snapshots, reflinks, compressed extents, EXTENT_TREE, CSUM_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE,
+// and RAID_STRIPE_TREE) and its empty chunk/DEV_EXTENTs are then removed in a follow-up commit.
+func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+
+	if fs.readOnly {
+		return BalanceReport{}, ErrReadOnlyFS
+	}
+	if fs.hasDirtyLocked() {
+		if err := fs.commitLocked(); err != nil {
+			return BalanceReport{}, err
+		}
+	}
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return BalanceReport{}, err
+	}
+
+	usageMax := 100
+	if opts.HasDataUsage {
+		if opts.DataUsageMax < 0 || opts.DataUsageMax > 100 {
+			return BalanceReport{}, fmt.Errorf("btrfs: invalid -dusage %d (must be 0..100)", opts.DataUsageMax)
+		}
+		usageMax = opts.DataUsageMax
+	}
+
+	doData := opts.HasDataConvert || opts.HasDataUsage || (!opts.HasDataConvert && !opts.HasMetaConvert)
+	doMeta := opts.HasMetaConvert
+
+	// Snapshot pre-existing block groups so chunks newly allocated during balance are not re-relocated.
+	var dataTargets []BlockGroupItem
+	var metaTargets []BlockGroupItem
+	for _, bg := range alloc.groups {
+		item := bg.item
+		if item.Flags&BlockGroupData != 0 && doData {
+			pct := 0
+			if item.Length > 0 {
+				pct = int((item.Used * 100) / item.Length)
+			}
+			if pct > usageMax {
+				continue
+			}
+			// When -dconvert is requested without explicit -dusage, skip chunks already at target profile.
+			if opts.HasDataConvert && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == opts.DataProfile {
+				continue
+			}
+			dataTargets = append(dataTargets, item)
+		} else if item.Flags&BlockGroupMetadata != 0 && doMeta {
+			if (item.Flags & BlockGroupProfileMask) == opts.MetaProfile {
+				continue
+			}
+			metaTargets = append(metaTargets, item)
+		}
+	}
+
+	var rep BalanceReport
+
+	// 1. Relocate DATA block groups one by one (frees old device space between chunks!).
+	for _, bg := range dataTargets {
+		targetProfile := bg.Flags & BlockGroupProfileMask
+		if opts.HasDataConvert {
+			targetProfile = opts.DataProfile
+		}
+		moved, removed, err := fs.relocateDataBGLocked(bg, targetProfile)
+		if err != nil {
+			return rep, err
+		}
+		rep.DataChunksRelocated++
+		rep.ExtentsMoved += moved
+		if removed {
+			rep.ChunksRemoved++
+		}
+	}
+
+	// 2. Relocate METADATA block groups one by one.
+	for _, bg := range metaTargets {
+		removed, err := fs.relocateMetaBGLocked(bg, opts.MetaProfile)
+		if err != nil {
+			return rep, err
+		}
+		rep.MetaChunksRelocated++
+		if removed {
+			rep.ChunksRemoved++
+		}
+	}
+
+	return rep, nil
+}
+
+func (fs *FS) relocateDataBGLocked(oldBG BlockGroupItem, targetProfile uint64) (int, bool, error) {
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return 0, false, err
+	}
+	bgState := alloc.findBG(oldBG.Start)
+	if bgState == nil {
+		return 0, false, nil
+	}
+
+	bgStart := oldBG.Start
+	bgEnd := oldBG.Start + oldBG.Length
+	nodeSize := uint64(fs.sb.NodeSize)
+	sectorSize := uint64(fs.sb.SectorSize)
+	csumSz, err := CsumSize(fs.sb.CsumType)
+	if err != nil {
+		return 0, false, err
+	}
+
+	// Collect all live data extents inside [bgStart, bgEnd).
+	type relocExtent struct {
+		oldBytenr uint64
+		length    uint64
+		newBytenr uint64
+		rawBytes  []byte
+		hasCsum   bool
+	}
+	relocMap := make(map[uint64]*relocExtent)
+	var ordered []*relocExtent
+
+	minKey := DiskKey{ObjectID: bgStart, Type: ExtentItemKey, Offset: 0}
+	maxKey := DiskKey{ObjectID: bgEnd - 1, Type: ExtentItemKey, Offset: math.MaxUint64}
+	if err := fs.ScanRange(fs.extentRoot.Bytenr, minKey, maxKey, func(item LeafItem) error {
+		if item.Key.Type != ExtentItemKey {
+			return nil
+		}
+		ei, err := ParseExtentItem(item.Key, item.Data, nodeSize)
+		if err != nil {
+			return err
+		}
+		if ei.Flags&ExtentFlagData == 0 {
+			return nil
+		}
+		re := &relocExtent{oldBytenr: ei.Bytenr, length: ei.Length}
+		relocMap[ei.Bytenr] = re
+		ordered = append(ordered, re)
+		return nil
+	}); err != nil {
+		return 0, false, err
+	}
+
+	// Ensure at least one writable DATA chunk of targetProfile exists even if oldBG is empty
+	// (so converting an empty DATA chunk leaves a valid DATA chunk of targetProfile).
+	hasOtherTarget := false
+	for _, g := range alloc.groups {
+		if g.item.Start != oldBG.Start && (g.item.Flags&BlockGroupData != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
+			hasOtherTarget = true
+			break
+		}
+	}
+
+	// Step A: Evacuation transaction (move all live extents out of oldBG and commit).
+	if len(ordered) > 0 || !hasOtherTarget {
+		// Read and verify raw on-disk bytes for each extent BEFORE modifying any trees.
+		csumRoot := fs.liveCsumRootLocked()
+		for _, re := range ordered {
+			numSectors := int((re.length + sectorSize - 1) / sectorSize)
+			var anyCsum bool
+			if csumRoot != 0 && numSectors > 0 {
+				_, mask, err := fs.lookupDataCsumsPartial(csumRoot, re.oldBytenr, numSectors, csumSz)
+				if err != nil {
+					return 0, false, err
+				}
+				for _, ok := range mask {
+					if ok {
+						anyCsum = true
+						break
+					}
+				}
+			}
+			re.hasCsum = anyCsum
+			buf := make([]byte, re.length)
+			if err := fs.readExtentVerified(re.oldBytenr, buf, anyCsum); err != nil {
+				return 0, false, fmt.Errorf("btrfs: balance read extent 0x%x (len %d): %w", re.oldBytenr, re.length, err)
+			}
+			re.rawBytes = buf
+		}
+
+		bgState.noAlloc = true
+		defer func() {
+			if st := fs.alloc; st != nil {
+				if g := st.findBG(oldBG.Start); g != nil {
+					g.noAlloc = false
+				}
+			}
+		}()
+
+		t, err := fs.beginTxLocked()
+		if err != nil {
+			return 0, false, err
+		}
+		t.hasOverrideDataProfile = true
+		t.overrideDataProfile = targetProfile
+		fs.activeTx = t
+
+		if !hasOtherTarget {
+			if _, err := t.allocateNewChunkWithProfile(BlockGroupData, targetProfile); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return 0, false, err
+			}
+		}
+
+		// Allocate new physical extents in target-profile DATA chunk(s).
+		for _, re := range ordered {
+			newAddr, _, err := t.allocRawDataExtent(re.rawBytes, re.hasCsum)
+			if err != nil {
+				fs.rollbackFailedCommitLocked()
+				return 0, false, err
+			}
+			re.newBytenr = newAddr
+		}
+
+		// Rewrite EVERY referencing EXTENT_DATA item across ALL subvolumes (including RO snapshots).
+		subvolIDs := make([]uint64, 0, len(fs.subvols))
+		for id := range fs.subvols {
+			subvolIDs = append(subvolIDs, id)
+		}
+		sort.Slice(subvolIDs, func(i, j int) bool { return subvolIDs[i] < subvolIDs[j] })
+
+		for _, svID := range subvolIDs {
+			rootBytenr, ok := fs.liveSubvolRootLocked(svID)
+			if !ok {
+				continue
+			}
+			type pendingFix struct {
+				key DiskKey
+				fe  FileExtent
+			}
+			var fixes []pendingFix
+			svMin := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
+			svMax := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
+			if err := fs.ScanRange(rootBytenr, svMin, svMax, func(item LeafItem) error {
+				if item.Key.Type != ExtentDataKey {
+					return nil
+				}
+				fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+				if err != nil {
+					return err
+				}
+				if (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0 {
+					if _, match := relocMap[fe.DiskBytenr]; match {
+						fixes = append(fixes, pendingFix{key: item.Key, fe: fe})
+					}
+				}
+				return nil
+			}); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return 0, false, err
+			}
+
+			if len(fixes) == 0 {
+				continue
+			}
+			fsTree, err := t.treeForReloc(svID)
+			if err != nil {
+				fs.rollbackFailedCommitLocked()
+				return 0, false, err
+			}
+			for _, fx := range fixes {
+				re := relocMap[fx.fe.DiskBytenr]
+				origOffset := fx.fe.FileOffset - fx.fe.Offset
+				oldAddr := fx.fe.DiskBytenr
+				newFE := fx.fe
+				newFE.DiskBytenr = re.newBytenr
+				newFE.Generation = t.gen
+				if err := fsTree.Put(fx.key, MarshalFileExtent(newFE)); err != nil {
+					fs.rollbackFailedCommitLocked()
+					return 0, false, err
+				}
+				t.queueDataRefAdd(re.newBytenr, re.length, svID, fx.key.ObjectID, origOffset)
+				t.queueDataFree(oldAddr, re.length, svID, fx.key.ObjectID, origOffset)
+			}
+		}
+
+		if err := t.commit(); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		fs.activeTx = nil
+	}
+
+	// Step B: Verify oldBG is now completely empty and delete it in a clean follow-up commit.
+	curBG := fs.alloc.findBG(oldBG.Start)
+	if curBG == nil || curBG.item.Used != 0 {
+		return len(ordered), false, fmt.Errorf("btrfs: balance DATA BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
+	}
+	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+		return len(ordered), false, err
+	}
+	return len(ordered), true, nil
+}
+
+func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (bool, error) {
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return false, err
+	}
+	bgState := alloc.findBG(oldBG.Start)
+	if bgState == nil {
+		return false, nil
+	}
+
+	bgStart := oldBG.Start
+	bgEnd := oldBG.Start + oldBG.Length
+
+	bgState.noAlloc = true
+	defer func() {
+		if st := fs.alloc; st != nil {
+			if g := st.findBG(oldBG.Start); g != nil {
+				g.noAlloc = false
+			}
+		}
+	}()
+
+	t, err := fs.beginTxLocked()
+	if err != nil {
+		return false, err
+	}
+	t.hasOverrideMetaProfile = true
+	t.overrideMetaProfile = targetProfile
+	t.evacuateMetaRange = &interval{start: bgStart, end: bgEnd}
+	fs.activeTx = t
+
+	// Ensure a target-profile METADATA chunk exists.
+	hasOtherTarget := false
+	for _, g := range alloc.groups {
+		if g.item.Start != oldBG.Start && (g.item.Flags&BlockGroupMetadata != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
+			hasOtherTarget = true
+			break
+		}
+	}
+	if !hasOtherTarget {
+		if _, err := t.allocateNewChunkWithProfile(BlockGroupMetadata, targetProfile); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+	}
+
+	// Evacuate all subvolume trees first (including RO snapshots).
+	subvolIDs := make([]uint64, 0, len(fs.subvols))
+	for id := range fs.subvols {
+		subvolIDs = append(subvolIDs, id)
+	}
+	sort.Slice(subvolIDs, func(i, j int) bool { return subvolIDs[i] < subvolIDs[j] })
+	for _, svID := range subvolIDs {
+		ct, err := t.treeForReloc(svID)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+	}
+
+	// Evacuate ALL trees referenced in ROOT_TREE (including auxiliary roots such as DATA_RELOC_TREE = -7),
+	// ordering subvolumes & auxiliary trees before EXTENT/BGT/FST/ROOT so delayed refs converge cleanly.
+	seenOwners := make(map[uint64]bool)
+	var auxOwners []uint64
+	rtMin := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
+	rtMax := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
+	if err := fs.ScanRange(fs.sb.Root, rtMin, rtMax, func(item LeafItem) error {
+		if item.Key.Type != RootItemKey {
+			return nil
+		}
+		oid := item.Key.ObjectID
+		if seenOwners[oid] {
+			return nil
+		}
+		seenOwners[oid] = true
+		switch oid {
+		case ExtentTreeObjectID, DevTreeObjectID, CsumTreeObjectID,
+			UUIDTreeObjectID, FreeSpaceTreeObjectID, BlockGroupTreeObjectID, RaidStripeTreeObjectID:
+			return nil
+		default:
+			if _, isSV := fs.subvols[oid]; !isSV {
+				auxOwners = append(auxOwners, oid)
+			}
+		}
+		return nil
+	}); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return false, err
+	}
+	for _, oid := range auxOwners {
+		ct, err := t.treeForReloc(oid)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+	}
+
+	// Evacuate non-subvolume metadata trees (step 3g in commit also sweeps EXTENT/BGT/FST/ROOT).
+	otherTrees := []uint64{DevTreeObjectID, CsumTreeObjectID}
+	if fs.hasUUIDTree {
+		otherTrees = append(otherTrees, UUIDTreeObjectID)
+	}
+	if fs.hasRaidStripe {
+		otherTrees = append(otherTrees, RaidStripeTreeObjectID)
+	}
+	if fs.hasBlockGroup {
+		otherTrees = append(otherTrees, BlockGroupTreeObjectID)
+	}
+	if fs.hasFreeSpace {
+		otherTrees = append(otherTrees, FreeSpaceTreeObjectID)
+	}
+	otherTrees = append(otherTrees, ExtentTreeObjectID, RootTreeObjectID)
+
+	for _, owner := range otherTrees {
+		ct, err := t.tree(owner)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+	}
+
+	if err := t.commit(); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return false, err
+	}
+	fs.activeTx = nil
+
+	curBG := fs.alloc.findBG(oldBG.Start)
+	if curBG == nil || curBG.item.Used != 0 {
+		return false, fmt.Errorf("btrfs: balance METADATA BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
+	}
+	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// removeEmptyBlockGroupLocked deletes an empty, unpinned block group and its backing chunk,
+// DEV_EXTENTs, FREE_SPACE_TREE entries, BLOCK_GROUP_ITEM, and DEV_ITEM.BytesUsed in one commit.
+func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return err
+	}
+	bg := alloc.findBG(bgStart)
+	if bg == nil {
+		return nil
+	}
+	if bg.item.Used != 0 || len(bg.allocated) != 0 || len(bg.pinned) != 0 {
+		return fmt.Errorf("btrfs: cannot remove non-empty block group 0x%x (used=%d)", bgStart, bg.item.Used)
+	}
+	chunk, err := fs.chunks.FindChunk(bgStart, bg.item.Length)
+	if err != nil {
+		return err
+	}
+	bgItem := bg.item
+
+	// Exclude from allocation during removal tx, and drop from alloc.groups before commit
+	// so commit step 3d/3e does not re-create its BLOCK_GROUP_ITEM or FREE_SPACE_TREE entries.
+	t, err := fs.beginTxLocked()
+	if err != nil {
+		return err
+	}
+	fs.activeTx = t
+	alloc.removeBG(bgStart)
+
+	hasFST := (fs.sb.CompatROFlags&CompatROFreeSpaceTree != 0) &&
+		(fs.sb.CompatROFlags&CompatROFreeSpaceTreeValid != 0) && fs.hasFreeSpace
+	hasBGT := (fs.sb.CompatROFlags&CompatROBlockGroupTree != 0) && fs.hasBlockGroup
+
+	// 1. Delete BLOCK_GROUP_ITEM from BLOCK_GROUP_TREE or EXTENT_TREE.
+	bgTreeID := ExtentTreeObjectID
+	if hasBGT {
+		bgTreeID = BlockGroupTreeObjectID
+	}
+	bgTree, err := t.tree(bgTreeID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	if _, err := bgTree.Delete(DiskKey{ObjectID: bgItem.Start, Type: BlockGroupItemKey, Offset: bgItem.Length}); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+
+	// 2. Delete FREE_SPACE_INFO / FREE_SPACE_EXTENT / FREE_SPACE_BITMAP for this BG.
+	if hasFST {
+		fst, err := t.tree(FreeSpaceTreeObjectID)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return err
+		}
+		var toDel []DiskKey
+		minKey := DiskKey{ObjectID: bgItem.Start, Type: 0, Offset: 0}
+		maxKey := DiskKey{ObjectID: bgItem.Start + bgItem.Length - 1, Type: math.MaxUint8, Offset: math.MaxUint64}
+		if err := fst.ScanRange(minKey, maxKey, func(item LeafItem) error {
+			switch item.Key.Type {
+			case FreeSpaceInfoKey, FreeSpaceExtentKey, FreeSpaceBitmapKey:
+				toDel = append(toDel, item.Key)
+			}
+			return nil
+		}); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return err
+		}
+		for _, k := range toDel {
+			if _, err := fst.Delete(k); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return err
+			}
+		}
+	}
+
+	// 3. Delete CHUNK_ITEM and decrement DEV_ITEM.BytesUsed in CHUNK_TREE.
+	chunkTree, err := t.tree(ChunkTreeObjectID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	if _, err := chunkTree.Delete(DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: chunk.Logical}); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	stripeSize := ChunkStripeSize(chunk)
+	freedByDev := make(map[uint64]uint64, len(chunk.Stripes))
+	for _, s := range chunk.Stripes {
+		freedByDev[s.DevID] += stripeSize
+	}
+	for devID, sub := range freedByDev {
+		m, ok := fs.devices.Member(devID)
+		if !ok {
+			fs.rollbackFailedCommitLocked()
+			return fmt.Errorf("btrfs: missing devid=%d during chunk removal", devID)
+		}
+		if m.DevItem.BytesUsed >= sub {
+			m.DevItem.BytesUsed -= sub
+		} else {
+			m.DevItem.BytesUsed = 0
+		}
+		devBuf := make([]byte, DevItemSize)
+		PutDevItem(devBuf, m.DevItem)
+		if err := chunkTree.Put(DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}, devBuf); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return err
+		}
+		if devID == fs.sb.DevItem.DevID {
+			fs.sb.DevItem.BytesUsed = m.DevItem.BytesUsed
+		}
+	}
+
+	// 4. Delete DEV_EXTENTs from DEV_TREE.
+	devTree, err := t.tree(DevTreeObjectID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	for _, s := range chunk.Stripes {
+		if _, err := devTree.Delete(DiskKey{ObjectID: s.DevID, Type: DevExtentKey, Offset: s.Offset}); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return err
+		}
+	}
+
+	// 5. Remove from live ChunkMap and commit.
+	fs.chunks.Remove(chunk.Logical)
+	t.chunkTreeDirty = true
+	if chunk.Type&BlockGroupSystem != 0 {
+		t.sysChunkDirty = true
+	}
+	if err := t.commit(); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	fs.activeTx = nil
+	return nil
+}
+
+// relocateNodesInRange performs top-down COW relocation of every tree block in ct residing within [bgStart, bgEnd).
+func (ct *cowTree) relocateNodesInRange(bgStart, bgEnd uint64) (bool, error) {
+	if ct.root == 0 {
+		return false, nil
+	}
+	hasRange := make(map[uint64]bool)
+	var mark func(bytenr uint64) (bool, error)
+	mark = func(bytenr uint64) (bool, error) {
+		if v, ok := hasRange[bytenr]; ok {
+			return v, nil
+		}
+		hit := bytenr >= bgStart && bytenr < bgEnd
+		node, err := ct.readNode(bytenr)
+		if err != nil {
+			return false, err
+		}
+		if node.Header.Level > 0 {
+			for _, kp := range node.KeyPtrs {
+				childHit, err := mark(kp.BlockPtr)
+				if err != nil {
+					return false, err
+				}
+				if childHit {
+					hit = true
+				}
+			}
+		}
+		hasRange[bytenr] = hit
+		return hit, nil
+	}
+
+	rootHit, err := mark(ct.root)
+	if err != nil || !rootHit {
+		return false, err
+	}
+
+	var reloc func(bytenr uint64) (uint64, error)
+	reloc = func(bytenr uint64) (uint64, error) {
+		node, err := ct.cowNode(bytenr)
+		if err != nil {
+			return 0, err
+		}
+		if node.Header.Level > 0 {
+			for i := range node.KeyPtrs {
+				childPtr := node.KeyPtrs[i].BlockPtr
+				if !hasRange[childPtr] {
+					continue
+				}
+				newChild, err := reloc(childPtr)
+				if err != nil {
+					return 0, err
+				}
+				node.KeyPtrs[i].BlockPtr = newChild
+				node.KeyPtrs[i].Generation = ct.tx.gen
+			}
+		}
+		return node.Header.Bytenr, nil
+	}
+
+	newRoot, err := reloc(ct.root)
+	if err != nil {
+		return false, err
+	}
+	ct.root = newRoot
+	return true, nil
+}

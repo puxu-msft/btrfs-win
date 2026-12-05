@@ -3,6 +3,7 @@
 package blockdev
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"sync"
@@ -11,7 +12,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const winReadPoolSize = 8
+const (
+	winReadPoolSize  = 8
+	fsctlSetSparse   = 0x000900c4 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 49, METHOD_BUFFERED, FILE_SPECIAL_ACCESS)
+	fsctlSetZeroData = 0x000980c8 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 50, METHOD_BUFFERED, FILE_WRITE_DATA)
+)
 
 type winReadSlot struct {
 	mu     sync.Mutex
@@ -29,6 +34,8 @@ type FileDevice struct {
 	size        int64
 	sectorSize  int
 	readOnly    bool
+	sparseTried atomic.Bool
+	sparseOK    atomic.Bool
 	closed      atomic.Bool
 }
 
@@ -179,6 +186,42 @@ func (d *FileDevice) Sync() error {
 		return nil
 	}
 	return windows.FlushFileBuffers(d.writeHandle)
+}
+
+func (d *FileDevice) Discard(off, length int64) error {
+	if d.readOnly {
+		return ErrReadOnly
+	}
+	if length <= 0 {
+		return nil
+	}
+	if off < 0 || off+length > d.size {
+		return fmt.Errorf("%w: discard off=%d len=%d size=%d", ErrOutOfBounds, off, length, d.size)
+	}
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
+	if d.writeHandle == windows.InvalidHandle {
+		return fmt.Errorf("blockdev: device closed")
+	}
+	if d.sparseTried.CompareAndSwap(false, true) {
+		var returned uint32
+		if err := windows.DeviceIoControl(d.writeHandle, fsctlSetSparse, nil, 0, nil, 0, &returned, nil); err == nil {
+			d.sparseOK.Store(true)
+		}
+	}
+	if !d.sparseOK.Load() {
+		// Filesystem does not support sparse punching (e.g. FAT32/exFAT); safely no-op.
+		return nil
+	}
+	var inBuf [16]byte
+	binary.LittleEndian.PutUint64(inBuf[0:8], uint64(off))
+	binary.LittleEndian.PutUint64(inBuf[8:16], uint64(off+length))
+	var returned uint32
+	if err := windows.DeviceIoControl(d.writeHandle, fsctlSetZeroData, &inBuf[0], uint32(len(inBuf)), nil, 0, &returned, nil); err != nil {
+		// Ignore unsupported sparse/zeroing errors on non-NTFS volumes.
+		return nil
+	}
+	return nil
 }
 
 func (d *FileDevice) Close() error {

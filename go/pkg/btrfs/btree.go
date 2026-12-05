@@ -131,14 +131,15 @@ func (fs *FS) readNode(logical uint64) (*TreeNode, error) {
 	buf := make([]byte, fs.sb.NodeSize)
 	metaUUID := fs.sb.EffectiveMetadataUUID()
 	var parsed *TreeNode
-	err := fs.chunks.ReadLogical(fs.dev, logical, buf, func(b []byte) error {
+	heal := !fs.readOnly && !fs.suppressSelfHeal
+	err := fs.chunks.ReadLogical(fs.devices, logical, buf, func(b []byte) error {
 		n, err := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
 		if err != nil {
 			return err
 		}
 		parsed = n
 		return nil
-	})
+	}, heal)
 	if err != nil {
 		return nil, err
 	}

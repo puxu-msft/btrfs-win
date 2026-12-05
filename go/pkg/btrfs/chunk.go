@@ -4,21 +4,35 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-
-	"github.com/puxu/btrfs-win/go/pkg/blockdev"
+	"strings"
 )
 
 var (
-	// ErrUnsupportedProfile indicates a RAID or multi-device chunk profile outside v1 scope.
-	ErrUnsupportedProfile = errors.New("btrfs: unsupported chunk RAID/multi-device profile")
+	// ErrUnsupportedProfile indicates an unsupported RAID chunk profile (e.g. RAID5/RAID6).
+	ErrUnsupportedProfile = errors.New("btrfs: unsupported chunk RAID profile")
 	// ErrUnmappedLogical indicates a logical address does not fall within any known chunk.
 	ErrUnmappedLogical = errors.New("btrfs: logical address not mapped by any chunk")
 )
 
-// ChunkMap translates Btrfs logical byte addresses to physical byte offsets on a single device.
+// PhysTarget identifies a physical byte location on a specific member device.
+type PhysTarget struct {
+	DevID  uint64
+	Offset int64
+}
+
+// MappedSegment represents a contiguous logical sub-range that does not cross a stripe boundary,
+// along with all physical mirror replicas (1 for SINGLE/RAID0, 2 for DUP/RAID1/RAID10, 3 for RAID1C3, 4 for RAID1C4).
+type MappedSegment struct {
+	Logical uint64
+	BufOff  uint64
+	Length  uint64
+	Targets []PhysTarget
+}
+
+// ChunkMap translates Btrfs logical byte addresses to physical (DevID, offset) targets across all RAID profiles.
 type ChunkMap struct {
 	chunks []ChunkItem
-	devID  uint64
+	devID  uint64 // optional single-device filter for legacy unit tests (0 = multi-device)
 }
 
 func NewChunkMap(devID uint64) *ChunkMap {
@@ -37,6 +51,18 @@ func (m *ChunkMap) Add(c ChunkItem) {
 	m.chunks = append(m.chunks, ChunkItem{})
 	copy(m.chunks[idx+1:], m.chunks[idx:])
 	m.chunks[idx] = c
+}
+
+// Remove deletes the chunk starting at logical, returning true if it existed.
+func (m *ChunkMap) Remove(logical uint64) bool {
+	idx := sort.Search(len(m.chunks), func(i int) bool {
+		return m.chunks[i].Logical >= logical
+	})
+	if idx < len(m.chunks) && m.chunks[idx].Logical == logical {
+		m.chunks = append(m.chunks[:idx], m.chunks[idx+1:]...)
+		return true
+	}
+	return false
 }
 
 // Chunks returns a copy of all known chunks in ascending logical address order.
@@ -68,6 +94,74 @@ func (m *ChunkMap) LoadSysChunkArray(raw []byte) error {
 	return nil
 }
 
+// RebuildSysChunkArray serializes all SYSTEM chunks into superblock sys_chunk_array format.
+func RebuildSysChunkArray(chunks []ChunkItem) ([2048]byte, uint32, error) {
+	var out [2048]byte
+	pos := 0
+	for _, c := range chunks {
+		if c.Type&BlockGroupSystem == 0 {
+			continue
+		}
+		raw := MarshalChunkItem(c)
+		need := DiskKeySize + len(raw)
+		if pos+need > len(out) {
+			return out, 0, fmt.Errorf("btrfs: sys_chunk_array overflow (%d > %d)", pos+need, len(out))
+		}
+		PutDiskKey(out[pos:pos+DiskKeySize], DiskKey{
+			ObjectID: FirstChunkTreeObjectID,
+			Type:     ChunkItemKey,
+			Offset:   c.Logical,
+		})
+		pos += DiskKeySize
+		copy(out[pos:pos+len(raw)], raw)
+		pos += len(raw)
+	}
+	return out, uint32(pos), nil
+}
+
+// ChunkStripeSize returns the physical per-stripe length (DEV_EXTENT length) for chunk c.
+func ChunkStripeSize(c ChunkItem) uint64 {
+	profile := c.Type & BlockGroupProfileMask
+	switch profile {
+	case BlockGroupRAID0:
+		if len(c.Stripes) > 0 {
+			return c.Length / uint64(len(c.Stripes))
+		}
+	case BlockGroupRAID10:
+		sub := uint64(c.SubStripes)
+		if sub == 0 {
+			sub = 2
+		}
+		groups := uint64(len(c.Stripes)) / sub
+		if groups > 0 {
+			return c.Length / groups
+		}
+	}
+	return c.Length
+}
+
+// ParseBlockGroupProfile parses a profile string into its BlockGroupProfileMask bit.
+func ParseBlockGroupProfile(s string) (uint64, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "single":
+		return 0, nil
+	case "dup":
+		return BlockGroupDUP, nil
+	case "raid0":
+		return BlockGroupRAID0, nil
+	case "raid1":
+		return BlockGroupRAID1, nil
+	case "raid10":
+		return BlockGroupRAID10, nil
+	case "raid1c3":
+		return BlockGroupRAID1C3, nil
+	case "raid1c4":
+		return BlockGroupRAID1C4, nil
+	default:
+		return 0, fmt.Errorf("btrfs: unsupported profile %q (expected single|dup|raid0|raid1|raid10|raid1c3|raid1c4)", s)
+	}
+}
+
 // FindChunk returns the chunk covering [logical, logical+length).
 func (m *ChunkMap) FindChunk(logical, length uint64) (ChunkItem, error) {
 	if len(m.chunks) == 0 {
@@ -87,7 +181,130 @@ func (m *ChunkMap) FindChunk(logical, length uint64) (ChunkItem, error) {
 	return c, nil
 }
 
-// MapPhysical maps [logical, logical+length) to one or more physical byte offsets (1 for SINGLE, 2 for DUP).
+// MapSegments decomposes [logical, logical+length) into stripe-aligned segments with all physical replicas.
+func (m *ChunkMap) MapSegments(logical, length uint64) ([]MappedSegment, error) {
+	if length == 0 {
+		return nil, nil
+	}
+	c, err := m.FindChunk(logical, length)
+	if err != nil {
+		return nil, err
+	}
+	if len(c.Stripes) == 0 {
+		return nil, fmt.Errorf("btrfs: chunk at 0x%x has no stripes", c.Logical)
+	}
+
+	profile := c.Type & BlockGroupProfileMask
+	rel := logical - c.Logical
+
+	switch profile {
+	case 0, BlockGroupDUP, BlockGroupRAID1, BlockGroupRAID1C3, BlockGroupRAID1C4:
+		targets := make([]PhysTarget, len(c.Stripes))
+		for i, s := range c.Stripes {
+			if m.devID != 0 && s.DevID != m.devID {
+				return nil, fmt.Errorf("%w: stripe references devid=%d (expected single device %d)",
+					ErrUnsupportedProfile, s.DevID, m.devID)
+			}
+			targets[i] = PhysTarget{DevID: s.DevID, Offset: int64(s.Offset + rel)}
+		}
+		return []MappedSegment{{
+			Logical: logical,
+			BufOff:  0,
+			Length:  length,
+			Targets: targets,
+		}}, nil
+
+	case BlockGroupRAID0:
+		stripeLen := c.StripeLen
+		if stripeLen == 0 {
+			stripeLen = 65536
+		}
+		numStripes := uint64(len(c.Stripes))
+		var segs []MappedSegment
+		var bufOff uint64
+		rem := length
+		for rem > 0 {
+			stripeNr := rel / stripeLen
+			stripeOff := rel % stripeLen
+			segLen := min(rem, stripeLen-stripeOff)
+			stripeIdx := stripeNr % numStripes
+			physRow := stripeNr / numStripes
+			st := c.Stripes[stripeIdx]
+			if m.devID != 0 && st.DevID != m.devID {
+				return nil, fmt.Errorf("%w: stripe references devid=%d (expected single device %d)",
+					ErrUnsupportedProfile, st.DevID, m.devID)
+			}
+			segs = append(segs, MappedSegment{
+				Logical: c.Logical + rel,
+				BufOff:  bufOff,
+				Length:  segLen,
+				Targets: []PhysTarget{{
+					DevID:  st.DevID,
+					Offset: int64(st.Offset + physRow*stripeLen + stripeOff),
+				}},
+			})
+			rel += segLen
+			bufOff += segLen
+			rem -= segLen
+		}
+		return segs, nil
+
+	case BlockGroupRAID10:
+		stripeLen := c.StripeLen
+		if stripeLen == 0 {
+			stripeLen = 65536
+		}
+		subStripes := uint64(c.SubStripes)
+		if subStripes == 0 {
+			subStripes = 2
+		}
+		if uint64(len(c.Stripes)) < subStripes || uint64(len(c.Stripes))%subStripes != 0 {
+			return nil, fmt.Errorf("btrfs: invalid RAID10 chunk at 0x%x: num_stripes=%d sub_stripes=%d",
+				c.Logical, len(c.Stripes), subStripes)
+		}
+		numGroups := uint64(len(c.Stripes)) / subStripes
+		var segs []MappedSegment
+		var bufOff uint64
+		rem := length
+		for rem > 0 {
+			stripeNr := rel / stripeLen
+			stripeOff := rel % stripeLen
+			segLen := min(rem, stripeLen-stripeOff)
+			groupIdx := stripeNr % numGroups
+			physRow := stripeNr / numGroups
+			baseIdx := groupIdx * subStripes
+			targets := make([]PhysTarget, subStripes)
+			for j := uint64(0); j < subStripes; j++ {
+				st := c.Stripes[baseIdx+j]
+				if m.devID != 0 && st.DevID != m.devID {
+					return nil, fmt.Errorf("%w: stripe references devid=%d (expected single device %d)",
+						ErrUnsupportedProfile, st.DevID, m.devID)
+				}
+				targets[j] = PhysTarget{
+					DevID:  st.DevID,
+					Offset: int64(st.Offset + physRow*stripeLen + stripeOff),
+				}
+			}
+			segs = append(segs, MappedSegment{
+				Logical: c.Logical + rel,
+				BufOff:  bufOff,
+				Length:  segLen,
+				Targets: targets,
+			})
+			rel += segLen
+			bufOff += segLen
+			rem -= segLen
+		}
+		return segs, nil
+
+	default:
+		return nil, fmt.Errorf("%w: chunk at 0x%x has profile %s",
+			ErrUnsupportedProfile, c.Logical, BlockGroupFlagsString(c.Type))
+	}
+}
+
+// MapPhysical maps a non-striped single-device range [logical, logical+length) to physical byte offsets.
+// Retained for compatibility with single-device callers and unit tests.
 func (m *ChunkMap) MapPhysical(logical, length uint64) ([]int64, error) {
 	c, err := m.FindChunk(logical, length)
 	if err != nil {
@@ -98,31 +315,97 @@ func (m *ChunkMap) MapPhysical(logical, length uint64) ([]int64, error) {
 		return nil, fmt.Errorf("%w: chunk at 0x%x has profile %s",
 			ErrUnsupportedProfile, c.Logical, BlockGroupFlagsString(c.Type))
 	}
-	if len(c.Stripes) == 0 {
-		return nil, fmt.Errorf("btrfs: chunk at 0x%x has no stripes", c.Logical)
+	segs, err := m.MapSegments(logical, length)
+	if err != nil {
+		return nil, err
 	}
-	rel := logical - c.Logical
-	offsets := make([]int64, 0, len(c.Stripes))
-	for _, s := range c.Stripes {
-		if m.devID != 0 && s.DevID != m.devID {
-			return nil, fmt.Errorf("%w: stripe references devid=%d (expected single device %d)",
-				ErrUnsupportedProfile, s.DevID, m.devID)
-		}
-		offsets = append(offsets, int64(s.Offset+rel))
+	if len(segs) != 1 {
+		return nil, fmt.Errorf("%w: range crosses stripe boundary", ErrUnsupportedProfile)
+	}
+	offsets := make([]int64, len(segs[0].Targets))
+	for i, t := range segs[0].Targets {
+		offsets[i] = t.Offset
 	}
 	return offsets, nil
 }
 
-// ReadLogical reads len(buf) bytes from logical address, trying redundant DUP mirrors if validate fails.
-func (m *ChunkMap) ReadLogical(dev blockdev.Device, logical uint64, buf []byte, validate func([]byte) error) error {
-	offsets, err := m.MapPhysical(logical, uint64(len(buf)))
+// ReadLogical reads len(buf) bytes from logical across all mirrors (supporting cross-stripe RAID0/RAID10),
+// validating via validate and self-healing any failed replicas when heal is true.
+func (m *ChunkMap) ReadLogical(ds *DeviceSet, logical uint64, buf []byte, validate func([]byte) error, heal bool) error {
+	segs, err := m.MapSegments(logical, uint64(len(buf)))
 	if err != nil {
 		return err
 	}
+	return ReadSegmentsWhole(ds, segs, buf, validate, heal)
+}
+
+// ReadSegmentsWhole reads segs into buf; used for atomic blocks (tree nodes) or unchecksummed reads.
+func ReadSegmentsWhole(ds *DeviceSet, segs []MappedSegment, buf []byte, validate func([]byte) error, heal bool) error {
+	if len(segs) == 0 {
+		return nil
+	}
+	// Fast & common case (tree blocks, SINGLE, DUP, RAID1, RAID1C3, RAID1C4): single segment.
+	if len(segs) == 1 {
+		seg := segs[0]
+		var lastErr error
+		var badTargets []PhysTarget
+		for _, tgt := range seg.Targets {
+			dev, err := ds.Get(tgt.DevID)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if _, err := dev.ReadAt(buf, tgt.Offset); err != nil {
+				lastErr = err
+				badTargets = append(badTargets, tgt)
+				continue
+			}
+			if validate != nil {
+				if err := validate(buf); err != nil {
+					lastErr = err
+					badTargets = append(badTargets, tgt)
+					continue
+				}
+			}
+			// Good replica found; self-heal any earlier failed replicas in RW mode.
+			if heal && len(badTargets) > 0 {
+				healTargets(ds, badTargets, buf)
+			}
+			return nil
+		}
+		return lastErr
+	}
+
+	// Multi-segment case (e.g. unchecksummed read spanning RAID0/RAID10 stripes):
+	// Try mirror index 0..maxMirrors-1 across segments.
+	maxMirrors := 1
+	for _, s := range segs {
+		if len(s.Targets) > maxMirrors {
+			maxMirrors = len(s.Targets)
+		}
+	}
 	var lastErr error
-	for _, phys := range offsets {
-		if _, err := dev.ReadAt(buf, phys); err != nil {
-			lastErr = err
+	for mirror := 0; mirror < maxMirrors; mirror++ {
+		ok := true
+		for _, seg := range segs {
+			idx := mirror
+			if idx >= len(seg.Targets) {
+				idx = 0
+			}
+			tgt := seg.Targets[idx]
+			dev, err := ds.Get(tgt.DevID)
+			if err != nil {
+				lastErr = err
+				ok = false
+				break
+			}
+			if _, err := dev.ReadAt(buf[seg.BufOff:seg.BufOff+seg.Length], tgt.Offset); err != nil {
+				lastErr = err
+				ok = false
+				break
+			}
+		}
+		if !ok {
 			continue
 		}
 		if validate != nil {
@@ -136,16 +419,47 @@ func (m *ChunkMap) ReadLogical(dev blockdev.Device, logical uint64, buf []byte, 
 	return lastErr
 }
 
-// WriteLogical writes data to every physical mirror of logical (both stripes for DUP).
-func (m *ChunkMap) WriteLogical(dev blockdev.Device, logical uint64, data []byte) error {
-	offsets, err := m.MapPhysical(logical, uint64(len(data)))
+// WriteLogical writes data to every physical replica of every stripe segment covering [logical, logical+len(data)).
+func (m *ChunkMap) WriteLogical(ds *DeviceSet, logical uint64, data []byte) error {
+	segs, err := m.MapSegments(logical, uint64(len(data)))
 	if err != nil {
 		return err
 	}
-	for _, phys := range offsets {
-		if _, err := dev.WriteAt(data, phys); err != nil {
-			return fmt.Errorf("btrfs: write physical 0x%x (logical 0x%x): %w", phys, logical, err)
+	return WriteSegments(ds, segs, data)
+}
+
+// WriteSegments writes data to all physical targets of every MappedSegment.
+func WriteSegments(ds *DeviceSet, segs []MappedSegment, data []byte) error {
+	for _, seg := range segs {
+		chunk := data[seg.BufOff : seg.BufOff+seg.Length]
+		for _, tgt := range seg.Targets {
+			dev, err := ds.Get(tgt.DevID)
+			if err != nil {
+				return fmt.Errorf("btrfs: write devid=%d physical 0x%x (logical 0x%x): %w", tgt.DevID, tgt.Offset, seg.Logical, err)
+			}
+			if _, err := dev.WriteAt(chunk, tgt.Offset); err != nil {
+				return fmt.Errorf("btrfs: write devid=%d physical 0x%x (logical 0x%x): %w", tgt.DevID, tgt.Offset, seg.Logical, err)
+			}
 		}
 	}
 	return nil
 }
+
+func healTargets(ds *DeviceSet, badTargets []PhysTarget, goodData []byte) {
+	synced := make(map[uint64]struct{}, len(badTargets))
+	for _, tgt := range badTargets {
+		dev, err := ds.Get(tgt.DevID)
+		if err != nil || dev.ReadOnly() {
+			continue
+		}
+		if _, err := dev.WriteAt(goodData, tgt.Offset); err == nil {
+			synced[tgt.DevID] = struct{}{}
+		}
+	}
+	for devID := range synced {
+		if dev, err := ds.Get(devID); err == nil {
+			_ = dev.Sync()
+		}
+	}
+}
+

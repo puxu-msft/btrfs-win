@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
 
 namespace BtrfsWin.Core.BlockDev;
@@ -7,15 +8,26 @@ namespace BtrfsWin.Core.BlockDev;
 /// Maintains a lazy sharded pool of SafeFileHandles for reads so concurrent threads bypass
 /// Windows' per-FILE_OBJECT synchronous I/O mutex while keeping the FastIoRead kernel path.
 /// </summary>
-public sealed class FileBlockDevice : IBlockDevice
+public sealed unsafe class FileBlockDevice : IBlockDevice
 {
     private const int ReadHandlePoolSize = 16;
     private const int ReadHandlePoolMask = ReadHandlePoolSize - 1;
+    private const uint FsctlSetSparse = 0x000900C4u;
+    private const uint FsctlSetZeroData = 0x000980C8u;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FileZeroDataInformation
+    {
+        public long FileOffset;
+        public long BeyondFinalZero;
+    }
 
     private readonly string _path;
     private readonly SafeFileHandle _primaryHandle;
     private readonly SafeFileHandle?[] _readPool = new SafeFileHandle?[ReadHandlePoolSize];
     private readonly Lock _poolLock = new();
+    private int _sparseAttempted;
+    private int _sparseSupported;
     private int _disposed;
 
     public long Size { get; }
@@ -102,6 +114,60 @@ public sealed class FileBlockDevice : IBlockDevice
         if (!ReadOnly)
             RandomAccess.FlushToDisk(_primaryHandle);
     }
+
+    public bool Discard(long offset, long length)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+        if (ReadOnly)
+            throw new InvalidOperationException("blockdev: device is read-only");
+        if (length <= 0)
+            return false;
+        if (offset < 0 || offset + length > Size)
+            throw new ArgumentOutOfRangeException(nameof(offset), $"blockdev: discard out of bounds (off={offset}, len={length}, size={Size})");
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            return false;
+
+        bool addedRef = false;
+        try
+        {
+            _primaryHandle.DangerousAddRef(ref addedRef);
+            nint rawHandle = _primaryHandle.DangerousGetHandle();
+            uint bytesReturned = 0;
+
+            if (Interlocked.Exchange(ref _sparseAttempted, 1) == 0)
+            {
+                bool ok = DeviceIoControl(rawHandle, FsctlSetSparse, null, 0, null, 0, &bytesReturned, null);
+                Volatile.Write(ref _sparseSupported, ok ? 1 : 0);
+            }
+
+            if (Volatile.Read(ref _sparseSupported) == 0)
+                return false;
+
+            var info = new FileZeroDataInformation
+            {
+                FileOffset = offset,
+                BeyondFinalZero = offset + length,
+            };
+            return DeviceIoControl(rawHandle, FsctlSetZeroData, &info, (uint)sizeof(FileZeroDataInformation), null, 0, &bytesReturned, null);
+        }
+        finally
+        {
+            if (addedRef)
+                _primaryHandle.DangerousRelease();
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DeviceIoControl(
+        nint hDevice,
+        uint dwIoControlCode,
+        void* lpInBuffer,
+        uint nInBufferSize,
+        void* lpOutBuffer,
+        uint nOutBufferSize,
+        uint* lpBytesReturned,
+        void* lpOverlapped);
 
     public void Dispose()
     {

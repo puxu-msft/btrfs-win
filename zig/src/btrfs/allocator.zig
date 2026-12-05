@@ -21,6 +21,7 @@ pub const BgState = struct {
     pinned: std.ArrayList(Interval) = .empty,
     alloc_hint: u64 = 0,
     dirty: bool = false,
+    ro_relocating: bool = false,
 
     pub fn deinit(self: *BgState, allocator: std.mem.Allocator) void {
         self.allocated.deinit(allocator);
@@ -310,6 +311,18 @@ pub const SpaceAllocator = struct {
         return bg;
     }
 
+    pub fn removeBg(self: *SpaceAllocator, start_addr: u64) bool {
+        for (self.groups.items, 0..) |bg, idx| {
+            if (bg.item.start == start_addr) {
+                bg.deinit(self.allocator);
+                self.allocator.destroy(bg);
+                _ = self.groups.orderedRemove(idx);
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn totalUsedBytes(self: *const SpaceAllocator) u64 {
         var total: u64 = 0;
         for (self.groups.items) |bg| total += bg.item.used;
@@ -317,14 +330,19 @@ pub const SpaceAllocator = struct {
     }
 
     fn overlapsSuperblock(self: *const SpaceAllocator, logical: u64, length: u64) bool {
-        const mapping = self.fs.chunks.mapPhysical(logical, length) catch return true;
-        for (mapping.slice()) |phys| {
-            const p_start = phys;
-            const p_end = phys + length;
-            for (c.superblock_offsets) |sb_off| {
-                const sb_end = sb_off + c.superblock_size;
-                if (p_start < sb_end and p_end > sb_off) return true;
+        var pos: u64 = 0;
+        while (pos < length) {
+            const seg = self.fs.chunks.mapSegment(logical + pos, length - pos) catch return true;
+            if (seg.length == 0) return true;
+            for (seg.slice()) |copy| {
+                const p_start = copy.offset;
+                const p_end = copy.offset + seg.length;
+                for (c.superblock_offsets) |sb_off| {
+                    const sb_end = sb_off + c.superblock_size;
+                    if (p_start < sb_end and p_end > sb_off) return true;
+                }
             }
+            pos += seg.length;
         }
         return false;
     }
@@ -360,9 +378,17 @@ pub const SpaceAllocator = struct {
     }
 
     pub fn allocRange(self: *SpaceAllocator, required_type: u64, length: u64, align_in: u64) !u64 {
+        return self.allocRangeWithProfile(required_type, null, length, align_in);
+    }
+
+    pub fn allocRangeWithProfile(self: *SpaceAllocator, required_type: u64, required_profile: ?u64, length: u64, align_in: u64) !u64 {
         const alignment = if (align_in == 0) @as(u64, self.fs.sb.sectorsize) else align_in;
         for (self.groups.items) |bg| {
+            if (bg.ro_relocating) continue;
             if ((bg.item.flags & required_type) == 0) continue;
+            if (required_profile) |rp| {
+                if ((bg.item.flags & c.block_group_profile_mask) != rp) continue;
+            }
             if (bg.item.length - bg.item.used < length) continue;
 
             const bg_start = bg.item.start;

@@ -29,6 +29,7 @@ const (
 	UUIDTreeObjectID       uint64 = 9
 	FreeSpaceTreeObjectID  uint64 = 10
 	BlockGroupTreeObjectID uint64 = 11
+	RaidStripeTreeObjectID uint64 = 12
 
 	DevItemsObjectID       uint64 = 1
 	FirstChunkTreeObjectID uint64 = 256
@@ -68,8 +69,27 @@ const (
 	DevExtentKey      uint8 = 204
 	DevItemKey        uint8 = 216
 	ChunkItemKey      uint8 = 228
+	RaidStripeKey     uint8 = 230
 	UUIDKeySubvol     uint8 = 251
 	StringItemKey     uint8 = 253
+)
+
+// RAID_STRIPE_TREE encoding values (btrfs_stripe_extent.encoding, verified against btrfs-progs 6.6.3).
+const (
+	RaidStripeEncodingUnknown uint8 = 0
+	RaidStripeEncodingRAID0   uint8 = 1
+	RaidStripeEncodingRAID1   uint8 = 2
+	RaidStripeEncodingDUP     uint8 = 3
+	RaidStripeEncodingRAID10  uint8 = 4
+	RaidStripeEncodingRAID5   uint8 = 5
+	RaidStripeEncodingRAID6   uint8 = 6
+	RaidStripeEncodingRAID1C3 uint8 = 7
+	RaidStripeEncodingRAID1C4 uint8 = 8
+)
+
+const (
+	RaidStripeHeaderSize = 8
+	RaidStrideSize       = 16
 )
 
 // MaxCompressedExtentSize is the Btrfs maximum uncompressed size of one compressed extent (128 KiB).

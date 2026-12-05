@@ -87,6 +87,10 @@ internal sealed class FsSnapshot
     public required bool HasBlockGroup { get; init; }
     public required RootItem UuidRoot { get; init; }
     public required bool HasUuidTree { get; init; }
+    public required RootItem RaidStripeRoot { get; init; }
+    public required bool HasRaidStripeTree { get; init; }
+    public required Dictionary<ulong, RootItem> ExtraRoots { get; init; }
+    public required Dictionary<ulong, DevItem> DevItems { get; init; }
     public required Dictionary<ulong, RootItem> Subvols { get; init; }
     public required Dictionary<BtrfsFileSystem.SubvolLinkKey, ulong> SubvolLinks { get; init; }
     public required ulong DefaultSubvol { get; init; }
@@ -98,9 +102,11 @@ internal readonly record struct CompressedExtentKey(ulong DiskBytenr, ulong Gene
 [SkipLocalsInit]
 public sealed partial class BtrfsFileSystem : IDisposable
 {
-    internal readonly IBlockDevice Dev;
+    internal readonly DeviceSet Devices;
     internal readonly bool ReadOnly;
     internal readonly BtrfsOptions Options;
+    private long _selfHealedBlocks;
+    public long SelfHealedBlocks => Volatile.Read(ref _selfHealedBlocks);
 
     // Lock hierarchy: ALWAYS acquire _commitLock BEFORE _wbLock (never reverse).
     // Clean read paths acquire NEITHER lock!
@@ -137,10 +143,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
         InodeItem Item,
         bool IsEmptySubvolStub);
 
-    private BtrfsFileSystem(IBlockDevice dev, BtrfsOptions options)
+    private BtrfsFileSystem(DeviceSet devices, BtrfsOptions options)
     {
-        Dev = dev;
-        ReadOnly = dev.ReadOnly;
+        Devices = devices;
+        ReadOnly = devices.ReadOnly;
         Options = options;
         NodeCache = new ShardedLruCache<ulong, TreeNode>(
             maxTotalCost: Math.Max(64, options.NodeCacheCapacity),
@@ -157,28 +163,25 @@ public sealed partial class BtrfsFileSystem : IDisposable
         }
     }
 
-    public static BtrfsFileSystem Open(IBlockDevice dev, BtrfsOptions? options = null)
+    public static BtrfsFileSystem Open(IBlockDevice dev, BtrfsOptions? options = null) =>
+        Open(DeviceSet.FromSingle(dev), options);
+
+    public static BtrfsFileSystem Open(DeviceSet devices, BtrfsOptions? options = null)
     {
         var opts = options ?? BtrfsOptions.Default;
-        var sb = ReadBestSuperblock(dev);
-        if (sb.NumDevices != 1)
-            throw new BtrfsException(
-                BtrfsErrorKind.Unsupported,
-                $"btrfs: multi-device filesystem (num_devices={sb.NumDevices}) is not supported in v1");
+        var sb = devices.AuthoritativeSuperblock.Clone();
 
         const ulong unsupportedIncompat =
             BtrfsConstants.IncompatRaid56 |
-            BtrfsConstants.IncompatRaid1C34 |
             BtrfsConstants.IncompatZoned |
-            BtrfsConstants.IncompatExtentTreeV2 |
-            BtrfsConstants.IncompatRaidStripeTree;
+            BtrfsConstants.IncompatExtentTreeV2;
         if ((sb.IncompatFlags & unsupportedIncompat) != 0)
             throw new BtrfsException(
                 BtrfsErrorKind.Unsupported,
                 $"btrfs: unsupported incompat_flags 0x{sb.IncompatFlags & unsupportedIncompat:x}");
 
-        var fs = new BtrfsFileSystem(dev, opts);
-        var chunks = new ChunkMap(sb.DevItem.DevId);
+        var fs = new BtrfsFileSystem(devices, opts);
+        var chunks = new ChunkMap();
         chunks.LoadSysChunkArray(sb.SysChunkArray.AsSpan(0, (int)sb.SysChunkArraySize));
 
         // Bootstrap temporary snapshot to read CHUNK_TREE and ROOT_TREE.
@@ -196,6 +199,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = false,
             UuidRoot = new RootItem(),
             HasUuidTree = false,
+            RaidStripeRoot = new RootItem(),
+            HasRaidStripeTree = false,
+            ExtraRoots = [],
+            DevItems = [],
             Subvols = [],
             SubvolLinks = [],
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
@@ -203,6 +210,28 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
         var chunkRootNode = fs.ReadNodeSnap(bootSnap, sb.ChunkRoot);
         byte[] chunkTreeUuid = (byte[])chunkRootNode.Header.ChunkTreeUuid.Clone();
+        var devItems = new Dictionary<ulong, DevItem>();
+        fs.ScanRangeSnap(
+            bootSnap,
+            sb.ChunkRoot,
+            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, 0),
+            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, ulong.MaxValue),
+            item =>
+            {
+                if (item.Key.Type == BtrfsConstants.DevItemKey)
+                {
+                    var di = DevItem.Parse(item.Span);
+                    devItems[di.DevId] = di;
+                }
+                return true;
+            });
+        // Ensure every member device has a DevItem entry even on minimal synthetic images.
+        foreach (var m in devices.Members)
+        {
+            if (!devItems.ContainsKey(m.DevId))
+                devItems[m.DevId] = m.InitialSuperblock.DevItem.Clone();
+        }
+
         fs.ScanRangeSnap(
             bootSnap,
             sb.ChunkRoot,
@@ -214,15 +243,15 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 return true;
             });
 
-        var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid);
+        var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid, devItems);
         fs._committedSnap = fullSnap;
         Volatile.Write(ref fs._snapshot, fullSnap);
-        if (!dev.ReadOnly && fullSnap.Sb.LogRoot != 0)
+        if (!devices.ReadOnly && fullSnap.Sb.LogRoot != 0)
             fs.RecoverDirtyLogTree();
         return fs;
     }
 
-    private FsSnapshot BuildInitialSnapshot(Superblock sb, ChunkMap chunks, byte[] chunkTreeUuid)
+    private FsSnapshot BuildInitialSnapshot(Superblock sb, ChunkMap chunks, byte[] chunkTreeUuid, Dictionary<ulong, DevItem> devItems)
     {
         var tempSnap = new FsSnapshot
         {
@@ -238,13 +267,18 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = false,
             UuidRoot = new RootItem(),
             HasUuidTree = false,
+            RaidStripeRoot = new RootItem(),
+            HasRaidStripeTree = false,
+            ExtraRoots = [],
+            DevItems = devItems,
             Subvols = [],
             SubvolLinks = [],
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
         };
 
-        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new(), uuidRoot = new();
-        bool hasFreeSpace = false, hasBlockGroup = false, hasUuidTree = false;
+        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new(), uuidRoot = new(), raidStripeRoot = new();
+        bool hasFreeSpace = false, hasBlockGroup = false, hasUuidTree = false, hasRaidStripeTree = false;
+        var extraRoots = new Dictionary<ulong, RootItem>();
         var subvols = new Dictionary<ulong, RootItem>();
         var subvolLinks = new Dictionary<SubvolLinkKey, ulong>();
 
@@ -273,11 +307,16 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     case BtrfsConstants.UuidTreeObjectId: uuidRoot = ri; hasUuidTree = true; break;
                     case BtrfsConstants.FreeSpaceTreeObjectId: freeSpaceRoot = ri; hasFreeSpace = true; break;
                     case BtrfsConstants.BlockGroupTreeObjectId: blockGroupRoot = ri; hasBlockGroup = true; break;
+                    case BtrfsConstants.RaidStripeTreeObjectId: raidStripeRoot = ri; hasRaidStripeTree = true; break;
                     default:
                         if (item.Key.ObjectId == BtrfsConstants.FsTreeObjectId ||
                             (item.Key.ObjectId >= BtrfsConstants.FirstFreeObjectId && item.Key.ObjectId <= BtrfsConstants.LastFreeObjectId))
                         {
                             subvols[item.Key.ObjectId] = ri;
+                        }
+                        else if (ri.Bytenr != 0)
+                        {
+                            extraRoots[item.Key.ObjectId] = ri;
                         }
                         break;
                 }
@@ -314,13 +353,17 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = hasBlockGroup,
             UuidRoot = uuidRoot,
             HasUuidTree = hasUuidTree,
+            RaidStripeRoot = raidStripeRoot,
+            HasRaidStripeTree = hasRaidStripeTree,
+            ExtraRoots = extraRoots,
+            DevItems = devItems,
             Subvols = subvols,
             SubvolLinks = subvolLinks,
             DefaultSubvol = defaultSubvol,
         };
     }
 
-    private static Superblock ReadBestSuperblock(IBlockDevice dev)
+    internal static Superblock ReadBestSuperblock(IBlockDevice dev)
     {
         Superblock? best = null;
         Exception? lastErr = null;
@@ -425,24 +468,55 @@ public sealed partial class BtrfsFileSystem : IDisposable
     {
         var buf = new byte[snap.Sb.NodeSize];
         ReadOnlySpan<byte> metaUuid = snap.Sb.EffectiveMetadataUuid;
-        Span<long> offsets = stackalloc long[4];
-        int count = snap.ChunksMap.MapPhysical(logical, (ulong)buf.Length, offsets);
-        Exception? lastErr = null;
-        for (int i = 0; i < count; i++)
+        var chunk = snap.ChunksMap.FindChunk(logical, (ulong)buf.Length);
+        Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+        int count = ChunkMap.MapStripeSegment(chunk, logical, (ulong)buf.Length, reps, out ulong segLen);
+
+        if (segLen == (ulong)buf.Length)
         {
-            try
+            Exception? lastErr = null;
+            int failedMask = 0;
+            for (int i = 0; i < count; i++)
             {
-                Dev.ReadAt(buf, offsets[i]);
-                var parsed = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, logical);
-                NodeCache.Put(logical, parsed, 1);
-                return parsed;
+                try
+                {
+                    Devices.GetDevice(reps[i].DevId).ReadAt(buf, reps[i].PhysOffset);
+                    var parsed = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, logical);
+
+                    // Read-time self-healing: repair any earlier corrupted metadata replicas in RW mode!
+                    if (!ReadOnly && failedMask != 0)
+                    {
+                        for (int b = 0; b < i; b++)
+                        {
+                            if ((failedMask & (1 << b)) == 0) continue;
+                            try
+                            {
+                                var badDev = Devices.GetDevice(reps[b].DevId);
+                                badDev.WriteAt(buf, reps[b].PhysOffset);
+                                badDev.Sync();
+                                Interlocked.Increment(ref _selfHealedBlocks);
+                            }
+                            catch { }
+                        }
+                    }
+
+                    NodeCache.Put(logical, parsed, 1);
+                    return parsed;
+                }
+                catch (Exception ex)
+                {
+                    failedMask |= 1 << i;
+                    lastErr = ex;
+                }
             }
-            catch (Exception ex)
-            {
-                lastErr = ex;
-            }
+            throw lastErr ?? new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: failed to read tree block 0x{logical:x}");
         }
-        throw lastErr ?? new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: failed to read tree block 0x{logical:x}");
+
+        // Fallback when nodeSize crosses stripe boundary (rare custom stripe_len < node_size).
+        snap.ChunksMap.ReadLogical(Devices, logical, buf);
+        var fallbackParsed = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, logical);
+        NodeCache.Put(logical, fallbackParsed, 1);
+        return fallbackParsed;
     }
 
     internal bool SearchSnap(FsSnapshot snap, ulong rootBytenr, DiskKey target, out LeafItem result)
@@ -1475,14 +1549,108 @@ public sealed partial class BtrfsFileSystem : IDisposable
         }
     }
 
+    /// <summary>
+    /// Resolves a data segment via RAID_STRIPE_TREE when enabled and present, otherwise via ChunkMap.
+    /// </summary>
+    internal int ResolveDataSegmentSnap(
+        FsSnapshot snap,
+        ChunkItem chunk,
+        ulong logical,
+        ulong remaining,
+        Span<PhysicalLocation> replicas,
+        out ulong segLen)
+    {
+        if (snap.HasRaidStripeTree &&
+            (chunk.Type & BtrfsConstants.BlockGroupData) != 0 &&
+            (chunk.Type & BtrfsConstants.BlockGroupProfileMask) != 0 &&
+            TryResolveRaidStripeSegmentSnap(snap, logical, remaining, replicas, out segLen))
+        {
+            return replicas.Length > 0 ? CountValidStrides(replicas) : 0;
+        }
+        return ChunkMap.MapStripeSegment(chunk, logical, remaining, replicas, out segLen);
+
+        static int CountValidStrides(Span<PhysicalLocation> r)
+        {
+            int n = 0;
+            for (int i = 0; i < r.Length; i++)
+            {
+                if (r[i].DevId != 0) n++;
+                else break;
+            }
+            return n;
+        }
+    }
+
+    internal bool TryResolveRaidStripeSegmentSnap(
+        FsSnapshot snap,
+        ulong logical,
+        ulong remaining,
+        Span<PhysicalLocation> replicas,
+        out ulong segLen)
+    {
+        segLen = 0;
+        if (!snap.HasRaidStripeTree || snap.RaidStripeRoot.Bytenr == 0)
+            return false;
+
+        if (!SearchLowerSnap(snap, snap.RaidStripeRoot.Bytenr, new DiskKey(logical, BtrfsConstants.RaidStripeKey, ulong.MaxValue), out var prev) ||
+            prev.Key.Type != BtrfsConstants.RaidStripeKey)
+        {
+            return false;
+        }
+
+        ulong itemStart = prev.Key.ObjectId;
+        ulong itemLen = prev.Key.Offset;
+        if (logical < itemStart || logical >= itemStart + itemLen)
+            return false;
+
+        var se = StripeExtent.Parse(prev.Span);
+        if (se.Strides.Length == 0 || se.Strides.Length > replicas.Length)
+            return false;
+
+        ulong inOff = logical - itemStart;
+        segLen = Math.Min(remaining, itemStart + itemLen - logical);
+        replicas.Clear();
+        for (int i = 0; i < se.Strides.Length; i++)
+            replicas[i] = new PhysicalLocation(se.Strides[i].DevId, checked((long)(se.Strides[i].Physical + inOff)));
+        return true;
+    }
+
     internal void ReadExtentVerifiedSnap(FsSnapshot snap, ulong logical, Span<byte> buf, bool verifyCsum)
     {
+        if (buf.Length == 0)
+            return;
+
         ulong sectorSize = snap.Sb.SectorSize;
+        var chunk = snap.ChunksMap.FindChunk(logical, (ulong)buf.Length);
+
         if (!verifyCsum || snap.CsumRoot.Bytenr == 0)
         {
-            snap.ChunksMap.ReadLogical(Dev, logical, buf);
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            ulong pos = 0;
+            ulong total = (ulong)buf.Length;
+            while (pos < total)
+            {
+                int count = ResolveDataSegmentSnap(snap, chunk, logical + pos, total - pos, reps, out ulong segLen);
+                Span<byte> segBuf = buf.Slice((int)pos, (int)segLen);
+                Exception? lastErr = null;
+                bool ok = false;
+                for (int r = 0; r < count; r++)
+                {
+                    try
+                    {
+                        Devices.GetDevice(reps[r].DevId).ReadAt(segBuf, reps[r].PhysOffset);
+                        ok = true;
+                        break;
+                    }
+                    catch (Exception ex) { lastErr = ex; }
+                }
+                if (!ok)
+                    throw lastErr ?? new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: failed to read logical 0x{logical + pos:x}");
+                pos += segLen;
+            }
             return;
         }
+
         int csumSz = Checksums.CsumSize(snap.Sb.CsumType);
         int numSectors = checked((int)(((ulong)buf.Length + sectorSize - 1) / sectorSize));
         int totalCsumBytes = numSectors * csumSz;
@@ -1494,35 +1662,136 @@ public sealed partial class BtrfsFileSystem : IDisposable
             LookupDataCsumsSnap(snap, logical, numSectors, csumSz, expectedCsums);
             ushort csumType = snap.Sb.CsumType;
 
-            // Allocation-free stripe retry loop (eliminates per-read closure & delegate allocation!).
-            Span<long> offsets = stackalloc long[4];
-            int stripeCount = snap.ChunksMap.MapPhysical(logical, (ulong)buf.Length, offsets);
-            Exception? lastErr = null;
-            for (int s = 0; s < stripeCount; s++)
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            ulong pos = 0;
+            ulong total = (ulong)buf.Length;
+            while (pos < total)
             {
+                int count = ResolveDataSegmentSnap(snap, chunk, logical + pos, total - pos, reps, out ulong segLen);
+                Span<byte> segBuf = buf.Slice((int)pos, (int)segLen);
+                int startSec = (int)(pos / sectorSize);
+
+                // Fast path: read entire segment from replica 0 and verify all sectors in place.
+                bool fastOk = true;
+                Exception? firstErr = null;
                 try
                 {
-                    Dev.ReadAt(buf, offsets[s]);
-                    for (ulong off = 0; off < (ulong)buf.Length; off += sectorSize)
+                    Devices.GetDevice(reps[0].DevId).ReadAt(segBuf, reps[0].PhysOffset);
+                    for (ulong off = 0; off < segLen; off += sectorSize)
                     {
-                        int secIdx = (int)(off / sectorSize);
+                        int secIdx = startSec + (int)(off / sectorSize);
                         ReadOnlySpan<byte> exp = expectedCsums.Slice(secIdx * csumSz, csumSz);
-                        ulong end = Math.Min(off + sectorSize, (ulong)buf.Length);
-                        Checksums.VerifySectorCsum(csumType, buf.Slice((int)off, (int)(end - off)), exp, logical + off);
+                        ulong end = Math.Min(off + sectorSize, segLen);
+                        Checksums.VerifySectorCsum(csumType, segBuf.Slice((int)off, (int)(end - off)), exp, logical + pos + off);
                     }
-                    return;
                 }
                 catch (Exception ex)
                 {
-                    lastErr = ex;
+                    fastOk = false;
+                    firstErr = ex;
                 }
+
+                if (!fastOk)
+                {
+                    if (count <= 1)
+                        throw firstErr!;
+                    ReadSegmentWithFailoverAndHealSnap(
+                        logical + pos,
+                        segBuf,
+                        reps[..count],
+                        expectedCsums.Slice(startSec * csumSz),
+                        (int)sectorSize,
+                        csumSz,
+                        csumType);
+                }
+
+                pos += segLen;
             }
-            throw lastErr ?? new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: failed to read logical 0x{logical:x}");
         }
         finally
         {
             if (csumRented is not null)
                 ArrayPool<byte>.Shared.Return(csumRented);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReadSegmentWithFailoverAndHealSnap(
+        ulong segLogical,
+        Span<byte> segBuf,
+        ReadOnlySpan<PhysicalLocation> reps,
+        ReadOnlySpan<byte> segCsums,
+        int sectorSize,
+        int csumSz,
+        ushort csumType)
+    {
+        HashSet<ulong>? syncedDevIds = null;
+        for (int off = 0; off < segBuf.Length; off += sectorSize)
+        {
+            int secLen = Math.Min(sectorSize, segBuf.Length - off);
+            Span<byte> secDst = segBuf.Slice(off, secLen);
+            ReadOnlySpan<byte> exp = segCsums.Slice((off / sectorSize) * csumSz, csumSz);
+
+            int badMask = 0;
+            Exception? lastErr = null;
+            bool ok = false;
+            for (int r = 0; r < reps.Length; r++)
+            {
+                try
+                {
+                    Devices.GetDevice(reps[r].DevId).ReadAt(secDst, reps[r].PhysOffset + off);
+                    Checksums.VerifySectorCsum(csumType, secDst, exp, segLogical + (ulong)off);
+                    ok = true;
+
+                    // Read-time self-healing: repair any earlier corrupted data replicas in RW mode!
+                    if (!ReadOnly && badMask != 0)
+                    {
+                        for (int b = 0; b < r; b++)
+                        {
+                            if ((badMask & (1 << b)) == 0) continue;
+                            try
+                            {
+                                var badDev = Devices.GetDevice(reps[b].DevId);
+                                badDev.WriteAt(secDst, reps[b].PhysOffset + off);
+                                (syncedDevIds ??= []).Add(reps[b].DevId);
+                                Interlocked.Increment(ref _selfHealedBlocks);
+                            }
+                            catch { }
+                        }
+                    }
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    badMask |= 1 << r;
+                    lastErr = ex;
+                }
+            }
+            if (!ok)
+                throw lastErr ?? new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: unrecoverable data corruption at 0x{segLogical + (ulong)off:x}");
+        }
+
+        if (syncedDevIds is not null)
+        {
+            foreach (ulong devId in syncedDevIds)
+            {
+                try { Devices.GetDevice(devId).Sync(); } catch { }
+            }
+        }
+    }
+
+    internal bool TryLookupDataCsumsSnap(FsSnapshot snap, ulong logical, int numSectors, int csumSz, Span<byte> output)
+    {
+        if (snap.CsumRoot.Bytenr == 0)
+            return false;
+        try
+        {
+            LookupDataCsumsSnap(snap, logical, numSectors, csumSz, output);
+            return true;
+        }
+        catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.CorruptData)
+        {
+            return false;
         }
     }
 
@@ -1751,6 +2020,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (snap.HasFreeSpace) CheckRoot(snap.FreeSpaceRoot.Bytenr);
         if (snap.HasBlockGroup) CheckRoot(snap.BlockGroupRoot.Bytenr);
         if (snap.HasUuidTree) CheckRoot(snap.UuidRoot.Bytenr);
+        if (snap.HasRaidStripeTree) CheckRoot(snap.RaidStripeRoot.Bytenr);
+        foreach (var (_, extraRi) in snap.ExtraRoots)
+            CheckRoot(extraRi.Bytenr);
 
         ulong sectorSize = snap.Sb.SectorSize;
         foreach (var (_, ri) in snap.Subvols)

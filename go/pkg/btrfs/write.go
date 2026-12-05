@@ -43,7 +43,7 @@ func (fs *FS) rollbackFailedCommitLocked() {
 	fs.nodeCache.Clear()
 	fs.compCache.Clear()
 	fs.dirLowerClear()
-	fs.chunks = NewChunkMap(fs.sb.DevItem.DevID)
+	fs.chunks = NewChunkMap(0)
 	_ = fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize])
 	_ = fs.loadChunkTree()
 }

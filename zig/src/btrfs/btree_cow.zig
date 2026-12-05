@@ -198,6 +198,94 @@ pub const CowTree = struct {
         self.level = n.header.level;
     }
 
+    /// Relocates every tree block in this B-tree whose logical address falls within `[bg_start, bg_end)`
+    /// by COWing the path to new blocks outside the relocating block group.
+    pub fn relocateBlocksInRange(self: *CowTree, bg_start: u64, bg_end: u64) !usize {
+        const res = try self.relocateRec(self.root, bg_start, bg_end);
+        if (res.changed) {
+            self.root = res.new_bytenr;
+            self.dirty = true;
+        }
+        return res.moved_count;
+    }
+
+    const RelocRes = struct {
+        changed: bool = false,
+        new_bytenr: u64 = 0,
+        new_gen: u64 = 0,
+        moved_count: usize = 0,
+    };
+
+    fn relocateRec(self: *CowTree, bytenr: u64, bg_start: u64, bg_end: u64) anyerror!RelocRes {
+        const self_in_bg = (bytenr >= bg_start and bytenr < bg_end);
+        var cur_bytenr = bytenr;
+        var cur_gen: u64 = 0;
+        var changed = false;
+        var moved: usize = 0;
+
+        const view = try self.readNodeView(bytenr);
+        const lvl = view.level();
+        cur_gen = view.generation();
+
+        if (lvl == 0) {
+            view.release();
+            if (!self_in_bg) return .{ .changed = false, .new_bytenr = bytenr, .new_gen = cur_gen, .moved_count = 0 };
+            const n = try self.cowNode(bytenr);
+            return .{ .changed = true, .new_bytenr = n.header.bytenr, .new_gen = n.header.generation, .moved_count = 1 };
+        }
+
+        // Snapshot child block pointers before releasing immutable view.
+        var child_ptrs: std.ArrayList(u64) = .empty;
+        switch (view) {
+            .mutable => |m| {
+                try child_ptrs.ensureTotalCapacity(self.tx.allocator, m.key_ptrs.items.len);
+                for (m.key_ptrs.items) |kp| child_ptrs.appendAssumeCapacity(kp.blockptr);
+            },
+            .immutable => |b| {
+                try child_ptrs.ensureTotalCapacity(self.tx.allocator, b.header.nritems);
+                for (0..b.header.nritems) |i| child_ptrs.appendAssumeCapacity(b.keyPtr(i).blockptr);
+            },
+        }
+        view.release();
+
+        // First recursively relocate any children inside [bg_start, bg_end).
+        var any_child_changed = false;
+        const ChildUpdate = struct { idx: usize, new_bytenr: u64, new_gen: u64 };
+        var updates: std.ArrayList(ChildUpdate) = .empty;
+
+        for (child_ptrs.items, 0..) |cptr, idx| {
+            const cres = try self.relocateRec(cptr, bg_start, bg_end);
+            moved += cres.moved_count;
+            if (cres.changed) {
+                any_child_changed = true;
+                try updates.append(self.tx.allocator, .{
+                    .idx = idx,
+                    .new_bytenr = cres.new_bytenr,
+                    .new_gen = cres.new_gen,
+                });
+            }
+        }
+
+        if (self_in_bg or any_child_changed) {
+            const node = try self.cowNode(bytenr);
+            for (updates.items) |u| {
+                node.key_ptrs.items[u.idx].blockptr = u.new_bytenr;
+                node.key_ptrs.items[u.idx].generation = u.new_gen;
+            }
+            cur_bytenr = node.header.bytenr;
+            cur_gen = node.header.generation;
+            changed = true;
+            if (self_in_bg) moved += 1;
+        }
+
+        return .{
+            .changed = changed,
+            .new_bytenr = cur_bytenr,
+            .new_gen = cur_gen,
+            .moved_count = moved,
+        };
+    }
+
     pub fn cowNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
         if (self.tx.dirty_nodes.get(bytenr)) |existing| {
             self.dirty = true;

@@ -251,6 +251,23 @@ pub const CompressedExtentCache = struct {
         return self;
     }
 
+    pub fn clear(self: *CompressedExtentCache) void {
+        for (&self.shards) |*sh| {
+            sh.lock.lockExclusive();
+            defer sh.lock.unlockExclusive();
+            for (sh.slots) |*sl| {
+                if (sl.block) |b| {
+                    b.release();
+                    sl.block = null;
+                }
+                sl.referenced.store(0, .monotonic);
+            }
+            sh.map.clearRetainingCapacity();
+            sh.used_bytes = 0;
+            sh.clock_hand = 0;
+        }
+    }
+
     pub fn deinit(self: *CompressedExtentCache) void {
         for (&self.shards) |*sh| {
             for (sh.slots) |*sl| {

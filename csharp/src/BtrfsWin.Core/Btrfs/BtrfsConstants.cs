@@ -22,6 +22,7 @@ public static class BtrfsConstants
     public const ulong UuidTreeObjectId = 9;
     public const ulong FreeSpaceTreeObjectId = 10;
     public const ulong BlockGroupTreeObjectId = 11;
+    public const ulong RaidStripeTreeObjectId = 12;
 
     public const ulong DevItemsObjectId = 1;
     public const ulong EmptySubvolDirObjectId = 2;
@@ -60,8 +61,19 @@ public static class BtrfsConstants
     public const byte DevExtentKey = 204;
     public const byte DevItemKey = 216;
     public const byte ChunkItemKey = 228;
+    public const byte RaidStripeKey = 230;
     public const byte UuidKeySubvol = 251;
     public const byte StringItemKey = 253;
+
+    // RAID_STRIPE_TREE encoding values (linux/btrfs_tree.h)
+    public const byte StripeRaid0 = 1;
+    public const byte StripeRaid1 = 2;
+    public const byte StripeDup = 3;
+    public const byte StripeRaid10 = 4;
+    public const byte StripeRaid5 = 5;
+    public const byte StripeRaid6 = 6;
+    public const byte StripeRaid1C3 = 7;
+    public const byte StripeRaid1C4 = 8;
 
     // Checksum algorithms
     public const ushort CsumTypeCrc32c = 0;

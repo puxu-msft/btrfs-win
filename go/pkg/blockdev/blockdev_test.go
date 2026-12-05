@@ -103,3 +103,48 @@ func TestFileDeviceConcurrentReadAt(t *testing.T) {
 		}
 	}
 }
+
+func TestDiscardMemoryAndFile(t *testing.T) {
+	buf := bytes.Repeat([]byte{0xAB}, 16384)
+	mem := NewMemoryDevice(buf, 512, false)
+	if err := mem.Discard(4096, 4096); err != nil {
+		t.Fatalf("MemoryDevice.Discard: %v", err)
+	}
+	got := make([]byte, 16384)
+	if _, err := mem.ReadAt(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:4096], bytes.Repeat([]byte{0xAB}, 4096)) ||
+		!bytes.Equal(got[4096:8192], make([]byte, 4096)) ||
+		!bytes.Equal(got[8192:], bytes.Repeat([]byte{0xAB}, 8192)) {
+		t.Fatalf("MemoryDevice.Discard did not zero exact target slice")
+	}
+
+	dir := t.TempDir()
+	img := filepath.Join(dir, "sparse.img")
+	if err := os.WriteFile(img, bytes.Repeat([]byte{0xCD}, 256*1024), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := Open(img, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+	if err := dev.Discard(65536, 65536); err != nil {
+		t.Fatalf("FileDevice.Discard: %v", err)
+	}
+	head := make([]byte, 4096)
+	mid := make([]byte, 65536)
+	tail := make([]byte, 4096)
+	_, _ = dev.ReadAt(head, 0)
+	_, _ = dev.ReadAt(mid, 65536)
+	_, _ = dev.ReadAt(tail, 131072)
+	if !bytes.Equal(head, bytes.Repeat([]byte{0xCD}, 4096)) || !bytes.Equal(tail, bytes.Repeat([]byte{0xCD}, 4096)) {
+		t.Fatalf("FileDevice.Discard corrupted bytes outside discard range")
+	}
+	// On NTFS sparse punch zeros mid; on non-sparse filesystems Discard is a safe no-op.
+	if err := dev.Discard(0, 512*1024); !errors.Is(err, ErrOutOfBounds) {
+		t.Fatalf("expected ErrOutOfBounds on over-size discard, got %v", err)
+	}
+}
+

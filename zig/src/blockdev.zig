@@ -58,6 +58,7 @@ pub const Device = struct {
     pub const VTable = struct {
         readAt: *const fn (ctx: *anyopaque, buf: []u8, off: u64) Error!usize,
         writeAt: *const fn (ctx: *anyopaque, data: []const u8, off: u64) Error!usize,
+        discard: *const fn (ctx: *anyopaque, off: u64, len: u64) Error!void,
         size: *const fn (ctx: *anyopaque) u64,
         sectorSize: *const fn (ctx: *anyopaque) usize,
         readOnly: *const fn (ctx: *anyopaque) bool,
@@ -71,6 +72,10 @@ pub const Device = struct {
 
     pub fn writeAt(self: Device, data: []const u8, off: u64) Error!usize {
         return self.vtable.writeAt(self.ptr, data, off);
+    }
+
+    pub fn discard(self: Device, off: u64, len: u64) Error!void {
+        return self.vtable.discard(self.ptr, off, len);
     }
 
     pub fn size(self: Device) u64 {
@@ -115,6 +120,34 @@ const FILE_BEGIN: DWORD = 0;
 
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: DWORD = 0x000700a0;
 const IOCTL_DISK_GET_LENGTH_INFO: DWORD = 0x0007405c;
+const FSCTL_SET_SPARSE: DWORD = 0x000900c4;
+const FSCTL_SET_ZERO_DATA: DWORD = 0x000980c8;
+const IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES: DWORD = 0x002d5140;
+
+const FileZeroDataInformation = extern struct {
+    file_offset: i64,
+    beyond_final_zero: i64,
+};
+
+const DeviceManageDataSetAttributes = extern struct {
+    size: u32 = @sizeOf(DeviceManageDataSetAttributes),
+    action: u32 = 1, // DeviceDsmAction_Trim
+    flags: u32 = 0,
+    parameter_block_offset: u32 = 0,
+    parameter_block_length: u32 = 0,
+    data_set_ranges_offset: u32 = @sizeOf(DeviceManageDataSetAttributes),
+    data_set_ranges_length: u32 = @sizeOf(DeviceDataSetRange),
+};
+
+const DeviceDataSetRange = extern struct {
+    starting_offset: i64,
+    length_in_bytes: u64,
+};
+
+const TrimRequest = extern struct {
+    hdr: DeviceManageDataSetAttributes = .{},
+    range: DeviceDataSetRange,
+};
 
 const OVERLAPPED = extern struct {
     internal: usize = 0,
@@ -290,6 +323,149 @@ pub const OpenedDevice = union(enum) {
     }
 };
 
+/// Splits a comma-separated device specification (`d1.img,d2.img,...`) into trimmed non-empty paths.
+pub fn splitDevicePaths(allocator: std.mem.Allocator, spec: []const u8) Error![][]const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(allocator);
+    var it = std.mem.splitScalar(u8, spec, ',');
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        if (trimmed.len > 0) {
+            list.append(allocator, trimmed) catch return Error.OutOfMemory;
+        }
+    }
+    if (list.items.len == 0) return Error.InvalidPath;
+    return list.toOwnedSlice(allocator) catch return Error.OutOfMemory;
+}
+
+/// Manages a set of opened block devices (supports single-device paths or comma-separated multi-device specs).
+pub const OpenedDeviceSet = struct {
+    allocator: std.mem.Allocator,
+    holders: []OpenedDevice,
+    devs: []Device,
+
+    pub fn openSpec(allocator: std.mem.Allocator, spec: []const u8, read_only: bool) Error!OpenedDeviceSet {
+        const paths = try splitDevicePaths(allocator, spec);
+        defer allocator.free(paths);
+        return openPaths(allocator, paths, read_only);
+    }
+
+    pub fn openPaths(allocator: std.mem.Allocator, paths: []const []const u8, read_only: bool) Error!OpenedDeviceSet {
+        if (paths.len == 0) return Error.InvalidPath;
+        const holders = allocator.alloc(OpenedDevice, paths.len) catch return Error.OutOfMemory;
+        errdefer allocator.free(holders);
+
+        var opened: usize = 0;
+        errdefer {
+            for (0..opened) |i| holders[i].close();
+        }
+        for (paths, 0..) |p, i| {
+            holders[i] = try OpenedDevice.open(allocator, p, read_only);
+            opened += 1;
+        }
+
+        const devs = allocator.alloc(Device, paths.len) catch return Error.OutOfMemory;
+        for (holders, 0..) |*h, i| {
+            devs[i] = h.device();
+        }
+        return .{
+            .allocator = allocator,
+            .holders = holders,
+            .devs = devs,
+        };
+    }
+
+    /// Appends any additional sibling `.img` files in `scan_dir` that share the same Btrfs FSID
+    /// (magic `_BHRfS_M` at 0x10040 and matching 16-byte FSID at 0x10020) not already opened.
+    pub fn openSpecWithScanDir(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, scan_dir: []const u8, read_only: bool) Error!OpenedDeviceSet {
+        if (scan_dir.len == 0) return openSpec(allocator, spec, read_only);
+        const base_paths = try splitDevicePaths(allocator, spec);
+        defer allocator.free(base_paths);
+
+        var all_paths: std.ArrayList([]u8) = .empty;
+        defer {
+            for (all_paths.items) |p| allocator.free(p);
+            all_paths.deinit(allocator);
+        }
+        for (base_paths) |p| {
+            all_paths.append(allocator, allocator.dupe(u8, p) catch return Error.OutOfMemory) catch return Error.OutOfMemory;
+        }
+
+        // Probe first device's FSID at 0x10000
+        var target_fsid: [16]u8 = undefined;
+        var have_fsid = false;
+        {
+            var first = try OpenedDevice.open(allocator, base_paths[0], true);
+            defer first.close();
+            var sb_hdr: [0x48]u8 = undefined;
+            if (first.device().readAt(&sb_hdr, 0x10000)) |_| {
+                if (std.mem.eql(u8, sb_hdr[0x40..0x48], "_BHRfS_M")) {
+                    @memcpy(&target_fsid, sb_hdr[0x20..0x30]);
+                    have_fsid = true;
+                }
+            } else |_| {}
+        }
+
+        if (have_fsid) {
+            var dir = (if (std.fs.path.isAbsolute(scan_dir))
+                std.Io.Dir.openDirAbsolute(io, scan_dir, .{ .iterate = true })
+            else
+                std.Io.Dir.cwd().openDir(io, scan_dir, .{ .iterate = true })) catch null;
+            if (dir) |*d| {
+                defer d.close(io);
+                var it = d.iterate();
+                while (it.next(io) catch null) |entry| {
+                    if (entry.kind != .file) continue;
+                    const full = std.fs.path.join(allocator, &.{ scan_dir, entry.name }) catch continue;
+                    var dup = false;
+                    for (all_paths.items) |existing| {
+                        if (std.ascii.eqlIgnoreCase(existing, full) or
+                            std.ascii.eqlIgnoreCase(std.fs.path.basename(existing), entry.name))
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        allocator.free(full);
+                        continue;
+                    }
+                    var probe = OpenedDevice.open(allocator, full, true) catch {
+                        allocator.free(full);
+                        continue;
+                    };
+                    var sb_hdr: [0x48]u8 = undefined;
+                    const matched = if (probe.device().readAt(&sb_hdr, 0x10000)) |_|
+                        std.mem.eql(u8, sb_hdr[0x40..0x48], "_BHRfS_M") and std.mem.eql(u8, sb_hdr[0x20..0x30], &target_fsid)
+                    else |_|
+                        false;
+                    probe.close();
+                    if (matched) {
+                        all_paths.append(allocator, full) catch allocator.free(full);
+                    } else {
+                        allocator.free(full);
+                    }
+                }
+            }
+        }
+
+        const slices = allocator.alloc([]const u8, all_paths.items.len) catch return Error.OutOfMemory;
+        defer allocator.free(slices);
+        for (all_paths.items, 0..) |p, i| slices[i] = p;
+        return openPaths(allocator, slices, read_only);
+    }
+
+    pub fn devices(self: *const OpenedDeviceSet) []const Device {
+        return self.devs;
+    }
+
+    pub fn close(self: *OpenedDeviceSet) void {
+        for (self.holders) |*h| h.close();
+        self.allocator.free(self.devs);
+        self.allocator.free(self.holders);
+    }
+};
+
 /// Regular disk image file backed by a 16-handle synchronous read pool + dedicated write handle.
 /// Each slot executes single-syscall ReadFile(OVERLAPPED) with zero cross-thread contention,
 /// zero ERROR_IO_PENDING event overhead, and full host NTFS Cache Manager sequential read-ahead!
@@ -304,6 +480,7 @@ pub const FileDevice = struct {
     file_size: u64,
     sector_size: usize = default_sector_size,
     read_only: bool,
+    sparse_attempted: bool = false,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) Error!FileDevice {
         const wpath = try utf8ToWideZ(allocator, path);
@@ -382,6 +559,7 @@ pub const FileDevice = struct {
     const vtable: Device.VTable = .{
         .readAt = readAtImpl,
         .writeAt = writeAtImpl,
+        .discard = discardImpl,
         .size = sizeImpl,
         .sectorSize = sectorSizeImpl,
         .readOnly = readOnlyImpl,
@@ -430,6 +608,28 @@ pub const FileDevice = struct {
         defer self.write_lock.unlockExclusive();
         try writePositionalExact(self.write_handle, data, off);
         return data.len;
+    }
+
+    fn discardImpl(ctx: *anyopaque, off: u64, len: u64) Error!void {
+        const self: *FileDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return Error.ReadOnly;
+        if (len == 0) return;
+        if (off > self.file_size or len > self.file_size - off) return Error.OutOfBounds;
+        self.write_lock.lockExclusive();
+        defer self.write_lock.unlockExclusive();
+
+        if (!self.sparse_attempted) {
+            self.sparse_attempted = true;
+            var br: DWORD = 0;
+            _ = DeviceIoControl(self.write_handle, FSCTL_SET_SPARSE, null, 0, null, 0, &br, null);
+        }
+        var zinfo: FileZeroDataInformation = .{
+            .file_offset = @intCast(off),
+            .beyond_final_zero = @intCast(off + len),
+        };
+        var returned: DWORD = 0;
+        // Best-effort sparse punch-hole; gracefully no-ops if host FS does not support sparse files.
+        _ = DeviceIoControl(self.write_handle, FSCTL_SET_ZERO_DATA, &zinfo, @sizeOf(FileZeroDataInformation), null, 0, &returned, null);
     }
 
     fn sizeImpl(ctx: *anyopaque) u64 {
@@ -547,6 +747,7 @@ pub const WindowsRawDevice = struct {
     const vtable: Device.VTable = .{
         .readAt = readAtImpl,
         .writeAt = writeAtImpl,
+        .discard = discardImpl,
         .size = sizeImpl,
         .sectorSize = sectorSizeImpl,
         .readOnly = readOnlyImpl,
@@ -627,6 +828,25 @@ pub const WindowsRawDevice = struct {
         if (FlushFileBuffers(self.handle) == 0) return Error.IoFailed;
     }
 
+    fn discardImpl(ctx: *anyopaque, off: u64, len: u64) Error!void {
+        const self: *WindowsRawDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return Error.ReadOnly;
+        if (len == 0) return;
+        if (off > self.disk_size or len > self.disk_size - off) return Error.OutOfBounds;
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+
+        var req: TrimRequest = .{
+            .range = .{
+                .starting_offset = @intCast(off),
+                .length_in_bytes = len,
+            },
+        };
+        var returned: DWORD = 0;
+        // Best-effort DSM TRIM; unsupported raw devices gracefully no-op.
+        _ = DeviceIoControl(self.handle, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &req, @sizeOf(TrimRequest), null, 0, &returned, null);
+    }
+
     fn closeImpl(ctx: *anyopaque) void {
         const self: *WindowsRawDevice = @ptrCast(@alignCast(ctx));
         self.close();
@@ -655,6 +875,7 @@ pub const MemoryDevice = struct {
     const vtable: Device.VTable = .{
         .readAt = readAtImpl,
         .writeAt = writeAtImpl,
+        .discard = discardImpl,
         .size = sizeImpl,
         .sectorSize = sectorSizeImpl,
         .readOnly = readOnlyImpl,
@@ -681,6 +902,18 @@ pub const MemoryDevice = struct {
         const start: usize = @intCast(off);
         @memcpy(self.data[start .. start + data.len], data);
         return data.len;
+    }
+
+    fn discardImpl(ctx: *anyopaque, off: u64, len: u64) Error!void {
+        const self: *MemoryDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return Error.ReadOnly;
+        if (len == 0) return;
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        if (off > self.data.len or len > self.data.len - @as(usize, @intCast(off))) return Error.OutOfBounds;
+        const start: usize = @intCast(off);
+        const count: usize = @intCast(len);
+        @memset(self.data[start .. start + count], 0);
     }
 
     fn sizeImpl(ctx: *anyopaque) u64 {

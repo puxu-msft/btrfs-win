@@ -16,6 +16,7 @@ type bgState struct {
 	allocated []interval // sorted, non-overlapping extents currently allocated in EXTENT_TREE
 	pinned    []interval // freed during current tx (excluded from allocation until next tx, NOT in allocated)
 	dirty     bool       // whether used or free-space-tree needs updating
+	noAlloc   bool       // temporarily excluded from new allocations (e.g. during balance evacuation)
 }
 
 // spaceAllocator tracks block groups, allocated spans, and pinned-freed spans within a transaction.
@@ -100,6 +101,17 @@ func (a *spaceAllocator) addBG(item BlockGroupItem) *bgState {
 	return bg
 }
 
+func (a *spaceAllocator) removeBG(start uint64) bool {
+	idx := sort.Search(len(a.groups), func(i int) bool {
+		return a.groups[i].item.Start >= start
+	})
+	if idx < len(a.groups) && a.groups[idx].item.Start == start {
+		a.groups = append(a.groups[:idx], a.groups[idx+1:]...)
+		return true
+	}
+	return false
+}
+
 func (a *spaceAllocator) totalUsedBytes() uint64 {
 	var total uint64
 	for _, bg := range a.groups {
@@ -110,17 +122,19 @@ func (a *spaceAllocator) totalUsedBytes() uint64 {
 
 // overlapsSuperblock checks whether any physical stripe of [logical, logical+length) overlaps any superblock copy.
 func (a *spaceAllocator) overlapsSuperblock(logical, length uint64) bool {
-	offsets, err := a.fs.chunks.MapPhysical(logical, length)
+	segs, err := a.fs.chunks.MapSegments(logical, length)
 	if err != nil {
 		return true
 	}
-	for _, phys := range offsets {
-		pStart := phys
-		pEnd := phys + int64(length)
-		for _, sbOff := range SuperblockOffsets {
-			sbEnd := sbOff + SuperblockSize
-			if pStart < sbEnd && pEnd > sbOff {
-				return true
+	for _, seg := range segs {
+		for _, tgt := range seg.Targets {
+			pStart := tgt.Offset
+			pEnd := tgt.Offset + int64(seg.Length)
+			for _, sbOff := range SuperblockOffsets {
+				sbEnd := sbOff + SuperblockSize
+				if pStart < sbEnd && pEnd > sbOff {
+					return true
+				}
 			}
 		}
 	}
@@ -130,11 +144,21 @@ func (a *spaceAllocator) overlapsSuperblock(logical, length uint64) bool {
 // allocRange finds and reserves a contiguous range of size length aligned to align
 // inside a block group matching requiredType (BlockGroupData, BlockGroupMetadata, or BlockGroupSystem).
 func (a *spaceAllocator) allocRange(requiredType uint64, length, align uint64) (uint64, error) {
+	return a.allocRangeWithProfile(requiredType, false, 0, length, align)
+}
+
+func (a *spaceAllocator) allocRangeWithProfile(requiredType uint64, filterProfile bool, targetProfile uint64, length, align uint64) (uint64, error) {
 	if align == 0 {
 		align = uint64(a.fs.sb.SectorSize)
 	}
 	for _, bg := range a.groups {
+		if bg.noAlloc {
+			continue
+		}
 		if bg.item.Flags&requiredType == 0 {
+			continue
+		}
+		if filterProfile && (bg.item.Flags&BlockGroupProfileMask) != targetProfile {
 			continue
 		}
 		if bg.item.Length-bg.item.Used < length {

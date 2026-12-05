@@ -100,7 +100,7 @@ pub const Tx = struct {
     fs: *FS,
     gen: u64,
     space: *SpaceAllocator,
-    orig_dev_bytes_used: u64,
+    orig_dev_bytes_used: std.AutoHashMapUnmanaged(u64, u64) = .empty,
 
     dirty_nodes: std.AutoHashMapUnmanaged(u64, *btree.TreeNode) = .empty,
     trees: std.AutoHashMapUnmanaged(u64, *CowTree) = .empty,
@@ -108,9 +108,17 @@ pub const Tx = struct {
     delayed_refs: std.ArrayList(DelayedRef) = .empty,
     csum_writes: std.ArrayList(CsumWrite) = .empty,
     csum_removes: std.ArrayList(Interval) = .empty,
+    rst_writes: std.ArrayList(Interval) = .empty,
+    rst_removes: std.ArrayList(Interval) = .empty,
     pending_data_io: std.ArrayList(DataWrite) = .empty,
     dir_cache_ops: std.ArrayList(DirCacheOp) = .empty,
     subvol_ops: std.ArrayList(SubvolCommitOp) = .empty,
+
+    force_meta_profile: ?u64 = null,
+    force_data_profile: ?u64 = null,
+    allow_ro_subvol_write: bool = false,
+    relocating_meta_bg: ?Interval = null,
+    relocating_data_bg: ?Interval = null,
 
     incompat_flags_or: u64 = 0,
     clear_log_root: bool = false,
@@ -127,14 +135,18 @@ pub const Tx = struct {
 
         const gen = if (gen_override) |g| @max(fs.sb.generation + 1, g) else fs.sb.generation + 1;
         const self = try fs.allocator.create(Tx);
+        errdefer fs.allocator.destroy(self);
         self.* = .{
             .arena = std.heap.ArenaAllocator.init(fs.allocator),
             .fs = fs,
             .gen = gen,
             .space = space,
-            .orig_dev_bytes_used = fs.sb.dev_item.bytes_used,
         };
+        errdefer self.arena.deinit();
         self.allocator = self.arena.allocator();
+        for (fs.devices.items) |slot| {
+            try self.orig_dev_bytes_used.put(self.allocator, slot.devid, slot.dev_item.bytes_used);
+        }
         return self;
     }
 
@@ -144,7 +156,14 @@ pub const Tx = struct {
             // Invalidate resident SpaceAllocator on aborted tx so next tx rebuilds cleanly from disk.
             self.fs.invalidateSpaceAllocatorLocked();
             if (self.chunk_tree_dirty) {
-                self.fs.sb.dev_item.bytes_used = self.orig_dev_bytes_used;
+                for (self.fs.devices.items) |*slot| {
+                    if (self.orig_dev_bytes_used.get(slot.devid)) |orig| {
+                        slot.dev_item.bytes_used = orig;
+                    }
+                }
+                if (self.fs.devices.items.len > 0) {
+                    self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+                }
                 self.fs.chunks.clear();
                 self.fs.chunks.loadSysChunkArray(self.fs.sb.sys_chunk_array[0..self.fs.sb.sys_chunk_array_size]) catch {};
                 self.fs.loadChunkTreeLocked() catch {};
@@ -203,9 +222,15 @@ pub const Tx = struct {
                 level = self.fs.uuid_root.level;
                 bytes_used = self.fs.uuid_root.bytes_used;
             },
+            c.raid_stripe_tree_objectid => {
+                if (!self.fs.has_raid_stripe) return fs_mod.FsError.Unsupported;
+                root = self.fs.raid_stripe_root.bytenr;
+                level = self.fs.raid_stripe_root.level;
+                bytes_used = self.fs.raid_stripe_root.bytes_used;
+            },
             else => {
                 const ri = self.fs.subvols.get(owner) orelse return fs_mod.FsError.NotFound;
-                if ((ri.flags & c.root_subvol_readonly) != 0) return fs_mod.FsError.ReadOnlyFs;
+                if (!self.allow_ro_subvol_write and (ri.flags & c.root_subvol_readonly) != 0) return fs_mod.FsError.ReadOnlyFs;
                 root = ri.bytenr;
                 level = ri.level;
                 bytes_used = ri.bytes_used;
@@ -228,22 +253,25 @@ pub const Tx = struct {
     pub fn allocTreeBlock(self: *Tx, owner: u64) anyerror!u64 {
         const node_size: u64 = self.fs.sb.nodesize;
         const req_type: u64 = if (owner == c.chunk_tree_objectid) c.block_group_system else c.block_group_metadata;
-        return self.space.allocRange(req_type, node_size, node_size) catch |err| {
+        const req_prof: ?u64 = if (req_type == c.block_group_metadata) self.force_meta_profile else null;
+        return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size) catch |err| {
             if (err == fs_mod.FsError.NoSpace and req_type == c.block_group_metadata) {
-                try self.allocateNewChunk(c.block_group_metadata);
-                return self.space.allocRange(req_type, node_size, node_size);
+                try self.allocateNewChunkWithProfile(c.block_group_metadata, req_prof);
+                return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size);
             }
             return err;
         };
     }
 
-    pub fn allocDataExtent(self: *Tx, data: []const u8, owner: u64, ino: u64, orig_offset: u64, with_csum: bool) !u64 {
+    /// Allocates a new DATA extent (writes data, CSUM_TREE, and RAID_STRIPE_TREE if enabled) WITHOUT
+    /// adding an EXTENT_DATA_REF (used by balance relocation where refs are added per-subvol).
+    pub fn allocDataExtentNoRef(self: *Tx, data: []const u8, with_csum: bool) !u64 {
         const sector_size: u64 = self.fs.sb.sectorsize;
         const length = alloc_mod.alignUp(data.len, sector_size);
-        const addr = self.space.allocRange(c.block_group_data, length, sector_size) catch |err| blk: {
+        const addr = self.space.allocRangeWithProfile(c.block_group_data, self.force_data_profile, length, sector_size) catch |err| blk: {
             if (err == fs_mod.FsError.NoSpace) {
-                try self.allocateNewChunk(c.block_group_data);
-                break :blk try self.space.allocRange(c.block_group_data, length, sector_size);
+                try self.allocateNewChunkWithProfile(c.block_group_data, self.force_data_profile);
+                break :blk try self.space.allocRangeWithProfile(c.block_group_data, self.force_data_profile, length, sector_size);
             }
             return err;
         };
@@ -257,14 +285,9 @@ pub const Tx = struct {
         };
         try self.pending_data_io.append(self.allocator, .{ .logical = addr, .data = write_slice });
 
-        try self.delayed_refs.append(self.allocator, .{
-            .kind = .data_alloc,
-            .bytenr = addr,
-            .length = length,
-            .owner = owner,
-            .data_objid = ino,
-            .data_offset = orig_offset,
-        });
+        if (self.fs.has_raid_stripe) {
+            try self.rst_writes.append(self.allocator, .{ .start = addr, .end = addr + length });
+        }
 
         if (with_csum) {
             const csum_sz = try csum.csumSize(self.fs.sb.csum_type);
@@ -284,6 +307,21 @@ pub const Tx = struct {
             }
             try self.csum_writes.append(self.allocator, .{ .logical = addr, .csums = csums });
         }
+        return addr;
+    }
+
+    pub fn allocDataExtent(self: *Tx, data: []const u8, owner: u64, ino: u64, orig_offset: u64, with_csum: bool) !u64 {
+        const sector_size: u64 = self.fs.sb.sectorsize;
+        const length = alloc_mod.alignUp(data.len, sector_size);
+        const addr = try self.allocDataExtentNoRef(data, with_csum);
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .data_alloc,
+            .bytenr = addr,
+            .length = length,
+            .owner = owner,
+            .data_objid = ino,
+            .data_offset = orig_offset,
+        });
         return addr;
     }
 
@@ -531,54 +569,35 @@ pub const Tx = struct {
         });
     }
 
-    /// Dynamically allocates a fresh DATA (SINGLE) or METADATA (DUP or SINGLE) chunk on the single device.
-    fn allocateNewChunk(self: *Tx, kind: u64) anyerror!void {
+    /// Dynamically allocates a fresh DATA or METADATA chunk across single or multiple member devices
+    /// supporting SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, and RAID1C4.
+    pub fn allocateNewChunkWithProfile(self: *Tx, kind: u64, profile_override: ?u64) anyerror!void {
         const dev_tree = try self.tree(c.dev_tree_objectid);
         const chunk_tree = try self.tree(c.chunk_tree_objectid);
-        const devid = self.fs.sb.dev_item.devid;
 
-        var used_phys: std.ArrayList(Interval) = .empty;
-        defer used_phys.deinit(self.allocator);
-
-        const ScanCtx = struct {
-            alloc: std.mem.Allocator,
-            list: *std.ArrayList(Interval),
-            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
-                const de = try extent_ondisk.DevExtent.parse(item.data);
-                try alloc_mod.insertInterval(ctx.alloc, ctx.list, .{
-                    .start = item.key.offset,
-                    .end = item.key.offset + de.length,
-                });
-            }
-        };
-        var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &used_phys };
-        try dev_tree.scanRange(
-            .{ .objectid = devid, .key_type = c.dev_extent_key, .offset = 0 },
-            .{ .objectid = devid, .key_type = c.dev_extent_key, .offset = std.math.maxInt(u64) },
-            &sctx,
-            ScanCtx.onItem,
-        );
-
-        var num_stripes: usize = 1;
-        var chunk_type: u64 = kind;
-        if (kind == c.block_group_metadata) {
-            for (self.fs.chunks.chunks.items) |ch| {
-                if ((ch.chunk_type & c.block_group_metadata) != 0 and (ch.chunk_type & c.block_group_dup) != 0) {
-                    num_stripes = 2;
-                    chunk_type = c.block_group_metadata | c.block_group_dup;
+        // Determine target RAID profile: explicit override or inherit from existing chunks of same kind.
+        var profile: u64 = 0;
+        if (profile_override) |po| {
+            profile = po & c.block_group_profile_mask;
+        } else {
+            // Prefer the most recent chunk of the same kind.
+            var idx = self.fs.chunks.chunks.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const ch = self.fs.chunks.chunks.items[idx];
+                if ((ch.chunk_type & kind) != 0) {
+                    profile = ch.chunk_type & c.block_group_profile_mask;
                     break;
                 }
             }
         }
+        const chunk_type: u64 = kind | profile;
 
         const one_mib: u64 = 1024 * 1024;
-        const desired_len: u64 = 32 * one_mib;
-        const min_len: u64 = 4 * one_mib;
-        const dev_total = self.fs.sb.dev_item.total_bytes;
+        const desired_stripe: u64 = 32 * one_mib;
+        const min_stripe: u64 = 4 * one_mib;
 
-        try alloc_mod.insertInterval(self.allocator, &used_phys, .{ .start = 0, .end = one_mib });
-
-        const findPhysStripe = struct {
+        const findBestGap = struct {
             fn call(used: []const Interval, dev_tot: u64, target_len: u64) ?struct { off: u64, len: u64 } {
                 var cur: u64 = one_mib;
                 var best_off: u64 = 0;
@@ -606,24 +625,163 @@ pub const Tx = struct {
                         best_len = gap_len;
                     }
                 }
-                if (best_len >= min_len) return .{ .off = best_off, .len = best_len };
+                if (best_len >= min_stripe) return .{ .off = best_off, .len = best_len };
                 return null;
             }
         }.call;
 
-        var stripes_arr: [2]ondisk.Stripe = undefined;
+        // Gather used DEV_EXTENT intervals and largest contiguous free gap for every member device.
+        const DevCand = struct {
+            slot_idx: usize,
+            devid: u64,
+            dev_uuid: [16]u8,
+            total_bytes: u64,
+            free_bytes: u64,
+            used: std.ArrayList(Interval) = .empty,
+            best_off: u64 = 0,
+            best_len: u64 = 0,
+        };
+        var cands = try self.allocator.alloc(DevCand, self.fs.devices.items.len);
+        for (self.fs.devices.items, 0..) |slot, i| {
+            cands[i] = .{
+                .slot_idx = i,
+                .devid = slot.devid,
+                .dev_uuid = slot.dev_item.uuid,
+                .total_bytes = slot.dev_item.total_bytes,
+                .free_bytes = if (slot.dev_item.total_bytes > slot.dev_item.bytes_used)
+                    slot.dev_item.total_bytes - slot.dev_item.bytes_used
+                else
+                    0,
+            };
+            try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = 0, .end = one_mib });
+
+            const ScanCtx = struct {
+                alloc: std.mem.Allocator,
+                list: *std.ArrayList(Interval),
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                    const de = try extent_ondisk.DevExtent.parse(item.data);
+                    try alloc_mod.insertInterval(ctx.alloc, ctx.list, .{
+                        .start = item.key.offset,
+                        .end = item.key.offset + de.length,
+                    });
+                }
+            };
+            var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &cands[i].used };
+            try dev_tree.scanRange(
+                .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = 0 },
+                .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = std.math.maxInt(u64) },
+                &sctx,
+                ScanCtx.onItem,
+            );
+            if (findBestGap(cands[i].used.items, slot.dev_item.total_bytes, desired_stripe)) |g| {
+                cands[i].best_off = g.off;
+                cands[i].best_len = g.len;
+            }
+        }
+
+        // Sort candidates by most free space descending (balances space across member devices!).
+        std.mem.sort(DevCand, cands, {}, struct {
+            fn lt(_: void, a: DevCand, b: DevCand) bool {
+                if (a.best_len != b.best_len) return a.best_len > b.best_len;
+                if (a.free_bytes != b.free_bytes) return a.free_bytes > b.free_bytes;
+                return a.devid < b.devid;
+            }
+        }.lt);
+
+        var usable_count: usize = 0;
+        for (cands) |cand| {
+            if (cand.best_len >= min_stripe) usable_count += 1;
+        }
+        if (usable_count == 0) return fs_mod.FsError.NoSpace;
+
+        var stripes_list: std.ArrayList(ondisk.Stripe) = .empty;
+        var stripe_size: u64 = 0;
         var chunk_len: u64 = 0;
-        if (num_stripes == 1) {
-            const found = findPhysStripe(used_phys.items, dev_total, desired_len) orelse return fs_mod.FsError.NoSpace;
-            chunk_len = found.len;
-            stripes_arr[0] = .{ .devid = devid, .offset = found.off, .dev_uuid = self.fs.sb.dev_item.uuid };
-        } else {
-            const f1 = findPhysStripe(used_phys.items, dev_total, desired_len) orelse return fs_mod.FsError.NoSpace;
-            try alloc_mod.insertInterval(self.allocator, &used_phys, .{ .start = f1.off, .end = f1.off + f1.len });
-            const f2 = findPhysStripe(used_phys.items, dev_total, f1.len) orelse return fs_mod.FsError.NoSpace;
-            chunk_len = @min(f1.len, f2.len);
-            stripes_arr[0] = .{ .devid = devid, .offset = f1.off, .dev_uuid = self.fs.sb.dev_item.uuid };
-            stripes_arr[1] = .{ .devid = devid, .offset = f2.off, .dev_uuid = self.fs.sb.dev_item.uuid };
+        var sub_stripes: u16 = 1;
+
+        switch (profile) {
+            0 => { // SINGLE: 1 stripe on disk with most free space
+                const d = &cands[0];
+                stripe_size = d.best_len;
+                chunk_len = stripe_size;
+                try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
+            },
+            c.block_group_dup => { // DUP: 2 non-overlapping stripes on the same disk
+                var placed = false;
+                for (cands[0..usable_count]) |*d| {
+                    var used_copy: std.ArrayList(Interval) = .empty;
+                    try used_copy.appendSlice(self.allocator, d.used.items);
+                    const f1 = findBestGap(used_copy.items, d.total_bytes, desired_stripe) orelse continue;
+                    try alloc_mod.insertInterval(self.allocator, &used_copy, .{ .start = f1.off, .end = f1.off + f1.len });
+                    if (findBestGap(used_copy.items, d.total_bytes, f1.len)) |g2| {
+                        stripe_size = @min(f1.len, g2.len);
+                        chunk_len = stripe_size;
+                        try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = f1.off, .dev_uuid = d.dev_uuid });
+                        try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = g2.off, .dev_uuid = d.dev_uuid });
+                        placed = true;
+                        break;
+                    }
+                    // Retry splitting a single large contiguous gap into two equal halves
+                    const half = ((f1.len / 2) / one_mib) * one_mib;
+                    if (half >= min_stripe) {
+                        used_copy.clearRetainingCapacity();
+                        try used_copy.appendSlice(self.allocator, d.used.items);
+                        try alloc_mod.insertInterval(self.allocator, &used_copy, .{ .start = f1.off, .end = f1.off + half });
+                        if (findBestGap(used_copy.items, d.total_bytes, half)) |g2_half| {
+                            stripe_size = @min(half, g2_half.len);
+                            chunk_len = stripe_size;
+                            try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = f1.off, .dev_uuid = d.dev_uuid });
+                            try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = g2_half.off, .dev_uuid = d.dev_uuid });
+                            placed = true;
+                            break;
+                        }
+                    }
+                }
+                if (!placed) return fs_mod.FsError.NoSpace;
+            },
+            c.block_group_raid1, c.block_group_raid1c3, c.block_group_raid1c4 => {
+                const need: usize = switch (profile) {
+                    c.block_group_raid1 => 2,
+                    c.block_group_raid1c3 => 3,
+                    c.block_group_raid1c4 => 4,
+                    else => unreachable,
+                };
+                if (usable_count < need) return fs_mod.FsError.NoSpace;
+                var min_len = cands[0].best_len;
+                for (cands[1..need]) |d| min_len = @min(min_len, d.best_len);
+                stripe_size = min_len;
+                chunk_len = stripe_size;
+                for (cands[0..need]) |d| {
+                    try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
+                }
+                if (profile == c.block_group_raid1c3 or profile == c.block_group_raid1c4) {
+                    self.setIncompatFlag(c.incompat_raid1c34);
+                }
+            },
+            c.block_group_raid0 => {
+                if (usable_count < 2) return fs_mod.FsError.NoSpace;
+                const n_devs = usable_count;
+                var min_len = cands[0].best_len;
+                for (cands[1..n_devs]) |d| min_len = @min(min_len, d.best_len);
+                stripe_size = min_len;
+                chunk_len = stripe_size * n_devs;
+                for (cands[0..n_devs]) |d| {
+                    try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
+                }
+            },
+            c.block_group_raid10 => {
+                const n_devs = usable_count - (usable_count % 2);
+                if (n_devs < 4) return fs_mod.FsError.NoSpace;
+                sub_stripes = 2;
+                var min_len = cands[0].best_len;
+                for (cands[1..n_devs]) |d| min_len = @min(min_len, d.best_len);
+                stripe_size = min_len;
+                chunk_len = stripe_size * (n_devs / 2);
+                for (cands[0..n_devs]) |d| {
+                    try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
+                }
+            },
+            else => return fs_mod.FsError.Unsupported,
         }
 
         var new_logical: u64 = one_mib;
@@ -633,7 +791,7 @@ pub const Tx = struct {
         }
 
         // owned_stripes transfers to fs.chunks (outlives Tx arena), so allocate with fs.allocator!
-        const owned_stripes = try self.fs.allocator.dupe(ondisk.Stripe, stripes_arr[0..num_stripes]);
+        const owned_stripes = try self.fs.allocator.dupe(ondisk.Stripe, stripes_list.items);
         errdefer self.fs.allocator.free(owned_stripes);
 
         const new_chunk: ondisk.ChunkItem = .{
@@ -645,46 +803,14 @@ pub const Tx = struct {
             .io_align = 65536,
             .io_width = 65536,
             .sector_size = self.fs.sb.sectorsize,
-            .num_stripes = @intCast(num_stripes),
-            .sub_stripes = 1,
+            .num_stripes = @intCast(owned_stripes.len),
+            .sub_stripes = sub_stripes,
             .stripes = owned_stripes,
         };
 
+        // Register chunk & block group in ChunkMap + SpaceAllocator BEFORE mutating DEV_TREE/CHUNK_TREE,
+        // so COWing DEV_TREE during a metadata chunk allocation can allocate directly from the new chunk without recursing!
         const chunk_bytes = try extent_ondisk.marshalChunkItem(self.allocator, new_chunk);
-        defer self.allocator.free(chunk_bytes);
-        try chunk_tree.put(.{
-            .objectid = c.first_chunk_tree_objectid,
-            .key_type = c.chunk_item_key,
-            .offset = new_logical,
-        }, chunk_bytes);
-
-        var dev_item = self.fs.sb.dev_item;
-        dev_item.bytes_used += chunk_len * num_stripes;
-        var dev_buf: [c.dev_item_size]u8 = undefined;
-        dev_item.write(&dev_buf);
-        try chunk_tree.put(.{
-            .objectid = c.dev_items_objectid,
-            .key_type = c.dev_item_key,
-            .offset = devid,
-        }, &dev_buf);
-        self.fs.sb.dev_item.bytes_used = dev_item.bytes_used;
-
-        for (owned_stripes) |s| {
-            const de: extent_ondisk.DevExtent = .{
-                .chunk_tree = c.chunk_tree_objectid,
-                .chunk_objectid = c.first_chunk_tree_objectid,
-                .chunk_offset = new_logical,
-                .length = chunk_len,
-                .chunk_tree_uuid = self.fs.chunk_tree_uuid,
-            };
-            const de_bytes = de.toBytes();
-            try dev_tree.put(.{
-                .objectid = devid,
-                .key_type = c.dev_extent_key,
-                .offset = s.offset,
-            }, &de_bytes);
-        }
-
         try self.fs.chunks.addOwned(new_chunk);
         self.chunk_tree_dirty = true;
         _ = try self.space.addBg(.{
@@ -694,25 +820,155 @@ pub const Tx = struct {
             .chunk_objectid = c.first_chunk_tree_objectid,
             .flags = chunk_type,
         });
+
+        try chunk_tree.put(.{
+            .objectid = c.first_chunk_tree_objectid,
+            .key_type = c.chunk_item_key,
+            .offset = new_logical,
+        }, chunk_bytes);
+
+        // Update DEV_ITEM.bytes_used and DEV_EXTENT for every involved stripe!
+        for (owned_stripes) |s| {
+            const slot = self.fs.getDeviceSlot(s.devid) orelse return fs_mod.FsError.MissingDevice;
+            slot.dev_item.bytes_used += stripe_size;
+
+            const de: extent_ondisk.DevExtent = .{
+                .chunk_tree = c.chunk_tree_objectid,
+                .chunk_objectid = c.first_chunk_tree_objectid,
+                .chunk_offset = new_logical,
+                .length = stripe_size,
+                .chunk_tree_uuid = self.fs.chunk_tree_uuid,
+            };
+            const de_bytes = de.toBytes();
+            try dev_tree.put(.{
+                .objectid = s.devid,
+                .key_type = c.dev_extent_key,
+                .offset = s.offset,
+            }, &de_bytes);
+        }
+
+        // Write updated DEV_ITEMs into CHUNK_TREE (deduped per devid in case of DUP).
+        for (self.fs.devices.items) |slot| {
+            var dev_buf: [c.dev_item_size]u8 = undefined;
+            slot.dev_item.write(&dev_buf);
+            try chunk_tree.put(.{
+                .objectid = c.dev_items_objectid,
+                .key_type = c.dev_item_key,
+                .offset = slot.devid,
+            }, &dev_buf);
+        }
+        if (self.fs.devices.items.len > 0) {
+            self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+        }
     }
 
-    /// Executes the full COW commit pipeline:
-    ///   1. Write new data extents to disk (into newly allocated, uncommitted blocks).
-    ///   2. Flush CSUM_TREE additions.
-    ///   3. Convergence loop: EXTENT_TREE -> CSUM_TREE removals -> BLOCK_GROUP_TREE -> FREE_SPACE_TREE -> ROOT_TREE.
-    ///   4. Serialize dirty tree blocks directly into zero-copy BlockNodes & write to disk (all DUP mirrors).
-    ///   5. Optional barrier sync (`do_sync`).
-    ///   6. Update & write Superblock (with rotated backup roots) to all valid superblock offsets.
-    ///   7. Optional final barrier sync (`do_sync`).
-    ///   8. Incrementally update FS roots/subvols/SpaceAllocator and insert new BlockNodes into ShardedNodeCache.
+    /// Removes a completely empty Block Group + Chunk + DevExtents + FreeSpaceTree entries (used by balance).
+    pub fn removeEmptyBlockGroupTx(self: *Tx, bg_start: u64, bg_len: u64) !void {
+        const ch = try self.fs.chunks.findChunk(bg_start, bg_len);
+        const stripes_copy = try self.allocator.dupe(ondisk.Stripe, ch.stripes);
+        const profile = ch.chunk_type & c.block_group_profile_mask;
+        const stripe_disk_len: u64 = switch (profile) {
+            c.block_group_raid0 => ch.length / stripes_copy.len,
+            c.block_group_raid10 => blk: {
+                const sub: u64 = if (ch.sub_stripes >= 2) ch.sub_stripes else 2;
+                break :blk ch.length / (stripes_copy.len / sub);
+            },
+            else => ch.length,
+        };
+
+        const has_bgt = (self.fs.sb.compat_ro_flags & c.compat_ro_block_group_tree) != 0 and self.fs.has_block_group;
+        const bg_tree = try self.tree(if (has_bgt) c.block_group_tree_objectid else c.extent_tree_objectid);
+        _ = try bg_tree.delete(.{
+            .objectid = bg_start,
+            .key_type = c.block_group_item_key,
+            .offset = bg_len,
+        });
+
+        const has_fst = (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree) != 0 and
+            (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree_valid) != 0 and
+            self.fs.has_free_space;
+        if (has_fst) {
+            const fst = try self.tree(c.free_space_tree_objectid);
+            var to_del: std.ArrayList(ondisk.DiskKey) = .empty;
+            const ScanCtx = struct {
+                alloc: std.mem.Allocator,
+                list: *std.ArrayList(ondisk.DiskKey),
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                    switch (item.key.key_type) {
+                        c.free_space_info_key, c.free_space_extent_key, c.free_space_bitmap_key => {
+                            try ctx.list.append(ctx.alloc, item.key);
+                        },
+                        else => {},
+                    }
+                }
+            };
+            var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &to_del };
+            try fst.scanRange(
+                .{ .objectid = bg_start, .key_type = 0, .offset = 0 },
+                .{ .objectid = bg_start + bg_len - 1, .key_type = std.math.maxInt(u8), .offset = std.math.maxInt(u64) },
+                &sctx,
+                ScanCtx.onItem,
+            );
+            for (to_del.items) |k| {
+                _ = try fst.delete(k);
+            }
+        }
+
+        const chunk_tree = try self.tree(c.chunk_tree_objectid);
+        const dev_tree = try self.tree(c.dev_tree_objectid);
+        _ = try chunk_tree.delete(.{
+            .objectid = c.first_chunk_tree_objectid,
+            .key_type = c.chunk_item_key,
+            .offset = bg_start,
+        });
+
+        for (stripes_copy) |s| {
+            _ = try dev_tree.delete(.{
+                .objectid = s.devid,
+                .key_type = c.dev_extent_key,
+                .offset = s.offset,
+            });
+            if (self.fs.getDeviceSlot(s.devid)) |slot| {
+                slot.dev_item.bytes_used -|= stripe_disk_len;
+            }
+        }
+        for (self.fs.devices.items) |slot| {
+            var dev_buf: [c.dev_item_size]u8 = undefined;
+            slot.dev_item.write(&dev_buf);
+            try chunk_tree.put(.{
+                .objectid = c.dev_items_objectid,
+                .key_type = c.dev_item_key,
+                .offset = slot.devid,
+            }, &dev_buf);
+        }
+        if (self.fs.devices.items.len > 0) {
+            self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+        }
+
+        _ = self.space.removeBg(bg_start);
+        _ = self.fs.chunks.removeChunk(bg_start);
+        self.chunk_tree_dirty = true;
+    }
+
+    /// Executes the full COW commit pipeline across single or multiple member devices:
+    ///   1. Write new data extents to disk (all stripes & mirrors).
+    ///   2. Flush CSUM_TREE & RAID_STRIPE_TREE additions.
+    ///   3. Convergence loop: EXTENT_TREE -> CSUM_TREE/RST removals -> optional metadata BG relocation -> BLOCK_GROUP_TREE -> FREE_SPACE_TREE -> ROOT_TREE.
+    ///   4. Serialize dirty tree blocks into zero-copy BlockNodes & write to disk (all stripes & mirrors).
+    ///   5. Barrier sync on ALL member devices (`do_sync`).
+    ///   6. Write per-device Superblocks (each with its own `dev_item`) to all valid superblock offsets on ALL member devices.
+    ///   7. Final barrier sync on ALL member devices (`do_sync`).
+    ///   8. Incrementally update in-memory FS roots, subvols, SpaceAllocator, and ShardedNodeCache.
     pub fn commit(self: *Tx, do_sync: bool) !void {
+        const pool = self.fs.devicePool();
         for (self.pending_data_io.items) |dw| {
-            try self.fs.chunks.writeLogical(self.fs.dev, dw.logical, dw.data);
+            try self.fs.chunks.writeLogical(pool, dw.logical, dw.data);
         }
 
         try self.flushCsumWrites();
+        try self.flushRstWrites();
 
-        const max_iters: usize = 16;
+        const max_iters: usize = 32;
         const is_skinny = (self.fs.sb.incompat_flags & c.incompat_skinny_metadata) != 0;
         const has_fst = (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree) != 0 and
             (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree_valid) != 0 and
@@ -739,6 +995,17 @@ pub const Tx = struct {
                 const rems = try self.csum_removes.toOwnedSlice(self.allocator);
                 try self.applyCsumRemoves(rems);
                 changed = true;
+            }
+
+            if (self.rst_removes.items.len > 0) {
+                const rrems = try self.rst_removes.toOwnedSlice(self.allocator);
+                try self.applyRstRemoves(rrems);
+                changed = true;
+            }
+
+            if (self.relocating_meta_bg) |rbg| {
+                const moved = try self.relocateAllMetadataInRange(rbg.start, rbg.end);
+                if (moved > 0) changed = true;
             }
 
             if (!is_skinny) {
@@ -819,7 +1086,29 @@ pub const Tx = struct {
                 changed = true;
             }
 
-            if (!changed and self.delayed_refs.items.len == 0 and self.csum_removes.items.len == 0) break;
+            if (!changed and self.delayed_refs.items.len == 0 and self.csum_removes.items.len == 0 and self.rst_removes.items.len == 0) {
+                if (self.relocating_data_bg) |dbg| {
+                    if (self.space.findBg(dbg.start)) |bg| {
+                        if (bg.item.used == 0) {
+                            try self.removeEmptyBlockGroupTx(dbg.start, dbg.end - dbg.start);
+                            self.relocating_data_bg = null;
+                            continue;
+                        }
+                    }
+                    self.relocating_data_bg = null;
+                }
+                if (self.relocating_meta_bg) |rbg| {
+                    if (self.space.findBg(rbg.start)) |bg| {
+                        if (bg.item.used == 0) {
+                            try self.removeEmptyBlockGroupTx(rbg.start, rbg.end - rbg.start);
+                            self.relocating_meta_bg = null;
+                            continue;
+                        }
+                    }
+                    self.relocating_meta_bg = null;
+                }
+                break;
+            }
             if (iter == max_iters - 1) return TxError.CommitConvergenceFailed;
         }
 
@@ -837,18 +1126,23 @@ pub const Tx = struct {
         while (nit.next()) |e| {
             const blk = try btree.marshalToBlockNode(self.fs.allocator, e.value_ptr.*, node_size, csum_type);
             errdefer blk.release();
-            try self.fs.chunks.writeLogical(self.fs.dev, e.key_ptr.*, blk.rawBuf());
+            try self.fs.chunks.writeLogical(pool, e.key_ptr.*, blk.rawBuf());
             staged.appendAssumeCapacity(.{ .bytenr = e.key_ptr.*, .blk = blk });
         }
 
-        // 5. Barrier sync before superblock writes (when durable sync requested).
-        if (do_sync) try self.fs.dev.sync();
+        // 5. Barrier sync on ALL member devices before writing Superblocks.
+        if (do_sync) try self.fs.syncAllDevices();
 
-        // 6. Prepare updated superblock and write to all mirrors.
+        // 6. Prepare updated Superblock and atomically write per-device Superblocks to ALL member devices!
         var new_sb = self.fs.sb;
         new_sb.generation = self.gen;
         new_sb.bytes_used = self.space.totalUsedBytes();
         new_sb.incompat_flags |= self.incompat_flags_or;
+        var total_bytes_sum: u64 = 0;
+        for (self.fs.devices.items) |slot| total_bytes_sum += slot.dev_item.total_bytes;
+        if (total_bytes_sum > 0 and self.fs.devices.items.len == new_sb.num_devices) {
+            new_sb.total_bytes = total_bytes_sum;
+        }
         if (self.clear_log_root) {
             new_sb.log_root = 0;
             new_sb.log_root_transid = 0;
@@ -878,17 +1172,23 @@ pub const Tx = struct {
         self.updateSuperRoots(&new_sb);
 
         var raw_sb: [c.superblock_size]u8 = undefined;
-        for (c.superblock_offsets) |sb_off| {
-            if (sb_off + c.superblock_size > self.fs.dev.size()) continue;
-            try new_sb.marshal(sb_off, &raw_sb);
-            _ = try self.fs.dev.writeAt(&raw_sb, sb_off);
+        for (self.fs.devices.items) |*slot| {
+            var dev_sb = new_sb;
+            dev_sb.dev_item = slot.dev_item;
+            for (c.superblock_offsets) |sb_off| {
+                if (sb_off + c.superblock_size > slot.dev.size()) continue;
+                try dev_sb.marshal(sb_off, &raw_sb);
+                _ = try slot.dev.writeAt(&raw_sb, sb_off);
+            }
+            slot.sb_gen = self.gen;
         }
 
-        // 7. Final barrier sync.
-        if (do_sync) try self.fs.dev.sync();
+        // 7. Final barrier sync on ALL member devices.
+        if (do_sync) try self.fs.syncAllDevices();
 
         // 8. Incrementally update in-memory FS roots & cache (zero ROOT_TREE rescan!).
         new_sb.bytenr = c.superblock_offset_0;
+        if (self.fs.devices.items.len > 0) new_sb.dev_item = self.fs.devices.items[0].dev_item;
         self.fs.sb = new_sb;
         for (staged.items) |sb_item| {
             self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
@@ -936,6 +1236,7 @@ pub const Tx = struct {
                 c.free_space_tree_objectid => applyRootUpdate(&self.fs.free_space_root, ct, self.gen, false),
                 c.block_group_tree_objectid => applyRootUpdate(&self.fs.block_group_root, ct, self.gen, false),
                 c.uuid_tree_objectid => applyRootUpdate(&self.fs.uuid_root, ct, self.gen, false),
+                c.raid_stripe_tree_objectid => applyRootUpdate(&self.fs.raid_stripe_root, ct, self.gen, false),
                 else => {
                     if (self.fs.subvols.getPtr(owner)) |sv| {
                         applyRootUpdate(sv, ct, self.gen, true);
@@ -1345,6 +1646,9 @@ pub const Tx = struct {
                         const pin = ei.generation < self.gen;
                         try self.space.freeRange(ref.bytenr, ref.length, pin);
                         try self.csum_removes.append(self.allocator, .{ .start = ref.bytenr, .end = ref.bytenr + ref.length });
+                        if (self.fs.has_raid_stripe) {
+                            try self.rst_removes.append(self.allocator, .{ .start = ref.bytenr, .end = ref.bytenr + ref.length });
+                        }
                     }
                 },
                 .shared_data_ref_add => {
@@ -1444,6 +1748,9 @@ pub const Tx = struct {
                         const pin = ei.generation < self.gen;
                         try self.space.freeRange(ref.bytenr, ref.length, pin);
                         try self.csum_removes.append(self.allocator, .{ .start = ref.bytenr, .end = ref.bytenr + ref.length });
+                        if (self.fs.has_raid_stripe) {
+                            try self.rst_removes.append(self.allocator, .{ .start = ref.bytenr, .end = ref.bytenr + ref.length });
+                        }
                     }
                 },
             }
@@ -1499,6 +1806,191 @@ pub const Tx = struct {
             }
         }
         self.csum_writes.clearRetainingCapacity();
+    }
+
+    /// Writes Linux 6.7+ RAID_STRIPE_KEY (230) entries into RAID_STRIPE_TREE (12) for newly allocated DATA extents.
+    fn flushRstWrites(self: *Tx) !void {
+        if (self.rst_writes.items.len == 0 or !self.fs.has_raid_stripe) return;
+        const rst_tree = try self.tree(c.raid_stripe_tree_objectid);
+
+        for (self.rst_writes.items) |iv| {
+            var pos = iv.start;
+            while (pos < iv.end) {
+                const ch = try self.fs.chunks.findChunk(pos, iv.end - pos);
+                const seg = try self.fs.chunks.mapSegment(pos, iv.end - pos);
+                if (seg.length == 0) break;
+
+                var strides_buf: [4]ondisk.RaidStride = undefined;
+                for (seg.slice(), 0..) |copy, i| {
+                    strides_buf[i] = .{ .devid = copy.devid, .physical = copy.offset };
+                }
+                const se: ondisk.StripeExtent = .{
+                    .encoding = ondisk.stripeEncodingFromChunkType(ch.chunk_type),
+                    .strides = strides_buf[0..seg.count],
+                };
+                const bytes = try se.marshal(self.allocator);
+                try rst_tree.put(.{
+                    .objectid = pos,
+                    .key_type = c.raid_stripe_key,
+                    .offset = seg.length,
+                }, bytes);
+                pos += seg.length;
+            }
+        }
+        self.rst_writes.clearRetainingCapacity();
+    }
+
+    /// Removes or trims RAID_STRIPE_KEY (230) items overlapping freed DATA extents.
+    fn applyRstRemoves(self: *Tx, rems: []const Interval) !void {
+        if (!self.fs.has_raid_stripe) return;
+        const rst_tree = try self.tree(c.raid_stripe_tree_objectid);
+
+        for (rems) |rem| {
+            if (rem.end <= rem.start) continue;
+            var overlapping: std.ArrayList(btree.LeafItem) = .empty;
+
+            if (try rst_tree.searchLower(.{
+                .objectid = rem.start,
+                .key_type = c.raid_stripe_key,
+                .offset = std.math.maxInt(u64),
+            })) |prev| {
+                defer prev.deinit();
+                if (prev.key.key_type == c.raid_stripe_key and prev.key.objectid + prev.key.offset > rem.start) {
+                    const dup: []u8 = if (prev.data.len > 0) try self.allocator.dupe(u8, prev.data) else &.{};
+                    try overlapping.append(self.allocator, .{ .key = prev.key, .data = dup });
+                }
+            }
+
+            const min_obj = if (overlapping.items.len == 0) rem.start else rem.start + 1;
+            if (rem.end > min_obj) {
+                const ScanCtx = struct {
+                    alloc: std.mem.Allocator,
+                    list: *std.ArrayList(btree.LeafItem),
+                    fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                        if (item.key.key_type != c.raid_stripe_key) return;
+                        const dup: []u8 = if (item.data.len > 0) try ctx.alloc.dupe(u8, item.data) else &.{};
+                        try ctx.list.append(ctx.alloc, .{ .key = item.key, .data = dup });
+                    }
+                };
+                var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &overlapping };
+                try rst_tree.scanRange(
+                    .{ .objectid = min_obj, .key_type = c.raid_stripe_key, .offset = 0 },
+                    .{ .objectid = rem.end - 1, .key_type = c.raid_stripe_key, .offset = std.math.maxInt(u64) },
+                    &sctx,
+                    ScanCtx.onItem,
+                );
+            }
+
+            for (overlapping.items) |it| {
+                const s_start = it.key.objectid;
+                const s_len = it.key.offset;
+                const s_end = s_start + s_len;
+                if (s_end <= rem.start or s_start >= rem.end) continue;
+
+                _ = try rst_tree.delete(it.key);
+                const se = try ondisk.StripeExtent.parse(self.allocator, it.data);
+
+                if (s_start < rem.start) {
+                    const left_len = rem.start - s_start;
+                    const lb = try se.marshal(self.allocator);
+                    try rst_tree.put(.{ .objectid = s_start, .key_type = c.raid_stripe_key, .offset = left_len }, lb);
+                }
+                if (s_end > rem.end) {
+                    const skip = rem.end - s_start;
+                    const right_len = s_end - rem.end;
+                    const r_strides = try self.allocator.dupe(ondisk.RaidStride, se.strides);
+                    for (r_strides) |*st| st.physical += skip;
+                    const rse: ondisk.StripeExtent = .{ .encoding = se.encoding, .strides = r_strides };
+                    const rb = try rse.marshal(self.allocator);
+                    try rst_tree.put(.{ .objectid = rem.end, .key_type = c.raid_stripe_key, .offset = right_len }, rb);
+                }
+            }
+        }
+    }
+
+    /// Relocates all tree blocks falling inside `[bg_start, bg_end)` across every active metadata & subvolume tree
+    /// (plus DATA_RELOC_TREE or any other root items present in ROOT_TREE!).
+    fn relocateAllMetadataInRange(self: *Tx, bg_start: u64, bg_end: u64) !usize {
+        var total_moved: usize = 0;
+
+        // 1. Relocate all subvolume trees first.
+        var sv_ids: std.ArrayList(u64) = .empty;
+        var sv_it = self.fs.subvols.keyIterator();
+        while (sv_it.next()) |k| try sv_ids.append(self.allocator, k.*);
+        std.mem.sort(u64, sv_ids.items, {}, std.sort.asc(u64));
+        for (sv_ids.items) |sv_id| {
+            const ct = try self.tree(sv_id);
+            total_moved += try ct.relocateBlocksInRange(bg_start, bg_end);
+        }
+
+        // 2. Relocate all auxiliary trees (including DATA_RELOC_TREE if its root block sits inside the old BG!).
+        const root_tree = try self.tree(c.root_tree_objectid);
+        const ExtraRoot = struct { key: ondisk.DiskKey, ri: ondisk.RootItem };
+        var extras: std.ArrayList(ExtraRoot) = .empty;
+        const ScanExtra = struct {
+            alloc: std.mem.Allocator,
+            fs: *FS,
+            list: *std.ArrayList(ExtraRoot),
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                if (item.key.key_type != c.root_item_key) return;
+                const oid = item.key.objectid;
+                if (oid == c.extent_tree_objectid or oid == c.dev_tree_objectid or
+                    oid == c.csum_tree_objectid or oid == c.free_space_tree_objectid or
+                    oid == c.block_group_tree_objectid or oid == c.uuid_tree_objectid or
+                    oid == c.raid_stripe_tree_objectid or ctx.fs.subvols.contains(oid)) return;
+                const ri = try ondisk.RootItem.parse(item.data);
+                if (ri.bytenr != 0) {
+                    try ctx.list.append(ctx.alloc, .{ .key = item.key, .ri = ri });
+                }
+            }
+        };
+        var sctx: ScanExtra = .{ .alloc = self.allocator, .fs = self.fs, .list = &extras };
+        try root_tree.scanRange(
+            .{ .objectid = 0, .key_type = 0, .offset = 0 },
+            .{ .objectid = std.math.maxInt(u64), .key_type = std.math.maxInt(u8), .offset = std.math.maxInt(u64) },
+            &sctx,
+            ScanExtra.onItem,
+        );
+        for (extras.items) |ex| {
+            var tmp_ct: CowTree = .{
+                .tx = self,
+                .owner = ex.key.objectid,
+                .root = ex.ri.bytenr,
+                .level = ex.ri.level,
+                .bytes_used = ex.ri.bytes_used,
+            };
+            const m = try tmp_ct.relocateBlocksInRange(bg_start, bg_end);
+            if (m > 0) {
+                var new_ri = ex.ri;
+                new_ri.bytenr = tmp_ct.root;
+                new_ri.level = tmp_ct.level;
+                new_ri.bytes_used = tmp_ct.bytes_used;
+                new_ri.generation = self.gen;
+                if (new_ri.is_v2) new_ri.generation_v2 = self.gen;
+                const rb = try new_ri.marshal(self.allocator);
+                try root_tree.put(ex.key, rb);
+                total_moved += m;
+            }
+        }
+
+        // 3. Relocate core metadata trees (UUID, RST, FST, BGT, CSUM, DEV, EXTENT, ROOT).
+        if (self.fs.has_uuid_tree) {
+            total_moved += try (try self.tree(c.uuid_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        }
+        if (self.fs.has_raid_stripe) {
+            total_moved += try (try self.tree(c.raid_stripe_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        }
+        if (self.fs.has_free_space) {
+            total_moved += try (try self.tree(c.free_space_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        }
+        if (self.fs.has_block_group) {
+            total_moved += try (try self.tree(c.block_group_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        }
+        total_moved += try (try self.tree(c.csum_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        total_moved += try (try self.tree(c.dev_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        total_moved += try (try self.tree(c.extent_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        total_moved += try root_tree.relocateBlocksInRange(bg_start, bg_end);
+        return total_moved;
     }
 
     fn applyCsumRemoves(self: *Tx, rems: []const Interval) !void {

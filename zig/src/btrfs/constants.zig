@@ -25,6 +25,7 @@ pub const quota_tree_objectid: u64 = 8;
 pub const uuid_tree_objectid: u64 = 9;
 pub const free_space_tree_objectid: u64 = 10;
 pub const block_group_tree_objectid: u64 = 11;
+pub const raid_stripe_tree_objectid: u64 = 12;
 
 pub const tree_log_objectid: u64 = ~@as(u64, 5); // -6 (root of log trees)
 
@@ -66,9 +67,24 @@ pub const free_space_bitmap_key: u8 = 200;
 pub const dev_extent_key: u8 = 204;
 pub const dev_item_key: u8 = 216;
 pub const chunk_item_key: u8 = 228;
+pub const raid_stripe_key: u8 = 230;
 pub const uuid_key_subvol: u8 = 251;
 pub const uuid_key_received_subvol: u8 = 252;
 pub const string_item_key: u8 = 253;
+
+// RAID_STRIPE_TREE stripe_extent::encoding values (matching Linux uapi/linux/btrfs_tree.h).
+pub const stripe_encoding_none: u8 = 0;
+pub const stripe_encoding_raid0: u8 = 1;
+pub const stripe_encoding_raid1: u8 = 2;
+pub const stripe_encoding_dup: u8 = 3;
+pub const stripe_encoding_raid10: u8 = 4;
+pub const stripe_encoding_raid5: u8 = 5;
+pub const stripe_encoding_raid6: u8 = 6;
+pub const stripe_encoding_raid1c3: u8 = 7;
+pub const stripe_encoding_raid1c4: u8 = 8;
+
+pub const raid_stripe_hdr_size: usize = 8;
+pub const raid_stride_size: usize = 16;
 
 // Maximum uncompressed window per Btrfs compressed regular extent (128 KiB).
 pub const max_compressed_extent: u64 = 128 * 1024;

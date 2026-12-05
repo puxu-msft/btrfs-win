@@ -641,7 +641,8 @@ test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_roo
         const csum_type = fs.sb.csum_type;
 
         // Write logged data bytes directly to free data extent
-        try fs.chunks.writeLogical(fs.dev, data_addr, logged_data);
+        const pool = fs.devicePool();
+        try fs.chunks.writeLogical(pool, data_addr, logged_data);
 
         // Compute csums for the 2 sectors
         const csum_sz = try csum.csumSize(csum_type);
@@ -714,7 +715,7 @@ test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_roo
 
         const sv_blk = try btree.marshalToBlockNode(alloc, &sv_log_node, nodesize, csum_type);
         defer sv_blk.release();
-        try fs.chunks.writeLogical(fs.dev, sv_log_addr, sv_blk.rawBuf());
+        try fs.chunks.writeLogical(pool, sv_log_addr, sv_blk.rawBuf());
 
         // Build root-of-log-trees leaf pointing to subvol 5's log leaf
         var log_root_node: btree.TreeNode = .{
@@ -743,7 +744,7 @@ test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_roo
 
         const lr_blk = try btree.marshalToBlockNode(alloc, &log_root_node, nodesize, csum_type);
         defer lr_blk.release();
-        try fs.chunks.writeLogical(fs.dev, log_root_addr, lr_blk.rawBuf());
+        try fs.chunks.writeLogical(pool, log_root_addr, lr_blk.rawBuf());
 
         // Stamp sb.log_root != 0 directly onto superblocks (simulating crash right after fsync!)
         var dirty_sb = fs.sb;

@@ -197,17 +197,18 @@ test "DUP mirror recovery and backup superblock fallback" {
     // Restore primary superblock
     _ = try dev.writeAt(&saved_magic, c.superblock_offset_0 + 0x40);
 
-    // Corrupt stripe 0 of root tree block -> DUP mirror recovery via stripe 1
-    const mapping = try fs.chunks.mapPhysical(fs.sb.root, fs.sb.nodesize);
+    // Corrupt stripe 0 of root tree block -> DUP mirror recovery via stripe 1 (RO mode preserves bad stripe 0)
+    const mapping = try fs.chunks.mapSegment(fs.sb.root, fs.sb.nodesize);
     if (mapping.count == 2) {
         var orig: [64]u8 = undefined;
-        _ = try dev.readAt(&orig, mapping.offsets[0] + 128);
+        _ = try dev.readAt(&orig, mapping.copies[0].offset + 128);
         var bad: [64]u8 = undefined;
         for (orig, 0..) |b, i| bad[i] = b ^ 0xff;
-        _ = try dev.writeAt(&bad, mapping.offsets[0] + 128);
+        _ = try dev.writeAt(&bad, mapping.copies[0].offset + 128);
 
         {
-            const fs3 = try FS.open(alloc, dev);
+            var ro_dev = blockdev.MemoryDevice.init(raw, 512, true);
+            const fs3 = try FS.open(alloc, ro_dev.device());
             defer fs3.close();
             const small = try fs3.readFile(alloc, "/small.txt");
             defer alloc.free(small);
@@ -215,7 +216,7 @@ test "DUP mirror recovery and backup superblock fallback" {
         }
 
         // Corrupt stripe 1 too -> must fail with checksum error
-        _ = try dev.writeAt(&bad, mapping.offsets[1] + 128);
+        _ = try dev.writeAt(&bad, mapping.copies[1].offset + 128);
         try std.testing.expectError(error.ChecksumMismatch, FS.open(alloc, dev));
     }
 }

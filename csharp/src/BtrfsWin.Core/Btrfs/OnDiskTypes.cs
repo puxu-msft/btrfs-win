@@ -586,6 +586,26 @@ public sealed class ChunkItem
     public ushort SubStripes { get; set; }
     public Stripe[] Stripes { get; set; } = [];
 
+    /// <summary>
+    /// Physical length of each individual stripe (matching the corresponding DEV_EXTENT length on disk).
+    /// </summary>
+    public ulong PhysicalStripeLength
+    {
+        get
+        {
+            ulong profile = Type & BtrfsConstants.BlockGroupProfileMask;
+            if (profile == BtrfsConstants.BlockGroupRaid0 && Stripes.Length > 0)
+                return Length / (ulong)Stripes.Length;
+            if (profile == BtrfsConstants.BlockGroupRaid10 && Stripes.Length > 0)
+            {
+                int sub = Math.Max(1, (int)SubStripes);
+                int sets = Math.Max(1, Stripes.Length / sub);
+                return Length / (ulong)sets;
+            }
+            return Length;
+        }
+    }
+
     public static ChunkItem Parse(ulong logical, ReadOnlySpan<byte> b, out int consumed)
     {
         if (b.Length < BtrfsConstants.ChunkFixedSize)
@@ -1394,6 +1414,45 @@ public sealed class DevExtent
         BinaryPrimitives.WriteUInt64LittleEndian(s[16..24], ChunkOffset);
         BinaryPrimitives.WriteUInt64LittleEndian(s[24..32], Length);
         ChunkTreeUuid.AsSpan(0, 16).CopyTo(s[32..48]);
+        return b;
+    }
+}
+
+public readonly record struct RaidStride(ulong DevId, ulong Physical);
+
+public sealed class StripeExtent
+{
+    public byte Encoding { get; set; }
+    public RaidStride[] Strides { get; set; } = [];
+
+    public static StripeExtent Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 8 || (b.Length - 8) % 16 != 0)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: invalid RAID_STRIPE_KEY item size {b.Length}");
+        byte enc = b[0];
+        int count = (b.Length - 8) / 16;
+        var strides = new RaidStride[count];
+        for (int i = 0; i < count; i++)
+        {
+            int off = 8 + i * 16;
+            strides[i] = new RaidStride(
+                BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off, 8)),
+                BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off + 8, 8)));
+        }
+        return new StripeExtent { Encoding = enc, Strides = strides };
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[8 + Strides.Length * 16];
+        Span<byte> s = b;
+        s[0] = Encoding;
+        for (int i = 0; i < Strides.Length; i++)
+        {
+            int off = 8 + i * 16;
+            BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off, 8), Strides[i].DevId);
+            BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off + 8, 8), Strides[i].Physical);
+        }
         return b;
     }
 }

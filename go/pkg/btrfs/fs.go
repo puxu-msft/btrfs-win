@@ -110,10 +110,10 @@ const (
 	defaultFlushInterval         = 1 * time.Second  // background writeback flush interval
 )
 
-// FS represents an opened Btrfs filesystem.
+// FS represents an opened Btrfs filesystem (single- or multi-device).
 type FS struct {
 	mu       sync.RWMutex
-	dev      blockdev.Device
+	devices  *DeviceSet
 	readOnly bool
 
 	sb            *Superblock
@@ -130,6 +130,8 @@ type FS struct {
 	hasFreeSpace   bool
 	blockGroupRoot RootItem
 	hasBlockGroup  bool
+	raidStripeRoot RootItem
+	hasRaidStripe  bool
 
 	// Subvolume roots keyed by subvolume objectid (5, 256, ...)
 	subvols map[uint64]RootItem
@@ -139,6 +141,10 @@ type FS struct {
 
 	// Default compression algorithm for new writes (CompressNone|CompressZlib|CompressLZO|CompressZstd)
 	defaultCompress uint8
+	// Online discard/TRIM after transaction commits (mount -discard)
+	discardOnCommit bool
+	// Suppresses automatic RW read-time self-healing during read-only scrub inspection
+	suppressSelfHeal bool
 
 	// Concurrent sharded LRU caches (safe under RLock without taking mu.Lock)
 	nodeCache *shardedNodeCache
@@ -170,32 +176,49 @@ type subvolLinkKey struct {
 	name         string
 }
 
-// Open mounts a Btrfs filesystem from blockdev.Device.
+// OpenOptions customizes filesystem open behavior.
+type OpenOptions struct {
+	// SuppressSelfHeal disables automatic read-time self-healing (used by scrub so all bad replicas are reported).
+	SuppressSelfHeal bool
+}
+
+// Open mounts a single-device Btrfs filesystem from blockdev.Device.
 func Open(dev blockdev.Device) (*FS, error) {
-	sb, err := readBestSuperblock(dev)
+	return OpenMulti([]blockdev.Device{dev})
+}
+
+// OpenMulti mounts a single- or multi-device Btrfs volume from all member devices.
+func OpenMulti(devs []blockdev.Device) (*FS, error) {
+	return OpenMultiWithOptions(devs, OpenOptions{})
+}
+
+// OpenMultiWithOptions mounts a single- or multi-device Btrfs volume with custom open options.
+func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error) {
+	ds, sb, err := NewDeviceSet(devs)
 	if err != nil {
 		return nil, err
 	}
-	if sb.NumDevices != 1 {
-		return nil, fmt.Errorf("%w: multi-device filesystem (num_devices=%d) is not supported in v1", ErrUnsupported, sb.NumDevices)
+	if uint64(ds.Count()) < sb.NumDevices {
+		return nil, fmt.Errorf("btrfs: incomplete multi-device volume (provided %d of %d devices)", ds.Count(), sb.NumDevices)
 	}
-	unsupportedIncompat := IncompatRAID56 | IncompatRAID1C34 | IncompatZoned | IncompatExtentTreeV2 | IncompatRAIDStripeTree
+	unsupportedIncompat := IncompatRAID56 | IncompatZoned | IncompatExtentTreeV2
 	if sb.IncompatFlags&unsupportedIncompat != 0 {
 		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, sb.IncompatFlags&unsupportedIncompat)
 	}
 
 	fs := &FS{
-		dev:            dev,
-		readOnly:       dev.ReadOnly(),
-		sb:             sb,
-		chunks:         NewChunkMap(sb.DevItem.DevID),
-		subvols:        make(map[uint64]RootItem),
-		nodeCache:      newShardedNodeCache(defaultNodeCacheCap),
-		compCache:      newShardedCompCache(defaultCompCacheMaxByte),
-		dirLower:       make(map[inodeKey]map[string]string),
-		dirtyFiles:     make(map[inodeKey]*dirtyFile),
-		dirtyByteLimit: defaultDirtyByteLimit,
-		dirtyMetaLimit: defaultDirtyMetaLimit,
+		devices:          ds,
+		readOnly:         ds.AnyReadOnly(),
+		sb:               sb,
+		chunks:           NewChunkMap(0),
+		subvols:          make(map[uint64]RootItem),
+		suppressSelfHeal: opts.SuppressSelfHeal,
+		nodeCache:        newShardedNodeCache(defaultNodeCacheCap),
+		compCache:        newShardedCompCache(defaultCompCacheMaxByte),
+		dirLower:         make(map[inodeKey]map[string]string),
+		dirtyFiles:       make(map[inodeKey]*dirtyFile),
+		dirtyByteLimit:   defaultDirtyByteLimit,
+		dirtyMetaLimit:   defaultDirtyMetaLimit,
 	}
 
 	// Bootstrap system chunks from superblock, then read full CHUNK_TREE.
@@ -220,6 +243,28 @@ func Open(dev blockdev.Device) (*FS, error) {
 		go fs.bgFlusher()
 	}
 	return fs, nil
+}
+
+// ReadOnly reports whether the filesystem is mounted read-only.
+func (fs *FS) ReadOnly() bool { return fs.readOnly }
+
+// Devices returns a snapshot of all member DevItems sorted by ascending DevID.
+func (fs *FS) Devices() []DevItem {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	members := fs.devices.Members()
+	out := make([]DevItem, len(members))
+	for i, m := range members {
+		out[i] = m.DevItem
+	}
+	return out
+}
+
+// SetDiscard enables or disables online discard/TRIM of freed extents after commit.
+func (fs *FS) SetDiscard(enabled bool) {
+	fs.mu.Lock()
+	fs.discardOnCommit = enabled
+	fs.mu.Unlock()
 }
 
 func (fs *FS) bgFlusher() {
@@ -356,6 +401,25 @@ func (fs *FS) loadChunkTree() error {
 		return err
 	}
 	fs.chunkTreeUUID = rootNode.Header.ChunkTreeUUID
+
+	// Load authoritative DEV_ITEMs for all devices and verify every expected device is open.
+	devMin := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: 0}
+	devMax := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: math.MaxUint64}
+	if err := fs.ScanRange(fs.sb.ChunkRoot, devMin, devMax, func(item LeafItem) error {
+		di, err := ParseDevItem(item.Data)
+		if err != nil {
+			return err
+		}
+		m, ok := fs.devices.Member(di.DevID)
+		if !ok {
+			return fmt.Errorf("btrfs: missing member device devid=%d (%s)", di.DevID, FormatUUID(di.UUID))
+		}
+		m.DevItem = di
+		return nil
+	}); err != nil {
+		return err
+	}
+
 	minKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: 0}
 	maxKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: math.MaxUint64}
 	return fs.ScanRange(fs.sb.ChunkRoot, minKey, maxKey, func(item LeafItem) error {
@@ -377,6 +441,7 @@ func (fs *FS) loadRootTree() error {
 	fs.hasUUIDTree = false
 	fs.hasFreeSpace = false
 	fs.hasBlockGroup = false
+	fs.hasRaidStripe = false
 
 	err := fs.ScanRange(fs.sb.Root, minKey, maxKey, func(item LeafItem) error {
 		if item.Key.Type == RootBackrefKey {
@@ -414,6 +479,9 @@ func (fs *FS) loadRootTree() error {
 		case BlockGroupTreeObjectID:
 			fs.blockGroupRoot = ri
 			fs.hasBlockGroup = true
+		case RaidStripeTreeObjectID:
+			fs.raidStripeRoot = ri
+			fs.hasRaidStripe = true
 		default:
 			if item.Key.ObjectID == FSTreeObjectID ||
 				(item.Key.ObjectID >= FirstFreeObjectID && item.Key.ObjectID <= LastFreeObjectID) {
@@ -1370,12 +1438,31 @@ func (fs *FS) readInodeData(subvolID, ino uint64, inode InodeItem, dst []byte, o
 	return int(toRead), nil
 }
 
-// readExtentVerified reads sector-aligned data at logical and verifies every sector against CSUM_TREE if verifyCsum is true.
+// mapLogicalForRead maps [logical, logical+length), consulting RAID_STRIPE_TREE when applicable.
+func (fs *FS) mapLogicalForRead(logical, length uint64) ([]MappedSegment, error) {
+	if fs.hasRaidStripe {
+		if c, err := fs.chunks.FindChunk(logical, length); err == nil && fs.needsRaidStripe(c.Type) {
+			return fs.lookupRaidStripeSegments(logical, length)
+		}
+	}
+	return fs.chunks.MapSegments(logical, length)
+}
+
+// readExtentVerified reads sector-aligned data at logical across stripes/mirrors,
+// verifying every sector against CSUM_TREE if verifyCsum is true and automatically
+// self-healing corrupted replicas in RW mode.
 func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	segs, err := fs.mapLogicalForRead(logical, uint64(len(buf)))
+	if err != nil {
+		return err
+	}
 	sectorSize := uint64(fs.sb.SectorSize)
 	csumRoot := fs.liveCsumRootLocked()
 	if !verifyCsum || csumRoot == 0 {
-		return fs.chunks.ReadLogical(fs.dev, logical, buf, nil)
+		return ReadSegmentsWhole(fs.devices, segs, buf, nil, false)
 	}
 	csumSz, err := CsumSize(fs.sb.CsumType)
 	if err != nil {
@@ -1392,20 +1479,122 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 	if err := fs.lookupDataCsumsInto(csumRoot, logical, numSectors, csumSz, expectedCsums); err != nil {
 		return err
 	}
-	return fs.chunks.ReadLogical(fs.dev, logical, buf, func(candidate []byte) error {
-		for off := uint64(0); off < uint64(len(candidate)); off += sectorSize {
-			secIdx := int(off / sectorSize)
+	heal := !fs.readOnly && !fs.suppressSelfHeal
+	return fs.readSegmentsVerified(segs, buf, expectedCsums, csumSz, sectorSize, heal)
+}
+
+func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []byte, csumSz int, sectorSize uint64, heal bool) error {
+	verifySlice := func(bufOff uint64, cand []byte) error {
+		for off := uint64(0); off < uint64(len(cand)); off += sectorSize {
+			secIdx := int((bufOff + off) / sectorSize)
 			exp := expectedCsums[secIdx*csumSz : (secIdx+1)*csumSz]
 			end := off + sectorSize
-			if end > uint64(len(candidate)) {
-				end = uint64(len(candidate))
+			if end > uint64(len(cand)) {
+				end = uint64(len(cand))
 			}
-			if err := VerifyCsum(fs.sb.CsumType, candidate[off:end], exp); err != nil {
-				return fmt.Errorf("data sector 0x%x: %w", logical+off, err)
+			if err := VerifyCsum(fs.sb.CsumType, cand[off:end], exp); err != nil {
+				return fmt.Errorf("data sector at +0x%x: %w", bufOff+off, err)
 			}
 		}
 		return nil
-	})
+	}
+
+	healedDevs := make(map[uint64]struct{})
+	for _, seg := range segs {
+		dst := buf[seg.BufOff : seg.BufOff+seg.Length]
+		var lastErr error
+		var badTargets []PhysTarget
+		segOK := false
+
+		for _, tgt := range seg.Targets {
+			dev, err := fs.devices.Get(tgt.DevID)
+			if err != nil {
+				lastErr = err
+				continue
+			}
+			if _, err := dev.ReadAt(dst, tgt.Offset); err != nil {
+				lastErr = err
+				badTargets = append(badTargets, tgt)
+				continue
+			}
+			if err := verifySlice(seg.BufOff, dst); err != nil {
+				lastErr = err
+				badTargets = append(badTargets, tgt)
+				continue
+			}
+			segOK = true
+			if heal && len(badTargets) > 0 {
+				for _, bt := range badTargets {
+					if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() {
+						if _, werr := bdev.WriteAt(dst, bt.Offset); werr == nil {
+							healedDevs[bt.DevID] = struct{}{}
+						}
+					}
+				}
+			}
+			break
+		}
+
+		if segOK {
+			continue
+		}
+
+		// Sector-by-sector recovery fallback when different mirrors have different bad sectors.
+		if len(seg.Targets) > 1 {
+			secBuf := make([]byte, sectorSize)
+			allSectorsOK := true
+			for off := uint64(0); off < seg.Length; off += sectorSize {
+				sLen := min(sectorSize, seg.Length-off)
+				secIdx := int((seg.BufOff + off) / sectorSize)
+				exp := expectedCsums[secIdx*csumSz : (secIdx+1)*csumSz]
+				var good []byte
+				var badSecTargets []PhysTarget
+				for _, tgt := range seg.Targets {
+					dev, err := fs.devices.Get(tgt.DevID)
+					if err != nil {
+						continue
+					}
+					if _, err := dev.ReadAt(secBuf[:sLen], tgt.Offset+int64(off)); err != nil {
+						badSecTargets = append(badSecTargets, PhysTarget{DevID: tgt.DevID, Offset: tgt.Offset + int64(off)})
+						continue
+					}
+					if err := VerifyCsum(fs.sb.CsumType, secBuf[:sLen], exp); err != nil {
+						badSecTargets = append(badSecTargets, PhysTarget{DevID: tgt.DevID, Offset: tgt.Offset + int64(off)})
+						continue
+					}
+					if good == nil {
+						good = append([]byte(nil), secBuf[:sLen]...)
+					}
+				}
+				if good == nil {
+					allSectorsOK = false
+					break
+				}
+				copy(dst[off:off+sLen], good)
+				if heal && len(badSecTargets) > 0 {
+					for _, bt := range badSecTargets {
+						if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() {
+							if _, werr := bdev.WriteAt(good, bt.Offset); werr == nil {
+								healedDevs[bt.DevID] = struct{}{}
+							}
+						}
+					}
+				}
+			}
+			if allSectorsOK {
+				continue
+			}
+		}
+
+		return fmt.Errorf("btrfs: segment logical 0x%x: %w", seg.Logical, lastErr)
+	}
+
+	for devID := range healedDevs {
+		if dev, err := fs.devices.Get(devID); err == nil {
+			_ = dev.Sync()
+		}
+	}
+	return nil
 }
 
 // lookupDataCsumsInto fills out with concatenated expected checksums for numSectors starting at logical.
@@ -1619,6 +1808,16 @@ func (fs *FS) Verify() (VerifyReport, error) {
 	}
 	if fs.hasBlockGroup {
 		if err := checkRoot("BLOCK_GROUP_TREE", fs.blockGroupRoot.Bytenr); err != nil {
+			return report, err
+		}
+	}
+	if fs.hasUUIDTree {
+		if err := checkRoot("UUID_TREE", fs.uuidRoot.Bytenr); err != nil {
+			return report, err
+		}
+	}
+	if fs.hasRaidStripe {
+		if err := checkRoot("RAID_STRIPE_TREE", fs.raidStripeRoot.Bytenr); err != nil {
 			return report, err
 		}
 	}

@@ -64,4 +64,16 @@ func (d *FileDevice) Sync() error {
 	}
 	return d.file.Sync()
 }
+func (d *FileDevice) Discard(off, length int64) error {
+	if d.readOnly {
+		return ErrReadOnly
+	}
+	if length <= 0 {
+		return nil
+	}
+	if off < 0 || off+length > d.size {
+		return fmt.Errorf("%w: discard off=%d len=%d size=%d", ErrOutOfBounds, off, length, d.size)
+	}
+	return nil
+}
 func (d *FileDevice) Close() error { return d.file.Close() }
