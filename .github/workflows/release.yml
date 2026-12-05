@@ -1,0 +1,149 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Build Windows Engines (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: windows-latest
+            rid: win-x64
+            zig_target: x86_64-windows-gnu
+          - arch: arm64
+            os: windows-11-arm
+            rid: win-arm64
+            zig_target: aarch64-windows-gnu
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Build Go engine (windows/${{ matrix.arch }})
+        working-directory: go
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+        run: |
+          New-Item -ItemType Directory -Force ..\dist-release | Out-Null
+          $out = "..\dist-release\btrfs-win-go-windows-${{ matrix.arch }}.exe"
+          go build -trimpath -ldflags="-s -w" -o $out .\cmd\btrfs-win-go
+          & $out inspect -backends
+
+      - name: Build C# NativeAOT engine (${{ matrix.rid }})
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist-release | Out-Null
+          dotnet publish csharp/src/BtrfsWin.Cli/BtrfsWin.Cli.csproj -c Release -r ${{ matrix.rid }} -o csharp/publish-${{ matrix.rid }} /p:TreatWarningsAsErrors=true
+          $out = "dist-release\btrfs-win-csharp-windows-${{ matrix.arch }}.exe"
+          Copy-Item -Force "csharp\publish-${{ matrix.rid }}\btrfs-win-csharp.exe" $out
+          & $out inspect -backends
+
+      - name: Build Zig ReleaseFast engine (${{ matrix.zig_target }})
+        working-directory: zig
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ..\dist-release | Out-Null
+          zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.zig_target }} -Dcodec_backend=oss
+          $out = "..\dist-release\btrfs-win-zig-windows-${{ matrix.arch }}.exe"
+          Copy-Item -Force ".\zig-out\bin\btrfs-win-zig.exe" $out
+          & $out inspect -backends
+
+      - name: Upload Windows ${{ matrix.arch }} binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: btrfs-win-windows-${{ matrix.arch }}
+          path: dist-release/btrfs-win-*-windows-${{ matrix.arch }}.exe
+          if-no-files-found: error
+
+  build-web:
+    name: Build Standalone Web UI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Build and verify web/
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+          bun run build
+
+      - name: Package btrfs-win-web-dist.zip (dist/ + Caddyfile)
+        run: |
+          mkdir -p dist-release/web-stage
+          cp -r web/dist dist-release/web-stage/dist
+          cp web/Caddyfile dist-release/web-stage/Caddyfile
+          (cd dist-release/web-stage && zip -r ../btrfs-win-web-dist.zip dist Caddyfile)
+
+      - name: Upload Web UI bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: btrfs-win-web-dist
+          path: dist-release/btrfs-win-web-dist.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs:
+      - build-windows
+      - build-web
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum btrfs-win-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          ARGS=("$TAG" "--title" "btrfs-win $TAG" "--generate-notes")
+          if [[ "$TAG" == *-* ]]; then
+            ARGS+=("--prerelease")
+          fi
+          gh release create "${ARGS[@]}" release-assets/*

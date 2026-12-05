@@ -16,13 +16,14 @@ internal static class TestPaths
             string dir = AppContext.BaseDirectory;
             for (int i = 0; i < 10; i++)
             {
-                if (File.Exists(Path.Combine(dir, "tests", "golden.ps1")))
+                if (File.Exists(Path.Combine(dir, "tests", "golden.ps1")) ||
+                    File.Exists(Path.Combine(dir, "csharp", "btrfs-win-csharp.sln")))
                     return dir;
                 string? parent = Directory.GetParent(dir)?.FullName;
                 if (parent is null) break;
                 dir = parent;
             }
-            throw new DirectoryNotFoundException("Could not locate repo root containing tests\\golden.ps1");
+            throw new DirectoryNotFoundException("Could not locate repo root containing tests\\golden.ps1 or csharp\\btrfs-win-csharp.sln");
         }
     }
 
@@ -45,6 +46,7 @@ internal static class TestPaths
     }
 }
 
+[Trait("Category", "WslOracle")]
 public sealed class ReadOnlyGoldenTests
 {
     private sealed class GoldenManifest
@@ -94,7 +96,13 @@ public sealed class ReadOnlyGoldenTests
 
     public static IEnumerable<object[]> GoldenImageNames()
     {
-        string manifestPath = Path.Combine(TestPaths.FixturesDir, "manifest.json");
+        string manifestPath = Path.Combine(TestPaths.RepoRoot, "tests", "fixtures", "manifest.json");
+        if (!File.Exists(manifestPath))
+        {
+            // Keep discovery safe on CI runners without generated fixtures when filtered out via Category!=WslOracle.
+            yield return ["__fixtures_missing__"];
+            yield break;
+        }
         var manifest = JsonSerializer.Deserialize<GoldenManifest>(File.ReadAllText(manifestPath))!;
         foreach (string name in manifest.Images.Keys.Order())
             yield return [name];

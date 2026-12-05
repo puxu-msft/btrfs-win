@@ -12,6 +12,7 @@ using Xunit.Abstractions;
 namespace BtrfsWin.Tests;
 
 [Collection("WslOracle")]
+[Trait("Category", "WslOracle")]
 public sealed class Phase4ModernBtrfsTests(ITestOutputHelper output)
 {
     private static string TempImage(string tag, string fixtureName = "default_crc32c.img")

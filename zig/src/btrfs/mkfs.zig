@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const blockdev = @import("../blockdev.zig");
 const vhdx = @import("../vhdx.zig");
 const c = @import("constants.zig");
@@ -33,61 +34,37 @@ pub const MkfsError = error{
     OutOfMemory,
 };
 
-const HANDLE = std.os.windows.HANDLE;
-const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
-const DWORD = u32;
-const BOOL = i32;
-const GENERIC_READ: DWORD = 0x80000000;
-const GENERIC_WRITE: DWORD = 0x40000000;
-const FILE_SHARE_READ: DWORD = 0x00000001;
-const FILE_SHARE_WRITE: DWORD = 0x00000002;
-const CREATE_ALWAYS: DWORD = 2;
-const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
-const FILE_BEGIN: DWORD = 0;
+const Win32Mkfs = struct {
+    const HANDLE = std.os.windows.HANDLE;
+    const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
+    const DWORD = u32;
+    const BOOL = i32;
+    const GENERIC_READ: DWORD = 0x80000000;
+    const GENERIC_WRITE: DWORD = 0x40000000;
+    const FILE_SHARE_READ: DWORD = 0x00000001;
+    const FILE_SHARE_WRITE: DWORD = 0x00000002;
+    const CREATE_ALWAYS: DWORD = 2;
+    const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
+    const FILE_BEGIN: DWORD = 0;
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
-extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
-extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
-extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) BOOL;
-extern "kernel32" fn CreateFileW(
-    lpFileName: [*:0]const u16,
-    dwDesiredAccess: DWORD,
-    dwShareMode: DWORD,
-    lpSecurityAttributes: ?*anyopaque,
-    dwCreationDisposition: DWORD,
-    dwFlagsAndAttributes: DWORD,
-    hTemplateFile: ?HANDLE,
-) callconv(.winapi) HANDLE;
-extern "kernel32" fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: DWORD) callconv(.winapi) BOOL;
-extern "kernel32" fn SetEndOfFile(hFile: HANDLE) callconv(.winapi) BOOL;
-extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
-
-var g_mkfs_uuid_seq: std.atomic.Value(u64) = .init(1);
+    extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
+    extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) BOOL;
+    extern "kernel32" fn CreateFileW(
+        lpFileName: [*:0]const u16,
+        dwDesiredAccess: DWORD,
+        dwShareMode: DWORD,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: DWORD,
+        dwFlagsAndAttributes: DWORD,
+        hTemplateFile: ?HANDLE,
+    ) callconv(.winapi) HANDLE;
+    extern "kernel32" fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: DWORD) callconv(.winapi) BOOL;
+    extern "kernel32" fn SetEndOfFile(hFile: HANDLE) callconv(.winapi) BOOL;
+    extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+};
 
 fn generateRandomUuidV4() [16]u8 {
-    var qpc: i64 = 0;
-    _ = QueryPerformanceCounter(&qpc);
-    const tick = GetTickCount64();
-    const pid = GetCurrentProcessId();
-    const seq = g_mkfs_uuid_seq.fetchAdd(1, .monotonic);
-    const stack_salt: usize = @intFromPtr(&qpc);
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("btrfs-win-zig-mkfs-uuid-v4");
-    h.update(std.mem.asBytes(&qpc));
-    h.update(std.mem.asBytes(&tick));
-    h.update(std.mem.asBytes(&pid));
-    h.update(std.mem.asBytes(&seq));
-    h.update(std.mem.asBytes(&stack_salt));
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-
-    var out: [16]u8 = undefined;
-    @memcpy(&out, digest[0..16]);
-    out[6] = (out[6] & 0x0f) | 0x40;
-    out[8] = (out[8] & 0x3f) | 0x80;
-    return out;
+    return ondisk.randomUuidV4("mkfs");
 }
 
 pub const MkfsOptions = struct {
@@ -237,56 +214,103 @@ fn hasValidSuperblock(dev: blockdev.Device) bool {
 }
 
 fn fileExistsWin(allocator: std.mem.Allocator, path: []const u8) bool {
-    const w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return false;
-    defer allocator.free(w);
-    return GetFileAttributesW(w.ptr) != 0xFFFFFFFF;
+    if (comptime builtin.os.tag == .windows) {
+        const w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return false;
+        defer allocator.free(w);
+        return Win32Mkfs.GetFileAttributesW(w.ptr) != 0xFFFFFFFF;
+    } else if (comptime builtin.os.tag == .linux) {
+        const z = allocator.allocSentinel(u8, path.len, 0) catch return false;
+        defer allocator.free(z);
+        @memcpy(z, path);
+        return std.os.linux.errno(std.os.linux.faccessat(std.os.linux.AT.FDCWD, z.ptr, 0, 0)) == .SUCCESS;
+    } else {
+        return false;
+    }
 }
 
 fn ensureParentDirsWin(allocator: std.mem.Allocator, path: []const u8) !void {
     const dir = std.fs.path.dirname(path) orelse return;
     if (dir.len == 0 or std.mem.eql(u8, dir, ".")) return;
 
-    // Normalize slashes and create each prefix component.
-    const norm = try allocator.dupe(u8, dir);
-    defer allocator.free(norm);
-    for (norm) |*ch| {
-        if (ch.* == '/') ch.* = '\\';
-    }
-
-    var i: usize = 0;
-    if (norm.len >= 2 and norm[1] == ':') {
-        i = 2;
-        if (i < norm.len and norm[i] == '\\') i += 1;
-    } else if (std.mem.startsWith(u8, norm, "\\\\")) {
-        i = 2;
-    }
-    while (i < norm.len) {
-        while (i < norm.len and norm[i] != '\\') : (i += 1) {}
-        const prefix = norm[0..i];
-        if (prefix.len > 0 and !fileExistsWin(allocator, prefix)) {
-            const w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, prefix);
-            defer allocator.free(w);
-            _ = CreateDirectoryW(w.ptr, null);
+    if (comptime builtin.os.tag == .windows) {
+        const norm = try allocator.dupe(u8, dir);
+        defer allocator.free(norm);
+        for (norm) |*ch| {
+            if (ch.* == '/') ch.* = '\\';
         }
-        if (i < norm.len) i += 1;
+
+        var i: usize = 0;
+        if (norm.len >= 2 and norm[1] == ':') {
+            i = 2;
+            if (i < norm.len and norm[i] == '\\') i += 1;
+        } else if (std.mem.startsWith(u8, norm, "\\\\")) {
+            i = 2;
+        }
+        while (i < norm.len) {
+            while (i < norm.len and norm[i] != '\\') : (i += 1) {}
+            const prefix = norm[0..i];
+            if (prefix.len > 0 and !fileExistsWin(allocator, prefix)) {
+                const w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, prefix);
+                defer allocator.free(w);
+                _ = Win32Mkfs.CreateDirectoryW(w.ptr, null);
+            }
+            if (i < norm.len) i += 1;
+        }
+    } else if (comptime builtin.os.tag == .linux) {
+        const norm = try allocator.dupe(u8, dir);
+        defer allocator.free(norm);
+        var i: usize = if (norm.len > 0 and norm[0] == '/') 1 else 0;
+        while (i < norm.len) {
+            while (i < norm.len and norm[i] != '/') : (i += 1) {}
+            const prefix = norm[0..i];
+            if (prefix.len > 0) {
+                const z = try allocator.allocSentinel(u8, prefix.len, 0);
+                defer allocator.free(z);
+                @memcpy(z, prefix);
+                _ = std.os.linux.mkdirat(std.os.linux.AT.FDCWD, z.ptr, 0o755);
+            }
+            if (i < norm.len) i += 1;
+        }
     }
 }
 
 fn createOrResizeRawImageFile(allocator: std.mem.Allocator, path: []const u8, size_bytes: u64) !void {
-    const w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, path);
-    defer allocator.free(w);
-    const h = CreateFileW(
-        w.ptr,
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        null,
-        CREATE_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        null,
-    );
-    if (h == INVALID_HANDLE_VALUE) return MkfsError.IoFailed;
-    defer _ = CloseHandle(h);
-    if (SetFilePointerEx(h, @intCast(size_bytes), null, FILE_BEGIN) == 0 or SetEndOfFile(h) == 0) {
+    if (comptime builtin.os.tag == .windows) {
+        const w = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, path);
+        defer allocator.free(w);
+        const h = Win32Mkfs.CreateFileW(
+            w.ptr,
+            Win32Mkfs.GENERIC_READ | Win32Mkfs.GENERIC_WRITE,
+            Win32Mkfs.FILE_SHARE_READ | Win32Mkfs.FILE_SHARE_WRITE,
+            null,
+            Win32Mkfs.CREATE_ALWAYS,
+            Win32Mkfs.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (h == Win32Mkfs.INVALID_HANDLE_VALUE) return MkfsError.IoFailed;
+        defer _ = Win32Mkfs.CloseHandle(h);
+        if (Win32Mkfs.SetFilePointerEx(h, @intCast(size_bytes), null, Win32Mkfs.FILE_BEGIN) == 0 or
+            Win32Mkfs.SetEndOfFile(h) == 0)
+        {
+            return MkfsError.IoFailed;
+        }
+    } else if (comptime builtin.os.tag == .linux) {
+        const z = try allocator.allocSentinel(u8, path.len, 0);
+        defer allocator.free(z);
+        @memcpy(z, path);
+        const rc = std.os.linux.openat(
+            std.os.linux.AT.FDCWD,
+            z.ptr,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true },
+            0o644,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return MkfsError.IoFailed;
+        const fd: i32 = @intCast(rc);
+        defer _ = std.os.linux.close(fd);
+        if (std.os.linux.errno(std.os.linux.ftruncate(fd, @intCast(size_bytes))) != .SUCCESS) {
+            return MkfsError.IoFailed;
+        }
+    } else {
         return MkfsError.IoFailed;
     }
 }

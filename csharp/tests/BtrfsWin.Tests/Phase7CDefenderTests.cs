@@ -290,6 +290,8 @@ public sealed class Phase7CDefenderTests(ITestOutputHelper output)
         string? cliExe = new[]
         {
             Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "btrfs-win-csharp.exe"),
+            Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "win-x64", "btrfs-win-csharp.exe"),
+            Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "win-arm64", "btrfs-win-csharp.exe"),
             Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Debug", "net11.0", "btrfs-win-csharp.exe"),
             Path.Combine(TestPaths.RepoRoot, "csharp", "bin", "btrfs-win-csharp.exe"),
         }.FirstOrDefault(File.Exists);
@@ -297,6 +299,8 @@ public sealed class Phase7CDefenderTests(ITestOutputHelper output)
         string? cliDll = new[]
         {
             Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "btrfs-win-csharp.dll"),
+            Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "win-x64", "btrfs-win-csharp.dll"),
+            Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Release", "net11.0", "win-arm64", "btrfs-win-csharp.dll"),
             Path.Combine(TestPaths.RepoRoot, "csharp", "src", "BtrfsWin.Cli", "bin", "Debug", "net11.0", "btrfs-win-csharp.dll"),
         }.FirstOrDefault(File.Exists);
 

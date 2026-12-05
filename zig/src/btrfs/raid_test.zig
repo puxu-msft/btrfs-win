@@ -4,6 +4,7 @@ const c = @import("constants.zig");
 const ondisk = @import("ondisk.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
+const wsl_test_util = @import("wsl_test_util.zig");
 
 fn winToWslPathAlloc(allocator: std.mem.Allocator, win_path_in: []const u8) ![]u8 {
     var p = win_path_in;
@@ -35,6 +36,7 @@ fn sha256HexAlloc(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
 }
 
 fn runWslBashP5(allocator: std.mem.Allocator, io: std.Io, script: []const u8) ![]u8 {
+    try wsl_test_util.requireWslBtrfs(allocator, io);
     try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p5");
     const rel_sh = "..\\tmp\\zig-p5\\_p5_oracle.sh";
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rel_sh, .data = script });
@@ -192,6 +194,7 @@ fn firstExtentOf(fs: *FS, allocator: std.mem.Allocator, p: []const u8) !ondisk.F
 test "Phase 5.1: 2-disk RAID0 data + RAID1 metadata cross-stripe RW, dynamic chunk allocation, and Linux 6.18 kernel oracle" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const paths = try createMkfsMultiDev(alloc, io, "p5_raid0_1", 2, 160, "-d raid0 -m raid1");
     defer freePaths(alloc, paths);
@@ -259,6 +262,7 @@ test "Phase 5.1: 2-disk RAID0 data + RAID1 metadata cross-stripe RW, dynamic chu
 test "Phase 5.2: 2-disk RAID1 corruption injection, read-time self-healing, and scrub -repair" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const paths = try createMkfsMultiDev(alloc, io, "p5_raid1_heal", 2, 160, "-d raid1 -m raid1");
     defer freePaths(alloc, paths);
@@ -362,6 +366,7 @@ test "Phase 5.2: 2-disk RAID1 corruption injection, read-time self-healing, and 
 test "Phase 5.3: 4-disk RAID10+RAID1C3 (2 bad mirrors self-heal) and 4-disk RAID1C4 (3 bad mirrors scrub -repair)" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const payload = try alloc.alloc(u8, 192 * 1024); // crosses 3 x 64 KiB RAID10 stripes!
     defer alloc.free(payload);
@@ -473,6 +478,7 @@ test "Phase 5.3: 4-disk RAID10+RAID1C3 (2 bad mirrors self-heal) and 4-disk RAID
 test "Phase 5.4: online balance (RAID0/RAID1 -> RAID10/RAID1C3 with zstd, reflink, RO/RW snapshots) and discard" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const paths = try createMkfsMultiDev(alloc, io, "p5_balance", 4, 128, "-d raid0 -m raid1");
     defer freePaths(alloc, paths);
@@ -584,6 +590,7 @@ test "Phase 5.4: online balance (RAID0/RAID1 -> RAID10/RAID1C3 with zstd, reflin
 test "Phase 5.5: Linux 6.7+ RAID_STRIPE_TREE (tree 12, key 230) RW, delete/trim, dump-tree -t 12, and btrfs check" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const paths = try createMkfsMultiDev(alloc, io, "p5_rst", 2, 160, "-d raid0 -m raid1 -O raid-stripe-tree");
     defer freePaths(alloc, paths);

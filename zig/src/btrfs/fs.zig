@@ -10,8 +10,6 @@ const cache = @import("cache.zig");
 const alloc_mod = @import("allocator.zig");
 const wb = @import("writeback.zig");
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-
 pub const FsError = error{
     NotFound,
     NotDir,
@@ -800,7 +798,7 @@ pub const FS = struct {
         const cnt = self.dirty_files.count();
         self.dirty_count_atomic.store(cnt, .release);
         if (cnt > 0 and self.dirty_since_ms.load(.acquire) == 0) {
-            self.dirty_since_ms.store(GetTickCount64(), .release);
+            self.dirty_since_ms.store(ondisk.monotonicMillis(), .release);
         }
     }
 
@@ -2448,7 +2446,7 @@ pub const FS = struct {
         if (self.dirty_count_atomic.load(.acquire) == 0) return;
         const since = self.dirty_since_ms.load(.acquire);
         if (since == 0) return;
-        const now = GetTickCount64();
+        const now = ondisk.monotonicMillis();
         if (now >= since and now - since >= max_age_ms) {
             try write_ops.flush(self, do_sync);
         }

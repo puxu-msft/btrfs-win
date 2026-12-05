@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
+using ArmCrc32 = System.Runtime.Intrinsics.Arm.Crc32;
 
 #if HASH_BACKEND_BUILTIN
 using ActiveHashBackend = BtrfsWin.Core.Btrfs.BuiltinHashBackend;
@@ -104,7 +105,7 @@ public static class Checksums
 
     /// <summary>
     /// Built-in hardware-accelerated Castagnoli CRC32C update using 3-way parallel SSE4.2 + PCLMULQDQ lanes
-    /// to saturate 1 CRC32Q per cycle on x86-64 CPUs (~6.7 GB/s).
+    /// on x86-64 (~6.7 GB/s), ARMv8 hardware CRC32C instructions on ARM64, and a safe scalar fallback.
     /// </summary>
     internal static uint Crc32cUpdateRawBuiltin(uint crc, ReadOnlySpan<byte> data)
     {
@@ -216,6 +217,60 @@ public static class Checksums
             while (i < len)
                 crc = Sse42.Crc32(crc, data[i++]);
             return crc;
+        }
+
+        if (ArmCrc32.Arm64.IsSupported)
+        {
+            ref byte src = ref MemoryMarshal.GetReference(data);
+            nuint pos = 0;
+            uint c = crc;
+
+            while ((nuint)len - pos >= 32)
+            {
+                c = ArmCrc32.Arm64.ComputeCrc32C(c, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
+                c = ArmCrc32.Arm64.ComputeCrc32C(c, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 8)));
+                c = ArmCrc32.Arm64.ComputeCrc32C(c, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 16)));
+                c = ArmCrc32.Arm64.ComputeCrc32C(c, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 24)));
+                pos += 32;
+            }
+            while ((nuint)len - pos >= 8)
+            {
+                c = ArmCrc32.Arm64.ComputeCrc32C(c, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
+                pos += 8;
+            }
+            if ((nuint)len - pos >= 4)
+            {
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, pos)));
+                pos += 4;
+            }
+            if ((nuint)len - pos >= 2)
+            {
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, pos)));
+                pos += 2;
+            }
+            if (pos < (nuint)len)
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.Add(ref src, pos));
+            return c;
+        }
+
+        if (ArmCrc32.IsSupported)
+        {
+            ref byte src = ref MemoryMarshal.GetReference(data);
+            nuint pos = 0;
+            uint c = crc;
+            while ((nuint)len - pos >= 4)
+            {
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, pos)));
+                pos += 4;
+            }
+            if ((nuint)len - pos >= 2)
+            {
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref src, pos)));
+                pos += 2;
+            }
+            if (pos < (nuint)len)
+                c = ArmCrc32.ComputeCrc32C(c, Unsafe.Add(ref src, pos));
+            return c;
         }
 
         return Crc32cUpdateRawScalar(crc, data);

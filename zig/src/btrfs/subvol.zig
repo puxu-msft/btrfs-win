@@ -12,33 +12,12 @@ const tx_mod = @import("tx.zig");
 const Tx = tx_mod.Tx;
 const write = @import("write.zig");
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
-
-var g_uuid_seq: std.atomic.Value(u64) = .init(1);
-
 fn generateUuidV4(fsid: [16]u8, subvol_id: u64, gen: u64) [16]u8 {
-    var qpc: i64 = 0;
-    _ = QueryPerformanceCounter(&qpc);
-    const tick = GetTickCount64();
-    const seq = g_uuid_seq.fetchAdd(1, .monotonic);
-
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update(&fsid);
-    h.update(std.mem.asBytes(&subvol_id));
-    h.update(std.mem.asBytes(&gen));
-    h.update(std.mem.asBytes(&tick));
-    h.update(std.mem.asBytes(&qpc));
-    h.update(std.mem.asBytes(&seq));
-    var digest: [32]u8 = undefined;
-    h.final(&digest);
-
-    var out: [16]u8 = undefined;
-    @memcpy(&out, digest[0..16]);
-    // Set RFC 4122 version 4 and variant 10xx bits.
-    out[6] = (out[6] & 0x0f) | 0x40;
-    out[8] = (out[8] & 0x3f) | 0x80;
-    return out;
+    var salt: [32]u8 = undefined;
+    @memcpy(salt[0..16], &fsid);
+    std.mem.writeInt(u64, salt[16..24], subvol_id, .little);
+    std.mem.writeInt(u64, salt[24..32], gen, .little);
+    return ondisk.randomUuidV4(&salt);
 }
 
 pub fn uuidToKey(uuid: [16]u8) ondisk.DiskKey {

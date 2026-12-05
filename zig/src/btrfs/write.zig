@@ -14,8 +14,6 @@ const Tx = tx_mod.Tx;
 const wb = @import("writeback.zig");
 const quota = @import("quota.zig");
 
-extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
-
 const default_file_mode: u32 = c.mode_reg | 0o644;
 const default_dir_mode: u32 = c.mode_dir | 0o755;
 const max_data_extent: u64 = 8 * 1024 * 1024; // 8 MiB per allocated data extent (16x fewer extent items!)
@@ -45,7 +43,7 @@ fn getOrCreateDirtyFileLocked(fs: *FS, subvol_id: u64, ino: u64, disk_inode: ond
     const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
     const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
     if (!gop.found_existing) {
-        gop.value_ptr.* = wb.DirtyFile.init(subvol_id, ino, disk_inode.size, GetTickCount64());
+        gop.value_ptr.* = wb.DirtyFile.init(subvol_id, ino, disk_inode.size, ondisk.monotonicMillis());
     }
     return gop.value_ptr;
 }

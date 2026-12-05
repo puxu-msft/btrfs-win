@@ -64,6 +64,7 @@ test {
     _ = chunk;
     _ = cache;
     _ = writeback;
+    _ = @import("wsl_test_util.zig");
     _ = @import("readonly_test.zig");
     _ = @import("rw_test.zig");
     _ = @import("perf_test.zig");

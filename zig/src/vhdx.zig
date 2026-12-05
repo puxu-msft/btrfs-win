@@ -34,7 +34,7 @@ pub const CompactReport = struct {
     bytes_reclaimed: u64 = 0,
 };
 
-const HANDLE = std.os.windows.HANDLE;
+const HANDLE = if (builtin.os.tag == .windows) std.os.windows.HANDLE else *anyopaque;
 const HMODULE = *opaque {};
 const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 const DWORD = u32;
@@ -402,6 +402,7 @@ pub fn isVhdxPath(path: []const u8) bool {
 
 /// Probes whether the existing file at `path` starts with the 8-byte `"vhdxfile"` signature.
 pub fn hasVhdxSignature(allocator: std.mem.Allocator, path: []const u8) bool {
+    if (comptime builtin.os.tag != .windows) return false;
     const wpath = utf8ToWideZ(allocator, path) catch return false;
     defer allocator.free(wpath);
     const h = CreateFileW(
@@ -423,6 +424,7 @@ pub fn hasVhdxSignature(allocator: std.mem.Allocator, path: []const u8) bool {
 /// Creates a Windows-native VHDX 1.0 virtual disk file via `virtdisk.dll!CreateVirtualDisk`
 /// (does not require Administrator privileges).
 pub fn create(allocator: std.mem.Allocator, path: []const u8, size_bytes_in: u64, fixed: bool, overwrite: bool) VhdxError!void {
+    if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
     if (size_bytes_in < 4 * vhdx_mib) return VhdxError.InvalidSize;
     const size_bytes = ((size_bytes_in + vhdx_mib - 1) / vhdx_mib) * vhdx_mib;
 
@@ -481,6 +483,7 @@ pub fn createDifferencing(
     child_path: []const u8,
     overwrite: bool,
 ) VhdxError!void {
+    if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
     const create_fn = try loadCreateVirtualDisk();
     const parent_w = try resolveFullPathWideZ(allocator, parent_path);
     defer allocator.free(parent_w);
@@ -1000,7 +1003,58 @@ pub fn buildLogEntry(
 /// Full [MS-VHDX] 1.0 unprivileged block device supporting fixed, dynamic, and differencing (`.avhdx`) disks,
 /// strict header/region/metadata validation, first-write GUID rotation, dirty log replay (RW replay + RO overlay),
 /// Sector Bitmap partial blocks, sparse discard hole-punching, compaction, and opt-in metadata log journaling.
-pub const VhdxDevice = struct {
+pub const VhdxDevice = if (builtin.os.tag == .windows) WindowsVhdxDevice else struct {
+    pub fn open(_: std.mem.Allocator, _: []const u8, _: bool) blockdev.Error!@This() {
+        return blockdev.Error.OpenFailed;
+    }
+    pub fn openWithOptions(_: std.mem.Allocator, _: []const u8, _: bool, _: VhdxOpenOptions) blockdev.Error!@This() {
+        return blockdev.Error.OpenFailed;
+    }
+    pub fn device(self: *@This()) blockdev.Device {
+        return .{ .ptr = self, .vtable = &stub_vtable };
+    }
+    pub fn close(_: *@This()) void {}
+    const stub_vtable: blockdev.Device.VTable = .{
+        .readAt = struct {
+            fn f(_: *anyopaque, _: []u8, _: u64) blockdev.Error!usize {
+                return blockdev.Error.IoFailed;
+            }
+        }.f,
+        .writeAt = struct {
+            fn f(_: *anyopaque, _: []const u8, _: u64) blockdev.Error!usize {
+                return blockdev.Error.ReadOnly;
+            }
+        }.f,
+        .discard = struct {
+            fn f(_: *anyopaque, _: u64, _: u64) blockdev.Error!void {
+                return blockdev.Error.ReadOnly;
+            }
+        }.f,
+        .size = struct {
+            fn f(_: *anyopaque) u64 {
+                return 0;
+            }
+        }.f,
+        .sectorSize = struct {
+            fn f(_: *anyopaque) usize {
+                return 512;
+            }
+        }.f,
+        .readOnly = struct {
+            fn f(_: *anyopaque) bool {
+                return true;
+            }
+        }.f,
+        .sync = struct {
+            fn f(_: *anyopaque) blockdev.Error!void {}
+        }.f,
+        .close = struct {
+            fn f(_: *anyopaque) void {}
+        }.f,
+    };
+};
+
+const WindowsVhdxDevice = struct {
     allocator: std.mem.Allocator,
     lock: blockdev.RwLock = .{},
     handle: HANDLE,
@@ -1877,6 +1931,7 @@ pub const VhdxDevice = struct {
 ///   2. Relocates tail blocks into lower-offset free holes, updating BAT entries.
 ///   3. Truncates the physical file to reclaim freed space.
 pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!CompactReport {
+    if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
     var dev = VhdxDevice.openWithOptions(allocator, path, false, .{}) catch |err| switch (err) {
         blockdev.Error.OpenFailed => return VhdxError.OpenFailed,
         blockdev.Error.OutOfMemory => return VhdxError.OutOfMemory,

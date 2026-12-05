@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -80,6 +81,12 @@ cp "$WORK/mix.img" '%s'
 		t.Fatal(err)
 	}
 	_ = dev.Close()
+
+	// On non-root Linux runners, still run unprivileged native btrfs check before skipping root-only loop mount.
+	if runtime.GOOS == "linux" && !hasLinuxKernelMount() {
+		runBtrfsCheckNative(t, imgPath)
+		return
+	}
 
 	// Verify via Linux 6.18: btrfs check (0 errors), btrfs subvolume get-default == svID,
 	// default mount shows hello.bin directly at mount root!
@@ -344,6 +351,15 @@ cp "$WORK/sq.img" '%s'
 			t.Fatal(err)
 		}
 		_ = dev.Close()
+
+		// On non-root Linux runners, run unprivileged native btrfs check [7/7] checking quota groups.
+		if runtime.GOOS == "linux" && !hasLinuxKernelMount() {
+			out := runBtrfsCheckNative(t, imgPath)
+			if !strings.Contains(out, "[7/7] checking quota groups") || strings.Contains(out, "skipped") {
+				t.Fatalf("expected btrfs check [7/7] checking quota groups to run, got:\n%s", out)
+			}
+			return
+		}
 
 		// Verify with Linux 6.18 btrfs check [7/7] checking quota groups == 0 errors + qgroup show!
 		out := runWSLBash(t, fmt.Sprintf(`set -euo pipefail

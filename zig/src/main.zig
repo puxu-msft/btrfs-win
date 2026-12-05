@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const bw = @import("btrfs_win");
 const blockdev = bw.blockdev;
@@ -10,18 +11,20 @@ const winfsp = bw.winfsp;
 // Win32 Console Ctrl+C handler for clean unmount on Ctrl+C / CTRL_BREAK / CTRL_CLOSE.
 var g_ctrl_c_requested: std.atomic.Value(bool) = .init(false);
 
-const BOOL = i32;
-const DWORD = u32;
-extern "kernel32" fn SetConsoleCtrlHandler(
-    handler: ?*const fn (DWORD) callconv(.winapi) BOOL,
-    add: BOOL,
-) callconv(.winapi) BOOL;
-extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+const WinConsole = struct {
+    const BOOL = i32;
+    const DWORD = u32;
+    extern "kernel32" fn SetConsoleCtrlHandler(
+        handler: ?*const fn (DWORD) callconv(.winapi) BOOL,
+        add: BOOL,
+    ) callconv(.winapi) BOOL;
+    extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
 
-fn consoleCtrlHandler(_: DWORD) callconv(.winapi) BOOL {
-    g_ctrl_c_requested.store(true, .release);
-    return 1;
-}
+    fn ctrlHandler(_: DWORD) callconv(.winapi) BOOL {
+        g_ctrl_c_requested.store(true, .release);
+        return 1;
+    }
+};
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
@@ -1513,23 +1516,25 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     try out.print("Mounted {s} at {s} ({s}). Press Ctrl+C to unmount.\n", .{ src, eff_mp, mode_str });
     try out.flush();
 
-    g_ctrl_c_requested.store(false, .release);
-    _ = SetConsoleCtrlHandler(consoleCtrlHandler, 1);
-    defer _ = SetConsoleCtrlHandler(consoleCtrlHandler, 0);
+    if (comptime builtin.os.tag == .windows) {
+        g_ctrl_c_requested.store(false, .release);
+        _ = WinConsole.SetConsoleCtrlHandler(WinConsole.ctrlHandler, 1);
+        defer _ = WinConsole.SetConsoleCtrlHandler(WinConsole.ctrlHandler, 0);
 
-    while (!host.isStopped()) {
-        if (g_ctrl_c_requested.load(.acquire)) {
-            try out.writeAll("Unmounting...\n");
-            try out.flush();
-            host.stop();
-            break;
+        while (!host.isStopped()) {
+            if (g_ctrl_c_requested.load(.acquire)) {
+                try out.writeAll("Unmounting...\n");
+                try out.flush();
+                host.stop();
+                break;
+            }
+            if (stop_file.len > 0 and pathExists(io, stop_file)) {
+                try out.writeAll("Stop signal received, unmounting...\n");
+                try out.flush();
+                host.stop();
+                break;
+            }
+            WinConsole.Sleep(25);
         }
-        if (stop_file.len > 0 and pathExists(io, stop_file)) {
-            try out.writeAll("Stop signal received, unmounting...\n");
-            try out.flush();
-            host.stop();
-            break;
-        }
-        Sleep(25);
     }
 }

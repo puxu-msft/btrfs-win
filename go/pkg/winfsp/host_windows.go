@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -55,11 +56,18 @@ var (
 	dllErr  error
 )
 
+func winfspDLLName() string {
+	if runtime.GOARCH == "arm64" {
+		return "winfsp-a64.dll"
+	}
+	return "winfsp-x64.dll"
+}
+
 func loadWinFsp() (*winfspDLL, error) {
 	dllOnce.Do(func() {
 		d, loadedPath, err := loadWinFspDLL()
 		if err != nil {
-			dllErr = fmt.Errorf("winfsp: failed to load winfsp-x64.dll (is WinFsp installed?): %w", err)
+			dllErr = fmt.Errorf("winfsp: failed to load %s (is WinFsp installed?): %w", winfspDLLName(), err)
 			return
 		}
 		mustProc := func(name string) (*windows.Proc, error) {
@@ -107,13 +115,14 @@ func loadWinFsp() (*winfspDLL, error) {
 	return dllInst, dllErr
 }
 
-// loadWinFspDLL searches in official WinFsp order:
-// 1. LoadLibraryW("winfsp-x64.dll") via standard DLL search path;
-// 2. HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\winfsp-x64.dll;
+// loadWinFspDLL searches in official WinFsp order (winfsp-x64.dll on amd64, winfsp-a64.dll on arm64):
+// 1. LoadLibraryW("<dll>") via standard DLL search path;
+// 2. HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\<dll>;
 // 3. Fallback standard installation paths.
 func loadWinFspDLL() (*windows.DLL, string, error) {
-	if d, err := windows.LoadDLL("winfsp-x64.dll"); err == nil {
-		return d, "winfsp-x64.dll", nil
+	dllName := winfspDLLName()
+	if d, err := windows.LoadDLL(dllName); err == nil {
+		return d, dllName, nil
 	}
 	var candidates []string
 	for _, spec := range []struct {
@@ -129,13 +138,13 @@ func loadWinFspDLL() (*windows.DLL, string, error) {
 			installDir, _, err := k.GetStringValue("InstallDir")
 			_ = k.Close()
 			if err == nil && installDir != "" {
-				candidates = append(candidates, filepath.Join(installDir, "bin", "winfsp-x64.dll"))
+				candidates = append(candidates, filepath.Join(installDir, "bin", dllName))
 			}
 		}
 	}
 	candidates = append(candidates,
-		`C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`,
-		`C:\Program Files\WinFsp\bin\winfsp-x64.dll`,
+		filepath.Join(`C:\Program Files (x86)\WinFsp\bin`, dllName),
+		filepath.Join(`C:\Program Files\WinFsp\bin`, dllName),
 	)
 	var lastErr error
 	for _, c := range candidates {

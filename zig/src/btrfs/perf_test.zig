@@ -3,6 +3,7 @@ const blockdev = @import("../blockdev.zig");
 const c = @import("constants.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
+const wsl_test_util = @import("wsl_test_util.zig");
 
 const VerifyEntry = struct {
     path: []const u8,
@@ -66,6 +67,7 @@ fn verifyWithLinuxOracle(
     exact: bool,
     rw_probe: bool,
 ) !void {
+    try wsl_test_util.requireWslUbuntu2404Btrfs(allocator, io);
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
 
@@ -234,6 +236,7 @@ test "Concurrent multi-threaded reads on uncompressed + compressed images (lock-
 test "Writeback 32 MiB sequential + 500x 4K random overwrite + Truncate/Rename/Delete stress + WSL2 oracle" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslUbuntu2404Btrfs(alloc, io);
 
     const img_path = try copyFixtureToOptTmp(alloc, io, "rw_base_default.img", "wb_stress_32m.img");
     defer alloc.free(img_path);
@@ -349,6 +352,7 @@ test "Writeback 32 MiB sequential + 500x 4K random overwrite + Truncate/Rename/D
 test "Strict -sync mode immediate durability (no flush required) + WSL2 oracle" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslUbuntu2404Btrfs(alloc, io);
 
     const img_path = try copyFixtureToOptTmp(alloc, io, "rw_base_default.img", "strict_sync_mode.img");
     defer alloc.free(img_path);

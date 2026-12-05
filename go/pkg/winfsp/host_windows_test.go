@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"unicode/utf16"
 	"unsafe"
@@ -15,6 +16,17 @@ import (
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 	"github.com/puxu/btrfs-win/go/pkg/btrfs"
 )
+
+func TestWinFspDLLNameByArch(t *testing.T) {
+	got := winfspDLLName()
+	want := "winfsp-x64.dll"
+	if runtime.GOARCH == "arm64" {
+		want = "winfsp-a64.dll"
+	}
+	if got != want {
+		t.Fatalf("winfspDLLName() = %q, want %q on GOARCH=%s", got, want, runtime.GOARCH)
+	}
+}
 
 func TestBuildDefaultSDAndCallbacksInit(t *testing.T) {
 	sd, err := buildDefaultSD()

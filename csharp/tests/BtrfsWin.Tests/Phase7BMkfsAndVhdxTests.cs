@@ -148,6 +148,7 @@ public sealed class Phase7BMkfsAndVhdxTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Mkfs_All11Matrices_Pass_Wsl2BtrfsCheck_And_LinuxKernelRwMount()
     {
         const ulong size64M = 64UL * 1024 * 1024;
@@ -329,6 +330,7 @@ public sealed class Phase7BMkfsAndVhdxTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Vhdx_DynamicAndFixed_Unprivileged_Mkfs_Rw_Discard_And_WslVerified()
     {
         string dir = TempDir("vhdx_unpriv");
@@ -404,6 +406,7 @@ public sealed class Phase7BMkfsAndVhdxTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public async Task WebControlPlane_NativeCsharpMkfs_Image_Vhdx_And_MultiDev_EndToEnd()
     {
         string dir = TempDir("web_mkfs");
@@ -511,5 +514,87 @@ public sealed class Phase7BMkfsAndVhdxTests(ITestOutputHelper output)
         }
         ExerciseCsharpWrites([md1, md2], "web_raid1");
         VerifyInWsl([md1, md2], kernelMount: true);
+    }
+
+    [Fact]
+    public async Task NativeMkfs_Vhdx_And_WebApiCreate_PureOfflineEndToEnd()
+    {
+        string dir = TempDir("ci_pure_mkfs_web");
+        const ulong size64M = 64UL * 1024 * 1024;
+
+        // 1. Native mkfs across all 4 checksums + block-group-tree + squota + mixed-bg + 2-disk RAID1 (zero WSL2 / zero fixtures!)
+        foreach (string csum in new[] { "crc32c", "xxhash", "sha256", "blake2" })
+        {
+            string img = Path.Combine(dir, $"csum_{csum}.img");
+            var opts = MkfsOptions.Default();
+            opts.Label = $"ci-{csum}";
+            opts.CsumType = BtrfsMkfs.ParseCsumType(csum);
+            if (csum == "xxhash") BtrfsMkfs.ParseFeatures("block-group-tree,squota", opts);
+            if (csum == "sha256") BtrfsMkfs.ParseFeatures("mixed-bg", opts);
+            BtrfsMkfs.PrepareAndFormatPaths([img], size64M, false, false, true, opts);
+            ExerciseCsharpWrites([img], csum);
+        }
+
+        string[] raidImgs = [Path.Combine(dir, "r1_a.img"), Path.Combine(dir, "r1_b.img")];
+        var r1Opts = MkfsOptions.Default();
+        r1Opts.DataProfile = BtrfsConstants.BlockGroupRaid1;
+        r1Opts.HasDataProfile = true;
+        r1Opts.MetadataProfile = BtrfsConstants.BlockGroupRaid1;
+        r1Opts.HasMetadataProfile = true;
+        BtrfsMkfs.PrepareAndFormatPaths(raidImgs, size64M, false, false, true, r1Opts);
+        ExerciseCsharpWrites(raidImgs, "ci_raid1");
+
+        // 2. Web Control Plane + unprivileged VHDX create + upload/download/reflink/xattr/verity/verify + 409 guard purely offline
+        string stateFile = Path.Combine(dir, "state.json");
+        string vhdxPath = Path.Combine(dir, "ci_devdrive.vhdx");
+        using var cp = new BtrfsControlPlane(new WebControlPlaneOptions
+        {
+            ListenAddr = "127.0.0.1:0",
+            StateFilePath = stateFile,
+            EngineSearchRoot = dir,
+        });
+        cp.Start();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://{cp.BoundAddress}") };
+
+        var reqVhdx = new CreateVolumeRequest
+        {
+            Name = "ci-vhdx",
+            Kind = "vhdx",
+            Paths = [vhdxPath],
+            SizeBytes = (long)size64M,
+            Label = "ci-vhdx",
+            Csum = "crc32c",
+            DataProfile = "single",
+            MetaProfile = "dup",
+            Engine = "csharp",
+            Force = true,
+        };
+        string volId;
+        using (var resp = await http.PostAsync("/api/v1/volumes/create", new StringContent(JsonSerializer.Serialize(reqVhdx, BtrfsWebJsonContext.Default.CreateVolumeRequest), Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.Created, resp.StatusCode);
+            var created = JsonSerializer.Deserialize(await resp.Content.ReadAsStringAsync(), BtrfsWebJsonContext.Default.CreateVolumeResponse)!;
+            Assert.Equal("vhdx", created.Volume.Kind);
+            volId = created.Volume.Id;
+        }
+
+        byte[] payload = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("CI_PURE_VHDX_ZSTD_LINE\n", 200)));
+        using (var up = await http.PostAsync($"/api/v1/volumes/{volId}/files/upload?path=/ci.txt&compress=zstd", new ByteArrayContent(payload)))
+            Assert.Equal(HttpStatusCode.OK, up.StatusCode);
+        using (var dl = await http.GetAsync($"/api/v1/volumes/{volId}/files/content?path=/ci.txt"))
+        {
+            Assert.Equal(HttpStatusCode.OK, dl.StatusCode);
+            Assert.Equal(payload, await dl.Content.ReadAsByteArrayAsync());
+        }
+        using (var rf = await http.PostAsync($"/api/v1/volumes/{volId}/files/reflink", new StringContent("""{"srcPath":"/ci.txt","dstPath":"/ci_clone.txt"}""", Encoding.UTF8, "application/json")))
+            Assert.Equal(HttpStatusCode.OK, rf.StatusCode);
+        using (var ve = await http.PostAsync($"/api/v1/volumes/{volId}/files/verity/enable", new StringContent("""{"path":"/ci_clone.txt"}""", Encoding.UTF8, "application/json")))
+            Assert.Equal(HttpStatusCode.OK, ve.StatusCode);
+        using (var ver = await http.PostAsync($"/api/v1/volumes/{volId}/ops/verify", new StringContent("{}", Encoding.UTF8, "application/json")))
+        {
+            Assert.Equal(HttpStatusCode.OK, ver.StatusCode);
+            var vr = JsonSerializer.Deserialize(await ver.Content.ReadAsStringAsync(), BtrfsWebJsonContext.Default.VerifyOpResponse)!;
+            Assert.True(vr.Ok);
+        }
     }
 }

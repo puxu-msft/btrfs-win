@@ -220,6 +220,7 @@ public sealed class Phase6EcosystemAndBenchTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Feature1_SendReceive_V1AndV2CompressedIncremental_LinuxBidirectionalInterop()
     {
         string dir = TempDir("send_receive");
@@ -393,6 +394,7 @@ public sealed class Phase6EcosystemAndBenchTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Feature2_SimpleQuotas_MkfsAndEnable_AccountingAndLimitEnforcement_LinuxVerified()
     {
         string dir = TempDir("squota");
@@ -474,6 +476,7 @@ public sealed class Phase6EcosystemAndBenchTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Feature3_FsVerity_EnableMeasurePerPageReadVerifyAndTamperDetection()
     {
         string dir = TempDir("verity");
@@ -626,6 +629,7 @@ public sealed class Phase6EcosystemAndBenchTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void Feature4_DefaultSubvolume_And_MixedBg_FullReadWriteCompressSnapScrubBalance_LinuxVerified()
     {
         string dir = TempDir("default_and_mixedbg");

@@ -13,7 +13,7 @@
     <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
     <InvariantGlobalization>false</InvariantGlobalization>
     <OptimizationPreference>Speed</OptimizationPreference>
-    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">avx</IlcInstructionSet>
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == '' And ($([System.String]::Copy('$(RuntimeIdentifier)').EndsWith('-x64')) Or ('$(RuntimeIdentifier)' == '' And '$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'X64'))">avx</IlcInstructionSet>
     <StripSymbols>true</StripSymbols>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>

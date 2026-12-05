@@ -134,6 +134,7 @@ public sealed class Phase3OptimizationTests
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void MultiThreadedConcurrentReads_DefaultAndCompressed_AreRaceFree()
     {
         string defImg = Path.Combine(TestPaths.FixturesDir, "default_crc32c.img");
@@ -198,6 +199,7 @@ public sealed class Phase3OptimizationTests
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public async Task WritebackCoalescing_Random4k_TruncateRenameDelete_AndAutoThreshold_PassLinuxOracle()
     {
         string imgPath = CopyFixtureToOptTemp("wb_stress", "rw_base_default.img");
@@ -340,6 +342,7 @@ public sealed class Phase3OptimizationTests
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void BackgroundTimerFlush_AndSyncMode_BothWorkAndPassLinuxOracle()
     {
         // A. Background timer auto-flush
@@ -393,6 +396,7 @@ public sealed class Phase3OptimizationTests
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void WinFspHost_O1DirPaginationAndConcurrentHandles_WorkCorrectly()
     {
         string imgPath = Path.Combine(TestPaths.FixturesDir, "default_crc32c.img");
@@ -475,6 +479,7 @@ public sealed class Phase3OptimizationTests
     }
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public void HotPathReadAtByIno_ZeroHeapAllocationPerSteadyStateRead()
     {
         string imgPath = Path.Combine(TestPaths.FixturesDir, "default_crc32c.img");

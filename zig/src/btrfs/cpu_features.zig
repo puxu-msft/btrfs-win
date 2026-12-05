@@ -22,7 +22,9 @@ pub const CpuFeatures = packed struct(u32) {
     avx512cd: bool = false,
     avx512vnni: bool = false,
     vpclmulqdq: bool = false,
-    reserved: u12 = 0,
+    arm_neon: bool = false,
+    arm_crc32: bool = false,
+    reserved: u10 = 0,
 
     pub fn formatActive(self: CpuFeatures, buf: []u8) []const u8 {
         const names = .{
@@ -32,7 +34,8 @@ pub const CpuFeatures = packed struct(u32) {
             .{ "bmi1", "BMI1" },              .{ "bmi2", "BMI2" },             .{ "erms", "ERMS" },
             .{ "sha_ni", "SHA-NI" },          .{ "avx512f", "AVX-512F" },      .{ "avx512dq", "AVX-512DQ" },
             .{ "avx512bw", "AVX-512BW" },     .{ "avx512vl", "AVX-512VL" },    .{ "avx512cd", "AVX-512CD" },
-            .{ "avx512vnni", "AVX-512VNNI" }, .{ "vpclmulqdq", "VPCLMULQDQ" },
+            .{ "avx512vnni", "AVX-512VNNI" }, .{ "vpclmulqdq", "VPCLMULQDQ" }, .{ "arm_neon", "NEON" },
+            .{ "arm_crc32", "CRC32" },
         };
         var pos: usize = 0;
         inline for (names) |entry| {
@@ -85,7 +88,19 @@ fn bit(reg: u32, index: u5) bool {
     return reg & (@as(u32, 1) << index) != 0;
 }
 
+const WinArmProbe = if (builtin.os.tag == .windows and builtin.cpu.arch == .aarch64) struct {
+    const PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE: u32 = 31;
+    extern "kernel32" fn IsProcessorFeaturePresent(ProcessorFeature: u32) callconv(.winapi) i32;
+} else struct {};
+
 fn probe() CpuFeatures {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        var f: CpuFeatures = .{ .arm_neon = true };
+        if (comptime builtin.os.tag == .windows) {
+            f.arm_crc32 = WinArmProbe.IsProcessorFeaturePresent(WinArmProbe.PF_ARM_V8_CRC32_INSTRUCTIONS_AVAILABLE) != 0;
+        }
+        return f;
+    }
     if (comptime builtin.cpu.arch != .x86_64) return .{};
     const max_leaf = cpuid(0, 0).eax;
     if (max_leaf < 1) return .{};

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("constants.zig");
 const csum = @import("csum.zig");
 
@@ -69,27 +70,95 @@ pub const Timespec = struct {
         return self.sec == other.sec and self.nsec == other.nsec;
     }
 
-    /// Returns current UTC timestamp via Win32 GetSystemTimeAsFileTime.
+    /// Returns current UTC timestamp (Win32 GetSystemTimeAsFileTime on Windows, clock_gettime on Linux).
     pub fn nowUtc() Timespec {
-        const FILETIME = extern struct {
-            low: u32,
-            high: u32,
-        };
-        const K32 = struct {
-            extern "kernel32" fn GetSystemTimeAsFileTime(ft: *FILETIME) callconv(.winapi) void;
-        };
-        var ft: FILETIME = undefined;
-        K32.GetSystemTimeAsFileTime(&ft);
-        const ticks: u64 = (@as(u64, ft.high) << 32) | @as(u64, ft.low);
-        const epoch_diff: u64 = 116444736000000000;
-        if (ticks <= epoch_diff) return .{ .sec = 0, .nsec = 0 };
-        const unix_ticks = ticks - epoch_diff;
-        return .{
-            .sec = @intCast(unix_ticks / 10_000_000),
-            .nsec = @intCast((unix_ticks % 10_000_000) * 100),
-        };
+        if (comptime builtin.os.tag == .windows) {
+            const FILETIME = extern struct {
+                low: u32,
+                high: u32,
+            };
+            const K32 = struct {
+                extern "kernel32" fn GetSystemTimeAsFileTime(ft: *FILETIME) callconv(.winapi) void;
+            };
+            var ft: FILETIME = undefined;
+            K32.GetSystemTimeAsFileTime(&ft);
+            const ticks: u64 = (@as(u64, ft.high) << 32) | @as(u64, ft.low);
+            const epoch_diff: u64 = 116444736000000000;
+            if (ticks <= epoch_diff) return .{ .sec = 0, .nsec = 0 };
+            const unix_ticks = ticks - epoch_diff;
+            return .{
+                .sec = @intCast(unix_ticks / 10_000_000),
+                .nsec = @intCast((unix_ticks % 10_000_000) * 100),
+            };
+        } else if (comptime builtin.os.tag == .linux) {
+            var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+            _ = std.os.linux.clock_gettime(.REALTIME, &ts);
+            return .{
+                .sec = @intCast(ts.sec),
+                .nsec = @intCast(@max(@as(i64, 0), @as(i64, ts.nsec))),
+            };
+        } else {
+            return .{ .sec = 0, .nsec = 0 };
+        }
     }
 };
+
+var g_ondisk_uuid_seq: std.atomic.Value(u64) = .init(1);
+
+/// Cross-platform monotonic clock in milliseconds (GetTickCount64 on Windows, CLOCK_MONOTONIC on Linux).
+pub fn monotonicMillis() u64 {
+    if (comptime builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
+        };
+        return K32.GetTickCount64();
+    } else if (comptime builtin.os.tag == .linux) {
+        var ts: std.os.linux.timespec = .{ .sec = 0, .nsec = 0 };
+        _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
+        const s: u64 = if (ts.sec > 0) @intCast(ts.sec) else 0;
+        const ns: u64 = if (ts.nsec > 0) @intCast(ts.nsec) else 0;
+        return s * 1000 + ns / 1_000_000;
+    } else {
+        return 0;
+    }
+}
+
+/// Cross-platform RFC 4122 v4 UUID generator (zero libc dependency, works on Windows & Linux).
+pub fn randomUuidV4(extra_salt: []const u8) [16]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("btrfs-win-zig-uuid-v4");
+    h.update(extra_salt);
+    const seq = g_ondisk_uuid_seq.fetchAdd(1, .monotonic);
+    h.update(std.mem.asBytes(&seq));
+    const tick = monotonicMillis();
+    h.update(std.mem.asBytes(&tick));
+    const stack_salt: usize = @intFromPtr(&seq);
+    h.update(std.mem.asBytes(&stack_salt));
+
+    if (comptime builtin.os.tag == .windows) {
+        const K32 = struct {
+            extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
+            extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+        };
+        var qpc: i64 = 0;
+        _ = K32.QueryPerformanceCounter(&qpc);
+        const pid = K32.GetCurrentProcessId();
+        h.update(std.mem.asBytes(&qpc));
+        h.update(std.mem.asBytes(&pid));
+    } else if (comptime builtin.os.tag == .linux) {
+        var rnd: [16]u8 = @splat(0);
+        _ = std.os.linux.getrandom(&rnd, rnd.len, 0);
+        h.update(&rnd);
+    }
+
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    var out: [16]u8 = undefined;
+    @memcpy(&out, digest[0..16]);
+    out[6] = (out[6] & 0x0f) | 0x40;
+    out[8] = (out[8] & 0x3f) | 0x80;
+    return out;
+}
 
 /// btrfs_dev_item (98 bytes).
 pub const DevItem = struct {

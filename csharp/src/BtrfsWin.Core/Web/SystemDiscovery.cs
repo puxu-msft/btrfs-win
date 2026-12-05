@@ -44,6 +44,7 @@ public sealed class SystemDiscovery
 
     public static (bool Installed, string? Version, string? DllPath) ProbeWinFsp()
     {
+        string dllName = WinFsp.WinFspApi.GetDllFileName();
         var candidates = new List<string>();
         foreach (var (subKey, sam) in new (string, uint)[]
         {
@@ -54,16 +55,16 @@ public sealed class SystemDiscovery
         {
             string? installDir = TryReadHklmString(subKey, "InstallDir", sam);
             if (!string.IsNullOrWhiteSpace(installDir))
-                candidates.Add(Path.Combine(installDir, "bin", "winfsp-x64.dll"));
+                candidates.Add(Path.Combine(installDir, "bin", dllName));
         }
-        candidates.Add(@"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll");
-        candidates.Add(@"C:\Program Files\WinFsp\bin\winfsp-x64.dll");
+        candidates.Add(Path.Combine(@"C:\Program Files (x86)\WinFsp\bin", dllName));
+        candidates.Add(Path.Combine(@"C:\Program Files\WinFsp\bin", dllName));
 
         string? pathEnv = Environment.GetEnvironmentVariable("PATH");
         if (!string.IsNullOrEmpty(pathEnv))
         {
             foreach (string seg in pathEnv.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-                candidates.Add(Path.Combine(seg.Trim(), "winfsp-x64.dll"));
+                candidates.Add(Path.Combine(seg.Trim(), dllName));
         }
 
         foreach (string c in candidates.Distinct(StringComparer.OrdinalIgnoreCase))

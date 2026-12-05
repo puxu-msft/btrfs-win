@@ -18,7 +18,7 @@ pub const risk_warning_text =
     \\
 ;
 
-const HANDLE = std.os.windows.HANDLE;
+const HANDLE = if (builtin.os.tag == .windows) std.os.windows.HANDLE else *anyopaque;
 const DWORD = u32;
 const BOOL = i32;
 const TOKEN_QUERY: DWORD = 0x0008;

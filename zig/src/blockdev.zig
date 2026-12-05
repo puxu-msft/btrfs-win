@@ -13,8 +13,8 @@ pub const Error = error{
     OutOfMemory,
 };
 
-/// Lightweight reader-writer lock using native Win32 SRWLOCK on Windows.
-pub const RwLock = struct {
+/// Lightweight reader-writer lock (native Win32 SRWLOCK on Windows, atomic spin RwLock on non-Windows).
+pub const RwLock = if (builtin.os.tag == .windows) struct {
     const WinSrwLock = extern struct {
         ptr: ?*anyopaque = null,
     };
@@ -27,27 +27,46 @@ pub const RwLock = struct {
     extern "kernel32" fn ReleaseSRWLockExclusive(lock: *WinSrwLock) callconv(.winapi) void;
 
     pub fn lockShared(self: *RwLock) void {
-        if (comptime builtin.os.tag == .windows) {
-            AcquireSRWLockShared(&self.lock);
-        }
+        AcquireSRWLockShared(&self.lock);
     }
 
     pub fn unlockShared(self: *RwLock) void {
-        if (comptime builtin.os.tag == .windows) {
-            ReleaseSRWLockShared(&self.lock);
-        }
+        ReleaseSRWLockShared(&self.lock);
     }
 
     pub fn lockExclusive(self: *RwLock) void {
-        if (comptime builtin.os.tag == .windows) {
-            AcquireSRWLockExclusive(&self.lock);
-        }
+        AcquireSRWLockExclusive(&self.lock);
     }
 
     pub fn unlockExclusive(self: *RwLock) void {
-        if (comptime builtin.os.tag == .windows) {
-            ReleaseSRWLockExclusive(&self.lock);
+        ReleaseSRWLockExclusive(&self.lock);
+    }
+} else struct {
+    const writer_bit: u32 = 1 << 31;
+    state: std.atomic.Value(u32) = .init(0),
+
+    pub fn lockShared(self: *@This()) void {
+        while (true) {
+            const cur = self.state.load(.acquire);
+            if ((cur & writer_bit) == 0) {
+                if (self.state.cmpxchgWeak(cur, cur + 1, .acquire, .monotonic) == null) return;
+            }
+            std.atomic.spinLoopHint();
         }
+    }
+
+    pub fn unlockShared(self: *@This()) void {
+        _ = self.state.fetchSub(1, .release);
+    }
+
+    pub fn lockExclusive(self: *@This()) void {
+        while (self.state.cmpxchgWeak(0, writer_bit, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    pub fn unlockExclusive(self: *@This()) void {
+        self.state.store(0, .release);
     }
 };
 
@@ -105,7 +124,7 @@ pub fn isRawDevicePath(path: []const u8) bool {
 }
 
 // Win32 kernel32 declarations for direct file & raw disk I/O (zero external C dependencies).
-const HANDLE = std.os.windows.HANDLE;
+const HANDLE = if (builtin.os.tag == .windows) std.os.windows.HANDLE else *anyopaque;
 const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 const DWORD = u32;
 const BOOL = i32;
@@ -511,10 +530,131 @@ pub const OpenedDeviceSet = struct {
     }
 };
 
-/// Regular disk image file backed by a 16-handle synchronous read pool + dedicated write handle.
-/// Each slot executes single-syscall ReadFile(OVERLAPPED) with zero cross-thread contention,
-/// zero ERROR_IO_PENDING event overhead, and full host NTFS Cache Manager sequential read-ahead!
-pub const FileDevice = struct {
+/// Regular disk image file backed by a 16-handle synchronous read pool on Windows,
+/// or direct pread/pwrite syscalls on Linux.
+pub const FileDevice = if (builtin.os.tag == .windows) WindowsFileDevice else PosixFileDevice;
+
+const PosixFileDevice = struct {
+    fd: i32 = -1,
+    file_size: u64 = 0,
+    sector_size: usize = default_sector_size,
+    read_only: bool = true,
+
+    pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) Error!PosixFileDevice {
+        if (comptime builtin.os.tag != .linux) return Error.OpenFailed;
+        const z = allocator.allocSentinel(u8, path.len, 0) catch return Error.OutOfMemory;
+        defer allocator.free(z);
+        @memcpy(z, path);
+        const rc = std.os.linux.openat(
+            std.os.linux.AT.FDCWD,
+            z.ptr,
+            .{ .ACCMODE = if (read_only) .RDONLY else .RDWR },
+            0,
+        );
+        if (std.os.linux.errno(rc) != .SUCCESS) return Error.OpenFailed;
+        const fd: i32 = @intCast(rc);
+        const end_rc = std.os.linux.lseek(fd, 0, std.os.linux.SEEK.END);
+        if (std.os.linux.errno(end_rc) != .SUCCESS) {
+            _ = std.os.linux.close(fd);
+            return Error.IoFailed;
+        }
+        return .{
+            .fd = fd,
+            .file_size = @intCast(end_rc),
+            .sector_size = default_sector_size,
+            .read_only = read_only,
+        };
+    }
+
+    pub fn device(self: *PosixFileDevice) Device {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    pub fn close(self: *PosixFileDevice) void {
+        if (comptime builtin.os.tag == .linux) {
+            if (self.fd >= 0) {
+                _ = std.os.linux.close(self.fd);
+                self.fd = -1;
+            }
+        }
+    }
+
+    const vtable: Device.VTable = .{
+        .readAt = readAtImpl,
+        .writeAt = writeAtImpl,
+        .discard = discardImpl,
+        .size = sizeImpl,
+        .sectorSize = sectorSizeImpl,
+        .readOnly = readOnlyImpl,
+        .sync = syncImpl,
+        .close = closeImpl,
+    };
+
+    fn readAtImpl(ctx: *anyopaque, buf: []u8, off: u64) Error!usize {
+        if (comptime builtin.os.tag != .linux) return Error.IoFailed;
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        if (buf.len == 0) return 0;
+        if (off > self.file_size or buf.len > self.file_size - off) return Error.OutOfBounds;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const rc = std.os.linux.pread(self.fd, buf[total..].ptr, buf.len - total, @intCast(off + total));
+            if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return Error.IoFailed;
+            total += rc;
+        }
+        return total;
+    }
+
+    fn writeAtImpl(ctx: *anyopaque, data: []const u8, off: u64) Error!usize {
+        if (comptime builtin.os.tag != .linux) return Error.IoFailed;
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return Error.ReadOnly;
+        if (data.len == 0) return 0;
+        if (off > self.file_size or data.len > self.file_size - off) return Error.OutOfBounds;
+        var total: usize = 0;
+        while (total < data.len) {
+            const rc = std.os.linux.pwrite(self.fd, data[total..].ptr, data.len - total, @intCast(off + total));
+            if (std.os.linux.errno(rc) != .SUCCESS or rc == 0) return Error.IoFailed;
+            total += rc;
+        }
+        return total;
+    }
+
+    fn discardImpl(ctx: *anyopaque, off: u64, len: u64) Error!void {
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return Error.ReadOnly;
+        if (len == 0) return;
+        if (off > self.file_size or len > self.file_size - off) return Error.OutOfBounds;
+    }
+
+    fn sizeImpl(ctx: *anyopaque) u64 {
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        return self.file_size;
+    }
+
+    fn sectorSizeImpl(ctx: *anyopaque) usize {
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        return self.sector_size;
+    }
+
+    fn readOnlyImpl(ctx: *anyopaque) bool {
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        return self.read_only;
+    }
+
+    fn syncImpl(ctx: *anyopaque) Error!void {
+        if (comptime builtin.os.tag != .linux) return;
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        if (self.read_only) return;
+        if (std.os.linux.errno(std.os.linux.fsync(self.fd)) != .SUCCESS) return Error.IoFailed;
+    }
+
+    fn closeImpl(ctx: *anyopaque) void {
+        const self: *PosixFileDevice = @ptrCast(@alignCast(ctx));
+        self.close();
+    }
+};
+
+const WindowsFileDevice = struct {
     const read_pool_size: usize = 16;
     const pool_mask: u32 = (@as(u32, 1) << read_pool_size) - 1;
 
@@ -707,7 +847,55 @@ pub const FileDevice = struct {
 };
 
 /// Sector-aligned I/O wrapper for Windows raw disks and volumes (\\.\PhysicalDriveN, \\.\X:).
-pub const WindowsRawDevice = struct {
+pub const WindowsRawDevice = if (builtin.os.tag == .windows) WindowsRawDeviceImpl else struct {
+    pub fn open(_: std.mem.Allocator, _: []const u8, _: bool) Error!@This() {
+        return Error.OpenFailed;
+    }
+    pub fn device(self: *@This()) Device {
+        return .{ .ptr = self, .vtable = &stub_vtable };
+    }
+    pub fn close(_: *@This()) void {}
+    const stub_vtable: Device.VTable = .{
+        .readAt = struct {
+            fn f(_: *anyopaque, _: []u8, _: u64) Error!usize {
+                return Error.IoFailed;
+            }
+        }.f,
+        .writeAt = struct {
+            fn f(_: *anyopaque, _: []const u8, _: u64) Error!usize {
+                return Error.ReadOnly;
+            }
+        }.f,
+        .discard = struct {
+            fn f(_: *anyopaque, _: u64, _: u64) Error!void {
+                return Error.ReadOnly;
+            }
+        }.f,
+        .size = struct {
+            fn f(_: *anyopaque) u64 {
+                return 0;
+            }
+        }.f,
+        .sectorSize = struct {
+            fn f(_: *anyopaque) usize {
+                return default_sector_size;
+            }
+        }.f,
+        .readOnly = struct {
+            fn f(_: *anyopaque) bool {
+                return true;
+            }
+        }.f,
+        .sync = struct {
+            fn f(_: *anyopaque) Error!void {}
+        }.f,
+        .close = struct {
+            fn f(_: *anyopaque) void {}
+        }.f,
+    };
+};
+
+const WindowsRawDeviceImpl = struct {
     allocator: std.mem.Allocator,
     lock: RwLock = .{},
     handle: HANDLE,
@@ -1003,8 +1191,9 @@ test "FileDevice lock-free OVERLAPPED concurrent reads" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-opt");
-    const path = "..\\tmp\\zig-opt\\overlapped_test.bin";
+    try std.Io.Dir.cwd().createDirPath(io, "../tmp/zig-opt");
+    const path = "../tmp/zig-opt/overlapped_test.bin";
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
 
     const total_size: usize = 256 * 1024;
     const data = try alloc.alloc(u8, total_size);

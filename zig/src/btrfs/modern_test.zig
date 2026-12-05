@@ -7,6 +7,7 @@ const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
 const alloc_mod = @import("allocator.zig");
+const wsl_test_util = @import("wsl_test_util.zig");
 
 fn copyFixtureToP4Tmp(allocator: std.mem.Allocator, io: std.Io, fixture_name: []const u8, out_name: []const u8) ![]u8 {
     try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p4");
@@ -56,6 +57,7 @@ fn winToWslPathAlloc(allocator: std.mem.Allocator, win_path_in: []const u8) ![]u
 }
 
 fn runWslBash(allocator: std.mem.Allocator, io: std.Io, script: []const u8) ![]u8 {
+    try wsl_test_util.requireWslBtrfs(allocator, io);
     // Write LF-only bash script to tmp\zig-p4 and invoke via PowerShell piping empty stdin so wsl.exe never hangs!
     try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p4");
     const rel_sh = "..\\tmp\\zig-p4\\_oracle_check.sh";
@@ -120,6 +122,7 @@ fn firstFileExtentOf(fs: *FS, allocator: std.mem.Allocator, p: []const u8) !ondi
 test "Phase 4.1: transparent compressed writes (zlib, lzo, zstd), incompressible fallback, +m nocompress, and Linux kernel decode" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const img_path = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_compress.img");
     defer alloc.free(img_path);
@@ -231,6 +234,7 @@ test "Phase 4.1: transparent compressed writes (zlib, lzo, zstd), incompressible
 test "Phase 4.2: subvolume create, multi-level COW snapshot & divergence, set-ro, delete, and Linux kernel oracle" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const img_path = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_subvol.img");
     defer alloc.free(img_path);
@@ -352,6 +356,7 @@ test "Phase 4.2: subvolume create, multi-level COW snapshot & divergence, set-ro
 test "Phase 4.3: Reflink zero-copy cloning (full, partial wrapping offset, compressed, COW divergence, source delete)" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const img_path = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_reflink.img");
     defer alloc.free(img_path);
@@ -456,6 +461,7 @@ test "Phase 4.3: Reflink zero-copy cloning (full, partial wrapping offset, compr
 test "Phase 4.4: Hard links (cross-dir + INODE_EXTREF), XATTR_ITEM + getfattr, and chattr +C/-C/+m + NOCOW snapshot COW fallback" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     const img_path = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_hl_xattr_nocow.img");
     defer alloc.free(img_path);
@@ -613,6 +619,7 @@ test "Phase 4.4: Hard links (cross-dir + INODE_EXTREF), XATTR_ITEM + getfattr, a
 test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_root safe cleanup" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(alloc, io);
 
     // Case A: Construct a valid synthetic fsync log tree (root-of-log-trees -> subvol 5 log tree -> new logged file + xattr + data + csum)
     const img_valid = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_log_valid.img");

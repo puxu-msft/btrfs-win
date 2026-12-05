@@ -4,14 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -67,50 +64,6 @@ func deterministicPayload(seed string, length int) []byte {
 		out = append(out, h[:]...)
 	}
 	return out[:length]
-}
-
-// verifyWithLinuxOracle invokes tests/golden.ps1 -Action verify in WSL2 Ubuntu-24.04
-// to run btrfs check --readonly --check-data-csum, mount -o loop,ro manifest check, and optional RW probe.
-func verifyWithLinuxOracle(t *testing.T, imgPath string, manifest *verifyManifest, rwProbe bool) {
-	t.Helper()
-	if runtime.GOOS != "windows" {
-		t.Skip("WSL2 oracle wrapper only runs on Windows")
-	}
-	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "..", "tests", "golden.ps1"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	absImg, err := filepath.Abs(imgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	args := []string{
-		"-NoProfile", "-ExecutionPolicy", "Bypass",
-		"-File", scriptPath,
-		"-Action", "verify",
-		"-ImagePath", absImg,
-	}
-	if manifest != nil {
-		mPath := filepath.Join(t.TempDir(), "expected.json")
-		raw, err := json.MarshalIndent(manifest, "", "  ")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(mPath, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		args = append(args, "-ManifestPath", mPath)
-	}
-	if rwProbe {
-		args = append(args, "-RwProbe")
-	}
-
-	cmd := exec.Command("powershell.exe", args...)
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("Linux btrfs oracle verification FAILED for %s:\n%s\nerr=%v", imgPath, string(out), err)
-	}
 }
 
 // TestCOWReadWriteAllLayouts runs full CRUD, partial overwrite, sparse write, truncate,

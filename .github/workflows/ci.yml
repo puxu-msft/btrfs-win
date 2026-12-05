@@ -1,0 +1,219 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-linux:
+    name: Go (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-amd64
+            os: ubuntu-latest
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Install btrfs-progs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends btrfs-progs
+
+      - name: Go vet
+        working-directory: go
+        run: go vet ./...
+
+      - name: Go race tests (oss backend + native btrfs check)
+        working-directory: go
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -count=1 ./...
+
+      - name: Go race tests (builtin_codecs backend)
+        working-directory: go
+        env:
+          CGO_ENABLED: "1"
+        run: go test -race -tags builtin_codecs -count=1 ./...
+
+      - name: Cross-compile Windows amd64 & arm64 (oss + builtin_codecs)
+        working-directory: go
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for arch in amd64 arm64; do
+            GOOS=windows GOARCH="$arch" go vet ./...
+            GOOS=windows GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "/tmp/btrfs-win-go-windows-${arch}.exe" ./cmd/btrfs-win-go
+            GOOS=windows GOARCH="$arch" go build -trimpath -tags builtin_codecs -ldflags="-s -w" -o "/tmp/btrfs-win-go-windows-${arch}-builtin.exe" ./cmd/btrfs-win-go
+          done
+
+  go-windows:
+    name: Go (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-amd64
+            os: windows-latest
+          - label: windows-arm64
+            os: windows-11-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+
+      - name: Go vet & unit tests (no-WSL mode)
+        working-directory: go
+        shell: pwsh
+        env:
+          BTRFS_SKIP_WSL: "1"
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Native build (oss + builtin_codecs) & inspect -backends smoke
+        working-directory: go
+        shell: pwsh
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags="-s -w" -o .\bin\btrfs-win-go.exe .\cmd\btrfs-win-go
+          go build -trimpath -tags builtin_codecs -ldflags="-s -w" -o .\bin\btrfs-win-go-builtin.exe .\cmd\btrfs-win-go
+          .\bin\btrfs-win-go.exe inspect -backends
+          .\bin\btrfs-win-go-builtin.exe inspect -backends
+
+  csharp-test-build:
+    name: C# NativeAOT (${{ matrix.rid }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+          - os: windows-11-arm
+            rid: win-arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "11.0.x"
+
+      - name: Test C# (oss backend)
+        shell: pwsh
+        env:
+          BTRFS_SKIP_WSL: "1"
+        run: |
+          dotnet test csharp/btrfs-win-csharp.sln -c Release --filter "Category!=WslOracle" /p:TreatWarningsAsErrors=true
+
+      - name: Test C# (builtin backend)
+        shell: pwsh
+        env:
+          BTRFS_SKIP_WSL: "1"
+        run: |
+          dotnet test csharp/btrfs-win-csharp.sln -c Release --filter "Category!=WslOracle" /p:CodecBackend=builtin /p:HashBackend=builtin /p:TreatWarningsAsErrors=true
+
+      - name: NativeAOT publish & inspect -backends smoke
+        shell: pwsh
+        run: |
+          dotnet publish csharp/src/BtrfsWin.Cli/BtrfsWin.Cli.csproj -c Release -r ${{ matrix.rid }} -o csharp/publish-${{ matrix.rid }} /p:TreatWarningsAsErrors=true
+          & ".\csharp\publish-${{ matrix.rid }}\btrfs-win-csharp.exe" inspect -backends
+
+  zig-test-build:
+    name: Zig (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            cross_check: true
+          - label: windows-aarch64
+            os: windows-11-arm
+            cross_check: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Zig unit tests (oss & builtin backends)
+        working-directory: zig
+        shell: pwsh
+        env:
+          BTRFS_SKIP_WSL: "1"
+        run: |
+          zig build test -Doptimize=ReleaseSafe -Dcodec_backend=oss
+          zig build test -Doptimize=ReleaseSafe -Dcodec_backend=builtin
+
+      - name: Native ReleaseFast build (oss & builtin) & inspect -backends smoke
+        working-directory: zig
+        shell: pwsh
+        run: |
+          zig build -Doptimize=ReleaseFast -Dcodec_backend=builtin
+          .\zig-out\bin\btrfs-win-zig.exe inspect -backends
+          zig build -Doptimize=ReleaseFast -Dcodec_backend=oss
+          .\zig-out\bin\btrfs-win-zig.exe inspect -backends
+
+      - name: Cross-compile Windows/Linux x86_64 & aarch64 + arm64 test-build
+        if: matrix.cross_check
+        working-directory: zig
+        shell: pwsh
+        run: |
+          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dcodec_backend=oss
+          zig build -Doptimize=ReleaseFast -Dtarget=aarch64-windows-gnu -Dcodec_backend=oss
+          zig build -Doptimize=ReleaseFast -Dtarget=aarch64-windows-gnu -Dcodec_backend=builtin
+          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu -Dcodec_backend=oss
+          zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu -Dcodec_backend=oss
+          zig build test-build -Dtarget=aarch64-windows-gnu -Doptimize=ReleaseSafe -Dcodec_backend=oss
+
+  web-test-build:
+    name: Web UI & Caddyfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install, typecheck, test, and build web/
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run test
+          bun run build
+
+      - name: Validate web/Caddyfile with Caddy v2.11.9
+        run: |
+          curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_amd64.tar.gz" -o /tmp/caddy.tar.gz
+          tar -xzf /tmp/caddy.tar.gz -C /tmp caddy
+          chmod +x /tmp/caddy
+          /tmp/caddy validate --config web/Caddyfile --adapter caddyfile

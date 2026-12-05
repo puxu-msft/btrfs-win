@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using BtrfsWin.Core.Btrfs;
 using BtrfsWin.Core.Web;
 using Xunit;
 using Xunit.Abstractions;
@@ -68,6 +69,7 @@ public sealed class Phase7WebControlPlaneTests(ITestOutputHelper output)
         new(json, Encoding.UTF8, "application/json");
 
     [Fact]
+    [Trait("Category", "WslOracle")]
     public async Task WebControlPlane_FullRestApiV1_EndToEnd_And_WslVerified()
     {
         string dir = TempDir("api_e2e");
@@ -440,7 +442,7 @@ public sealed class Phase7WebControlPlaneTests(ITestOutputHelper output)
     {
         string dir = TempDir("api_edge_cases");
         string img = Path.Combine(dir, "quota_vol.img");
-        File.Copy(Path.Combine(TestPaths.FixturesDir, "rw_base_default.img"), img, overwrite: true);
+        BtrfsMkfs.PrepareAndFormatPaths([img], 64UL * 1024 * 1024, useVhdx: false, vhdxFixed: false, force: true, MkfsOptions.Default());
         string stateFile = Path.Combine(dir, "state.json");
 
         string volId;

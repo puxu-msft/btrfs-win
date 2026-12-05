@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 namespace BtrfsWin.Tests;
 
 [Collection("WslOracle")]
+[Trait("Category", "WslOracle")]
 public sealed class Phase5MultiDevRaidTests(ITestOutputHelper output)
 {
     private static string TempDir(string tag)

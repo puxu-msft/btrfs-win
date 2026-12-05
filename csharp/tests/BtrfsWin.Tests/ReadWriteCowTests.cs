@@ -13,6 +13,7 @@ namespace BtrfsWin.Tests;
 public sealed class WslOracleCollection;
 
 [Collection("WslOracle")]
+[Trait("Category", "WslOracle")]
 public sealed class ReadWriteCowTests
 {
     private sealed class VerifyManifest

@@ -6,7 +6,7 @@ const lanes = 16;
 
 pub fn allZero(bytes: []const u8) bool {
     var offset: usize = 0;
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
         while (bytes.len - offset >= 4 * lanes) : (offset += 4 * lanes) {
             const a: Vec = bytes[offset..][0..lanes].*;
             const b: Vec = bytes[offset + lanes ..][0..lanes].*;
@@ -21,7 +21,7 @@ pub fn allZero(bytes: []const u8) bool {
 pub fn lowerAscii(src: []const u8, dst: []u8) void {
     std.debug.assert(src.len == dst.len);
     var i: usize = 0;
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
         while (src.len - i >= lanes) : (i += lanes) {
             const v: Vec = src[i..][0..lanes].*;
             const upper = (v -% @as(Vec, @splat('A'))) <= @as(Vec, @splat('Z' - 'A'));
@@ -38,7 +38,7 @@ pub fn nextBitmapSet(bytes: []const u8, from: usize) ?usize {
     const head = bytes[i] & (@as(u8, 0xff) << @as(u3, @truncate(from)));
     if (head != 0) return i * 8 + @ctz(head);
     i += 1;
-    if (comptime builtin.cpu.arch == .x86_64) {
+    if (comptime builtin.cpu.arch == .x86_64 or builtin.cpu.arch == .aarch64) {
         while (bytes.len - i >= lanes) : (i += lanes) {
             const v: Vec = bytes[i..][0..lanes].*;
             const mask: u16 = @bitCast(v != @as(Vec, @splat(0)));

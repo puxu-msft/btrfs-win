@@ -1,7 +1,14 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const blockdev = @import("../blockdev.zig");
 const btrfs = @import("../btrfs/btrfs.zig");
 const abi = @import("abi.zig");
+
+const winfsp_dll_name = switch (builtin.cpu.arch) {
+    .aarch64 => "winfsp-a64.dll",
+    .x86 => "winfsp-x86.dll",
+    else => "winfsp-x64.dll",
+};
 
 const HANDLE = std.os.windows.HANDLE;
 const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
@@ -154,12 +161,12 @@ fn queryInstallDirFromReg(allocator: std.mem.Allocator, subkey: [*:0]const u16, 
     return trimmed;
 }
 
-/// Loads winfsp-x64.dll following official WinFsp order:
-/// 1. Standard LoadLibraryW("winfsp-x64.dll") (PATH / System32);
-/// 2. HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\winfsp-x64.dll;
+/// Loads the architecture-matching WinFsp DLL (`winfsp-a64.dll` on ARM64, `winfsp-x64.dll` on x64):
+/// 1. Standard LoadLibraryW(winfsp_dll_name) (PATH / System32);
+/// 2. HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\<winfsp_dll_name>;
 /// 3. Standard fallback install paths.
 fn loadWinFspApi(allocator: std.mem.Allocator) WinFspError!WinFspApi {
-    var mod_opt: ?HMODULE = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral("winfsp-x64.dll"));
+    var mod_opt: ?HMODULE = LoadLibraryW(std.unicode.utf8ToUtf16LeStringLiteral(winfsp_dll_name));
 
     if (mod_opt == null) {
         const reg_specs = [_]struct { key: [*:0]const u16, sam: DWORD }{
@@ -167,7 +174,7 @@ fn loadWinFspApi(allocator: std.mem.Allocator) WinFspError!WinFspApi {
             .{ .key = std.unicode.utf8ToUtf16LeStringLiteral("SOFTWARE\\WinFsp"), .sam = KEY_QUERY_VALUE | KEY_WOW64_32KEY },
             .{ .key = std.unicode.utf8ToUtf16LeStringLiteral("SOFTWARE\\WinFsp"), .sam = KEY_QUERY_VALUE },
         };
-        const suffix = std.unicode.utf8ToUtf16LeStringLiteral("bin\\winfsp-x64.dll");
+        const suffix = std.unicode.utf8ToUtf16LeStringLiteral("bin\\" ++ winfsp_dll_name);
         for (reg_specs) |spec| {
             if (queryInstallDirFromReg(allocator, spec.key, spec.sam)) |install_dir| {
                 defer allocator.free(install_dir);
@@ -190,8 +197,8 @@ fn loadWinFspApi(allocator: std.mem.Allocator) WinFspError!WinFspApi {
 
     if (mod_opt == null) {
         const fallbacks = [_][*:0]const u16{
-            std.unicode.utf8ToUtf16LeStringLiteral("C:\\Program Files (x86)\\WinFsp\\bin\\winfsp-x64.dll"),
-            std.unicode.utf8ToUtf16LeStringLiteral("C:\\Program Files\\WinFsp\\bin\\winfsp-x64.dll"),
+            std.unicode.utf8ToUtf16LeStringLiteral("C:\\Program Files (x86)\\WinFsp\\bin\\" ++ winfsp_dll_name),
+            std.unicode.utf8ToUtf16LeStringLiteral("C:\\Program Files\\WinFsp\\bin\\" ++ winfsp_dll_name),
         };
         for (fallbacks) |fb| {
             mod_opt = LoadLibraryW(fb);

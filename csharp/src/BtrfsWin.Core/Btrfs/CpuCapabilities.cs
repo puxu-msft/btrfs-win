@@ -3,6 +3,10 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
+using ArmAdvSimd = System.Runtime.Intrinsics.Arm.AdvSimd;
+using ArmAes = System.Runtime.Intrinsics.Arm.Aes;
+using ArmCrc32 = System.Runtime.Intrinsics.Arm.Crc32;
+using ArmSha256 = System.Runtime.Intrinsics.Arm.Sha256;
 
 namespace BtrfsWin.Core.Btrfs;
 
@@ -29,6 +33,10 @@ public static class CpuCapabilities
     public static bool HasAvx512BwVl => Avx512BW.VL.IsSupported;
     public static bool HasAvx512Vnni => Avx512Vbmi.IsSupported || Avx512F.IsSupported;
     public static bool HasAes => Aes.IsSupported;
+    public static bool HasArmAdvSimd => ArmAdvSimd.Arm64.IsSupported || ArmAdvSimd.IsSupported;
+    public static bool HasArmCrc32 => ArmCrc32.Arm64.IsSupported || ArmCrc32.IsSupported;
+    public static bool HasArmAes => ArmAes.Arm64.IsSupported || ArmAes.IsSupported;
+    public static bool HasArmSha256 => ArmSha256.Arm64.IsSupported || ArmSha256.IsSupported;
 
     public static string FormatIsaSummary()
     {
@@ -46,6 +54,12 @@ public static class CpuCapabilities
         if (HasAvx512Bw) flags.Add("AVX-512BW");
         if (HasAvx512Vl) flags.Add("AVX-512VL");
         if (HasAes) flags.Add("AES");
+        if (ArmAdvSimd.Arm64.IsSupported) flags.Add("NEON(Arm64)");
+        else if (ArmAdvSimd.IsSupported) flags.Add("NEON");
+        if (ArmCrc32.Arm64.IsSupported) flags.Add("CRC32(Arm64)");
+        else if (ArmCrc32.IsSupported) flags.Add("CRC32(Arm)");
+        if (HasArmAes) flags.Add("AES(Arm64)");
+        if (HasArmSha256) flags.Add("SHA256(Arm64)");
         if (flags.Count == 0) flags.Add("Scalar");
         return string.Join(", ", flags);
     }
@@ -126,6 +140,18 @@ public static class CpuCapabilities
             if (acc != Vector256<byte>.Zero)
                 return false;
         }
+        else if (Vector128.IsHardwareAccelerated && len >= 16)
+        {
+            Vector128<byte> acc = Vector128<byte>.Zero;
+            nuint limit = (nuint)(len - 16);
+            while (pos <= limit)
+            {
+                acc |= Vector128.LoadUnsafe(ref src, pos);
+                pos += 16;
+            }
+            if (acc != Vector128<byte>.Zero)
+                return false;
+        }
 
         while (pos + 8 <= (nuint)len)
         {
@@ -170,6 +196,16 @@ public static class CpuCapabilities
                 if (v != Vector256<byte>.Zero)
                     break;
                 byteIdx += 32;
+            }
+        }
+        else if (Vector128.IsHardwareAccelerated)
+        {
+            while (byteIdx + 16 <= bitmap.Length)
+            {
+                var v = Vector128.LoadUnsafe(ref src, (nuint)byteIdx);
+                if (v != Vector128<byte>.Zero)
+                    break;
+                byteIdx += 16;
             }
         }
 

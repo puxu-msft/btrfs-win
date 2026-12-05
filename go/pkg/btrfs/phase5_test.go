@@ -2,46 +2,13 @@ package btrfs
 
 import (
 	"bytes"
-	"encoding/base64"
-	"encoding/json"
 	"fmt"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
-
-func winToWSLPath(t *testing.T, p string) string {
-	t.Helper()
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		t.Fatalf("abs %q: %v", p, err)
-	}
-	slashed := filepath.ToSlash(abs)
-	if len(slashed) >= 2 && slashed[1] == ':' {
-		drive := strings.ToLower(string(slashed[0]))
-		return "/mnt/" + drive + slashed[2:]
-	}
-	return slashed
-}
-
-func runWSLBash(t *testing.T, script string) string {
-	t.Helper()
-	if runtime.GOOS != "windows" {
-		t.Skip("WSL2 Linux oracle test only runs on Windows host")
-	}
-	lf := strings.ReplaceAll(script, "\r\n", "\n")
-	b64 := base64.StdEncoding.EncodeToString([]byte(lf))
-	cmd := exec.Command("wsl", "-d", "Ubuntu-24.04", "-u", "root", "bash", "-c", fmt.Sprintf("echo %s | base64 -d | bash -s", b64))
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("WSL2 bash failed: %v\nOutput:\n%s", err, string(out))
-	}
-	return string(out)
-}
 
 func mkfsMultiDevWSL(t *testing.T, dir string, count int, sizeMiB int, extraArgs string) []string {
 	t.Helper()
@@ -68,51 +35,6 @@ func mkfsMultiDevWSL(t *testing.T, dir string, count int, sizeMiB int, extraArgs
 	}
 	runWSLBash(t, sb.String())
 	return paths
-}
-
-func verifyMultiDevWSL(t *testing.T, paths []string, expectedFiles map[string]string, mountKernel bool, rwProbe bool) string {
-	t.Helper()
-	manifestJSON, err := json.Marshal(expectedFiles)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var sb strings.Builder
-	sb.WriteString("set -euo pipefail\n")
-	sb.WriteString("WORK=/tmp/go-p5-verify-$$\nmkdir -p \"$WORK/mnt\"\n")
-	sb.WriteString("LOOPS=()\n")
-	sb.WriteString("cleanup() {\n  umount \"$WORK/mnt\" 2>/dev/null || true\n  for l in \"${LOOPS[@]}\"; do losetup -d \"$l\" 2>/dev/null || true; done\n  rm -rf \"$WORK\"\n}\n")
-	sb.WriteString("trap cleanup EXIT\n")
-	for i, p := range paths {
-		fmt.Fprintf(&sb, "cp '%s' \"$WORK/d%d.img\"\n", winToWSLPath(t, p), i+1)
-		fmt.Fprintf(&sb, "L=$(losetup -f --show \"$WORK/d%d.img\")\nLOOPS+=(\"$L\")\n", i+1)
-	}
-	sb.WriteString("btrfs device scan \"${LOOPS[@]}\"\n")
-	sb.WriteString("btrfs check --readonly --check-data-csum \"${LOOPS[0]}\"\n")
-	if mountKernel {
-		sb.WriteString("mount -t btrfs -o ro \"${LOOPS[0]}\" \"$WORK/mnt\"\n")
-		fmt.Fprintf(&sb, "python3 - \"$WORK/mnt\" '%s' << 'PY'\n", string(manifestJSON))
-		sb.WriteString(`import hashlib, json, os, sys
-root = sys.argv[1]
-want = json.loads(sys.argv[2])
-for rel, exp_sha in want.items():
-    p = os.path.join(root, rel.lstrip('/'))
-    if not os.path.isfile(p):
-        raise SystemExit(f"MISSING file in Linux kernel mount: {rel}")
-    got = hashlib.sha256(open(p, 'rb').read()).hexdigest()
-    if got != exp_sha:
-        raise SystemExit(f"SHA256 mismatch for {rel}: got={got} want={exp_sha}")
-print(f"KERNEL_MOUNT_VERIFIED={len(want)}")
-PY
-umount "$WORK/mnt"
-`)
-		if rwProbe {
-			sb.WriteString("mount -t btrfs -o rw \"${LOOPS[0]}\" \"$WORK/mnt\"\n")
-			sb.WriteString("dd if=/dev/urandom of=\"$WORK/mnt/linux_rw_probe.bin\" bs=4096 count=32 status=none\n")
-			sb.WriteString("sync\numount \"$WORK/mnt\"\n")
-			sb.WriteString("btrfs check --readonly --check-data-csum \"${LOOPS[0]}\"\n")
-		}
-	}
-	return runWSLBash(t, sb.String())
 }
 
 func openPool(t *testing.T, paths []string, readOnly bool) (*FS, []blockdev.Device) {

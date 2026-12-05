@@ -79,6 +79,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run unit, golden RO, RW, stress, and WinFsp ABI tests");
     test_step.dependOn(&run_mod_tests.step);
 
+    const test_build_step = b.step("test-build", "Compile the test suite without running (for cross-target CI verification)");
+    test_build_step.dependOn(&mod_tests.step);
+
     const bench_exe = b.addExecutable(.{
         .name = "btrfs-win-zig-bench",
         .root_module = b.createModule(.{

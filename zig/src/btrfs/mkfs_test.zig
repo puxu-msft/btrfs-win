@@ -7,6 +7,7 @@ const ondisk = @import("ondisk.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
 const mkfs = @import("mkfs.zig");
+const wsl_test_util = @import("wsl_test_util.zig");
 
 fn deterministicPayload(allocator: std.mem.Allocator, seed: []const u8, length: usize) ![]u8 {
     const out = try allocator.alloc(u8, length);
@@ -54,6 +55,7 @@ fn winToWslPathAlloc(allocator: std.mem.Allocator, win_path_in: []const u8) ![]u
 }
 
 fn runWslBash(allocator: std.mem.Allocator, io: std.Io, tag: []const u8, script: []const u8) ![]u8 {
+    try wsl_test_util.requireWslBtrfs(allocator, io);
     try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-mkfs");
     const rel_sh = try std.fmt.allocPrint(allocator, "..\\tmp\\zig-mkfs\\_oracle_{s}.sh", .{tag});
     defer allocator.free(rel_sh);
@@ -193,8 +195,8 @@ test "Phase 7B unit: parseByteSize, parseCsumType, parseMkfsFeatures, and force 
     try std.testing.expectError(mkfs.MkfsError.InvalidFeature, mkfs.parseMkfsFeatures("bogus-feature", &opts));
 
     // Verify force=false protects already-formatted Btrfs images from accidental overwrite.
-    try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-mkfs");
-    const guard_path = "..\\tmp\\zig-mkfs\\force_guard.img";
+    try std.Io.Dir.cwd().createDirPath(io, "../tmp/zig-mkfs");
+    const guard_path = "../tmp/zig-mkfs/force_guard.img";
     defer std.Io.Dir.cwd().deleteFile(io, guard_path) catch {};
 
     _ = try mkfs.prepareAndFormatPaths(allocator, &.{guard_path}, 32 * 1024 * 1024, false, false, true, mkfs.defaultMkfsOptions());
@@ -207,6 +209,7 @@ test "Phase 7B unit: parseByteSize, parseCsumType, parseMkfsFeatures, and force 
 test "Phase 7B: native mkfs 11-matrix against WSL2 Linux 6.18 btrfs check + kernel RW mount" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslBtrfs(allocator, io);
 
     const payload = try deterministicPayload(allocator, "zig_p7_mkfs_data", 192 * 1024);
     defer allocator.free(payload);

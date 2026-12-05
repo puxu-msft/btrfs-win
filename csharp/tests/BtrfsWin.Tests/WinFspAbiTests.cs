@@ -99,6 +99,14 @@ public sealed unsafe class WinFspAbiTests
         byte[] sd = WinFspApi.BuildDefaultSecurityDescriptor();
         Assert.True(sd.Length >= 20, $"Security descriptor unexpectedly short: {sd.Length}");
 
+        string expectedDll = RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => "winfsp-a64.dll",
+            Architecture.X86 => "winfsp-x86.dll",
+            _ => "winfsp-x64.dll",
+        };
+        Assert.Equal(expectedDll, WinFspApi.GetDllFileName());
+
         FspFileSystemInterface* tbl = WinFspHost.GetOrCreateInterface();
         Assert.NotEqual(0, tbl->GetVolumeInfo);
         Assert.NotEqual(0, tbl->GetSecurityByName);
@@ -117,8 +125,17 @@ public sealed unsafe class WinFspAbiTests
     [Fact]
     public void WinFspHost_CaseInsensitiveLookupAndPathStatuses()
     {
-        string imgPath = Path.Combine(TestPaths.FixturesDir, "default_crc32c.img");
-        using var dev = BlockDeviceFactory.Open(imgPath, readOnly: true);
+        var mem = new byte[16 * 1024 * 1024];
+        using var dev = new MemoryBlockDevice(mem, 512, readOnly: false);
+        BtrfsMkfs.Format([dev], MkfsOptions.Default());
+        using (var fsRw = BtrfsFileSystem.Open(dev, new BtrfsOptions { SyncMode = true }))
+        {
+            fsRw.Mkdir("/dir1", 0x1ED);
+            fsRw.Mkdir("/dir1/dir2", 0x1ED);
+            fsRw.Mkdir("/dir1/dir2/dir3", 0x1ED);
+            fsRw.WriteFile("/dir1/dir2/dir3/deep.txt", "deep-file"u8, 0x1A4);
+        }
+
         using var fs = BtrfsFileSystem.Open(dev);
         using var host = new WinFspHost(fs, dev, 4096);
 

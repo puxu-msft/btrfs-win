@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -17,6 +18,10 @@ import (
 )
 
 func detectWinFsp() (bool, string) {
+	dllName := "winfsp-x64.dll"
+	if runtime.GOARCH == "arm64" {
+		dllName = "winfsp-a64.dll"
+	}
 	candidates := []string{}
 	for _, spec := range []struct {
 		subkey string
@@ -30,13 +35,13 @@ func detectWinFsp() (bool, string) {
 			installDir, _, err := k.GetStringValue("InstallDir")
 			_ = k.Close()
 			if err == nil && installDir != "" {
-				candidates = append(candidates, filepath.Join(installDir, "bin", "winfsp-x64.dll"))
+				candidates = append(candidates, filepath.Join(installDir, "bin", dllName))
 			}
 		}
 	}
 	candidates = append(candidates,
-		`C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll`,
-		`C:\Program Files\WinFsp\bin\winfsp-x64.dll`,
+		filepath.Join(`C:\Program Files (x86)\WinFsp\bin`, dllName),
+		filepath.Join(`C:\Program Files\WinFsp\bin`, dllName),
 	)
 
 	var dllPath string
@@ -47,7 +52,7 @@ func detectWinFsp() (bool, string) {
 		}
 	}
 	if dllPath == "" {
-		if d, err := windows.LoadDLL("winfsp-x64.dll"); err == nil {
+		if d, err := windows.LoadDLL(dllName); err == nil {
 			_ = d.Release()
 			return true, "installed"
 		}

@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
+using ArmCrc32 = System.Runtime.Intrinsics.Arm.Crc32;
 
 namespace BtrfsWin.Core.Btrfs;
 
@@ -40,7 +41,8 @@ public readonly struct BuiltinHashBackend : IBtrfsHashBackend
     {
         string crc = Sse42.X64.IsSupported
             ? (Pclmulqdq.IsSupported ? "3-way SSE4.2+PCLMULQDQ" : "SSE4.2-x64")
-            : "scalar";
+            : (ArmCrc32.Arm64.IsSupported ? "ARM64-CRC32C"
+                : (ArmCrc32.IsSupported ? "ARM-CRC32C" : "scalar"));
         string xxh = Avx512DQ.VL.IsSupported && Avx512F.VL.IsSupported ? "AVX-512DQ+VL 4-lane" : "scalar-64";
         string b2b = Avx2.IsSupported
             ? (Avx512F.VL.IsSupported ? "AVX-512VL+AVX2 4-wide" : "AVX2 4-wide")
@@ -336,7 +338,8 @@ public readonly struct OssHashBackend : IBtrfsHashBackend
     {
         string crc = Sse42.X64.IsSupported
             ? (Pclmulqdq.IsSupported ? "3-way SSE4.2+PCLMULQDQ" : "SSE4.2-x64")
-            : "scalar";
+            : (ArmCrc32.Arm64.IsSupported ? "ARM64-CRC32C"
+                : (ArmCrc32.IsSupported ? "ARM-CRC32C" : "scalar"));
         string xxh = Avx512DQ.VL.IsSupported && Avx512F.VL.IsSupported ? "AVX-512DQ+VL 4-lane" : "scalar-64";
         string sha = Avx512F.IsSupported ? "AVX-512F 16-lane batch + BCL"
             : (Avx2.IsSupported ? "AVX2 8-lane batch + BCL" : "BCL");

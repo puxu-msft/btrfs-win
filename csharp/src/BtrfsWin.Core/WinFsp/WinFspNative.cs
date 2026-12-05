@@ -66,13 +66,23 @@ internal sealed unsafe class WinFspApi
         return NativeLibrary.TryGetExport(handle, name, out nint addr) ? addr : 0;
     }
 
+    internal static string GetDllFileName() =>
+        RuntimeInformation.ProcessArchitecture switch
+        {
+            Architecture.Arm64 => "winfsp-a64.dll",
+            Architecture.X86 => "winfsp-x86.dll",
+            _ => "winfsp-x64.dll",
+        };
+
     private static (nint Handle, string LoadedPath) LoadWinFspLibrary()
     {
-        // 1. Standard PATH / DLL search order
-        if (NativeLibrary.TryLoad("winfsp-x64.dll", out nint handle))
-            return (handle, "winfsp-x64.dll");
+        string dllName = GetDllFileName();
 
-        // 2. Registry lookup: HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\winfsp-x64.dll
+        // 1. Standard PATH / DLL search order (winfsp-x64.dll on x64, winfsp-a64.dll on ARM64)
+        if (NativeLibrary.TryLoad(dllName, out nint handle))
+            return (handle, dllName);
+
+        // 2. Registry lookup: HKLM\SOFTWARE\WOW6432Node\WinFsp\InstallDir + \bin\<winfsp-x64|winfsp-a64>.dll
         var candidates = new List<string>();
         foreach (var (subKey, sam) in new (string, uint)[]
         {
@@ -83,12 +93,12 @@ internal sealed unsafe class WinFspApi
         {
             string? installDir = TryReadHklmString(subKey, "InstallDir", sam);
             if (!string.IsNullOrWhiteSpace(installDir))
-                candidates.Add(Path.Combine(installDir, "bin", "winfsp-x64.dll"));
+                candidates.Add(Path.Combine(installDir, "bin", dllName));
         }
 
         // 3. Fallback standard installation paths
-        candidates.Add(@"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll");
-        candidates.Add(@"C:\Program Files\WinFsp\bin\winfsp-x64.dll");
+        candidates.Add(Path.Combine(@"C:\Program Files (x86)\WinFsp\bin", dllName));
+        candidates.Add(Path.Combine(@"C:\Program Files\WinFsp\bin", dllName));
 
         foreach (string candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
         {
@@ -98,7 +108,7 @@ internal sealed unsafe class WinFspApi
                 return (handle, candidate);
         }
 
-        throw new DllNotFoundException("winfsp: failed to load winfsp-x64.dll (is WinFsp installed?)");
+        throw new DllNotFoundException($"winfsp: failed to load {dllName} (is WinFsp installed?)");
     }
 
     public static byte[] BuildDefaultSecurityDescriptor()

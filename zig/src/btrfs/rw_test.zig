@@ -4,6 +4,7 @@ const c = @import("constants.zig");
 const ondisk = @import("ondisk.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
+const wsl_test_util = @import("wsl_test_util.zig");
 
 const VerifyEntry = struct {
     path: []const u8,
@@ -103,6 +104,7 @@ fn verifyWithLinuxOracle(
     exact: bool,
     rw_probe: bool,
 ) !void {
+    try wsl_test_util.requireWslUbuntu2404Btrfs(allocator, io);
     try writeManifestJson(allocator, io, manifest_path, entries, exact);
 
     var argv: std.ArrayList([]const u8) = .empty;
@@ -136,6 +138,7 @@ fn verifyWithLinuxOracle(
 test "COW ReadWrite across default, block-group-tree, and classic v1 layouts" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslUbuntu2404Btrfs(alloc, io);
 
     const LayoutCase = struct {
         name: []const u8,
@@ -298,6 +301,7 @@ test "COW ReadWrite across default, block-group-tree, and classic v1 layouts" {
 test "COW B-tree 220-file split/merge/collapse and 10 MiB dynamic DATA chunk allocation" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslUbuntu2404Btrfs(alloc, io);
 
     const img_path = try copyFixtureToTmp(alloc, io, "rw_base_default.img", "stress_btree_chunk.img");
     defer alloc.free(img_path);
@@ -377,6 +381,7 @@ test "COW B-tree 220-file split/merge/collapse and 10 MiB dynamic DATA chunk all
 test "COW all 4 checksum types and zlib/zstd/lzo compressed partial overwrite" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
+    try wsl_test_util.requireWslUbuntu2404Btrfs(alloc, io);
 
     for ([_][]const u8{ "csum_xxhash.img", "csum_sha256.img", "csum_blake2.img" }) |csum_img| {
         const out_name = try std.fmt.allocPrint(alloc, "rw_{s}", .{csum_img});

@@ -482,11 +482,6 @@ public sealed class MsVhdxComplianceTests(ITestOutputHelper output)
         // Parent MUST be 100% untouched byte-for-byte!
         Assert.Equal(parentHashBefore, Sha256File(parentVhdx));
 
-        // Verify child1 virtual Btrfs image passes WSL2 `btrfs check --readonly --check-data-csum` with 0 errors!
-        string child1Raw = Path.Combine(dir, "child1_dumped.img");
-        DumpVhdxToRawImage(child1, child1Raw);
-        RunWslBtrfsCheck(child1Raw);
-
         // 5. Create 2nd-level child2.avhdx (3-level chain: parent -> child1 -> child2) + verify both ancestors stay untouched!
         string child1HashBefore = Sha256File(child1);
         VhdxNative.CreateDifferencing(child1, child2, overwrite: true);
@@ -527,6 +522,32 @@ public sealed class MsVhdxComplianceTests(ITestOutputHelper output)
             cRo.ReadAt(got, 0);
             Assert.Equal(expected, got);
         }
+    }
+
+    [Fact]
+    [Trait("Category", "WslOracle")]
+    public void DifferencingChain_Wsl2BtrfsCheck_ZeroErrors()
+    {
+        string dir = TempDir("diff_chain_wsl");
+        string parentVhdx = Path.Combine(dir, "parent.vhdx");
+        string child1 = Path.Combine(dir, "child1.avhdx");
+        BtrfsMkfs.PrepareAndFormatPaths([parentVhdx], 64UL * (ulong)OneMiB, useVhdx: true, vhdxFixed: false, force: true, MkfsOptions.Default());
+        using (var devs = DeviceSet.Open(parentVhdx, readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true }))
+            fs.WriteFile("/base.txt", "BASE"u8.ToArray(), 0x1A4);
+
+        VhdxNative.CreateDifferencing(parentVhdx, child1, overwrite: true);
+        using (var devs = DeviceSet.Open(child1, readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true }))
+        {
+            fs.WriteFile("/child.txt", Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("CHILD_WSL_CHECK\n", 300))), 0x1A4, compression: BtrfsConstants.CompressZstd);
+            fs.CreateSubvolume("/sv_child");
+            fs.WriteFile("/sv_child/a.txt", "ok"u8.ToArray(), 0x1A4);
+        }
+
+        string rawDump = Path.Combine(dir, "child1_dumped.img");
+        DumpVhdxToRawImage(child1, rawDump);
+        RunWslBtrfsCheck(rawDump);
     }
 
     [Fact]
