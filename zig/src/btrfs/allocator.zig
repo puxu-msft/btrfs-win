@@ -19,6 +19,7 @@ pub const BgState = struct {
     item: ondisk.BlockGroupItem,
     allocated: std.ArrayList(Interval) = .empty,
     pinned: std.ArrayList(Interval) = .empty,
+    alloc_hint: u64 = 0,
     dirty: bool = false,
 
     pub fn deinit(self: *BgState, allocator: std.mem.Allocator) void {
@@ -32,57 +33,115 @@ pub fn alignUp(v: u64, alignment: u64) u64 {
     return ((v + alignment - 1) / alignment) * alignment;
 }
 
-/// Inserts `iv` into a sorted non-overlapping list, merging overlapping or adjacent intervals.
+/// Inserts `iv` into a sorted non-overlapping list in-place using binary search, merging adjacent/overlapping spans.
 pub fn insertInterval(allocator: std.mem.Allocator, list: *std.ArrayList(Interval), iv_in: Interval) std.mem.Allocator.Error!void {
     if (iv_in.end <= iv_in.start) return;
     var iv = iv_in;
-    var res: std.ArrayList(Interval) = .empty;
-    errdefer res.deinit(allocator);
-    try res.ensureTotalCapacity(allocator, list.items.len + 1);
+    const items = list.items;
 
-    var inserted = false;
-    for (list.items) |cur| {
-        if (cur.end < iv.start) {
-            try res.append(allocator, cur);
-        } else if (iv.end < cur.start) {
-            if (!inserted) {
-                try res.append(allocator, iv);
-                inserted = true;
-            }
-            try res.append(allocator, cur);
-        } else {
-            if (cur.start < iv.start) iv.start = cur.start;
-            if (cur.end > iv.end) iv.end = cur.end;
+    // Fast path: appending at or adjacent to the last interval (common in sequential allocation).
+    if (items.len > 0) {
+        const last = &items[items.len - 1];
+        if (iv.start > last.end) {
+            try list.append(allocator, iv);
+            return;
+        }
+        if (iv.start == last.end) {
+            last.end = iv.end;
+            return;
         }
     }
-    if (!inserted) {
-        try res.append(allocator, iv);
+
+    // Binary search: first interval with cur.end >= iv.start.
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].end < iv.start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
     }
-    list.deinit(allocator);
-    list.* = res;
+    const first = lo;
+
+    // Find all intervals touching or overlapping [iv.start, iv.end].
+    var last_idx = first;
+    while (last_idx < items.len and items[last_idx].start <= iv.end) : (last_idx += 1) {
+        if (items[last_idx].start < iv.start) iv.start = items[last_idx].start;
+        if (items[last_idx].end > iv.end) iv.end = items[last_idx].end;
+    }
+
+    if (first == last_idx) {
+        try list.insert(allocator, first, iv);
+        return;
+    }
+
+    list.items[first] = iv;
+    const remove_count = last_idx - first - 1;
+    if (remove_count > 0) {
+        const tail_start = first + 1 + remove_count;
+        const tail_len = list.items.len - tail_start;
+        if (tail_len > 0) {
+            std.mem.copyForwards(Interval, list.items[first + 1 .. first + 1 + tail_len], list.items[tail_start..]);
+        }
+        list.shrinkRetainingCapacity(list.items.len - remove_count);
+    }
 }
 
-/// Subtracts `iv` from a sorted non-overlapping list and returns total bytes removed.
+/// Subtracts `iv` from a sorted non-overlapping list in-place using binary search, returning total bytes removed.
 pub fn removeInterval(allocator: std.mem.Allocator, list: *std.ArrayList(Interval), iv: Interval) std.mem.Allocator.Error!u64 {
-    if (iv.end <= iv.start) return 0;
+    if (iv.end <= iv.start or list.items.len == 0) return 0;
+
+    // Binary search: first interval with cur.end > iv.start.
+    var lo: usize = 0;
+    var hi: usize = list.items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (list.items[mid].end <= iv.start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= list.items.len or list.items[lo].start >= iv.end) return 0;
+
+    // Common case: single interval fully contains `iv` (splits into 0, 1, or 2 pieces).
+    const cur = list.items[lo];
+    if (cur.start <= iv.start and cur.end >= iv.end) {
+        const removed = iv.end - iv.start;
+        if (cur.start == iv.start and cur.end == iv.end) {
+            _ = list.orderedRemove(lo);
+        } else if (cur.start == iv.start) {
+            list.items[lo].start = iv.end;
+        } else if (cur.end == iv.end) {
+            list.items[lo].end = iv.start;
+        } else {
+            list.items[lo].end = iv.start;
+            try list.insert(allocator, lo + 1, .{ .start = iv.end, .end = cur.end });
+        }
+        return removed;
+    }
+
+    // General multi-interval removal fallback.
     var res: std.ArrayList(Interval) = .empty;
     errdefer res.deinit(allocator);
     try res.ensureTotalCapacity(allocator, list.items.len + 1);
 
     var removed: u64 = 0;
-    for (list.items) |cur| {
-        if (cur.end <= iv.start or cur.start >= iv.end) {
-            try res.append(allocator, cur);
+    for (list.items) |item| {
+        if (item.end <= iv.start or item.start >= iv.end) {
+            res.appendAssumeCapacity(item);
             continue;
         }
-        const ov_start = @max(cur.start, iv.start);
-        const ov_end = @min(cur.end, iv.end);
+        const ov_start = @max(item.start, iv.start);
+        const ov_end = @min(item.end, iv.end);
         removed += ov_end - ov_start;
-        if (cur.start < iv.start) {
-            try res.append(allocator, .{ .start = cur.start, .end = iv.start });
+        if (item.start < iv.start) {
+            res.appendAssumeCapacity(.{ .start = item.start, .end = iv.start });
         }
-        if (cur.end > iv.end) {
-            try res.append(allocator, .{ .start = iv.end, .end = cur.end });
+        if (item.end > iv.end) {
+            res.appendAssumeCapacity(.{ .start = iv.end, .end = item.end });
         }
     }
     list.deinit(allocator);
@@ -153,7 +212,7 @@ pub const SpaceAllocator = struct {
         try self.groups.ensureTotalCapacity(allocator, bgs.len);
         for (bgs) |bg| {
             const st = try allocator.create(BgState);
-            st.* = .{ .item = bg };
+            st.* = .{ .item = bg, .alloc_hint = bg.start };
             try self.groups.append(allocator, st);
         }
 
@@ -162,7 +221,7 @@ pub const SpaceAllocator = struct {
         const Ctx = struct {
             sa: *SpaceAllocator,
             node_size: u64,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 const length: u64 = switch (item.key.key_type) {
                     c.extent_item_key => item.key.offset,
                     c.metadata_item_key => ctx.node_size,
@@ -188,8 +247,17 @@ pub const SpaceAllocator = struct {
             var sum: u64 = 0;
             for (bg.allocated.items) |iv| sum += iv.end - iv.start;
             bg.item.used = sum;
+            bg.alloc_hint = if (bg.allocated.items.len > 0) bg.allocated.items[bg.allocated.items.len - 1].end else bg.item.start;
         }
         return self;
+    }
+
+    /// Called after a transaction commits its Superblock: unpins freed spans and clears dirty flags.
+    pub fn onTxCommitted(self: *SpaceAllocator) void {
+        for (self.groups.items) |bg| {
+            bg.pinned.clearRetainingCapacity();
+            bg.dirty = false;
+        }
     }
 
     pub fn deinit(self: *SpaceAllocator) void {
@@ -226,7 +294,7 @@ pub const SpaceAllocator = struct {
     pub fn addBg(self: *SpaceAllocator, item: ondisk.BlockGroupItem) std.mem.Allocator.Error!*BgState {
         const bg = try self.allocator.create(BgState);
         errdefer self.allocator.destroy(bg);
-        bg.* = .{ .item = item, .dirty = true };
+        bg.* = .{ .item = item, .alloc_hint = item.start, .dirty = true };
 
         var lo: usize = 0;
         var hi: usize = self.groups.items.len;
@@ -261,32 +329,63 @@ pub const SpaceAllocator = struct {
         return false;
     }
 
+    fn findGapInSlice(self: *const SpaceAllocator, busy: []const Interval, start_addr: u64, end_addr: u64, length: u64, alignment: u64) ?u64 {
+        if (start_addr + length > end_addr) return null;
+        var cursor = alignUp(start_addr, alignment);
+        // Binary search first busy interval with end > cursor.
+        var lo: usize = 0;
+        var hi: usize = busy.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (busy[mid].end <= cursor) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        var busy_idx = lo;
+        while (cursor + length <= end_addr) {
+            while (busy_idx < busy.len and busy[busy_idx].end <= cursor) : (busy_idx += 1) {}
+            if (busy_idx < busy.len and busy[busy_idx].start < cursor + length) {
+                cursor = alignUp(busy[busy_idx].end, alignment);
+                continue;
+            }
+            if (self.overlapsSuperblock(cursor, length)) {
+                cursor = alignUp(cursor + c.superblock_size, alignment);
+                continue;
+            }
+            return cursor;
+        }
+        return null;
+    }
+
     pub fn allocRange(self: *SpaceAllocator, required_type: u64, length: u64, align_in: u64) !u64 {
         const alignment = if (align_in == 0) @as(u64, self.fs.sb.sectorsize) else align_in;
         for (self.groups.items) |bg| {
             if ((bg.item.flags & required_type) == 0) continue;
             if (bg.item.length - bg.item.used < length) continue;
 
-            const busy = try unionIntervals(self.allocator, bg.allocated.items, bg.pinned.items);
-            defer self.allocator.free(busy);
-
             const bg_start = bg.item.start;
             const bg_end = bg.item.start + bg.item.length;
+            const hint = if (bg.alloc_hint >= bg_start and bg.alloc_hint < bg_end) bg.alloc_hint else bg_start;
 
-            var cursor = alignUp(bg_start, alignment);
-            var busy_idx: usize = 0;
-            while (cursor + length <= bg_end) {
-                while (busy_idx < busy.len and busy[busy_idx].end <= cursor) : (busy_idx += 1) {}
-                if (busy_idx < busy.len and busy[busy_idx].start < cursor + length) {
-                    cursor = alignUp(busy[busy_idx].end, alignment);
-                    continue;
-                }
-                if (self.overlapsSuperblock(cursor, length)) {
-                    cursor = alignUp(cursor + c.superblock_size, alignment);
-                    continue;
-                }
+            // Zero-allocation fast path when no intervals are pinned in this BG.
+            const found: ?u64 = if (bg.pinned.items.len == 0) blk: {
+                if (self.findGapInSlice(bg.allocated.items, hint, bg_end, length, alignment)) |addr| break :blk addr;
+                if (hint > bg_start) break :blk self.findGapInSlice(bg.allocated.items, bg_start, bg_end, length, alignment);
+                break :blk null;
+            } else blk: {
+                const busy = try unionIntervals(self.allocator, bg.allocated.items, bg.pinned.items);
+                defer self.allocator.free(busy);
+                if (self.findGapInSlice(busy, hint, bg_end, length, alignment)) |addr| break :blk addr;
+                if (hint > bg_start) break :blk self.findGapInSlice(busy, bg_start, bg_end, length, alignment);
+                break :blk null;
+            };
+
+            if (found) |cursor| {
                 try insertInterval(self.allocator, &bg.allocated, .{ .start = cursor, .end = cursor + length });
                 bg.item.used += length;
+                bg.alloc_hint = cursor + length;
                 bg.dirty = true;
                 return cursor;
             }

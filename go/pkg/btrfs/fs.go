@@ -62,6 +62,12 @@ type DirEntry struct {
 	DirIndex  uint64
 }
 
+// DirEntryWithStat bundles a directory entry with its resolved FileInfo (avoids per-entry locking in ReadDirectory).
+type DirEntryWithStat struct {
+	Entry DirEntry
+	Info  FileInfo
+}
+
 // SubvolInfo describes a subvolume present in the ROOT_TREE.
 type SubvolInfo struct {
 	ID         uint64
@@ -98,6 +104,12 @@ type VerifyReport struct {
 	DataSectorsChecked int
 }
 
+const (
+	defaultDirtyByteLimit uint64 = 32 * 1024 * 1024 // 32 MiB dirty data triggers automatic COW commit
+	defaultDirtyMetaLimit int    = 2048             // 2048 dirty metadata ops triggers automatic COW commit
+	defaultFlushInterval         = 1 * time.Second  // background writeback flush interval
+)
+
 // FS represents an opened Btrfs filesystem.
 type FS struct {
 	mu       sync.RWMutex
@@ -118,13 +130,33 @@ type FS struct {
 	hasBlockGroup  bool
 
 	// Subvolume roots keyed by subvolume objectid (5, 256, ...)
-	subvols       map[uint64]RootItem
+	subvols map[uint64]RootItem
 	// Valid subvolume mount links from ROOT_BACKREF: (parentSubvol, dirID, name) -> childSubvolID
 	subvolLinks   map[subvolLinkKey]uint64
 	defaultSubvol uint64
 
-	// In-memory decoded tree block cache (logical -> *TreeNode)
-	nodeCache map[uint64]*TreeNode
+	// Concurrent sharded LRU caches (safe under RLock without taking mu.Lock)
+	nodeCache *shardedNodeCache
+	compCache *shardedCompCache
+
+	// Concurrent per-directory lowercase name index for O(1) case-insensitive lookups on Windows
+	dirLowerMu sync.RWMutex
+	dirLower   map[inodeKey]map[string]string
+
+	// Persistent writeback & group-commit state (guarded by mu.Lock)
+	alloc           *spaceAllocator
+	activeTx        *tx
+	dirtyFiles      map[inodeKey]*dirtyFile
+	totalDirtyBytes uint64
+	dirtyMetaOps    int
+	syncMode        bool
+	dirtyByteLimit  uint64
+	dirtyMetaLimit  int
+	lastDirtyTime   time.Time
+
+	bgStop    chan struct{}
+	bgDone    chan struct{}
+	closeOnce sync.Once
 }
 
 type subvolLinkKey struct {
@@ -148,12 +180,17 @@ func Open(dev blockdev.Device) (*FS, error) {
 	}
 
 	fs := &FS{
-		dev:       dev,
-		readOnly:  dev.ReadOnly(),
-		sb:        sb,
-		chunks:    NewChunkMap(sb.DevItem.DevID),
-		subvols:   make(map[uint64]RootItem),
-		nodeCache: make(map[uint64]*TreeNode),
+		dev:            dev,
+		readOnly:       dev.ReadOnly(),
+		sb:             sb,
+		chunks:         NewChunkMap(sb.DevItem.DevID),
+		subvols:        make(map[uint64]RootItem),
+		nodeCache:      newShardedNodeCache(defaultNodeCacheCap),
+		compCache:      newShardedCompCache(defaultCompCacheMaxByte),
+		dirLower:       make(map[inodeKey]map[string]string),
+		dirtyFiles:     make(map[inodeKey]*dirtyFile),
+		dirtyByteLimit: defaultDirtyByteLimit,
+		dirtyMetaLimit: defaultDirtyMetaLimit,
 	}
 
 	// Bootstrap system chunks from superblock, then read full CHUNK_TREE.
@@ -166,7 +203,91 @@ func Open(dev blockdev.Device) (*FS, error) {
 	if err := fs.loadRootTree(); err != nil {
 		return nil, err
 	}
+
+	if !fs.readOnly {
+		fs.bgStop = make(chan struct{})
+		fs.bgDone = make(chan struct{})
+		go fs.bgFlusher()
+	}
 	return fs, nil
+}
+
+func (fs *FS) bgFlusher() {
+	defer close(fs.bgDone)
+	ticker := time.NewTicker(defaultFlushInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-fs.bgStop:
+			return
+		case <-ticker.C:
+			fs.mu.Lock()
+			if fs.hasDirtyLocked() && !fs.syncMode {
+				_ = fs.commitLocked()
+			}
+			fs.mu.Unlock()
+		}
+	}
+}
+
+// SetSyncMode switches between writeback group-commit mode (false, default) and
+// strict synchronous per-operation commit mode (true).
+func (fs *FS) SetSyncMode(syncMode bool) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.syncMode = syncMode
+	if syncMode && fs.hasDirtyLocked() {
+		return fs.commitLocked()
+	}
+	return nil
+}
+
+// Sync atomically commits all buffered writeback data and dirty metadata to disk.
+func (fs *FS) Sync() error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly || !fs.hasDirtyLocked() {
+		return nil
+	}
+	return fs.commitLocked()
+}
+
+func (fs *FS) hasDirtyLocked() bool {
+	return fs.activeTx != nil || len(fs.dirtyFiles) > 0
+}
+
+func (fs *FS) ensureAllocatorLocked() (*spaceAllocator, error) {
+	if fs.alloc != nil {
+		return fs.alloc, nil
+	}
+	a, err := newSpaceAllocator(fs)
+	if err != nil {
+		return nil, err
+	}
+	fs.alloc = a
+	return a, nil
+}
+
+func (fs *FS) liveSubvolRootLocked(subvolID uint64) (uint64, bool) {
+	if fs.activeTx != nil {
+		if ct, ok := fs.activeTx.trees[subvolID]; ok {
+			return ct.root, true
+		}
+	}
+	ri, ok := fs.subvols[subvolID]
+	if !ok {
+		return 0, false
+	}
+	return ri.Bytenr, true
+}
+
+func (fs *FS) liveCsumRootLocked() uint64 {
+	if fs.activeTx != nil {
+		if ct, ok := fs.activeTx.trees[CsumTreeObjectID]; ok {
+			return ct.root
+		}
+	}
+	return fs.csumRoot.Bytenr
 }
 
 func readBestSuperblock(dev blockdev.Device) (*Superblock, error) {
@@ -313,12 +434,28 @@ func (fs *FS) DefaultSubvolID() uint64 {
 	return fs.defaultSubvol
 }
 
-// Close closes the filesystem (does not close the underlying blockdev.Device).
+// Close flushes any pending writeback transactions and releases cached resources
+// (does not close the underlying blockdev.Device).
 func (fs *FS) Close() error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	fs.nodeCache = nil
-	return nil
+	var commitErr error
+	fs.closeOnce.Do(func() {
+		if fs.bgStop != nil {
+			close(fs.bgStop)
+			<-fs.bgDone
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		if !fs.readOnly && fs.hasDirtyLocked() {
+			commitErr = fs.commitLocked()
+		}
+		if fs.nodeCache != nil {
+			fs.nodeCache.Clear()
+		}
+		if fs.compCache != nil {
+			fs.compCache.Clear()
+		}
+	})
+	return commitErr
 }
 
 // ListSubvolumes returns all non-root subvolumes (and snapshots) with their relative paths.
@@ -468,12 +605,12 @@ type resolvedInode struct {
 }
 
 func (fs *FS) lookupInDir(subvolID, dirIno uint64, name string) (DirItem, bool, error) {
-	ri, ok := fs.subvols[subvolID]
+	rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
 	if !ok {
 		return DirItem{}, false, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	}
 	key := DiskKey{ObjectID: dirIno, Type: DirItemKey, Offset: NameHash([]byte(name))}
-	item, found, err := fs.Search(ri.Bytenr, key)
+	item, found, err := fs.Search(rootBytenr, key)
 	if err != nil || !found {
 		return DirItem{}, false, err
 	}
@@ -493,19 +630,188 @@ func (fs *FS) getInode(subvolID, ino uint64) (InodeItem, error) {
 	if ino == emptySubvolDirObjectID {
 		return InodeItem{Mode: ModeDir | 0o555, NLink: 2}, nil
 	}
-	ri, ok := fs.subvols[subvolID]
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok && df.hasBase {
+		return df.liveInode(), nil
+	}
+	rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
 	if !ok {
 		return InodeItem{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	}
 	key := DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}
-	item, found, err := fs.Search(ri.Bytenr, key)
+	item, found, err := fs.Search(rootBytenr, key)
 	if err != nil {
 		return InodeItem{}, err
 	}
 	if !found {
 		return InodeItem{}, fmt.Errorf("%w: inode %d in subvol %d", ErrNotFound, ino, subvolID)
 	}
-	return ParseInodeItem(item.Data)
+	in, err := ParseInodeItem(item.Data)
+	if err != nil {
+		return InodeItem{}, err
+	}
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
+		in.Size = df.size
+		if df.hasTimes {
+			in.MTime = df.mtime
+			in.CTime = df.ctime
+		}
+	}
+	return in, nil
+}
+
+// lookupInDirCaseInsensitiveLocked finds an entry by exact match first, then O(1) via cached lowercase map.
+func (fs *FS) lookupInDirCaseInsensitiveLocked(subvolID, dirIno uint64, name string) (DirItem, bool, error) {
+	if di, found, err := fs.lookupInDir(subvolID, dirIno, name); err != nil || found {
+		return di, found, err
+	}
+	k := inodeKey{subvolID: subvolID, ino: dirIno}
+	lowerName := strings.ToLower(name)
+
+	fs.dirLowerMu.RLock()
+	m, ok := fs.dirLower[k]
+	var exact string
+	var exists bool
+	if ok {
+		exact, exists = m[lowerName]
+	}
+	fs.dirLowerMu.RUnlock()
+
+	if !ok {
+		entries, err := fs.readDirByIno(subvolID, dirIno)
+		if err != nil {
+			return DirItem{}, false, err
+		}
+		built := make(map[string]string, len(entries))
+		for _, e := range entries {
+			lk := strings.ToLower(e.Name)
+			if _, dup := built[lk]; !dup {
+				built[lk] = e.Name
+			}
+		}
+		fs.dirLowerMu.Lock()
+		// Keep bounded memory footprint if many directories are scanned.
+		if len(fs.dirLower) > 1024 {
+			clear(fs.dirLower)
+		}
+		fs.dirLower[k] = built
+		exact, exists = built[lowerName]
+		fs.dirLowerMu.Unlock()
+	}
+
+	if !exists {
+		return DirItem{}, false, nil
+	}
+	return fs.lookupInDir(subvolID, dirIno, exact)
+}
+
+func (fs *FS) dirLowerAdd(subvolID, dirIno uint64, name string) {
+	k := inodeKey{subvolID: subvolID, ino: dirIno}
+	fs.dirLowerMu.Lock()
+	if m, ok := fs.dirLower[k]; ok {
+		lk := strings.ToLower(name)
+		if _, dup := m[lk]; !dup {
+			m[lk] = name
+		}
+	}
+	fs.dirLowerMu.Unlock()
+}
+
+func (fs *FS) dirLowerInvalidate(subvolID, dirIno uint64) {
+	k := inodeKey{subvolID: subvolID, ino: dirIno}
+	fs.dirLowerMu.Lock()
+	delete(fs.dirLower, k)
+	fs.dirLowerMu.Unlock()
+}
+
+func (fs *FS) dirLowerClear() {
+	fs.dirLowerMu.Lock()
+	clear(fs.dirLower)
+	fs.dirLowerMu.Unlock()
+}
+
+// ResolveCaseInsensitive resolves p case-insensitively under a single RLock using O(1) directory caches.
+// Returns (canonicalBtrfsPath, FileInfo, parentMissing, err).
+func (fs *FS) ResolveCaseInsensitive(p string) (string, FileInfo, bool, error) {
+	parts, err := splitPath(p)
+	if err != nil {
+		return "", FileInfo{}, false, err
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	curSubvol := fs.defaultSubvol
+	ri, ok := fs.subvols[curSubvol]
+	if !ok {
+		return "", FileInfo{}, false, fmt.Errorf("%w: subvolume %d", ErrNotFound, curSubvol)
+	}
+	curIno := ri.RootDirID
+	curName := "/"
+	curStub := false
+	resolvedParts := make([]string, 0, len(parts))
+
+	for i, comp := range parts {
+		if curStub {
+			return "", FileInfo{}, i < len(parts)-1, fmt.Errorf("%w: %s", ErrNotFound, p)
+		}
+		in, err := fs.getInode(curSubvol, curIno)
+		if err != nil {
+			return "", FileInfo{}, i < len(parts)-1, err
+		}
+		if !in.IsDir() {
+			return "", FileInfo{}, false, fmt.Errorf("%w: %s", ErrNotDir, comp)
+		}
+		di, found, err := fs.lookupInDirCaseInsensitiveLocked(curSubvol, curIno, comp)
+		if err != nil {
+			return "", FileInfo{}, false, err
+		}
+		if !found {
+			return "", FileInfo{}, i < len(parts)-1, fmt.Errorf("%w: %s", ErrNotFound, p)
+		}
+		if di.Location.Type == RootItemKey {
+			linkID, linked := fs.subvolLinks[subvolLinkKey{
+				parentSubvol: curSubvol,
+				dirID:        curIno,
+				name:         di.Name,
+			}]
+			if linked && linkID == di.Location.ObjectID {
+				childSV, ok := fs.subvols[di.Location.ObjectID]
+				if !ok {
+					return "", FileInfo{}, false, fmt.Errorf("%w: subvolume %d", ErrNotFound, di.Location.ObjectID)
+				}
+				curSubvol = di.Location.ObjectID
+				curIno = childSV.RootDirID
+				curStub = false
+			} else {
+				curIno = emptySubvolDirObjectID
+				curStub = true
+			}
+		} else if di.Location.ObjectID == emptySubvolDirObjectID {
+			curIno = emptySubvolDirObjectID
+			curStub = true
+		} else {
+			curIno = di.Location.ObjectID
+			curStub = false
+		}
+		curName = di.Name
+		resolvedParts = append(resolvedParts, di.Name)
+	}
+
+	in, err := fs.getInode(curSubvol, curIno)
+	if err != nil {
+		return "", FileInfo{}, false, err
+	}
+	canonical := "/"
+	if len(resolvedParts) > 0 {
+		canonical = "/" + strings.Join(resolvedParts, "/")
+	}
+	fi := fileInfoFromResolved(resolvedInode{
+		subvolID:          curSubvol,
+		ino:               curIno,
+		name:              curName,
+		item:              in,
+		isEmptySubvolStub: curStub,
+	})
+	return canonical, fi, false, nil
 }
 
 func (fs *FS) resolvePath(startSubvol uint64, p string) (resolvedInode, error) {
@@ -640,6 +946,62 @@ func (fs *FS) StatInSubvol(subvolID uint64, p string) (FileInfo, error) {
 	return fileInfoFromResolved(r), nil
 }
 
+// StatByIno returns metadata directly by (subvolID, ino) without path resolution.
+func (fs *FS) StatByIno(subvolID, ino uint64, name string) (FileInfo, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	in, err := fs.getInode(subvolID, ino)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	return fileInfoFromResolved(resolvedInode{
+		subvolID: subvolID,
+		ino:      ino,
+		name:     name,
+		item:     in,
+	}), nil
+}
+
+// ReadDirByIno lists directory entries directly by (subvolID, dirIno).
+func (fs *FS) ReadDirByIno(subvolID, dirIno uint64) ([]DirEntry, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if dirIno == emptySubvolDirObjectID {
+		return nil, nil
+	}
+	return fs.readDirByIno(subvolID, dirIno)
+}
+
+// ReadDirWithStatByIno lists directory entries along with their FileInfo under a single RLock.
+func (fs *FS) ReadDirWithStatByIno(subvolID, dirIno uint64) ([]DirEntryWithStat, error) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if dirIno == emptySubvolDirObjectID {
+		return nil, nil
+	}
+	entries, err := fs.readDirByIno(subvolID, dirIno)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DirEntryWithStat, 0, len(entries))
+	for _, e := range entries {
+		in, err := fs.getInode(e.SubvolID, e.Ino)
+		if err != nil {
+			continue
+		}
+		out = append(out, DirEntryWithStat{
+			Entry: e,
+			Info: fileInfoFromResolved(resolvedInode{
+				subvolID: e.SubvolID,
+				ino:      e.Ino,
+				name:     e.Name,
+				item:     in,
+			}),
+		})
+	}
+	return out, nil
+}
+
 // ReadDir lists directory entries at path relative to the default subvolume.
 func (fs *FS) ReadDir(p string) ([]DirEntry, error) {
 	return fs.ReadDirInSubvol(fs.defaultSubvol, p)
@@ -663,12 +1025,15 @@ func (fs *FS) ReadDirInSubvol(subvolID uint64, p string) ([]DirEntry, error) {
 }
 
 func (fs *FS) readDirByIno(subvolID, dirIno uint64) ([]DirEntry, error) {
-	ri := fs.subvols[subvolID]
+	rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
+	if !ok {
+		return nil, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+	}
 	minKey := DiskKey{ObjectID: dirIno, Type: DirIndexKey, Offset: 0}
 	maxKey := DiskKey{ObjectID: dirIno, Type: DirIndexKey, Offset: math.MaxUint64}
 
 	var entries []DirEntry
-	err := fs.ScanRange(ri.Bytenr, minKey, maxKey, func(item LeafItem) error {
+	err := fs.ScanRange(rootBytenr, minKey, maxKey, func(item LeafItem) error {
 		dis, err := ParseDirItems(item.Data)
 		if err != nil {
 			return err
@@ -782,6 +1147,23 @@ func (fs *FS) ReadAtInSubvol(subvolID uint64, p string, dst []byte, off int64) (
 	return fs.readInodeData(r.subvolID, r.ino, r.item, dst, uint64(off))
 }
 
+// ReadAtByIno reads len(dst) bytes directly from (subvolID, ino) without path resolution.
+func (fs *FS) ReadAtByIno(subvolID, ino uint64, dst []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, fmt.Errorf("btrfs: negative read offset %d", off)
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	in, err := fs.getInode(subvolID, ino)
+	if err != nil {
+		return 0, err
+	}
+	if in.IsDir() {
+		return 0, ErrIsDir
+	}
+	return fs.readInodeData(subvolID, ino, in, dst, uint64(off))
+}
+
 func (fs *FS) readInodeData(subvolID, ino uint64, inode InodeItem, dst []byte, off uint64) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
@@ -796,114 +1178,156 @@ func (fs *FS) readInodeData(subvolID, ino uint64, inode InodeItem, dst []byte, o
 		eof = true
 	}
 	out := dst[:toRead]
-	// Pre-zero output so gaps (NO_HOLES / sparse / prealloc) naturally read as zero.
+
+	// Fast path: check in-memory writeback dirty buffer before touching B-tree or disk.
+	df := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]
+	if df != nil {
+		if covered, ok := df.fullyCovered(off, toRead); ok {
+			copy(out, covered)
+			if eof {
+				return int(toRead), io.EOF
+			}
+			return int(toRead), nil
+		}
+	}
+
+	// Pre-zero output so gaps (NO_HOLES / sparse / prealloc / post-truncate) naturally read as zero.
 	clear(out)
 
-	ri := fs.subvols[subvolID]
 	endOff := off + toRead
-	verifyDataCsum := (inode.Flags & InodeNoDataSum) == 0
+	diskEnd := endOff
+	if df != nil && df.hasTruncate && df.truncatedTo < diskEnd {
+		diskEnd = df.truncatedTo
+	}
 
-	// Collect all extents overlapping [off, endOff).
-	var extents []FileExtent
-	if prev, ok, err := fs.SearchLower(ri.Bytenr, DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: off}); err != nil {
-		return 0, err
-	} else if ok && prev.Key.ObjectID == ino && prev.Key.Type == ExtentDataKey {
-		fe, err := ParseFileExtent(prev.Key.Offset, prev.Data)
-		if err != nil {
+	if off < diskEnd {
+		rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
+		if !ok {
+			return 0, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		}
+		verifyDataCsum := (inode.Flags & InodeNoDataSum) == 0
+
+		// Collect extents overlapping [off, diskEnd) (stack-allocated fast path for <= 4 extents).
+		var stackExts [4]FileExtent
+		extents := stackExts[:0]
+		if prev, ok, err := fs.SearchLower(rootBytenr, DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: off}); err != nil {
 			return 0, err
-		}
-		if fe.FileOffset+fe.NumBytes > off {
-			extents = append(extents, fe)
-		}
-	}
-
-	scanStart := off + 1
-	if len(extents) == 0 {
-		scanStart = off
-	}
-	if endOff > scanStart {
-		minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
-		maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: endOff - 1}
-		err := fs.ScanRange(ri.Bytenr, minKey, maxKey, func(item LeafItem) error {
-			fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+		} else if ok && prev.Key.ObjectID == ino && prev.Key.Type == ExtentDataKey {
+			fe, err := ParseFileExtent(prev.Key.Offset, prev.Data)
 			if err != nil {
-				return err
+				return 0, err
 			}
-			extents = append(extents, fe)
-			return nil
-		})
-		if err != nil {
-			return 0, err
+			if fe.FileOffset+fe.NumBytes > off {
+				extents = append(extents, fe)
+			}
 		}
-	}
 
-	sectorSize := uint64(fs.sb.SectorSize)
-	for _, fe := range extents {
-		extStart := fe.FileOffset
-		extEnd := fe.FileOffset + fe.NumBytes
-		if extEnd <= off || extStart >= endOff {
-			continue
+		scanStart := off + 1
+		if len(extents) == 0 {
+			scanStart = off
 		}
-		ovStart := max(extStart, off)
-		ovEnd := min(extEnd, endOff)
-		dstSlice := out[ovStart-off : ovEnd-off]
-		inExtOff := ovStart - extStart
-		inExtLen := ovEnd - ovStart
-
-		switch fe.Type {
-		case FileExtentPrealloc:
-			// Unwritten prealloc reads as zero (already cleared).
-			continue
-		case FileExtentInline:
-			var plain []byte
-			if fe.Compression != CompressNone {
-				var err error
-				plain, err = DecompressExtent(fe.Compression, fe.InlineData, int(fe.RamBytes), int(sectorSize))
+		if diskEnd > scanStart {
+			minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
+			maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: diskEnd - 1}
+			err := fs.ScanRange(rootBytenr, minKey, maxKey, func(item LeafItem) error {
+				fe, err := ParseFileExtent(item.Key.Offset, item.Data)
 				if err != nil {
-					return 0, fmt.Errorf("btrfs: inline extent decompress (ino=%d): %w", ino, err)
+					return err
 				}
-			} else {
-				plain = fe.InlineData
+				extents = append(extents, fe)
+				return nil
+			})
+			if err != nil {
+				return 0, err
 			}
-			if int(inExtOff) < len(plain) {
-				copy(dstSlice, plain[inExtOff:])
-			}
-		case FileExtentReg:
-			if fe.DiskBytenr == 0 {
-				// Explicit hole extent reads as zero.
+		}
+
+		sectorSize := uint64(fs.sb.SectorSize)
+		for _, fe := range extents {
+			extStart := fe.FileOffset
+			extEnd := fe.FileOffset + fe.NumBytes
+			if extEnd <= off || extStart >= diskEnd {
 				continue
 			}
-			if fe.Compression != CompressNone {
-				compBuf := make([]byte, fe.DiskNumBytes)
-				if err := fs.readExtentVerified(fe.DiskBytenr, compBuf, verifyDataCsum); err != nil {
-					return 0, fmt.Errorf("btrfs: read compressed extent 0x%x (ino=%d): %w", fe.DiskBytenr, ino, err)
-				}
-				plain, err := DecompressExtent(fe.Compression, compBuf, int(fe.RamBytes), int(sectorSize))
-				if err != nil {
-					return 0, fmt.Errorf("btrfs: decompress extent 0x%x (ino=%d algo=%d): %w", fe.DiskBytenr, ino, fe.Compression, err)
-				}
-				sliceStart := fe.Offset + inExtOff
-				sliceEnd := sliceStart + inExtLen
-				if int(sliceStart) < len(plain) {
-					if int(sliceEnd) > len(plain) {
-						sliceEnd = uint64(len(plain))
+			ovStart := max(extStart, off)
+			ovEnd := min(extEnd, diskEnd)
+			dstSlice := out[ovStart-off : ovEnd-off]
+			inExtOff := ovStart - extStart
+			inExtLen := ovEnd - ovStart
+
+			switch fe.Type {
+			case FileExtentPrealloc:
+				continue
+			case FileExtentInline:
+				var plain []byte
+				if fe.Compression != CompressNone {
+					var err error
+					plain, err = DecompressExtent(fe.Compression, fe.InlineData, int(fe.RamBytes), int(sectorSize))
+					if err != nil {
+						return 0, fmt.Errorf("btrfs: inline extent decompress (ino=%d): %w", ino, err)
 					}
-					copy(dstSlice, plain[sliceStart:sliceEnd])
+				} else {
+					plain = fe.InlineData
 				}
-			} else {
-				// Uncompressed regular extent: read sector-aligned window so we can verify every sector CSUM.
-				logicalStart := fe.DiskBytenr + fe.Offset + inExtOff
-				logicalEnd := logicalStart + inExtLen
-				alignedStart := (logicalStart / sectorSize) * sectorSize
-				alignedEnd := ((logicalEnd + sectorSize - 1) / sectorSize) * sectorSize
-				buf := make([]byte, alignedEnd-alignedStart)
-				if err := fs.readExtentVerified(alignedStart, buf, verifyDataCsum); err != nil {
-					return 0, fmt.Errorf("btrfs: read extent 0x%x (ino=%d): %w", alignedStart, ino, err)
+				if int(inExtOff) < len(plain) {
+					copy(dstSlice, plain[inExtOff:])
 				}
-				lead := logicalStart - alignedStart
-				copy(dstSlice, buf[lead:lead+inExtLen])
+			case FileExtentReg:
+				if fe.DiskBytenr == 0 {
+					continue
+				}
+				if fe.Compression != CompressNone {
+					plain, hit := fs.compCache.Get(fe.DiskBytenr, fe.DiskNumBytes)
+					if !hit {
+						pComp, compBuf := getIOBuf(int(fe.DiskNumBytes))
+						err := fs.readExtentVerified(fe.DiskBytenr, compBuf, verifyDataCsum)
+						if err != nil {
+							putIOBuf(pComp)
+							return 0, fmt.Errorf("btrfs: read compressed extent 0x%x (ino=%d): %w", fe.DiskBytenr, ino, err)
+						}
+						plain, err = DecompressExtent(fe.Compression, compBuf, int(fe.RamBytes), int(sectorSize))
+						putIOBuf(pComp)
+						if err != nil {
+							return 0, fmt.Errorf("btrfs: decompress extent 0x%x (ino=%d algo=%d): %w", fe.DiskBytenr, ino, fe.Compression, err)
+						}
+						fs.compCache.Put(fe.DiskBytenr, fe.DiskNumBytes, plain)
+					}
+					sliceStart := fe.Offset + inExtOff
+					sliceEnd := sliceStart + inExtLen
+					if int(sliceStart) < len(plain) {
+						if int(sliceEnd) > len(plain) {
+							sliceEnd = uint64(len(plain))
+						}
+						copy(dstSlice, plain[sliceStart:sliceEnd])
+					}
+				} else {
+					logicalStart := fe.DiskBytenr + fe.Offset + inExtOff
+					logicalEnd := logicalStart + inExtLen
+					alignedStart := (logicalStart / sectorSize) * sectorSize
+					alignedEnd := ((logicalEnd + sectorSize - 1) / sectorSize) * sectorSize
+					// Zero-copy aligned read directly into dstSlice!
+					if logicalStart == alignedStart && logicalEnd == alignedEnd {
+						if err := fs.readExtentVerified(alignedStart, dstSlice, verifyDataCsum); err != nil {
+							return 0, fmt.Errorf("btrfs: read extent 0x%x (ino=%d): %w", alignedStart, ino, err)
+						}
+					} else {
+						pBuf, buf := getIOBuf(int(alignedEnd - alignedStart))
+						err := fs.readExtentVerified(alignedStart, buf, verifyDataCsum)
+						if err != nil {
+							putIOBuf(pBuf)
+							return 0, fmt.Errorf("btrfs: read extent 0x%x (ino=%d): %w", alignedStart, ino, err)
+						}
+						lead := logicalStart - alignedStart
+						copy(dstSlice, buf[lead:lead+inExtLen])
+						putIOBuf(pBuf)
+					}
+				}
 			}
 		}
+	}
+
+	if df != nil {
+		df.overlayRead(out, off)
 	}
 
 	if eof {
@@ -915,15 +1339,23 @@ func (fs *FS) readInodeData(subvolID, ino uint64, inode InodeItem, dst []byte, o
 // readExtentVerified reads sector-aligned data at logical and verifies every sector against CSUM_TREE if verifyCsum is true.
 func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) error {
 	sectorSize := uint64(fs.sb.SectorSize)
-	if !verifyCsum || fs.csumRoot.Bytenr == 0 {
+	csumRoot := fs.liveCsumRootLocked()
+	if !verifyCsum || csumRoot == 0 {
 		return fs.chunks.ReadLogical(fs.dev, logical, buf, nil)
-	}
-	expectedCsums, err := fs.lookupDataCsums(logical, uint64(len(buf)))
-	if err != nil {
-		return err
 	}
 	csumSz, err := CsumSize(fs.sb.CsumType)
 	if err != nil {
+		return err
+	}
+	numSectors := int((uint64(len(buf)) + sectorSize - 1) / sectorSize)
+	var stackCsums [128 * 32]byte
+	var expectedCsums []byte
+	if numSectors <= 128 {
+		expectedCsums = stackCsums[:numSectors*csumSz]
+	} else {
+		expectedCsums = make([]byte, numSectors*csumSz)
+	}
+	if err := fs.lookupDataCsumsInto(csumRoot, logical, numSectors, csumSz, expectedCsums); err != nil {
 		return err
 	}
 	return fs.chunks.ReadLogical(fs.dev, logical, buf, func(candidate []byte) error {
@@ -942,18 +1374,19 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 	})
 }
 
-// lookupDataCsums fetches concatenated expected checksums for [logical, logical+length) from CSUM_TREE.
-func (fs *FS) lookupDataCsums(logical, length uint64) ([]byte, error) {
+// lookupDataCsumsInto fills out with concatenated expected checksums for numSectors starting at logical.
+func (fs *FS) lookupDataCsumsInto(csumRoot, logical uint64, numSectors, csumSz int, out []byte) error {
 	sectorSize := uint64(fs.sb.SectorSize)
-	csumSz, err := CsumSize(fs.sb.CsumType)
-	if err != nil {
-		return nil, err
+	var stackFilled [128]bool
+	var filled []bool
+	if numSectors <= len(stackFilled) {
+		filled = stackFilled[:numSectors]
+	} else {
+		filled = make([]bool, numSectors)
 	}
-	numSectors := int((length + sectorSize - 1) / sectorSize)
-	out := make([]byte, numSectors*csumSz)
-	filled := make([]bool, numSectors)
 
 	endAddr := logical + uint64(numSectors)*sectorSize
+	filledCount := 0
 
 	fillFromItem := func(item LeafItem) {
 		if item.Key.ObjectID != ExtentCsumObjectID || item.Key.Type != ExtentCsumKey {
@@ -967,41 +1400,54 @@ func (fs *FS) lookupDataCsums(logical, length uint64) ([]byte, error) {
 		}
 		ovStart := max(itemStart, logical)
 		ovEnd := min(itemEnd, endAddr)
-		for addr := ovStart; addr < ovEnd; addr += sectorSize {
-			srcIdx := int((addr - itemStart) / sectorSize)
-			dstIdx := int((addr - logical) / sectorSize)
-			copy(out[dstIdx*csumSz:(dstIdx+1)*csumSz], item.Data[srcIdx*csumSz:(srcIdx+1)*csumSz])
-			filled[dstIdx] = true
+		srcOff := int((ovStart-itemStart)/sectorSize) * csumSz
+		dstOff := int((ovStart-logical)/sectorSize) * csumSz
+		cnt := int((ovEnd - ovStart) / sectorSize)
+		copy(out[dstOff:dstOff+cnt*csumSz], item.Data[srcOff:srcOff+cnt*csumSz])
+		baseIdx := int((ovStart - logical) / sectorSize)
+		for i := 0; i < cnt; i++ {
+			if !filled[baseIdx+i] {
+				filled[baseIdx+i] = true
+				filledCount++
+			}
 		}
 	}
 
-	if prev, ok, err := fs.SearchLower(fs.csumRoot.Bytenr, DiskKey{
+	if prev, ok, err := fs.SearchLower(csumRoot, DiskKey{
 		ObjectID: ExtentCsumObjectID,
 		Type:     ExtentCsumKey,
 		Offset:   logical,
 	}); err != nil {
-		return nil, err
+		return err
 	} else if ok {
 		fillFromItem(prev)
+		if filledCount == numSectors {
+			return nil
+		}
 	}
 
 	if endAddr > logical+1 {
 		minKey := DiskKey{ObjectID: ExtentCsumObjectID, Type: ExtentCsumKey, Offset: logical + 1}
 		maxKey := DiskKey{ObjectID: ExtentCsumObjectID, Type: ExtentCsumKey, Offset: endAddr - 1}
-		if err := fs.ScanRange(fs.csumRoot.Bytenr, minKey, maxKey, func(item LeafItem) error {
+		if err := fs.ScanRange(csumRoot, minKey, maxKey, func(item LeafItem) error {
 			fillFromItem(item)
+			if filledCount == numSectors {
+				return errStopScan
+			}
 			return nil
 		}); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
-	for i, ok := range filled {
-		if !ok {
-			return nil, fmt.Errorf("btrfs: missing data checksum in CSUM_TREE for logical 0x%x", logical+uint64(i)*sectorSize)
+	if filledCount != numSectors {
+		for i, ok := range filled {
+			if !ok {
+				return fmt.Errorf("btrfs: missing data checksum in CSUM_TREE for logical 0x%x", logical+uint64(i)*sectorSize)
+			}
 		}
 	}
-	return out, nil
+	return nil
 }
 
 // BlockGroups returns all block groups (reading from BLOCK_GROUP_TREE or EXTENT_TREE as appropriate).
@@ -1041,6 +1487,9 @@ func (fs *FS) StatFS() (StatFSInfo, error) {
 
 	total := fs.sb.TotalBytes
 	used := fs.sb.BytesUsed
+	if fs.alloc != nil {
+		used = fs.alloc.totalUsedBytes() + fs.totalDirtyBytes
+	}
 	var free uint64
 	if total > used {
 		free = total - used
@@ -1058,8 +1507,14 @@ func (fs *FS) StatFS() (StatFSInfo, error) {
 	}, nil
 }
 
-// Verify checks all reachable B-tree blocks (checksums + headers) and verifies all regular file data checksums.
+// Verify flushes any uncommitted writes and checks all reachable B-tree blocks
+// (checksums + headers) and verifies all regular file data checksums.
 func (fs *FS) Verify() (VerifyReport, error) {
+	if !fs.readOnly {
+		if err := fs.Sync(); err != nil {
+			return VerifyReport{}, err
+		}
+	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 

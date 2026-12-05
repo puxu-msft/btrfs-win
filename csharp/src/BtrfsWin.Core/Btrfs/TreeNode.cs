@@ -1,31 +1,53 @@
+using System.Runtime.CompilerServices;
+
 namespace BtrfsWin.Core.Btrfs;
 
-public sealed class LeafItem
+/// <summary>
+/// Zero-copy value-type view over a B-tree leaf item.
+/// For cached on-disk nodes, Data slices directly into the parent TreeNode's RawBlock with zero per-item allocation.
+/// </summary>
+public readonly struct LeafItem
 {
-    public DiskKey Key { get; set; }
-    public byte[] Data { get; set; } = [];
+    public readonly DiskKey Key;
+    public readonly ReadOnlyMemory<byte> Data;
 
-    public LeafItem(DiskKey key, byte[] data)
+    public ReadOnlySpan<byte> Span
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Data.Span;
+    }
+
+    public int Length
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Data.Length;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public LeafItem(DiskKey key, ReadOnlyMemory<byte> data)
     {
         Key = key;
         Data = data;
     }
 }
 
+[SkipLocalsInit]
 public sealed class TreeNode
 {
     public TreeHeader Header { get; set; } = new();
     public List<LeafItem> Items { get; set; } = [];
     public List<KeyPtr> KeyPtrs { get; set; } = [];
 
+    // Immutable backing buffer shared by all LeafItem slices when parsed or frozen for the node cache.
+    internal byte[]? RawBlock { get; set; }
+
     public TreeNode Clone()
     {
         var dst = new TreeNode { Header = Header.Clone() };
         if (Header.Level == 0)
         {
-            dst.Items = new List<LeafItem>(Items.Count);
-            foreach (var it in Items)
-                dst.Items.Add(new LeafItem(it.Key, it.Data.Length > 0 ? (byte[])it.Data.Clone() : []));
+            // All ReadOnlyMemory<byte> slices are immutable, so cloning only copies the compact struct list.
+            dst.Items = new List<LeafItem>(Items);
         }
         else
         {
@@ -34,6 +56,7 @@ public sealed class TreeNode
         return dst;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DiskKey FirstKey()
     {
         if (Header.Level == 0)
@@ -41,13 +64,18 @@ public sealed class TreeNode
         return KeyPtrs.Count > 0 ? KeyPtrs[0].Key : default;
     }
 
-    public static TreeNode Parse(ReadOnlySpan<byte> raw, ushort csumType, ReadOnlySpan<byte> expectedUuid, ulong expectedBytenr)
+    /// <summary>
+    /// Parses and validates an owned raw node buffer in-place with zero per-item byte[] allocations.
+    /// Ownership of <paramref name="raw"/> transfers to the returned immutable TreeNode.
+    /// </summary>
+    public static TreeNode ParseOwned(byte[] raw, ushort csumType, ReadOnlySpan<byte> expectedUuid, ulong expectedBytenr)
     {
         if (raw.Length < BtrfsConstants.HeaderSize)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: tree block too short ({raw.Length})");
 
-        Checksums.VerifyCsum(csumType, raw[0x20..], raw[0x00..0x20], $"tree block 0x{expectedBytenr:x}");
-        var hdr = TreeHeader.Parse(raw);
+        ReadOnlySpan<byte> span = raw;
+        Checksums.VerifyCsum(csumType, span[0x20..], span[0x00..0x20], $"tree block 0x{expectedBytenr:x}");
+        var hdr = TreeHeader.Parse(span);
         if (expectedBytenr != 0 && hdr.Bytenr != expectedBytenr)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: tree block bytenr mismatch: got 0x{hdr.Bytenr:x} want 0x{expectedBytenr:x}");
         if (!hdr.Fsid.AsSpan().SequenceEqual(expectedUuid))
@@ -55,49 +83,60 @@ public sealed class TreeNode
                 BtrfsErrorKind.CorruptData,
                 $"btrfs: tree block 0x{hdr.Bytenr:x} fsid mismatch: got {BtrfsFormatting.FormatUuid(hdr.Fsid)} want {BtrfsFormatting.FormatUuid(expectedUuid)}");
 
-        var node = new TreeNode { Header = hdr };
+        var node = new TreeNode { Header = hdr, RawBlock = raw };
         int nodeSize = raw.Length;
 
         if (hdr.Level == 0)
         {
-            int headersEnd = BtrfsConstants.HeaderSize + checked((int)hdr.NrItems) * BtrfsConstants.ItemSize;
+            int count = checked((int)hdr.NrItems);
+            int headersEnd = BtrfsConstants.HeaderSize + count * BtrfsConstants.ItemSize;
             if (headersEnd > nodeSize)
                 throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: leaf 0x{hdr.Bytenr:x} nritems={hdr.NrItems} overflows nodesize={nodeSize}");
-            node.Items = new List<LeafItem>((int)hdr.NrItems);
-            for (int i = 0; i < hdr.NrItems; i++)
+            var items = new List<LeafItem>(count);
+            for (int i = 0; i < count; i++)
             {
                 int off = BtrfsConstants.HeaderSize + i * BtrfsConstants.ItemSize;
-                var ih = ItemHeader.Parse(raw.Slice(off, BtrfsConstants.ItemSize));
+                var ih = ItemHeader.Parse(span.Slice(off, BtrfsConstants.ItemSize));
                 int dataStart = BtrfsConstants.HeaderSize + checked((int)ih.Offset);
-                int dataEnd = dataStart + checked((int)ih.Size);
+                int dataLen = checked((int)ih.Size);
+                int dataEnd = dataStart + dataLen;
                 if (dataStart < headersEnd || dataEnd > nodeSize || dataStart > dataEnd)
                     throw new BtrfsException(
                         BtrfsErrorKind.CorruptData,
                         $"btrfs: leaf 0x{hdr.Bytenr:x} item {i} bounds [{dataStart},{dataEnd}) invalid (headersEnd={headersEnd} nodeSize={nodeSize})");
-                byte[] data = ih.Size > 0 ? raw.Slice(dataStart, (int)ih.Size).ToArray() : [];
-                node.Items.Add(new LeafItem(ih.Key, data));
+                ReadOnlyMemory<byte> slice = dataLen > 0
+                    ? new ReadOnlyMemory<byte>(raw, dataStart, dataLen)
+                    : ReadOnlyMemory<byte>.Empty;
+                items.Add(new LeafItem(ih.Key, slice));
             }
+            node.Items = items;
         }
         else
         {
-            int ptrsEnd = BtrfsConstants.HeaderSize + checked((int)hdr.NrItems) * BtrfsConstants.KeyPtrSize;
+            int count = checked((int)hdr.NrItems);
+            int ptrsEnd = BtrfsConstants.HeaderSize + count * BtrfsConstants.KeyPtrSize;
             if (ptrsEnd > nodeSize)
                 throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: node 0x{hdr.Bytenr:x} nritems={hdr.NrItems} overflows nodesize={nodeSize}");
-            node.KeyPtrs = new List<KeyPtr>((int)hdr.NrItems);
-            for (int i = 0; i < hdr.NrItems; i++)
+            var ptrs = new List<KeyPtr>(count);
+            for (int i = 0; i < count; i++)
             {
                 int off = BtrfsConstants.HeaderSize + i * BtrfsConstants.KeyPtrSize;
-                node.KeyPtrs.Add(KeyPtr.Parse(raw.Slice(off, BtrfsConstants.KeyPtrSize)));
+                ptrs.Add(KeyPtr.Parse(span.Slice(off, BtrfsConstants.KeyPtrSize)));
             }
+            node.KeyPtrs = ptrs;
         }
         return node;
     }
 
-    public byte[] Marshal(int nodeSize, ushort csumType)
+    /// <summary>
+    /// Serializes this node into a fresh immutable raw buffer and rebinds all LeafItem slices onto it
+    /// so the node can be written to disk and inserted directly into the concurrent LRU node cache.
+    /// </summary>
+    public byte[] MarshalAndFreeze(int nodeSize, ushort csumType)
     {
         var raw = new byte[nodeSize];
         Span<byte> s = raw;
-        var hdr = Header.Clone();
+        var hdr = Header;
 
         if (hdr.Level == 0)
         {
@@ -107,12 +146,15 @@ public sealed class TreeNode
             for (int i = 0; i < Items.Count; i++)
             {
                 var item = Items[i];
-                dataCursor -= item.Data.Length;
+                int len = item.Length;
+                dataCursor -= len;
                 if (dataCursor < headersEnd)
                     throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: leaf 0x{hdr.Bytenr:x} overflow at item {i} (nodesize={nodeSize})");
-                item.Data.CopyTo(s.Slice(dataCursor, item.Data.Length));
-                var ih = new ItemHeader(item.Key, (uint)(dataCursor - BtrfsConstants.HeaderSize), (uint)item.Data.Length);
+                if (len > 0)
+                    item.Span.CopyTo(s.Slice(dataCursor, len));
+                var ih = new ItemHeader(item.Key, (uint)(dataCursor - BtrfsConstants.HeaderSize), (uint)len);
                 ih.WriteTo(s.Slice(BtrfsConstants.HeaderSize + i * BtrfsConstants.ItemSize, BtrfsConstants.ItemSize));
+                Items[i] = new LeafItem(item.Key, len > 0 ? new ReadOnlyMemory<byte>(raw, dataCursor, len) : ReadOnlyMemory<byte>.Empty);
             }
         }
         else
@@ -126,6 +168,8 @@ public sealed class TreeNode
 
         hdr.WriteTo(s[..BtrfsConstants.HeaderSize]);
         Checksums.ComputeCsum(csumType, s[0x20..], s[0x00..0x20]);
+        s[0x00..0x20].CopyTo(hdr.Csum);
+        RawBlock = raw;
         return raw;
     }
 }

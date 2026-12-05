@@ -192,6 +192,14 @@ func (a *spaceAllocator) freeRange(addr, length uint64, pin bool) error {
 	return nil
 }
 
+// unpinAll releases all pinned ranges and clears per-BG dirty flags after a transaction commits.
+func (a *spaceAllocator) unpinAll() {
+	for _, bg := range a.groups {
+		bg.pinned = nil
+		bg.dirty = false
+	}
+}
+
 // freeSpaceIntervals returns the exact free space intervals inside bg (complement of bg.allocated).
 // This matches what Btrfs FREE_SPACE_TREE expects for the committed transaction.
 func freeSpaceIntervals(bg *bgState) []interval {

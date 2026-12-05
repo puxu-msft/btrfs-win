@@ -3,6 +3,7 @@ package btrfs
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -10,7 +11,7 @@ import (
 const (
 	defaultFileMode uint32 = ModeReg | 0o644
 	defaultDirMode  uint32 = ModeDir | 0o755
-	maxDataExtent   uint64 = 1024 * 1024 // 1 MiB per allocated data extent
+	maxDataExtent   uint64 = 4 * 1024 * 1024 // 4 MiB per allocated data extent
 )
 
 func (fs *FS) maxInlineSize() uint64 {
@@ -21,67 +22,231 @@ func (fs *FS) maxInlineSize() uint64 {
 	return m
 }
 
-// runTx executes fn inside a serialized, atomic COW transaction on fs.
-func (fs *FS) runTx(fn func(t *tx) error) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+func (fs *FS) ensureActiveTxLocked() (*tx, error) {
+	if fs.activeTx != nil {
+		return fs.activeTx, nil
+	}
+	t, err := fs.beginTxLocked()
+	if err != nil {
+		return nil, err
+	}
+	fs.activeTx = t
+	return t, nil
+}
 
-	t, err := fs.beginTx()
+func (fs *FS) rollbackFailedCommitLocked() {
+	fs.activeTx = nil
+	fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
+	fs.totalDirtyBytes = 0
+	fs.dirtyMetaOps = 0
+	fs.alloc = nil
+	fs.nodeCache.Clear()
+	fs.compCache.Clear()
+	fs.dirLowerClear()
+	fs.chunks = NewChunkMap(fs.sb.DevItem.DevID)
+	_ = fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize])
+	_ = fs.loadChunkTree()
+}
+
+// commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
+// Caller must hold fs.mu.Lock().
+func (fs *FS) commitLocked() error {
+	if fs.readOnly || !fs.hasDirtyLocked() {
+		return nil
+	}
+
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+
+	if len(fs.dirtyFiles) > 0 {
+		keys := make([]inodeKey, 0, len(fs.dirtyFiles))
+		for k := range fs.dirtyFiles {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].subvolID != keys[j].subvolID {
+				return keys[i].subvolID < keys[j].subvolID
+			}
+			return keys[i].ino < keys[j].ino
+		})
+		for _, k := range keys {
+			df := fs.dirtyFiles[k]
+			if err := fs.flushDirtyFileLocked(t, k, df); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return err
+			}
+		}
+		clear(fs.dirtyFiles)
+		fs.totalDirtyBytes = 0
+	}
+
+	fs.dirtyMetaOps = 0
+	if err := t.commit(); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	fs.activeTx = nil
+	return nil
+}
+
+func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
+	fsTree, err := t.tree(k.subvolID)
 	if err != nil {
 		return err
 	}
-	if err := fn(t); err != nil {
-		if t.chunkTreeDirty {
-			// Restore ChunkMap from committed CHUNK_TREE on aborted chunk allocation.
-			fs.chunks = NewChunkMap(fs.sb.DevItem.DevID)
-			_ = fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize])
-			_ = fs.loadChunkTree()
+	inode, err := t.getInodeTx(fsTree, k.ino)
+	if err != nil {
+		return nil
+	}
+	now := df.mtime
+	if !df.hasTimes {
+		now = TimespecFromTime(time.Now().UTC())
+	}
+
+	if df.hasTruncate && df.truncatedTo < inode.Size {
+		if err := t.truncateInodeTx(k.subvolID, fsTree, k.ino, df.truncatedTo, now); err != nil {
+			return err
 		}
+		inode, err = t.getInodeTx(fsTree, k.ino)
+		if err != nil {
+			return err
+		}
+	}
+
+	for _, seg := range df.segs {
+		if err := t.writeInodeDataTx(k.subvolID, fsTree, k.ino, seg.data, seg.off, now); err != nil {
+			return err
+		}
+	}
+
+	inode, err = t.getInodeTx(fsTree, k.ino)
+	if err != nil {
 		return err
 	}
-	if err := t.commit(); err != nil {
-		if t.chunkTreeDirty {
-			fs.chunks = NewChunkMap(fs.sb.DevItem.DevID)
-			_ = fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize])
-			_ = fs.loadChunkTree()
+	if inode.Size != df.size {
+		if err := t.truncateInodeTx(k.subvolID, fsTree, k.ino, df.size, now); err != nil {
+			return err
 		}
-		return err
+		inode, err = t.getInodeTx(fsTree, k.ino)
+		if err != nil {
+			return err
+		}
+	}
+	if df.hasTimes && (inode.MTime != df.mtime || inode.CTime != df.ctime) {
+		inode.MTime = df.mtime
+		inode.CTime = df.ctime
+		inode.TransID = t.gen
+		inode.Sequence++
+		if err := fsTree.Put(DiskKey{ObjectID: k.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
+func (fs *FS) maybeAutoCommitLocked() error {
+	fs.lastDirtyTime = time.Now()
+	if fs.syncMode || fs.totalDirtyBytes >= fs.dirtyByteLimit || fs.dirtyMetaOps >= fs.dirtyMetaLimit {
+		return fs.commitLocked()
+	}
+	return nil
+}
+
+func (fs *FS) dropDirtyFileLocked(subvolID, ino uint64) {
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	if df, ok := fs.dirtyFiles[k]; ok {
+		if fs.totalDirtyBytes >= df.dirtyBytes {
+			fs.totalDirtyBytes -= df.dirtyBytes
+		} else {
+			fs.totalDirtyBytes = 0
+		}
+		delete(fs.dirtyFiles, k)
+	}
+}
+
+func (fs *FS) getOrCreateDirtyFileLocked(subvolID, ino uint64, in InodeItem) *dirtyFile {
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	if df, ok := fs.dirtyFiles[k]; ok {
+		return df
+	}
+	df := newDirtyFile(in)
+	fs.dirtyFiles[k] = df
+	return df
+}
+
+func (fs *FS) addDirtyBytesLocked(delta int64) {
+	if delta >= 0 {
+		fs.totalDirtyBytes += uint64(delta)
+	} else {
+		sub := uint64(-delta)
+		if fs.totalDirtyBytes >= sub {
+			fs.totalDirtyBytes -= sub
+		} else {
+			fs.totalDirtyBytes = 0
+		}
+	}
+}
+
 // CreateFile creates a new empty regular file at p (returns ErrExist if p already exists).
 func (fs *FS) CreateFile(p string, mode uint32) error {
-	return fs.CreateFileInSubvol(fs.defaultSubvol, p, mode)
+	_, err := fs.CreateFileInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+	return err
 }
 
 func (fs *FS) CreateFileInSubvol(subvolID uint64, p string, mode uint32) error {
+	_, err := fs.CreateFileInSubvolReturnInfo(subvolID, p, mode)
+	return err
+}
+
+// CreateFileReturnInfo creates a new empty regular file at p and returns its FileInfo under one lock.
+func (fs *FS) CreateFileReturnInfo(p string, mode uint32) (FileInfo, error) {
+	return fs.CreateFileInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+}
+
+func (fs *FS) CreateFileInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (FileInfo, error) {
 	if mode == 0 {
 		mode = defaultFileMode
 	} else {
 		mode = ModeReg | (mode & 0o7777)
 	}
-	return fs.runTx(func(t *tx) error {
-		parent, name, err := t.resolveParent(subvolID, p)
-		if err != nil {
-			return err
-		}
-		fsTree, err := t.tree(parent.subvolID)
-		if err != nil {
-			return err
-		}
-		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-			return err
-		} else if found {
-			return fmt.Errorf("%w: %s", ErrExist, p)
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		_, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
-		return err
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return FileInfo{}, ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return FileInfo{}, err
+	}
+	parent, name, err := t.resolveParent(subvolID, p)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	fsTree, err := t.tree(parent.subvolID)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+		return FileInfo{}, err
+	} else if found {
+		return FileInfo{}, fmt.Errorf("%w: %s", ErrExist, p)
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	fs.dirtyMetaOps++
+	if err := fs.maybeAutoCommitLocked(); err != nil {
+		return FileInfo{}, err
+	}
+	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
 }
 
-// WriteFile creates or truncates file p and writes data atomically in one transaction.
+// WriteFile creates or truncates file p and writes data (buffered under writeback, immediate under -sync).
 func (fs *FS) WriteFile(p string, data []byte, mode uint32) error {
 	return fs.WriteFileInSubvol(fs.defaultSubvol, p, data, mode)
 }
@@ -92,40 +257,53 @@ func (fs *FS) WriteFileInSubvol(subvolID uint64, p string, data []byte, mode uin
 	} else {
 		mode = ModeReg | (mode & 0o7777)
 	}
-	return fs.runTx(func(t *tx) error {
-		parent, name, err := t.resolveParent(subvolID, p)
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	parent, name, err := t.resolveParent(subvolID, p)
+	if err != nil {
+		return err
+	}
+	fsTree, err := t.tree(parent.subvolID)
+	if err != nil {
+		return err
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	var ino uint64
+	var baseInode InodeItem
+	di, found, err := t.lookupInDirTx(fsTree, parent.ino, name)
+	if err != nil {
+		return err
+	}
+	if found {
+		if di.Location.Type == RootItemKey || di.Type == FTDir {
+			return fmt.Errorf("%w: %s", ErrIsDir, p)
+		}
+		ino = di.Location.ObjectID
+		baseInode, err = t.getInodeTx(fsTree, ino)
 		if err != nil {
 			return err
 		}
-		fsTree, err := t.tree(parent.subvolID)
+		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		fs.addDirtyBytesLocked(df.truncate(0, now))
+	} else {
+		ino, baseInode, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
 		if err != nil {
 			return err
 		}
-		now := TimespecFromTime(time.Now().UTC())
-		var ino uint64
-		di, found, err := t.lookupInDirTx(fsTree, parent.ino, name)
-		if err != nil {
-			return err
-		}
-		if found {
-			if di.Location.Type == RootItemKey || di.Type == FTDir {
-				return fmt.Errorf("%w: %s", ErrIsDir, p)
-			}
-			ino = di.Location.ObjectID
-			if err := t.truncateInodeTx(parent.subvolID, fsTree, ino, 0, now); err != nil {
-				return err
-			}
-		} else {
-			ino, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
-			if err != nil {
-				return err
-			}
-		}
-		if len(data) > 0 {
-			return t.writeInodeDataTx(parent.subvolID, fsTree, ino, data, 0, now)
-		}
-		return nil
-	})
+		fs.dirtyMetaOps++
+	}
+	if len(data) > 0 {
+		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		fs.addDirtyBytesLocked(df.write(0, data, now))
+	}
+	return fs.maybeAutoCommitLocked()
 }
 
 // WriteAt writes data to existing file p at byte offset off (extending the file if needed).
@@ -140,25 +318,88 @@ func (fs *FS) WriteAtInSubvol(subvolID uint64, p string, data []byte, off int64)
 	if len(data) == 0 {
 		return 0, nil
 	}
-	err := fs.runTx(func(t *tx) error {
-		r, err := t.resolvePathTx(subvolID, p)
-		if err != nil {
-			return err
-		}
-		if r.item.IsDir() {
-			return fmt.Errorf("%w: %s", ErrIsDir, p)
-		}
-		fsTree, err := t.tree(r.subvolID)
-		if err != nil {
-			return err
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		return t.writeInodeDataTx(r.subvolID, fsTree, r.ino, data, uint64(off), now)
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return 0, ErrReadOnlyFS
+	}
+	r, err := fs.resolvePath(subvolID, p)
 	if err != nil {
 		return 0, err
 	}
+	if r.item.IsDir() {
+		return 0, fmt.Errorf("%w: %s", ErrIsDir, p)
+	}
+	if _, err := fs.writeInodeBufferedLocked(r.subvolID, r.ino, r.item, data, uint64(off)); err != nil {
+		return 0, err
+	}
 	return len(data), nil
+}
+
+// WriteAtByIno writes data directly to (subvolID, ino) without path resolution.
+func (fs *FS) WriteAtByIno(subvolID, ino uint64, data []byte, off int64) (int, error) {
+	n, _, err := fs.WriteAtByInoReturnInfo(subvolID, ino, "", data, off)
+	return n, err
+}
+
+// WriteAtByInoReturnInfo writes data directly to (subvolID, ino) and returns updated FileInfo under one lock.
+func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []byte, off int64) (int, FileInfo, error) {
+	if off < 0 {
+		return 0, FileInfo{}, fmt.Errorf("btrfs: negative write offset %d", off)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return 0, FileInfo{}, ErrReadOnlyFS
+	}
+	if ri, ok := fs.subvols[subvolID]; !ok {
+		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+	} else if ri.Flags&RootSubvolReadOnly != 0 {
+		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+	}
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	if df, ok := fs.dirtyFiles[k]; ok && df.hasBase {
+		if len(data) > 0 {
+			now := TimespecFromTime(time.Now().UTC())
+			fs.addDirtyBytesLocked(df.write(uint64(off), data, now))
+		}
+		live := df.liveInode()
+		if err := fs.maybeAutoCommitLocked(); err != nil {
+			return 0, FileInfo{}, err
+		}
+		return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+	}
+	in, err := fs.getInode(subvolID, ino)
+	if err != nil {
+		return 0, FileInfo{}, err
+	}
+	if in.IsDir() {
+		return 0, FileInfo{}, ErrIsDir
+	}
+	if len(data) == 0 {
+		return 0, fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in}), nil
+	}
+	live, err := fs.writeInodeBufferedLocked(subvolID, ino, in, data, uint64(off))
+	if err != nil {
+		return 0, FileInfo{}, err
+	}
+	return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+}
+
+func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, data []byte, off uint64) (InodeItem, error) {
+	if ri, ok := fs.subvols[subvolID]; !ok {
+		return InodeItem{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+	} else if ri.Flags&RootSubvolReadOnly != 0 {
+		return InodeItem{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	df := fs.getOrCreateDirtyFileLocked(subvolID, ino, curInode)
+	fs.addDirtyBytesLocked(df.write(off, data, now))
+	live := df.liveInode()
+	if err := fs.maybeAutoCommitLocked(); err != nil {
+		return InodeItem{}, err
+	}
+	return live, nil
 }
 
 // Truncate resizes regular file p to size bytes (shrinking frees tail extents; growing zero-extends).
@@ -167,52 +408,107 @@ func (fs *FS) Truncate(p string, size uint64) error {
 }
 
 func (fs *FS) TruncateInSubvol(subvolID uint64, p string, size uint64) error {
-	return fs.runTx(func(t *tx) error {
-		r, err := t.resolvePathTx(subvolID, p)
-		if err != nil {
-			return err
-		}
-		if r.item.IsDir() {
-			return fmt.Errorf("%w: %s", ErrIsDir, p)
-		}
-		fsTree, err := t.tree(r.subvolID)
-		if err != nil {
-			return err
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		return t.truncateInodeTx(r.subvolID, fsTree, r.ino, size, now)
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	r, err := fs.resolvePath(subvolID, p)
+	if err != nil {
+		return err
+	}
+	if r.item.IsDir() {
+		return fmt.Errorf("%w: %s", ErrIsDir, p)
+	}
+	return fs.truncateInodeBufferedLocked(r.subvolID, r.ino, r.item, size)
+}
+
+// TruncateByIno resizes regular file (subvolID, ino) directly without path resolution.
+func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	in, err := fs.getInode(subvolID, ino)
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		return ErrIsDir
+	}
+	return fs.truncateInodeBufferedLocked(subvolID, ino, in, size)
+}
+
+func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, newSize uint64) error {
+	if ri, ok := fs.subvols[subvolID]; !ok {
+		return fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+	} else if ri.Flags&RootSubvolReadOnly != 0 {
+		return fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+	}
+	if newSize == curInode.Size {
+		return nil
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	df := fs.getOrCreateDirtyFileLocked(subvolID, ino, curInode)
+	fs.addDirtyBytesLocked(df.truncate(newSize, now))
+	return fs.maybeAutoCommitLocked()
 }
 
 // Mkdir creates a new directory at p.
 func (fs *FS) Mkdir(p string, mode uint32) error {
-	return fs.MkdirInSubvol(fs.defaultSubvol, p, mode)
+	_, err := fs.MkdirInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+	return err
 }
 
 func (fs *FS) MkdirInSubvol(subvolID uint64, p string, mode uint32) error {
+	_, err := fs.MkdirInSubvolReturnInfo(subvolID, p, mode)
+	return err
+}
+
+// MkdirReturnInfo creates a new directory at p and returns its FileInfo under one lock.
+func (fs *FS) MkdirReturnInfo(p string, mode uint32) (FileInfo, error) {
+	return fs.MkdirInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+}
+
+func (fs *FS) MkdirInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (FileInfo, error) {
 	if mode == 0 {
 		mode = defaultDirMode
 	} else {
 		mode = ModeDir | (mode & 0o7777)
 	}
-	return fs.runTx(func(t *tx) error {
-		parent, name, err := t.resolveParent(subvolID, p)
-		if err != nil {
-			return err
-		}
-		fsTree, err := t.tree(parent.subvolID)
-		if err != nil {
-			return err
-		}
-		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-			return err
-		} else if found {
-			return fmt.Errorf("%w: %s", ErrExist, p)
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		_, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTDir, now)
-		return err
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return FileInfo{}, ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return FileInfo{}, err
+	}
+	parent, name, err := t.resolveParent(subvolID, p)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	fsTree, err := t.tree(parent.subvolID)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+		return FileInfo{}, err
+	} else if found {
+		return FileInfo{}, fmt.Errorf("%w: %s", ErrExist, p)
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTDir, now)
+	if err != nil {
+		return FileInfo{}, err
+	}
+	fs.dirtyMetaOps++
+	if err := fs.maybeAutoCommitLocked(); err != nil {
+		return FileInfo{}, err
+	}
+	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
 }
 
 // Symlink creates a symbolic link at linkPath pointing to target.
@@ -224,45 +520,52 @@ func (fs *FS) SymlinkInSubvol(subvolID uint64, target, linkPath string) error {
 	if uint64(len(target)) >= uint64(fs.sb.SectorSize) {
 		return fmt.Errorf("btrfs: symlink target too long (%d bytes)", len(target))
 	}
-	return fs.runTx(func(t *tx) error {
-		parent, name, err := t.resolveParent(subvolID, linkPath)
-		if err != nil {
-			return err
-		}
-		fsTree, err := t.tree(parent.subvolID)
-		if err != nil {
-			return err
-		}
-		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-			return err
-		} else if found {
-			return fmt.Errorf("%w: %s", ErrExist, linkPath)
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		ino, err := t.createInodeInDir(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now)
-		if err != nil {
-			return err
-		}
-		targetBytes := []byte(target)
-		fe := FileExtent{
-			FileOffset:  0,
-			Generation:  t.gen,
-			RamBytes:    uint64(len(targetBytes)),
-			Compression: CompressNone,
-			Type:        FileExtentInline,
-			InlineData:  targetBytes,
-		}
-		if err := fsTree.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
-			return err
-		}
-		in, err := t.getInodeTx(fsTree, ino)
-		if err != nil {
-			return err
-		}
-		in.Size = uint64(len(targetBytes))
-		in.NBytes = uint64(len(targetBytes))
-		return fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in))
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	parent, name, err := t.resolveParent(subvolID, linkPath)
+	if err != nil {
+		return err
+	}
+	fsTree, err := t.tree(parent.subvolID)
+	if err != nil {
+		return err
+	}
+	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+		return err
+	} else if found {
+		return fmt.Errorf("%w: %s", ErrExist, linkPath)
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now)
+	if err != nil {
+		return err
+	}
+	targetBytes := []byte(target)
+	fe := FileExtent{
+		FileOffset:  0,
+		Generation:  t.gen,
+		RamBytes:    uint64(len(targetBytes)),
+		Compression: CompressNone,
+		Type:        FileExtentInline,
+		InlineData:  targetBytes,
+	}
+	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
+		return err
+	}
+	in.Size = uint64(len(targetBytes))
+	in.NBytes = uint64(len(targetBytes))
+	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+		return err
+	}
+	fs.dirtyMetaOps++
+	return fs.maybeAutoCommitLocked()
 }
 
 // Remove deletes a file, symlink, or empty directory at p.
@@ -271,18 +574,29 @@ func (fs *FS) Remove(p string) error {
 }
 
 func (fs *FS) RemoveInSubvol(subvolID uint64, p string) error {
-	return fs.runTx(func(t *tx) error {
-		parent, name, err := t.resolveParent(subvolID, p)
-		if err != nil {
-			return err
-		}
-		fsTree, err := t.tree(parent.subvolID)
-		if err != nil {
-			return err
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		return t.unlinkInDirTx(parent.subvolID, fsTree, parent.ino, name, now)
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	parent, name, err := t.resolveParent(subvolID, p)
+	if err != nil {
+		return err
+	}
+	fsTree, err := t.tree(parent.subvolID)
+	if err != nil {
+		return err
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	if err := t.unlinkInDirTx(parent.subvolID, fsTree, parent.ino, name, now); err != nil {
+		return err
+	}
+	fs.dirtyMetaOps++
+	return fs.maybeAutoCommitLocked()
 }
 
 // Rename moves oldPath to newPath (same directory or cross-directory within the same subvolume),
@@ -292,110 +606,119 @@ func (fs *FS) Rename(oldPath, newPath string) error {
 }
 
 func (fs *FS) RenameInSubvol(subvolID uint64, oldPath, newPath string) error {
-	return fs.runTx(func(t *tx) error {
-		oldParent, oldName, err := t.resolveParent(subvolID, oldPath)
-		if err != nil {
-			return err
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	oldParent, oldName, err := t.resolveParent(subvolID, oldPath)
+	if err != nil {
+		return err
+	}
+	newParent, newName, err := t.resolveParent(subvolID, newPath)
+	if err != nil {
+		return err
+	}
+	if oldParent.subvolID != newParent.subvolID {
+		return fmt.Errorf("%w: cross-subvolume rename", ErrUnsupported)
+	}
+	if oldParent.ino == newParent.ino && oldName == newName {
+		return nil
+	}
+
+	subvol := oldParent.subvolID
+	fsTree, err := t.tree(subvol)
+	if err != nil {
+		return err
+	}
+
+	srcDI, found, err := t.lookupInDirTx(fsTree, oldParent.ino, oldName)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return fmt.Errorf("%w: %s", ErrNotFound, oldPath)
+	}
+	if srcDI.Location.Type == RootItemKey {
+		return fmt.Errorf("%w: renaming subvolumes", ErrUnsupported)
+	}
+	srcIno := srcDI.Location.ObjectID
+	srcInode, err := t.getInodeTx(fsTree, srcIno)
+	if err != nil {
+		return err
+	}
+
+	if srcInode.IsDir() {
+		cur := newParent.ino
+		rootDirID := t.fs.subvols[subvol].RootDirID
+		for depth := 0; depth < 256; depth++ {
+			if cur == srcIno {
+				return fmt.Errorf("%w: cannot move directory %q into its own descendant %q", ErrInvalidPath, oldPath, newPath)
+			}
+			if cur == rootDirID {
+				break
+			}
+			pIno, ok := t.parentOfDirTx(fsTree, cur)
+			if !ok || pIno == cur {
+				break
+			}
+			cur = pIno
 		}
-		newParent, newName, err := t.resolveParent(subvolID, newPath)
-		if err != nil {
-			return err
+	}
+
+	now := TimespecFromTime(time.Now().UTC())
+
+	if dstDI, dstFound, err := t.lookupInDirTx(fsTree, newParent.ino, newName); err != nil {
+		return err
+	} else if dstFound {
+		if dstDI.Location.Type == RootItemKey {
+			return fmt.Errorf("%w: overwriting subvolume", ErrUnsupported)
 		}
-		if oldParent.subvolID != newParent.subvolID {
-			return fmt.Errorf("%w: cross-subvolume rename", ErrUnsupported)
-		}
-		if oldParent.ino == newParent.ino && oldName == newName {
+		dstIno := dstDI.Location.ObjectID
+		if dstIno == srcIno {
 			return nil
 		}
-
-		subvol := oldParent.subvolID
-		fsTree, err := t.tree(subvol)
+		dstInode, err := t.getInodeTx(fsTree, dstIno)
 		if err != nil {
 			return err
 		}
+		if srcInode.IsDir() && !dstInode.IsDir() {
+			return fmt.Errorf("%w: %s", ErrNotDir, newPath)
+		}
+		if !srcInode.IsDir() && dstInode.IsDir() {
+			return fmt.Errorf("%w: %s", ErrIsDir, newPath)
+		}
+		if err := t.unlinkInDirTx(subvol, fsTree, newParent.ino, newName, now); err != nil {
+			return err
+		}
+	}
 
-		srcDI, found, err := t.lookupInDirTx(fsTree, oldParent.ino, oldName)
-		if err != nil {
-			return err
-		}
-		if !found {
-			return fmt.Errorf("%w: %s", ErrNotFound, oldPath)
-		}
-		if srcDI.Location.Type == RootItemKey {
-			return fmt.Errorf("%w: renaming subvolumes", ErrUnsupported)
-		}
-		srcIno := srcDI.Location.ObjectID
-		srcInode, err := t.getInodeTx(fsTree, srcIno)
-		if err != nil {
-			return err
-		}
-
-		// Prevent moving a directory into its own subtree.
-		if srcInode.IsDir() {
-			cur := newParent.ino
-			rootDirID := t.fs.subvols[subvol].RootDirID
-			for depth := 0; depth < 256; depth++ {
-				if cur == srcIno {
-					return fmt.Errorf("%w: cannot move directory %q into its own descendant %q", ErrInvalidPath, oldPath, newPath)
-				}
-				if cur == rootDirID {
-					break
-				}
-				pIno, ok := t.parentOfDirTx(fsTree, cur)
-				if !ok || pIno == cur {
-					break
-				}
-				cur = pIno
-			}
-		}
-
-		now := TimespecFromTime(time.Now().UTC())
-
-		// Handle existing destination entry (atomic overwrite).
-		if dstDI, dstFound, err := t.lookupInDirTx(fsTree, newParent.ino, newName); err != nil {
-			return err
-		} else if dstFound {
-			if dstDI.Location.Type == RootItemKey {
-				return fmt.Errorf("%w: overwriting subvolume", ErrUnsupported)
-			}
-			dstIno := dstDI.Location.ObjectID
-			if dstIno == srcIno {
-				// Hardlinks to same inode: POSIX rename is a no-op.
-				return nil
-			}
-			dstInode, err := t.getInodeTx(fsTree, dstIno)
-			if err != nil {
-				return err
-			}
-			if srcInode.IsDir() && !dstInode.IsDir() {
-				return fmt.Errorf("%w: %s", ErrNotDir, newPath)
-			}
-			if !srcInode.IsDir() && dstInode.IsDir() {
-				return fmt.Errorf("%w: %s", ErrIsDir, newPath)
-			}
-			if err := t.unlinkInDirTx(subvol, fsTree, newParent.ino, newName, now); err != nil {
-				return err
-			}
-		}
-
-		// Detach old entry from oldParent (without decrementing srcInode.NLink).
-		if _, _, err := t.detachDirEntryTx(fsTree, oldParent.ino, oldName, now); err != nil {
-			return err
-		}
-		// Attach to newParent.
-		if err := t.attachDirEntryTx(fsTree, newParent.ino, newName, srcIno, srcDI.Type, now); err != nil {
-			return err
-		}
-		// Update srcInode ctime & transid.
-		srcInode, err = t.getInodeTx(fsTree, srcIno)
-		if err != nil {
-			return err
-		}
-		srcInode.CTime = now
-		srcInode.TransID = t.gen
-		srcInode.Sequence++
-		return fsTree.Put(DiskKey{ObjectID: srcIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(srcInode))
-	})
+	if _, _, err := t.detachDirEntryTx(fsTree, oldParent.ino, oldName, now); err != nil {
+		return err
+	}
+	if err := t.attachDirEntryTx(fsTree, newParent.ino, newName, srcIno, srcDI.Type, now); err != nil {
+		return err
+	}
+	srcInode, err = t.getInodeTx(fsTree, srcIno)
+	if err != nil {
+		return err
+	}
+	srcInode.CTime = now
+	srcInode.TransID = t.gen
+	srcInode.Sequence++
+	if err := fsTree.Put(DiskKey{ObjectID: srcIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(srcInode)); err != nil {
+		return err
+	}
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvol, ino: srcIno}]; ok {
+		df.ctime = now
+		df.hasTimes = true
+	}
+	fs.dirtyMetaOps++
+	return fs.maybeAutoCommitLocked()
 }
 
 // SetTimes updates atime, mtime, and ctime on path p (zero time.Time leaves that timestamp unchanged).
@@ -404,34 +727,75 @@ func (fs *FS) SetTimes(p string, atime, mtime, ctime time.Time) error {
 }
 
 func (fs *FS) SetTimesInSubvol(subvolID uint64, p string, atime, mtime, ctime time.Time) error {
-	return fs.runTx(func(t *tx) error {
-		r, err := t.resolvePathTx(subvolID, p)
-		if err != nil {
-			return err
-		}
-		if r.isEmptySubvolStub {
-			return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-		}
-		fsTree, err := t.tree(r.subvolID)
-		if err != nil {
-			return err
-		}
-		in := r.item
-		if !atime.IsZero() {
-			in.ATime = TimespecFromTime(atime.UTC())
-		}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	r, err := fs.resolvePath(subvolID, p)
+	if err != nil {
+		return err
+	}
+	if r.isEmptySubvolStub {
+		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+	}
+	return fs.setTimesByInoLocked(r.subvolID, r.ino, atime, mtime, ctime)
+}
+
+// SetTimesByIno updates timestamps directly by (subvolID, ino).
+func (fs *FS) SetTimesByIno(subvolID, ino uint64, atime, mtime, ctime time.Time) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	if ino == emptySubvolDirObjectID {
+		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+	}
+	return fs.setTimesByInoLocked(subvolID, ino, atime, mtime, ctime)
+}
+
+func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time.Time) error {
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	fsTree, err := t.tree(subvolID)
+	if err != nil {
+		return err
+	}
+	in, err := t.getInodeTx(fsTree, ino)
+	if err != nil {
+		return err
+	}
+	if !atime.IsZero() {
+		in.ATime = TimespecFromTime(atime.UTC())
+	}
+	if !mtime.IsZero() {
+		in.MTime = TimespecFromTime(mtime.UTC())
+	}
+	if !ctime.IsZero() {
+		in.CTime = TimespecFromTime(ctime.UTC())
+	} else {
+		in.CTime = TimespecFromTime(time.Now().UTC())
+	}
+	in.TransID = t.gen
+	in.Sequence++
+	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+		return err
+	}
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
+		df.baseInode.ATime = in.ATime
 		if !mtime.IsZero() {
-			in.MTime = TimespecFromTime(mtime.UTC())
+			df.mtime = in.MTime
+			df.baseInode.MTime = in.MTime
 		}
-		if !ctime.IsZero() {
-			in.CTime = TimespecFromTime(ctime.UTC())
-		} else {
-			in.CTime = TimespecFromTime(time.Now().UTC())
-		}
-		in.TransID = t.gen
-		in.Sequence++
-		return fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in))
-	})
+		df.ctime = in.CTime
+		df.baseInode.CTime = in.CTime
+		df.hasTimes = true
+	}
+	fs.dirtyMetaOps++
+	return fs.maybeAutoCommitLocked()
 }
 
 // Chmod updates POSIX permission bits (0o7777) while preserving file type bits.
@@ -440,25 +804,62 @@ func (fs *FS) Chmod(p string, perm uint32) error {
 }
 
 func (fs *FS) ChmodInSubvol(subvolID uint64, p string, perm uint32) error {
-	return fs.runTx(func(t *tx) error {
-		r, err := t.resolvePathTx(subvolID, p)
-		if err != nil {
-			return err
-		}
-		if r.isEmptySubvolStub {
-			return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-		}
-		fsTree, err := t.tree(r.subvolID)
-		if err != nil {
-			return err
-		}
-		in := r.item
-		in.Mode = (in.Mode & ModeTypeMask) | (perm & 0o7777)
-		in.CTime = TimespecFromTime(time.Now().UTC())
-		in.TransID = t.gen
-		in.Sequence++
-		return fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in))
-	})
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	r, err := fs.resolvePath(subvolID, p)
+	if err != nil {
+		return err
+	}
+	if r.isEmptySubvolStub {
+		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+	}
+	return fs.chmodByInoLocked(r.subvolID, r.ino, perm)
+}
+
+// ChmodByIno updates POSIX permission bits directly by (subvolID, ino).
+func (fs *FS) ChmodByIno(subvolID, ino uint64, perm uint32) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	if ino == emptySubvolDirObjectID {
+		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+	}
+	return fs.chmodByInoLocked(subvolID, ino, perm)
+}
+
+func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) error {
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	fsTree, err := t.tree(subvolID)
+	if err != nil {
+		return err
+	}
+	in, err := t.getInodeTx(fsTree, ino)
+	if err != nil {
+		return err
+	}
+	in.Mode = (in.Mode & ModeTypeMask) | (perm & 0o7777)
+	in.CTime = TimespecFromTime(time.Now().UTC())
+	in.TransID = t.gen
+	in.Sequence++
+	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+		return err
+	}
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
+		df.baseInode.Mode = in.Mode
+		df.ctime = in.CTime
+		df.baseInode.CTime = in.CTime
+		df.hasTimes = true
+	}
+	fs.dirtyMetaOps++
+	return fs.maybeAutoCommitLocked()
 }
 
 // --- Internal tx helpers ---
@@ -666,10 +1067,10 @@ func (t *tx) nextDirIndexTx(ct *cowTree, dirIno uint64) (uint64, error) {
 	return 2, nil
 }
 
-func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode uint32, ftype uint8, now Timespec) (uint64, error) {
+func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode uint32, ftype uint8, now Timespec) (uint64, InodeItem, error) {
 	ino, err := t.allocInodeNumberTx(ct)
 	if err != nil {
-		return 0, err
+		return 0, InodeItem{}, err
 	}
 	// In Btrfs, both regular files and directories start with nlink = 1.
 	newInode := InodeItem{
@@ -686,12 +1087,12 @@ func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode u
 		OTime:      now,
 	}
 	if err := ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(newInode)); err != nil {
-		return 0, err
+		return 0, InodeItem{}, err
 	}
 	if err := t.attachDirEntryTx(ct, parentIno, name, ino, ftype, now); err != nil {
-		return 0, err
+		return 0, InodeItem{}, err
 	}
-	return ino, nil
+	return ino, newInode, nil
 }
 
 func (t *tx) attachDirEntryTx(ct *cowTree, parentIno uint64, name string, childIno uint64, ftype uint8, now Timespec) error {
@@ -759,7 +1160,11 @@ func (t *tx) attachDirEntryTx(ct *cowTree, parentIno uint64, name string, childI
 	parentInode.Sequence++
 	parentInode.MTime = now
 	parentInode.CTime = now
-	return ct.Put(DiskKey{ObjectID: parentIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(parentInode))
+	if err := ct.Put(DiskKey{ObjectID: parentIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(parentInode)); err != nil {
+		return err
+	}
+	t.fs.dirLowerAdd(ct.owner, parentIno, name)
+	return nil
 }
 
 func (t *tx) detachDirEntryTx(ct *cowTree, parentIno uint64, name string, now Timespec) (uint64, uint8, error) {
@@ -885,6 +1290,7 @@ func (t *tx) detachDirEntryTx(ct *cowTree, parentIno uint64, name string, now Ti
 	if err := ct.Put(DiskKey{ObjectID: parentIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(parentInode)); err != nil {
 		return 0, 0, err
 	}
+	t.fs.dirLowerInvalidate(ct.owner, parentIno)
 	return childIno, target.Type, nil
 }
 
@@ -933,7 +1339,9 @@ func (t *tx) unlinkInDirTx(subvolID uint64, ct *cowTree, parentIno uint64, name 
 		return ct.Put(DiskKey{ObjectID: childIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(childInode))
 	}
 
-	// NLink reached 0: free all file extents and delete all items belonging to childIno.
+	// NLink reached 0: discard any buffered writeback data and free all on-disk file extents.
+	t.fs.dropDirtyFileLocked(subvolID, childIno)
+
 	var toDelete []DiskKey
 	minKey := DiskKey{ObjectID: childIno, Type: 0, Offset: 0}
 	maxKey := DiskKey{ObjectID: childIno, Type: math.MaxUint8, Offset: math.MaxUint64}
@@ -960,6 +1368,41 @@ func (t *tx) unlinkInDirTx(subvolID uint64, ct *cowTree, parentIno uint64, name 
 	return nil
 }
 
+// overlappingExtentsTx returns only EXTENT_DATA items overlapping [start, end) in O(log N + K).
+func (t *tx) overlappingExtentsTx(ct *cowTree, ino, start, end uint64) ([]FileExtent, error) {
+	var list []FileExtent
+	if prev, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: start}); err != nil {
+		return nil, err
+	} else if ok && prev.Key.ObjectID == ino && prev.Key.Type == ExtentDataKey {
+		fe, err := ParseFileExtent(prev.Key.Offset, prev.Data)
+		if err != nil {
+			return nil, err
+		}
+		if fe.FileOffset+fe.NumBytes > start {
+			list = append(list, fe)
+		}
+	}
+	scanStart := start + 1
+	if len(list) == 0 {
+		scanStart = start
+	}
+	if end > scanStart {
+		minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
+		maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: end - 1}
+		if err := ct.ScanRange(minKey, maxKey, func(item LeafItem) error {
+			fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+			if err != nil {
+				return err
+			}
+			list = append(list, fe)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
 // readInodeRangeTx reads [off, off+length) from ino's live in-transaction extents (zero-filling holes/EOF).
 func (t *tx) readInodeRangeTx(ct *cowTree, ino uint64, inode InodeItem, off, length uint64) ([]byte, error) {
 	out := make([]byte, length)
@@ -970,40 +1413,15 @@ func (t *tx) readInodeRangeTx(ct *cowTree, ino uint64, inode InodeItem, off, len
 	sectorSize := uint64(t.fs.sb.SectorSize)
 	verifyCsum := (inode.Flags & InodeNoDataSum) == 0
 
-	var extents []FileExtent
-	if prev, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: off}); err != nil {
+	extents, err := t.overlappingExtentsTx(ct, ino, off, endOff)
+	if err != nil {
 		return nil, err
-	} else if ok && prev.Key.ObjectID == ino && prev.Key.Type == ExtentDataKey {
-		fe, err := ParseFileExtent(prev.Key.Offset, prev.Data)
-		if err != nil {
-			return nil, err
-		}
-		if fe.FileOffset+fe.NumBytes > off {
-			extents = append(extents, fe)
-		}
-	}
-	scanStart := off + 1
-	if len(extents) == 0 {
-		scanStart = off
-	}
-	if endOff > scanStart {
-		minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
-		maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: endOff - 1}
-		if err := ct.ScanRange(minKey, maxKey, func(item LeafItem) error {
-			fe, err := ParseFileExtent(item.Key.Offset, item.Data)
-			if err != nil {
-				return err
-			}
-			extents = append(extents, fe)
-			return nil
-		}); err != nil {
-			return nil, err
-		}
 	}
 
 	readExtentBuf := func(logical uint64, buf []byte) error {
-		// Check pendingDataIO first in case this extent was written earlier in the same tx.
-		for _, dw := range t.pendingDataIO {
+		// Check pendingDataIO in reverse so latest writes within this tx match immediately.
+		for i := len(t.pendingDataIO) - 1; i >= 0; i-- {
+			dw := t.pendingDataIO[i]
 			if logical >= dw.logical && logical+uint64(len(buf)) <= dw.logical+uint64(len(dw.data)) {
 				rel := logical - dw.logical
 				copy(buf, dw.data[rel:rel+uint64(len(buf))])
@@ -1090,7 +1508,7 @@ func (t *tx) listInodeExtentsTx(ct *cowTree, ino uint64) ([]FileExtent, error) {
 	return list, err
 }
 
-func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, inode InodeItem) error {
+func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, inode *InodeItem) error {
 	item, found, err := ct.Get(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0})
 	if err != nil || !found {
 		return err
@@ -1125,7 +1543,11 @@ func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, 
 		Offset:       0,
 		NumBytes:     sectorSize,
 	}
-	return ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(regFE))
+	if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(regFE)); err != nil {
+		return err
+	}
+	inode.NBytes = sectorSize
+	return nil
 }
 
 func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec) error {
@@ -1137,52 +1559,63 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	maxInline := t.fs.maxInlineSize()
 	sectorSize := uint64(t.fs.sb.SectorSize)
 
-	// Check if eligible for fast inline extent path.
-	exts, err := t.listInodeExtentsTx(ct, ino)
-	if err != nil {
+	var firstExt *FileExtent
+	if item0, found0, err := ct.Get(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}); err != nil {
 		return err
-	}
-	canInline := newSize <= maxInline && (len(exts) == 0 || (len(exts) == 1 && exts[0].Type == FileExtentInline && exts[0].FileOffset == 0))
-	if canInline {
-		buf := make([]byte, newSize)
-		if len(exts) == 1 {
-			plain := exts[0].InlineData
-			if exts[0].Compression != CompressNone {
-				plain, err = DecompressExtent(exts[0].Compression, exts[0].InlineData, int(exts[0].RamBytes), int(sectorSize))
-				if err != nil {
-					return err
-				}
-			}
-			copy(buf, plain)
-		}
-		copy(buf[off:], data)
-		inlineFE := FileExtent{
-			FileOffset:  0,
-			Generation:  t.gen,
-			RamBytes:    newSize,
-			Compression: CompressNone,
-			Type:        FileExtentInline,
-			InlineData:  buf,
-		}
-		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
+	} else if found0 {
+		fe0, err := ParseFileExtent(0, item0.Data)
+		if err != nil {
 			return err
 		}
-		inode.Size = newSize
-		inode.NBytes = newSize
-		inode.TransID = t.gen
-		inode.Sequence++
-		inode.MTime = now
-		inode.CTime = now
-		return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+		firstExt = &fe0
 	}
 
-	// Regular extent COW path: promote any existing inline extent first.
-	if len(exts) == 1 && exts[0].Type == FileExtentInline {
-		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, inode); err != nil {
-			return err
+	// Inline fast path: fits in maxInline AND file has no regular/sparse extents.
+	if newSize <= maxInline {
+		hasAnyExtent := firstExt != nil
+		if !hasAnyExtent {
+			if last, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: math.MaxUint64}); err != nil {
+				return err
+			} else if ok && last.Key.ObjectID == ino && last.Key.Type == ExtentDataKey {
+				hasAnyExtent = true
+			}
 		}
-		exts, err = t.listInodeExtentsTx(ct, ino)
-		if err != nil {
+		if !hasAnyExtent || (firstExt != nil && firstExt.Type == FileExtentInline) {
+			buf := make([]byte, newSize)
+			if firstExt != nil {
+				plain := firstExt.InlineData
+				if firstExt.Compression != CompressNone {
+					plain, err = DecompressExtent(firstExt.Compression, firstExt.InlineData, int(firstExt.RamBytes), int(sectorSize))
+					if err != nil {
+						return err
+					}
+				}
+				copy(buf, plain)
+			}
+			copy(buf[off:], data)
+			inlineFE := FileExtent{
+				FileOffset:  0,
+				Generation:  t.gen,
+				RamBytes:    newSize,
+				Compression: CompressNone,
+				Type:        FileExtentInline,
+				InlineData:  buf,
+			}
+			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
+				return err
+			}
+			inode.Size = newSize
+			inode.NBytes = newSize
+			inode.TransID = t.gen
+			inode.Sequence++
+			inode.MTime = now
+			inode.CTime = now
+			return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+		}
+	}
+
+	if firstExt != nil && firstExt.Type == FileExtentInline {
+		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, &inode); err != nil {
 			return err
 		}
 	}
@@ -1191,9 +1624,17 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	winEnd := alignUp(off+uint64(len(data)), sectorSize)
 	winLen := winEnd - winStart
 
-	// Read existing bytes for unaligned head/tail sectors before modifying extents.
-	winBuf := make([]byte, winLen)
-	if winStart < off || off+uint64(len(data)) < winEnd {
+	exts, err := t.overlappingExtentsTx(ct, ino, winStart, winEnd)
+	if err != nil {
+		return err
+	}
+
+	var winBuf []byte
+	if winStart == off && uint64(len(data)) == winLen {
+		// Sector-aligned full window write: reuse data directly with zero allocation or copy.
+		winBuf = data
+	} else {
+		winBuf = make([]byte, winLen)
 		if winStart < off {
 			head, err := t.readInodeRangeTx(ct, ino, inode, winStart, sectorSize)
 			if err != nil {
@@ -1209,10 +1650,10 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			}
 			copy(winBuf[tailStart-winStart:], tail)
 		}
+		copy(winBuf[off-winStart:], data)
 	}
-	copy(winBuf[off-winStart:], data)
 
-	// Split / trim / drop existing extents overlapping [winStart, winEnd).
+	nbytes := inode.NBytes
 	for _, fe := range exts {
 		extStart := fe.FileOffset
 		extEnd := fe.FileOffset + fe.NumBytes
@@ -1220,10 +1661,17 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			continue
 		}
 		isRealExtent := (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0
+		if isRealExtent {
+			ov := min(extEnd, winEnd) - max(extStart, winStart)
+			if nbytes >= ov {
+				nbytes -= ov
+			} else {
+				nbytes = 0
+			}
+		}
 
 		switch {
 		case extStart >= winStart && extEnd <= winEnd:
-			// Completely overwritten: delete key and release data ref.
 			if _, err := ct.Delete(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: extStart}); err != nil {
 				return err
 			}
@@ -1232,7 +1680,6 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			}
 
 		case extStart < winStart && extEnd <= winEnd:
-			// Trim right side: keep [extStart, winStart).
 			trimmed := fe
 			trimmed.Generation = t.gen
 			trimmed.NumBytes = winStart - extStart
@@ -1244,7 +1691,6 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			}
 
 		case extStart >= winStart && extEnd > winEnd:
-			// Trim left side: move key from extStart to winEnd.
 			if _, err := ct.Delete(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: extStart}); err != nil {
 				return err
 			}
@@ -1263,7 +1709,6 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			}
 
 		default:
-			// extStart < winStart && extEnd > winEnd: split into left [extStart, winStart) and right [winEnd, extEnd).
 			leftFE := fe
 			leftFE.Generation = t.gen
 			leftFE.NumBytes = winStart - extStart
@@ -1290,7 +1735,7 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 		}
 	}
 
-	// Allocate new data extents for winBuf (chunked to maxDataExtent).
+	// Allocate new data extents for winBuf (chunked to maxDataExtent = 4 MiB).
 	withCsum := (inode.Flags & InodeNoDataSum) == 0
 	for pos := uint64(0); pos < winLen; pos += maxDataExtent {
 		chunkLen := min(maxDataExtent, winLen-pos)
@@ -1314,13 +1759,10 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			return err
 		}
 	}
+	nbytes += winLen
 
 	inode.Size = newSize
 	if err := t.ensureExplicitHolesIfNeededTx(ct, ino, inode.Size); err != nil {
-		return err
-	}
-	nbytes, err := t.computeInodeNBytesTx(ct, ino)
-	if err != nil {
 		return err
 	}
 	inode.NBytes = nbytes
@@ -1396,7 +1838,7 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 			return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
 		}
 		// Growing beyond maxInlineSize: promote inline extent to regular first.
-		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, inode); err != nil {
+		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, &inode); err != nil {
 			return err
 		}
 		exts, err = t.listInodeExtentsTx(ct, ino)

@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory=$true)]
-    [ValidateSet("generate", "verify")]
+    [ValidateSet("generate", "generate-bench", "verify")]
     [string]$Action,
 
     [string]$ImagePath,
@@ -27,6 +27,12 @@ $wslScriptDir = Convert-ToWslPath $scriptDir
 if ($Action -eq "generate") {
     $outDir = "$wslScriptDir/fixtures"
     wsl -d $Distro -u root -- bash "$wslScriptDir/generate_golden.sh" "$outDir"
+    exit $LASTEXITCODE
+}
+
+if ($Action -eq "generate-bench") {
+    $outDir = "$wslScriptDir/fixtures"
+    wsl -d $Distro -u root -- bash "$wslScriptDir/generate_bench_fixtures.sh" "$outDir"
     exit $LASTEXITCODE
 }
 

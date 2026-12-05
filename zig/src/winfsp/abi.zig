@@ -71,6 +71,14 @@ pub const vol_flag_um_file_context_is_full_context: u32 = 1 << 17;
 pub const vol_flag_um_no_reparse_points_dir_check: u32 = 1 << 18;
 pub const vol_flag_allow_open_in_kernel_mode: u32 = 1 << 24;
 pub const vol_flag_supports_posix_unlink_rename: u32 = 1 << 29;
+pub const vol_flag_post_disposition_when_necessary_only: u32 = 1 << 30;
+
+// VolumeParams V1 FlagsV1 bitfields at offset 456 (fsctl.h FSP_FSCTL_VOLUME_PARAMS_V1_FIELD_DEFN).
+pub const vol_flag_v1_volume_info_timeout_valid: u32 = 1 << 0;
+pub const vol_flag_v1_dir_info_timeout_valid: u32 = 1 << 1;
+pub const vol_flag_v1_security_timeout_valid: u32 = 1 << 2;
+pub const vol_flag_v1_stream_info_timeout_valid: u32 = 1 << 3;
+pub const vol_flag_v1_ea_timeout_valid: u32 = 1 << 4;
 
 pub const disk_device_name_w = std.unicode.utf8ToUtf16LeStringLiteral("WinFsp.Disk");
 pub const fsp_fsctl_transact_kind_count: usize = 22;
@@ -211,6 +219,9 @@ comptime {
     std.debug.assert(@offsetOf(VolumeParams, "prefix") == 0x28);
     std.debug.assert(@offsetOf(VolumeParams, "file_system_name") == 0x1a8);
     std.debug.assert(@offsetOf(VolumeParams, "flags_v1") == 456);
+    std.debug.assert(@offsetOf(VolumeParams, "volume_info_timeout") == 460);
+    std.debug.assert(@offsetOf(VolumeParams, "dir_info_timeout") == 464);
+    std.debug.assert(@offsetOf(VolumeParams, "security_timeout") == 468);
 
     std.debug.assert(@sizeOf(VolumeInfo) == 88);
     std.debug.assert(@offsetOf(VolumeInfo, "volume_label_length") == 16);
@@ -318,7 +329,7 @@ pub fn btrfsPathToWin(allocator: std.mem.Allocator, btrfs_path: []const u8) std.
     return out.toOwnedSlice(allocator);
 }
 
-pub fn fillFileInfo(dst: ?*FileInfo, src: btrfs.FileInfo, sector_size_in: u64) void {
+pub fn fillFileInfoFromStat(dst: ?*FileInfo, src: btrfs.StatInfo, name_hint: []const u8, sector_size_in: u64) void {
     const out = dst orelse return;
     var attrs: u32 = 0;
     if (src.isDir()) {
@@ -329,7 +340,7 @@ pub fn fillFileInfo(dst: ?*FileInfo, src: btrfs.FileInfo, sector_size_in: u64) v
     if (!src.isDir() and (src.mode & 0o222) == 0) {
         attrs |= file_attribute_readonly;
     }
-    if (src.name.len > 0 and src.name[0] == '.' and !std.mem.eql(u8, src.name, ".") and !std.mem.eql(u8, src.name, "..")) {
+    if (name_hint.len > 0 and name_hint[0] == '.' and !std.mem.eql(u8, name_hint, ".") and !std.mem.eql(u8, name_hint, "..")) {
         attrs |= file_attribute_hidden;
     }
     if (attrs == 0) attrs = file_attribute_normal;
@@ -354,6 +365,10 @@ pub fn fillFileInfo(dst: ?*FileInfo, src: btrfs.FileInfo, sector_size_in: u64) v
         .hard_links = 0,
         .ea_size = 0,
     };
+}
+
+pub fn fillFileInfo(dst: ?*FileInfo, src: btrfs.FileInfo, sector_size_in: u64) void {
+    fillFileInfoFromStat(dst, src.toStatInfo(), src.name, sector_size_in);
 }
 
 pub fn mapErrorToNtStatus(err: anyerror) NTSTATUS {

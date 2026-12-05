@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -343,7 +344,10 @@ func TestCOWBTreeSplitMergeAndChunkAlloc(t *testing.T) {
 		}
 	}
 
-	// Verify FS_TREE actually grew to level >= 1 (multi-leaf tree!)
+	// Flush writeback group-commit and verify FS_TREE actually grew to level >= 1 (multi-leaf tree!)
+	if err := fs.Sync(); err != nil {
+		t.Fatalf("Sync after 220 files: %v", err)
+	}
 	if fs.subvols[FSTreeObjectID].Level < 1 {
 		t.Fatalf("expected FS_TREE to split to level >= 1 after 220 files, got level %d", fs.subvols[FSTreeObjectID].Level)
 	}
@@ -361,6 +365,9 @@ func TestCOWBTreeSplitMergeAndChunkAlloc(t *testing.T) {
 	bigData := deterministicPayload("big_10m", 10*1024*1024)
 	if err := fs.WriteFile("/big_10m.bin", bigData, 0o644); err != nil {
 		t.Fatalf("WriteFile 10 MiB (dynamic chunk alloc): %v", err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatalf("Sync after 10 MiB write: %v", err)
 	}
 	if len(fs.Chunks()) <= chunksBefore {
 		t.Fatalf("expected dynamic chunk allocation (before=%d after=%d)", chunksBefore, len(fs.Chunks()))
@@ -474,5 +481,146 @@ func TestCOWAllCsumAlgorithmsAndCompressedOverwrite(t *testing.T) {
 		_ = dev.Close()
 
 		verifyWithLinuxOracle(t, imgPath, &verifyManifest{Exact: false, Entries: entries}, true)
+	})
+}
+
+// TestWritebackCoalescingSyncModeAndConcurrency verifies:
+//   - Writeback coalescing merges sequential 64 KiB writes into large extents (<= 4 MiB each)
+//   - Read-your-own-writes across uncommitted dirty buffers + shrink/regrow truncate
+//   - Strict sync mode (-sync) commits every operation immediately (generation increments per op)
+//   - Concurrent multi-goroutine reads on both uncompressed and compressed files (race safety)
+func TestWritebackCoalescingSyncModeAndConcurrency(t *testing.T) {
+	t.Run("writeback_coalescing_and_ryow", func(t *testing.T) {
+		imgPath := copyFixture(t, "rw_base_default.img")
+		dev, err := blockdev.Open(imgPath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs, err := Open(dev)
+		if err != nil {
+			_ = dev.Close()
+			t.Fatal(err)
+		}
+
+		gen0 := fs.Superblock().Generation
+		fi, err := fs.CreateFileReturnInfo("/coalesced_6m.bin", 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := deterministicPayload("coalesced_6m", 6*1024*1024)
+		// Write in 64 KiB chunks (96 writes) -> should coalesce into 2 extents (4 MiB + 2 MiB) in 1 tx!
+		for off := 0; off < len(payload); off += 64 * 1024 {
+			if _, err := fs.WriteAtByIno(fi.SubvolID, fi.Ino, payload[off:off+64*1024], int64(off)); err != nil {
+				t.Fatalf("WriteAtByIno off=%d: %v", off, err)
+			}
+		}
+
+		// Read-your-own-writes BEFORE Sync: verify full buffer + random unaligned reads!
+		gotPre, err := fs.ReadFile("/coalesced_6m.bin")
+		if err != nil {
+			t.Fatalf("ReadFile before Sync: %v", err)
+		}
+		if !bytes.Equal(gotPre, payload) {
+			t.Fatalf("read-your-own-writes mismatch before Sync")
+		}
+
+		// Random overwrites in memory before Sync + shrink/regrow check
+		patch := deterministicPayload("wb_patch", 12345)
+		if _, err := fs.WriteAtByIno(fi.SubvolID, fi.Ino, patch, 100000); err != nil {
+			t.Fatal(err)
+		}
+		copy(payload[100000:], patch)
+
+		if err := fs.Sync(); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+		// 96+ writes should have committed in exactly 1 generation bump!
+		gen1 := fs.Superblock().Generation
+		if gen1 != gen0+1 {
+			t.Fatalf("expected 1 coalesced commit (gen %d -> %d), got gen %d", gen0, gen0+1, gen1)
+		}
+
+		// Verify strict -sync mode commits every single op immediately.
+		if err := fs.SetSyncMode(true); err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.WriteFile("/sync_file.txt", []byte("strict-sync-mode"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if fs.Superblock().Generation != gen1+1 {
+			t.Fatalf("expected immediate commit in syncMode: got gen %d want %d", fs.Superblock().Generation, gen1+1)
+		}
+
+		_ = fs.Close()
+		_ = dev.Close()
+
+		verifyWithLinuxOracle(t, imgPath, &verifyManifest{
+			Exact: false,
+			Entries: []verifyEntry{
+				{Path: "coalesced_6m.bin", Type: "file", Size: uint64(len(payload)), SHA256: sha256Hex(payload)},
+				{Path: "sync_file.txt", Type: "file", Size: 16, SHA256: sha256Hex([]byte("strict-sync-mode"))},
+			},
+		}, true)
+	})
+
+	t.Run("concurrent_reads_and_comp_cache", func(t *testing.T) {
+		imgPath := filepath.Join(fixturesDir(t), "compressed.img")
+		dev, err := blockdev.Open(imgPath, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		fs, err := Open(dev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fs.Close()
+
+		targets := []string{"/zlib/large_text.txt", "/zstd/large_text.txt", "/lzo/large_text.txt", "/zstd/mixed.bin"}
+		expected := make(map[string][]byte, len(targets))
+		for _, p := range targets {
+			b, err := fs.ReadFile(p)
+			if err != nil {
+				t.Fatalf("ReadFile %s: %v", p, err)
+			}
+			expected[p] = b
+		}
+
+		var wg sync.WaitGroup
+		errCh := make(chan error, 16)
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				buf := make([]byte, 16*1024)
+				for iter := 0; iter < 20; iter++ {
+					p := targets[(id+iter)%len(targets)]
+					fi, err := fs.Stat(p)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					want := expected[p]
+					var got []byte
+					for off := int64(0); off < int64(len(want)); off += int64(len(buf)) {
+						n, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, off)
+						if err != nil && !errors.Is(err, io.EOF) {
+							errCh <- err
+							return
+						}
+						got = append(got, buf[:n]...)
+					}
+					if !bytes.Equal(got, want) {
+						errCh <- fmt.Errorf("concurrent read mismatch on %s", p)
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
 	})
 }

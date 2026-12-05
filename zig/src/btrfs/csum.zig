@@ -1,16 +1,196 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const c = @import("constants.zig");
 
-const Crc32c = std.hash.crc.@"CRC-32/ISCSI";
+const SwCrc32c = std.hash.crc.@"CRC-32/ISCSI";
 // Btrfs name / extent-data-ref hash uses raw CRC32C with reflected register initialized to ~1 (0xfffffffe) and no final inversion.
 // std.hash.crc.Generic bit-reverses `initial` when `reflect_input` is true, so we pass `@bitReverse(0xfffffffe)`.
-const BtrfsRawCrc32c = std.hash.crc.Generic(u32, .{
+const SwBtrfsRawCrc32c = std.hash.crc.Generic(u32, .{
     .polynomial = 0x1edc6f41,
     .initial = @bitReverse(@as(u32, 0xfffffffe)),
     .reflect_input = true,
     .reflect_output = true,
     .xor_output = 0x00000000,
 });
+
+// --- Runtime-dispatched 3-way parallel hardware SSE4.2 CRC32C (x86_64) ---
+
+const crc32c_poly: u32 = 0x82f63b78;
+const stride_long: usize = 1024; // 3 * 1024 = 3072 B (optimal for 4 KiB sectors and 16 KiB tree nodes)
+const stride_short: usize = 256; // 3 * 256 = 768 B
+const long_shift_table = genShiftTable(stride_long);
+const short_shift_table = genShiftTable(stride_short);
+
+fn gf2Times(mat: *const [32]u32, vec: u32) u32 {
+    var sum: u32 = 0;
+    var v = vec;
+    var i: u32 = 0;
+    while (v != 0) : (i += 1) {
+        if ((v & 1) != 0) sum ^= mat[i];
+        v >>= 1;
+    }
+    return sum;
+}
+
+fn gf2Square(dst: *[32]u32, src: *const [32]u32) void {
+    for (dst, src) |*d, s| d.* = gf2Times(src, s);
+}
+
+fn genShiftTable(comptime length: usize) [4][256]u32 {
+    @setEvalBranchQuota(250000);
+    var even: [32]u32 = undefined;
+    zeroes: {
+        var odd: [32]u32 = undefined;
+        odd[0] = crc32c_poly;
+        var row: u32 = 1;
+        for (1..32) |n| {
+            odd[n] = row;
+            row <<= 1;
+        }
+        gf2Square(&even, &odd);
+        gf2Square(&odd, &even);
+
+        var len = length;
+        while (true) {
+            gf2Square(&even, &odd);
+            len >>= 1;
+            if (len == 0) break :zeroes;
+            gf2Square(&odd, &even);
+            len >>= 1;
+            if (len == 0) break;
+        }
+        @memcpy(&even, &odd);
+    }
+
+    var table: [4][256]u32 = undefined;
+    for (0..256) |n| {
+        table[0][n] = gf2Times(&even, @intCast(n));
+        table[1][n] = gf2Times(&even, @intCast(n << 8));
+        table[2][n] = gf2Times(&even, @intCast(n << 16));
+        table[3][n] = gf2Times(&even, @intCast(n << 24));
+    }
+    return table;
+}
+
+inline fn shiftCrc(table: *const [4][256]u32, crc: u32) u32 {
+    return table[0][crc & 0xFF] ^
+        table[1][(crc >> 8) & 0xFF] ^
+        table[2][(crc >> 16) & 0xFF] ^
+        table[3][(crc >> 24) & 0xFF];
+}
+
+// 0 = undetected, 1 = software only, 2 = SSE4.2 available
+var sse42_state: std.atomic.Value(u8) = .init(0);
+
+pub fn hasHardwareCrc32c() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    if (comptime builtin.cpu.has(.x86, .sse4_2)) return true;
+
+    const cached = sse42_state.load(.acquire);
+    if (cached != 0) return cached == 2;
+
+    const ecx = asm volatile (
+        \\movl $1, %%eax
+        \\cpuid
+        : [_] "={ecx}" (-> u32),
+        :
+        : .{ .eax = true, .ebx = true, .edx = true }
+    );
+    const supported = (ecx & (@as(u32, 1) << 20)) != 0;
+    sse42_state.store(if (supported) 2 else 1, .release);
+    return supported;
+}
+
+/// Computes raw reflected CRC-32C starting from register value `init_raw` using 3-way parallel SSE4.2 crc32q.
+fn crc32cRawHw(init_raw: u32, input: []const u8) u32 {
+    if (comptime builtin.cpu.arch != .x86_64) unreachable;
+    var crc0: u64 = init_raw;
+    var next = input;
+
+    while (next.len > 0 and (@intFromPtr(next.ptr) & 7) != 0) {
+        asm volatile ("crc32b %[b], %[c]"
+            : [c] "+r" (crc0),
+            : [b] "rm" (next[0]),
+        );
+        next = next[1..];
+    }
+
+    while (next.len >= stride_long * 3) {
+        var crc1: u64 = 0;
+        var crc2: u64 = 0;
+        var ptr: [*]const u64 = @ptrCast(@alignCast(next.ptr));
+        var i: usize = 0;
+        while (i < stride_long / 8) : (i += 1) {
+            asm volatile (
+                \\crc32q %[d0], %[c0]
+                \\crc32q %[d1], %[c1]
+                \\crc32q %[d2], %[c2]
+                : [c0] "+r" (crc0),
+                  [c1] "+r" (crc1),
+                  [c2] "+r" (crc2),
+                : [d0] "rm" (ptr[0]),
+                  [d1] "rm" (ptr[stride_long / 8]),
+                  [d2] "rm" (ptr[2 * (stride_long / 8)]),
+            );
+            ptr += 1;
+        }
+        crc0 = shiftCrc(&long_shift_table, @truncate(crc0)) ^ crc1;
+        crc0 = shiftCrc(&long_shift_table, @truncate(crc0)) ^ crc2;
+        next = next[stride_long * 3 ..];
+    }
+
+    while (next.len >= stride_short * 3) {
+        var crc1: u64 = 0;
+        var crc2: u64 = 0;
+        var ptr: [*]const u64 = @ptrCast(@alignCast(next.ptr));
+        var i: usize = 0;
+        while (i < stride_short / 8) : (i += 1) {
+            asm volatile (
+                \\crc32q %[d0], %[c0]
+                \\crc32q %[d1], %[c1]
+                \\crc32q %[d2], %[c2]
+                : [c0] "+r" (crc0),
+                  [c1] "+r" (crc1),
+                  [c2] "+r" (crc2),
+                : [d0] "rm" (ptr[0]),
+                  [d1] "rm" (ptr[stride_short / 8]),
+                  [d2] "rm" (ptr[2 * (stride_short / 8)]),
+            );
+            ptr += 1;
+        }
+        crc0 = shiftCrc(&short_shift_table, @truncate(crc0)) ^ crc1;
+        crc0 = shiftCrc(&short_shift_table, @truncate(crc0)) ^ crc2;
+        next = next[stride_short * 3 ..];
+    }
+
+    while (next.len >= 8) {
+        const ptr: [*]const u64 = @ptrCast(@alignCast(next.ptr));
+        asm volatile ("crc32q %[d], %[c]"
+            : [c] "+r" (crc0),
+            : [d] "rm" (ptr[0]),
+        );
+        next = next[8..];
+    }
+
+    while (next.len > 0) {
+        asm volatile ("crc32b %[b], %[c]"
+            : [c] "+r" (crc0),
+            : [b] "rm" (next[0]),
+        );
+        next = next[1..];
+    }
+
+    return @truncate(crc0);
+}
+
+pub inline fn crc32c(data: []const u8) u32 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (hasHardwareCrc32c()) {
+            return ~crc32cRawHw(0xffffffff, data);
+        }
+    }
+    return SwCrc32c.hash(data);
+}
 
 pub const CsumError = error{
     UnsupportedCsumType,
@@ -50,7 +230,7 @@ pub fn computeCsum(csum_type: u16, data: []const u8) CsumError!ComputedCsum {
     var out: [32]u8 = @splat(0);
     switch (csum_type) {
         c.csum_type_crc32c => {
-            const sum = Crc32c.hash(data);
+            const sum = crc32c(data);
             std.mem.writeInt(u32, out[0..4], sum, .little);
             return .{ .bytes = out, .len = 4 };
         },
@@ -72,6 +252,13 @@ pub fn computeCsum(csum_type: u16, data: []const u8) CsumError!ComputedCsum {
 }
 
 pub fn verifyCsum(csum_type: u16, data: []const u8, expected: []const u8) CsumError!void {
+    if (csum_type == c.csum_type_crc32c) {
+        if (expected.len < 4) return CsumError.ChecksumMismatch;
+        const got = crc32c(data);
+        const want = std.mem.readInt(u32, expected[0..4], .little);
+        if (got != want) return CsumError.ChecksumMismatch;
+        return;
+    }
     const got = try computeCsum(csum_type, data);
     if (expected.len < got.len) return CsumError.ChecksumMismatch;
     if (!std.mem.eql(u8, got.bytes[0..got.len], expected[0..got.len])) {
@@ -81,7 +268,12 @@ pub fn verifyCsum(csum_type: u16, data: []const u8, expected: []const u8) CsumEr
 
 /// Computes the Btrfs DIR_ITEM / XATTR / INODE_EXTREF name hash: raw crc32c(~1, name) without final invert.
 pub fn nameHash(name: []const u8) u64 {
-    return BtrfsRawCrc32c.hash(name);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (hasHardwareCrc32c()) {
+            return crc32cRawHw(0xfffffffe, name);
+        }
+    }
+    return SwBtrfsRawCrc32c.hash(name);
 }
 
 /// Computes the keyed EXTENT_DATA_REF_KEY offset hash: raw crc32c(~1, root || objectid || offset).
@@ -90,10 +282,10 @@ pub fn extentDataRefHash(root: u64, objectid: u64, offset: u64) u64 {
     std.mem.writeInt(u64, buf[0..8], root, .little);
     std.mem.writeInt(u64, buf[8..16], objectid, .little);
     std.mem.writeInt(u64, buf[16..24], offset, .little);
-    return BtrfsRawCrc32c.hash(&buf);
+    return nameHash(&buf);
 }
 
-test "csum algorithms and nameHash" {
+test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
     const crc = try computeCsum(c.csum_type_crc32c, "123456789");
     try std.testing.expectEqual(@as(u32, 0xe3069283), std.mem.readInt(u32, crc.bytes[0..4], .little));
 
@@ -108,6 +300,18 @@ test "csum algorithms and nameHash" {
     try std.testing.expectEqual(@as(u8, 0x0e), b2.bytes[0]);
     try std.testing.expectEqual(@as(u8, 0x57), b2.bytes[1]);
 
-    // Verify Btrfs nameHash("default") = raw_crc32c(~1, "default") = 0x8dbfc2d2
     try std.testing.expectEqual(@as(u64, 0x8dbfc2d2), nameHash("default"));
+
+    // Exhaustive parity check between 3-way hardware SSE4.2 CRC32C and software table across lengths & unaligned offsets
+    var buf: [16384]u8 = undefined;
+    for (&buf, 0..) |*b, i| b.* = @truncate((i *% 131) +% 17);
+    const lengths = [_]usize{ 0, 1, 3, 7, 8, 9, 15, 31, 64, 255, 767, 768, 769, 1024, 3071, 3072, 3073, 4096, 8192, 16352 };
+    for (lengths) |len| {
+        for ([_]usize{ 0, 1, 3, 5, 7 }) |skew| {
+            if (skew + len > buf.len) continue;
+            const s = buf[skew .. skew + len];
+            try std.testing.expectEqual(SwCrc32c.hash(s), crc32c(s));
+            try std.testing.expectEqual(@as(u64, SwBtrfsRawCrc32c.hash(s)), nameHash(s));
+        }
+    }
 }

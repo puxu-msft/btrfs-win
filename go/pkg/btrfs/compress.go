@@ -6,9 +6,22 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
+
+var zstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
+var zlibReaderPool sync.Pool
 
 // DecompressExtent decompresses a Btrfs compressed extent (zlib, lzo, or zstd) to expectedLen bytes.
 func DecompressExtent(algo uint8, src []byte, expectedLen int, sectorSize int) ([]byte, error) {
@@ -29,14 +42,26 @@ func DecompressExtent(algo uint8, src []byte, expectedLen int, sectorSize int) (
 }
 
 func decompressZlib(src []byte, expectedLen int) ([]byte, error) {
-	r, err := zlib.NewReader(bytes.NewReader(src))
-	if err != nil {
-		return nil, fmt.Errorf("btrfs: zlib init: %w", err)
+	br := bytes.NewReader(src)
+	var r io.ReadCloser
+	var err error
+	if pooled := zlibReaderPool.Get(); pooled != nil {
+		rc := pooled.(io.ReadCloser)
+		if resetter, ok := rc.(zlib.Resetter); ok && resetter.Reset(br, nil) == nil {
+			r = rc
+		}
 	}
-	defer r.Close()
+	if r == nil {
+		r, err = zlib.NewReader(br)
+		if err != nil {
+			return nil, fmt.Errorf("btrfs: zlib init: %w", err)
+		}
+	}
 
 	out := make([]byte, expectedLen)
 	n, err := io.ReadFull(r, out)
+	_ = r.Close()
+	zlibReaderPool.Put(r)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, fmt.Errorf("btrfs: zlib read: %w", err)
 	}
@@ -44,14 +69,22 @@ func decompressZlib(src []byte, expectedLen int) ([]byte, error) {
 }
 
 func decompressZstd(src []byte, expectedLen int) ([]byte, error) {
-	dec, err := zstd.NewReader(bytes.NewReader(src))
-	if err != nil {
-		return nil, fmt.Errorf("btrfs: zstd init: %w", err)
+	dec, _ := zstdDecoderPool.Get().(*zstd.Decoder)
+	if dec == nil {
+		var err error
+		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("btrfs: zstd init: %w", err)
+		}
 	}
-	defer dec.Close()
-
+	if err := dec.Reset(bytes.NewReader(src)); err != nil {
+		zstdDecoderPool.Put(dec)
+		return nil, fmt.Errorf("btrfs: zstd reset: %w", err)
+	}
 	out := make([]byte, expectedLen)
 	n, err := io.ReadFull(dec, out)
+	_ = dec.Reset(nil)
+	zstdDecoderPool.Put(dec)
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return nil, fmt.Errorf("btrfs: zstd read: %w", err)
 	}

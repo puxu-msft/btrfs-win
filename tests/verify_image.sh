@@ -55,6 +55,7 @@ modprobe btrfs 2>/dev/null || true
 mkdir -p "$MNT_DIR"
 # Copy to local Linux tmpfs/ext4 so loop mount never suffers drvfs locking issues
 cp -f "$IMG_SRC" "$IMG"
+chmod u+w "$IMG"
 
 echo "=== [1] btrfs check --readonly --check-data-csum ==="
 btrfs check --readonly --check-data-csum "$IMG"

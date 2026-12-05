@@ -6,6 +6,11 @@ const compress = @import("compress.zig");
 const ondisk = @import("ondisk.zig");
 const chunk = @import("chunk.zig");
 const btree = @import("btree.zig");
+const cache = @import("cache.zig");
+const alloc_mod = @import("allocator.zig");
+const wb = @import("writeback.zig");
+
+extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 
 pub const FsError = error{
     NotFound,
@@ -23,6 +28,43 @@ pub const FsError = error{
     CorruptFilesystem,
     EndOfFile,
     OutOfMemory,
+};
+
+pub const OpenOptions = struct {
+    writeback: bool = false,
+    dirty_threshold_bytes: usize = 16 * 1024 * 1024, // 16 MiB batch commit threshold
+    node_cache_entries: usize = cache.ShardedNodeCache.default_max_entries,
+    comp_cache_bytes: usize = cache.CompressedExtentCache.default_max_bytes,
+};
+
+/// Stack-allocated inode metadata (zero heap allocation for hot WinFsp callbacks).
+pub const StatInfo = struct {
+    subvol_id: u64 = 0,
+    ino: u64 = 0,
+    size: u64 = 0,
+    nbytes: u64 = 0,
+    nlink: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+    mode: u32 = 0,
+    flags: u64 = 0,
+    file_type: u8 = 0,
+    atime: ondisk.Timespec = .{},
+    mtime: ondisk.Timespec = .{},
+    ctime: ondisk.Timespec = .{},
+    otime: ondisk.Timespec = .{},
+
+    pub fn isDir(self: StatInfo) bool {
+        return (self.mode & c.mode_type_mask) == c.mode_dir;
+    }
+
+    pub fn isRegular(self: StatInfo) bool {
+        return (self.mode & c.mode_type_mask) == c.mode_reg;
+    }
+
+    pub fn isSymlink(self: StatInfo) bool {
+        return (self.mode & c.mode_type_mask) == c.mode_symlink;
+    }
 };
 
 pub const FileInfo = struct {
@@ -58,6 +100,25 @@ pub const FileInfo = struct {
     pub fn isSymlink(self: FileInfo) bool {
         return (self.mode & c.mode_type_mask) == c.mode_symlink;
     }
+
+    pub fn toStatInfo(self: FileInfo) StatInfo {
+        return .{
+            .subvol_id = self.subvol_id,
+            .ino = self.ino,
+            .size = self.size,
+            .nbytes = self.nbytes,
+            .nlink = self.nlink,
+            .uid = self.uid,
+            .gid = self.gid,
+            .mode = self.mode,
+            .flags = self.flags,
+            .file_type = self.file_type,
+            .atime = self.atime,
+            .mtime = self.mtime,
+            .ctime = self.ctime,
+            .otime = self.otime,
+        };
+    }
 };
 
 pub const DirEntry = struct {
@@ -77,7 +138,25 @@ pub const DirEntry = struct {
     }
 };
 
+pub const DirEntryStat = struct {
+    name: []u8,
+    stat: StatInfo,
+
+    pub fn deinit(self: *DirEntryStat, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+    }
+
+    pub fn lessThan(_: void, a: DirEntryStat, b: DirEntryStat) bool {
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
 pub fn freeDirEntries(allocator: std.mem.Allocator, entries: []DirEntry) void {
+    for (entries) |*e| e.deinit(allocator);
+    allocator.free(entries);
+}
+
+pub fn freeDirEntryStats(allocator: std.mem.Allocator, entries: []DirEntryStat) void {
     for (entries) |*e| e.deinit(allocator);
     allocator.free(entries);
 }
@@ -167,14 +246,61 @@ pub const ReadAtResult = struct {
     eof: bool,
 };
 
+pub const WriteByInoResult = struct {
+    written: usize,
+    stat: StatInfo,
+};
+
+/// Zero-copy B-tree search hit holding a refcount on its owning BlockNode.
+pub const SearchHit = struct {
+    node: *btree.BlockNode,
+    key: ondisk.DiskKey,
+    data: []const u8,
+
+    pub fn deinit(self: SearchHit) void {
+        self.node.release();
+    }
+};
+
+pub const DirCaseKey = struct {
+    subvol_id: u64,
+    dir_ino: u64,
+};
+
+pub const DirCaseTable = struct {
+    map: std.StringHashMapUnmanaged([]u8) = .empty, // lowercase UTF-8 -> exact name
+
+    fn deinit(self: *DirCaseTable, allocator: std.mem.Allocator) void {
+        var it = self.map.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            allocator.free(e.value_ptr.*);
+        }
+        self.map.deinit(allocator);
+    }
+};
+
+pub const ResolvedCI = struct {
+    path: []u8,
+    stat: StatInfo,
+    is_empty_subvol_stub: bool = false,
+
+    pub fn deinit(self: *ResolvedCI, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+    }
+};
+
+pub const ResolveCIError = error{ParentPathNotFound};
+
 /// Sentinel used to stop ScanRange early without signalling an error.
 pub const ScanError = error{StopScan};
 
-/// Opened Btrfs filesystem instance.
+/// High-performance Btrfs filesystem engine with zero-copy cached BlockNodes,
+/// 16-shard Clock-LRU node cache, 8-shard compressed extent cache, resident SpaceAllocator,
+/// and optional writeback coalesced batch COW commits.
 pub const FS = struct {
     allocator: std.mem.Allocator,
     lock: blockdev.RwLock = .{},
-    cache_lock: blockdev.RwLock = .{},
     dev: blockdev.Device,
     read_only: bool,
 
@@ -194,9 +320,30 @@ pub const FS = struct {
     subvol_links: std.HashMapUnmanaged(SubvolLinkKey, u64, SubvolLinkContext, 80) = .empty,
     default_subvol: u64 = c.fs_tree_objectid,
 
-    node_cache: std.AutoHashMapUnmanaged(u64, *btree.TreeNode) = .empty,
+    // Concurrent sharded Clock-LRU caches (refcounted for lock-free multi-core reads).
+    node_cache: cache.ShardedNodeCache,
+    comp_cache: cache.CompressedExtentCache,
+
+    // Resident incremental SpaceAllocator (lazy-initialized on first write; zero per-tx EXTENT_TREE rescan).
+    space: ?*alloc_mod.SpaceAllocator = null,
+
+    // O(1) case-insensitive directory name cache (eliminates O(N^2) dir scans on create/lookup).
+    dir_case_lock: blockdev.RwLock = .{},
+    dir_case_cache: std.AutoHashMapUnmanaged(DirCaseKey, DirCaseTable) = .empty,
+
+    // Writeback coalescing layer (protected by `self.lock`).
+    writeback_enabled: bool = false,
+    dirty_threshold_bytes: usize = 16 * 1024 * 1024,
+    dirty_files: std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile) = .empty,
+    dirty_bytes_total: usize = 0,
+    dirty_count_atomic: std.atomic.Value(usize) = .init(0),
+    dirty_since_ms: std.atomic.Value(u64) = .init(0),
 
     pub fn open(allocator: std.mem.Allocator, dev: blockdev.Device) !*FS {
+        return openWithOptions(allocator, dev, .{});
+    }
+
+    pub fn openWithOptions(allocator: std.mem.Allocator, dev: blockdev.Device, opts: OpenOptions) !*FS {
         const sb = try readBestSuperblock(dev);
         if (sb.num_devices != 1) return FsError.Unsupported;
 
@@ -208,13 +355,25 @@ pub const FS = struct {
         const self = try allocator.create(FS);
         errdefer allocator.destroy(self);
 
+        var node_cache = try cache.ShardedNodeCache.init(allocator, opts.node_cache_entries);
+        var moved = false;
+        errdefer if (!moved) node_cache.deinit();
+
+        var comp_cache = try cache.CompressedExtentCache.init(allocator, opts.comp_cache_bytes);
+        errdefer if (!moved) comp_cache.deinit();
+
         self.* = .{
             .allocator = allocator,
             .dev = dev,
             .read_only = dev.readOnly(),
             .sb = sb,
             .chunks = chunk.ChunkMap.init(allocator, sb.dev_item.devid),
+            .node_cache = node_cache,
+            .comp_cache = comp_cache,
+            .writeback_enabled = opts.writeback and !dev.readOnly(),
+            .dirty_threshold_bytes = opts.dirty_threshold_bytes,
         };
+        moved = true;
         errdefer self.deinitInner();
 
         try self.chunks.loadSysChunkArray(sb.sys_chunk_array[0..sb.sys_chunk_array_size]);
@@ -223,19 +382,304 @@ pub const FS = struct {
         return self;
     }
 
+    pub fn setWriteback(self: *FS, enabled: bool) void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        self.writeback_enabled = enabled and !self.read_only;
+    }
+
     pub fn close(self: *FS) void {
+        if (!self.read_only and self.dirty_count_atomic.load(.acquire) > 0) {
+            self.flush(true) catch {};
+        }
         const alloc = self.allocator;
         self.deinitInner();
         alloc.destroy(self);
     }
 
     fn deinitInner(self: *FS) void {
+        self.clearDirtyFilesLocked();
+        self.dirty_files.deinit(self.allocator);
+        self.clearDirCaseCache();
+        self.dir_case_cache.deinit(self.allocator);
+        if (self.space) |sp| {
+            sp.deinit();
+            self.space = null;
+        }
         self.clearSubvolLinks();
         self.subvol_links.deinit(self.allocator);
         self.subvols.deinit(self.allocator);
-        self.clearNodeCache();
-        self.node_cache.deinit(self.allocator);
+        self.comp_cache.deinit();
+        self.node_cache.deinit();
         self.chunks.deinit();
+    }
+
+    fn lowerAsciiBuf(src: []const u8, dst: []u8) []const u8 {
+        const n = @min(src.len, dst.len);
+        for (0..n) |i| dst[i] = std.ascii.toLower(src[i]);
+        return dst[0..n];
+    }
+
+    fn lowerAsciiAlloc(allocator: std.mem.Allocator, src: []const u8) std.mem.Allocator.Error![]u8 {
+        const out = try allocator.alloc(u8, src.len);
+        for (src, 0..) |ch, i| out[i] = std.ascii.toLower(ch);
+        return out;
+    }
+
+    pub fn clearDirCaseCache(self: *FS) void {
+        self.dir_case_lock.lockExclusive();
+        defer self.dir_case_lock.unlockExclusive();
+        var it = self.dir_case_cache.valueIterator();
+        while (it.next()) |tbl| tbl.deinit(self.allocator);
+        self.dir_case_cache.clearRetainingCapacity();
+    }
+
+    /// Incrementally adds a newly created directory entry to DirCaseCache if that directory is cached.
+    pub fn dirCaseCacheOnAddLocked(self: *FS, subvol_id: u64, dir_ino: u64, name: []const u8) void {
+        self.dir_case_lock.lockExclusive();
+        defer self.dir_case_lock.unlockExclusive();
+        const tbl = self.dir_case_cache.getPtr(.{ .subvol_id = subvol_id, .dir_ino = dir_ino }) orelse return;
+        const lower = lowerAsciiAlloc(self.allocator, name) catch return;
+        const exact = self.allocator.dupe(u8, name) catch {
+            self.allocator.free(lower);
+            return;
+        };
+        if (tbl.map.fetchPut(self.allocator, lower, exact)) |old_opt| {
+            if (old_opt) |old| {
+                self.allocator.free(old.key);
+                self.allocator.free(old.value);
+            }
+        } else |_| {
+            self.allocator.free(lower);
+            self.allocator.free(exact);
+        }
+    }
+
+    /// Incrementally removes a deleted directory entry from DirCaseCache if that directory is cached.
+    pub fn dirCaseCacheOnRemoveLocked(self: *FS, subvol_id: u64, dir_ino: u64, name: []const u8) void {
+        self.dir_case_lock.lockExclusive();
+        defer self.dir_case_lock.unlockExclusive();
+        const tbl = self.dir_case_cache.getPtr(.{ .subvol_id = subvol_id, .dir_ino = dir_ino }) orelse return;
+        var stack_buf: [512]u8 = undefined;
+        const lower_slice: []const u8 = if (name.len <= stack_buf.len)
+            lowerAsciiBuf(name, &stack_buf)
+        else
+            lowerAsciiAlloc(self.allocator, name) catch return;
+        defer if (name.len > stack_buf.len) self.allocator.free(lower_slice);
+
+        if (tbl.map.get(lower_slice)) |cur| {
+            if (!std.mem.eql(u8, cur, name)) return;
+        } else return;
+        if (tbl.map.fetchRemove(lower_slice)) |old| {
+            self.allocator.free(old.key);
+            self.allocator.free(old.value);
+        }
+    }
+
+    /// Looks up a case-insensitive match for `name` inside `(subvol_id, dir_ino)` using O(1) DirCaseCache.
+    /// Caller holds `self.lock` (shared or exclusive).
+    fn lookupCaseInsensitiveInDirLocked(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, dir_ino: u64, name: []const u8) !?[]u8 {
+        var stack_buf: [512]u8 = undefined;
+        const lower_slice: []const u8 = if (name.len <= stack_buf.len)
+            lowerAsciiBuf(name, &stack_buf)
+        else
+            try lowerAsciiAlloc(allocator, name);
+        defer if (name.len > stack_buf.len) allocator.free(lower_slice);
+
+        const key: DirCaseKey = .{ .subvol_id = subvol_id, .dir_ino = dir_ino };
+
+        // Fast path: shared cache lookup!
+        {
+            self.dir_case_lock.lockShared();
+            defer self.dir_case_lock.unlockShared();
+            if (self.dir_case_cache.getPtr(key)) |tbl| {
+                if (tbl.map.get(lower_slice)) |exact| {
+                    return try allocator.dupe(u8, exact);
+                }
+                return null;
+            }
+        }
+
+        // Cache miss: build lowercase map for this directory once.
+        const entries = try self.readDirByInoLocked(self.allocator, subvol_id, dir_ino);
+        defer freeDirEntries(self.allocator, entries);
+
+        var tbl: DirCaseTable = .{};
+        errdefer tbl.deinit(self.allocator);
+        try tbl.map.ensureTotalCapacity(self.allocator, @intCast(entries.len));
+        for (entries) |e| {
+            const k = try lowerAsciiAlloc(self.allocator, e.name);
+            const v = self.allocator.dupe(u8, e.name) catch |err| {
+                self.allocator.free(k);
+                return err;
+            };
+            if (try tbl.map.fetchPut(self.allocator, k, v)) |old| {
+                self.allocator.free(old.key);
+                self.allocator.free(old.value);
+            }
+        }
+
+        var matched: ?[]u8 = null;
+        if (tbl.map.get(lower_slice)) |exact| {
+            matched = try allocator.dupe(u8, exact);
+        }
+        errdefer if (matched) |m| allocator.free(m);
+
+        self.dir_case_lock.lockExclusive();
+        defer self.dir_case_lock.unlockExclusive();
+        if (self.dir_case_cache.count() >= 64) {
+            var it = self.dir_case_cache.valueIterator();
+            while (it.next()) |old_tbl| old_tbl.deinit(self.allocator);
+            self.dir_case_cache.clearRetainingCapacity();
+        }
+        if (try self.dir_case_cache.fetchPut(self.allocator, key, tbl)) |old| {
+            var old_val = old.value;
+            old_val.deinit(self.allocator);
+        }
+        return matched;
+    }
+
+    /// Single-lock O(1) case-insensitive path resolution for WinFsp GetSecurityByName / Open / Rename.
+    /// Exact match is always tried first; falls back to cached lowercase lookup per component.
+    /// Returns ResolveCIError.ParentPathNotFound if an intermediate directory is missing,
+    /// or FsError.NotFound if only the final component is missing.
+    pub fn resolveCaseInsensitive(self: *FS, allocator: std.mem.Allocator, p: []const u8) !ResolvedCI {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+
+        var parts = try splitPath(allocator, p);
+        defer freeSplitPath(allocator, &parts);
+
+        var cur_subvol = self.default_subvol;
+        const start_ri = self.subvols.get(cur_subvol) orelse return FsError.NotFound;
+        var cur_ino = start_ri.root_dirid;
+        var cur_stub = false;
+
+        var canonical: std.ArrayList(u8) = .empty;
+        errdefer canonical.deinit(allocator);
+        if (parts.items.len == 0) {
+            try canonical.append(allocator, '/');
+        }
+
+        for (parts.items, 0..) |comp, i| {
+            const is_last = (i + 1 == parts.items.len);
+            if (cur_stub) return if (is_last) FsError.NotFound else ResolveCIError.ParentPathNotFound;
+
+            const dir_in = try self.getInodeLocked(cur_subvol, cur_ino);
+            if (!dir_in.isDir()) return FsError.NotDir;
+
+            var exact_owned: ?[]u8 = null;
+            defer if (exact_owned) |eo| allocator.free(eo);
+
+            var di_opt = try self.lookupInDirLocked(cur_subvol, cur_ino, comp);
+            var matched_comp: []const u8 = comp;
+            if (di_opt == null) {
+                if (try self.lookupCaseInsensitiveInDirLocked(allocator, cur_subvol, cur_ino, comp)) |exact| {
+                    exact_owned = exact;
+                    matched_comp = exact;
+                    di_opt = try self.lookupInDirLocked(cur_subvol, cur_ino, exact);
+                }
+            }
+            const di = di_opt orelse {
+                return if (is_last) FsError.NotFound else ResolveCIError.ParentPathNotFound;
+            };
+
+            try canonical.append(allocator, '/');
+            try canonical.appendSlice(allocator, matched_comp);
+
+            if (di.location.key_type == c.root_item_key) {
+                const lk: SubvolLinkKey = .{
+                    .parent_subvol = cur_subvol,
+                    .dir_id = cur_ino,
+                    .name = matched_comp,
+                };
+                if (self.subvol_links.get(lk)) |link_id| {
+                    if (link_id == di.location.objectid) {
+                        const child_sv = self.subvols.get(di.location.objectid) orelse return FsError.NotFound;
+                        cur_subvol = di.location.objectid;
+                        cur_ino = child_sv.root_dirid;
+                        cur_stub = false;
+                    } else {
+                        cur_ino = c.empty_subvol_dir_objectid;
+                        cur_stub = true;
+                    }
+                } else {
+                    cur_ino = c.empty_subvol_dir_objectid;
+                    cur_stub = true;
+                }
+            } else if (di.location.objectid == c.empty_subvol_dir_objectid) {
+                cur_ino = c.empty_subvol_dir_objectid;
+                cur_stub = true;
+            } else {
+                cur_ino = di.location.objectid;
+                cur_stub = false;
+            }
+        }
+
+        var in = try self.getInodeLocked(cur_subvol, cur_ino);
+        if (!cur_stub) self.applyDirtyToInodeLocked(cur_subvol, cur_ino, &in);
+        return .{
+            .path = try canonical.toOwnedSlice(allocator),
+            .stat = statInfoFromInode(cur_subvol, cur_ino, in),
+            .is_empty_subvol_stub = cur_stub,
+        };
+    }
+
+    pub fn ensureSpaceAllocatorLocked(self: *FS) !*alloc_mod.SpaceAllocator {
+        if (self.space) |sp| return sp;
+        const sp = try alloc_mod.SpaceAllocator.init(self.allocator, self);
+        self.space = sp;
+        return sp;
+    }
+
+    pub fn invalidateSpaceAllocatorLocked(self: *FS) void {
+        if (self.space) |sp| {
+            sp.deinit();
+            self.space = null;
+        }
+    }
+
+    pub fn clearDirtyFilesLocked(self: *FS) void {
+        var it = self.dirty_files.valueIterator();
+        while (it.next()) |df| df.deinit(self.allocator);
+        self.dirty_files.clearRetainingCapacity();
+        self.dirty_bytes_total = 0;
+        self.dirty_count_atomic.store(0, .release);
+        self.dirty_since_ms.store(0, .release);
+    }
+
+    pub fn dropDirtyFileLocked(self: *FS, subvol_id: u64, ino: u64) void {
+        if (self.dirty_files.fetchRemove(.{ .subvol_id = subvol_id, .ino = ino })) |kv| {
+            var df = kv.value;
+            self.dirty_bytes_total -|= df.buffered_bytes;
+            df.deinit(self.allocator);
+            const cnt = self.dirty_files.count();
+            self.dirty_count_atomic.store(cnt, .release);
+            if (cnt == 0) self.dirty_since_ms.store(0, .release);
+        }
+    }
+
+    pub fn applyDirtyDeltaLocked(self: *FS, delta: isize) void {
+        if (delta > 0) {
+            self.dirty_bytes_total += @intCast(delta);
+        } else if (delta < 0) {
+            self.dirty_bytes_total -|= @intCast(-delta);
+        }
+        const cnt = self.dirty_files.count();
+        self.dirty_count_atomic.store(cnt, .release);
+        if (cnt > 0 and self.dirty_since_ms.load(.acquire) == 0) {
+            self.dirty_since_ms.store(GetTickCount64(), .release);
+        }
+    }
+
+    pub fn applyDirtyToInodeLocked(self: *const FS, subvol_id: u64, ino: u64, inode: *ondisk.InodeItem) void {
+        if (self.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino })) |df| {
+            inode.size = df.virtual_size;
+            if (df.atime) |at| inode.atime = at;
+            if (df.mtime) |mt| inode.mtime = mt;
+            if (df.ctime) |ct| inode.ctime = ct;
+            if (df.perm) |p| inode.mode = (inode.mode & c.mode_type_mask) | (p & 0o7777);
+        }
     }
 
     fn clearSubvolLinks(self: *FS) void {
@@ -244,26 +688,6 @@ pub const FS = struct {
             self.allocator.free(k.name);
         }
         self.subvol_links.clearRetainingCapacity();
-    }
-
-    fn clearNodeCache(self: *FS) void {
-        var it = self.node_cache.valueIterator();
-        while (it.next()) |node_ptr| {
-            node_ptr.*.deinit(self.allocator);
-            self.allocator.destroy(node_ptr.*);
-        }
-        self.node_cache.clearRetainingCapacity();
-    }
-
-    pub fn cachePutNode(self: *FS, bytenr: u64, node: *btree.TreeNode) std.mem.Allocator.Error!void {
-        self.cache_lock.lockExclusive();
-        defer self.cache_lock.unlockExclusive();
-        if (self.node_cache.fetchPut(self.allocator, bytenr, node) catch |err| return err) |old| {
-            if (old.value != node) {
-                old.value.deinit(self.allocator);
-                self.allocator.destroy(old.value);
-            }
-        }
     }
 
     pub fn superblock(self: *FS) ondisk.Superblock {
@@ -296,6 +720,7 @@ pub const FS = struct {
 
     pub fn loadChunkTreeLocked(self: *FS) !void {
         const root_node = try self.readNode(self.sb.chunk_root);
+        defer root_node.release();
         self.chunk_tree_uuid = root_node.header.chunk_tree_uuid;
 
         const min_key: ondisk.DiskKey = .{ .objectid = c.first_chunk_tree_objectid, .key_type = c.chunk_item_key, .offset = 0 };
@@ -303,7 +728,7 @@ pub const FS = struct {
 
         const Ctx = struct {
             fs: *FS,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 const parsed = try ondisk.ChunkItem.parse(ctx.fs.allocator, item.key.offset, item.data);
                 try ctx.fs.chunks.addOwned(parsed.item);
             }
@@ -323,7 +748,7 @@ pub const FS = struct {
 
         const Ctx = struct {
             fs: *FS,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type == c.root_backref_key) {
                     const rr = try ondisk.RootRef.parse(item.data);
                     const name_dup = try ctx.fs.allocator.dupe(u8, rr.name);
@@ -371,8 +796,9 @@ pub const FS = struct {
             .key_type = c.dir_item_key,
             .offset = csum.nameHash("default"),
         };
-        if (try self.search(self.sb.root, def_key)) |item| {
-            if (ondisk.DirItem.parseAll(self.allocator, item.data)) |dis| {
+        if (try self.search(self.sb.root, def_key)) |hit| {
+            defer hit.deinit();
+            if (ondisk.DirItem.parseAll(self.allocator, hit.data)) |dis| {
                 defer self.allocator.free(dis);
                 for (dis) |di| {
                     if (std.mem.eql(u8, di.name, "default") and di.location.key_type == c.root_item_key) {
@@ -385,86 +811,80 @@ pub const FS = struct {
         if (!self.subvols.contains(self.default_subvol)) return FsError.CorruptFilesystem;
     }
 
-    pub fn readNode(self: *FS, logical: u64) !*btree.TreeNode {
-        {
-            self.cache_lock.lockShared();
-            defer self.cache_lock.unlockShared();
-            if (self.node_cache.get(logical)) |cached| return cached;
-        }
+    /// Loads an immutable zero-copy BlockNode by logical address (caller MUST call `node.release()`).
+    pub fn readNode(self: *FS, logical: u64) !*btree.BlockNode {
+        if (self.node_cache.get(logical)) |cached| return cached;
 
-        const buf = try self.allocator.alloc(u8, self.sb.nodesize);
-        defer self.allocator.free(buf);
+        const blk = try btree.BlockNode.allocRaw(self.allocator, self.sb.nodesize);
+        errdefer blk.release();
 
-        const ParseCtx = struct {
-            allocator: std.mem.Allocator,
+        const ValCtx = struct {
+            blk: *btree.BlockNode,
             csum_type: u16,
             meta_uuid: [16]u8,
             logical: u64,
-            parsed: ?*btree.TreeNode = null,
 
-            fn validate(ctx: *@This(), raw: []const u8) anyerror!void {
-                const n = try btree.parseTreeNode(ctx.allocator, raw, ctx.csum_type, ctx.meta_uuid, ctx.logical);
-                ctx.parsed = n;
+            fn validate(ctx: @This(), _: []const u8) anyerror!void {
+                try ctx.blk.validateInPlace(ctx.csum_type, ctx.meta_uuid, ctx.logical);
             }
         };
-        var pctx: ParseCtx = .{
-            .allocator = self.allocator,
+        try self.chunks.readLogical(self.dev, logical, blk.rawBufMut(), ValCtx{
+            .blk = blk,
             .csum_type = self.sb.csum_type,
             .meta_uuid = self.sb.effectiveMetadataUuid(),
             .logical = logical,
-        };
-        try self.chunks.readLogical(self.dev, logical, buf, &pctx, ParseCtx.validate);
-        const node = pctx.parsed orelse return FsError.CorruptFilesystem;
+        }, ValCtx.validate);
 
-        self.cache_lock.lockExclusive();
-        defer self.cache_lock.unlockExclusive();
-        if (self.node_cache.get(logical)) |existing| {
-            node.deinit(self.allocator);
-            self.allocator.destroy(node);
-            return existing;
-        }
-        try self.node_cache.put(self.allocator, logical, node);
-        return node;
+        self.node_cache.put(logical, blk) catch {};
+        return blk;
     }
 
-    pub fn search(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?btree.LeafItem {
+    pub fn search(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?SearchHit {
         var cur = root_bytenr;
         while (true) {
             const node = try self.readNode(cur);
             if (node.header.level == 0) {
-                const idx = btree.lowerBoundItems(node.items.items, target);
-                if (idx < node.items.items.len and node.items.items[idx].key.eql(target)) {
-                    return node.items.items[idx];
+                const idx = node.lowerBoundItems(target);
+                if (idx < node.header.nritems) {
+                    const it = node.leafItem(idx);
+                    if (it.key.eql(target)) {
+                        return .{ .node = node, .key = it.key, .data = it.data };
+                    }
                 }
+                node.release();
                 return null;
             }
-            if (node.key_ptrs.items.len == 0) return null;
-            const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
+            defer node.release();
+            if (node.header.nritems == 0) return null;
+            const ub = node.upperBoundKeyPtrs(target);
             if (ub == 0) return null;
-            cur = node.key_ptrs.items[ub - 1].blockptr;
+            cur = node.keyPtr(ub - 1).blockptr;
         }
     }
 
-    pub fn searchLower(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?btree.LeafItem {
+    pub fn searchLower(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?SearchHit {
         return self.searchLowerNode(root_bytenr, target);
     }
 
-    fn searchLowerNode(self: *FS, bytenr: u64, target: ondisk.DiskKey) anyerror!?btree.LeafItem {
+    fn searchLowerNode(self: *FS, bytenr: u64, target: ondisk.DiskKey) anyerror!?SearchHit {
         const node = try self.readNode(bytenr);
         if (node.header.level == 0) {
-            const ub = btree.upperBoundItems(node.items.items, target);
-            if (ub == 0) return null;
-            return node.items.items[ub - 1];
+            const ub = node.upperBoundItems(target);
+            if (ub == 0) {
+                node.release();
+                return null;
+            }
+            const it = node.leafItem(ub - 1);
+            return .{ .node = node, .key = it.key, .data = it.data };
         }
-        if (node.key_ptrs.items.len == 0) return null;
-        const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
+        defer node.release();
+        if (node.header.nritems == 0) return null;
+        const ub = node.upperBoundKeyPtrs(target);
         if (ub == 0) return null;
         var i: usize = ub;
         while (i > 0) {
             i -= 1;
-            if (try self.searchLowerNode(node.key_ptrs.items[i].blockptr, target)) |found| {
-                return found;
-            }
+            if (try self.searchLowerNode(node.keyPtr(i).blockptr, target)) |hit| return hit;
         }
         return null;
     }
@@ -475,7 +895,7 @@ pub const FS = struct {
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
         ctx: anytype,
-        comptime callback: fn (@TypeOf(ctx), btree.LeafItem) anyerror!void,
+        comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
         self.scanRangeNode(root_bytenr, min_key, max_key, ctx, callback) catch |err| {
             if (err == ScanError.StopScan) return;
@@ -489,21 +909,24 @@ pub const FS = struct {
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
         ctx: anytype,
-        comptime callback: fn (@TypeOf(ctx), btree.LeafItem) anyerror!void,
+        comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
         const node = try self.readNode(bytenr);
+        defer node.release();
         if (node.header.level == 0) {
-            const start = btree.lowerBoundItems(node.items.items, min_key);
-            for (node.items.items[start..]) |item| {
-                if (item.key.order(max_key) == .gt) return ScanError.StopScan;
-                try callback(ctx, item);
+            const start = node.lowerBoundItems(min_key);
+            for (start..node.header.nritems) |i| {
+                const it = node.leafItem(i);
+                if (it.key.order(max_key) == .gt) return ScanError.StopScan;
+                try callback(ctx, it);
             }
             return;
         }
-        if (node.key_ptrs.items.len == 0) return;
-        const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, min_key);
+        if (node.header.nritems == 0) return;
+        const ub = node.upperBoundKeyPtrs(min_key);
         const start: usize = if (ub > 0) ub - 1 else 0;
-        for (node.key_ptrs.items[start..]) |kp| {
+        for (start..node.header.nritems) |i| {
+            const kp = node.keyPtr(i);
             if (kp.key.order(max_key) == .gt) return ScanError.StopScan;
             try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
         }
@@ -517,13 +940,88 @@ pub const FS = struct {
     ) anyerror!void {
         if (visited.contains(bytenr)) return;
         const node = try self.readNode(bytenr);
+        defer node.release();
         try visited.put(self.allocator, bytenr, {});
         count.* += 1;
         if (node.header.level > 0) {
-            for (node.key_ptrs.items) |kp| {
-                try self.walkTreeBlocks(kp.blockptr, visited, count);
+            for (0..node.header.nritems) |i| {
+                try self.walkTreeBlocks(node.keyPtr(i).blockptr, visited, count);
             }
         }
+    }
+
+    // --- High-Speed Inode-Bound Queries (Zero Path Resolution) ---
+
+    pub fn statByIno(self: *FS, subvol_id: u64, ino: u64, is_stub: bool) !StatInfo {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) {
+            const stub_in: ondisk.InodeItem = .{ .mode = c.mode_dir | 0o555, .nlink = 2 };
+            return statInfoFromInode(subvol_id, c.empty_subvol_dir_objectid, stub_in);
+        }
+        var in = try self.getInodeLocked(subvol_id, ino);
+        self.applyDirtyToInodeLocked(subvol_id, ino, &in);
+        return statInfoFromInode(subvol_id, ino, in);
+    }
+
+    pub fn readAtByIno(self: *FS, subvol_id: u64, ino: u64, dst: []u8, off: u64) !ReadAtResult {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        var in = try self.getInodeLocked(subvol_id, ino);
+        self.applyDirtyToInodeLocked(subvol_id, ino, &in);
+        if (in.isDir()) return FsError.IsDir;
+        return self.readInodeDataLocked(subvol_id, ino, in, dst, off);
+    }
+
+    /// Reads directory entries and their StatInfos in a single shared lock acquisition (zero per-entry path walk).
+    pub fn readDirWithStatsByIno(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, dir_ino: u64, is_stub: bool) ![]DirEntryStat {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) return try allocator.alloc(DirEntryStat, 0);
+
+        const entries = try self.readDirByInoLocked(allocator, subvol_id, dir_ino);
+        defer freeDirEntries(allocator, entries);
+
+        var out: std.ArrayList(DirEntryStat) = .empty;
+        errdefer {
+            for (out.items) |*e| e.deinit(allocator);
+            out.deinit(allocator);
+        }
+        try out.ensureTotalCapacity(allocator, entries.len);
+
+        for (entries) |e| {
+            var in = self.getInodeLocked(e.subvol_id, e.ino) catch continue;
+            self.applyDirtyToInodeLocked(e.subvol_id, e.ino, &in);
+            const name_dup = try allocator.dupe(u8, e.name);
+            out.appendAssumeCapacity(.{
+                .name = name_dup,
+                .stat = statInfoFromInode(e.subvol_id, e.ino, in),
+            });
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn isDirEmptyByIno(self: *FS, subvol_id: u64, dir_ino: u64, is_stub: bool) !bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) return true;
+        const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
+        const Ctx = struct {
+            has_child: bool = false,
+            fn onItem(ctx: *@This(), _: btree.ConstLeafItem) anyerror!void {
+                ctx.has_child = true;
+                return ScanError.StopScan;
+            }
+        };
+        var ctx: Ctx = .{};
+        try self.scanRange(
+            ri.bytenr,
+            .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = 0 },
+            .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = std.math.maxInt(u64) },
+            &ctx,
+            Ctx.onItem,
+        );
+        return !ctx.has_child;
     }
 
     // --- Path & Metadata Queries ---
@@ -566,7 +1064,7 @@ pub const FS = struct {
             dir_ino: u64,
             entries: std.ArrayList(DirEntry) = .empty,
 
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 const dis = try ondisk.DirItem.parseAll(ctx.alloc, item.data);
                 defer ctx.alloc.free(dis);
                 for (dis) |di| {
@@ -677,29 +1175,139 @@ pub const FS = struct {
         off: u64,
     ) !ReadAtResult {
         if (dst.len == 0) return .{ .bytes_read = 0, .eof = false };
-        if (off >= inode.size) return .{ .bytes_read = 0, .eof = true };
+
+        const df_opt = self.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino });
+        const eff_size = if (df_opt) |df| df.virtual_size else inode.size;
+
+        if (off >= eff_size) return .{ .bytes_read = 0, .eof = true };
 
         var to_read: u64 = dst.len;
         var eof = false;
-        if (off + to_read > inode.size) {
-            to_read = inode.size - off;
+        if (off + to_read > eff_size) {
+            to_read = eff_size - off;
             eof = true;
         }
         const out = dst[0..@intCast(to_read)];
+
+        // Fast path: read fully satisfied by a single buffered DirtyRun (zero disk I/O, zero B-tree lookup!).
+        if (df_opt) |df| {
+            if (df.findCoveringRun(off, out.len)) |run| {
+                const rel: usize = @intCast(off - run.offset);
+                @memcpy(out, run.data.items[rel .. rel + out.len]);
+                return .{ .bytes_read = out.len, .eof = eof };
+            }
+        }
+
         @memset(out, 0);
 
+        const disk_limit = if (df_opt) |df| df.min_disk_size else inode.size;
+        const disk_end_off = @min(off + to_read, disk_limit);
+        if (off < disk_end_off) {
+            try self.readDiskExtentsLocked(subvol_id, ino, inode, out[0..@intCast(disk_end_off - off)], off);
+        }
+
+        if (df_opt) |df| {
+            df.overlayRead(off, out);
+        }
+
+        return .{ .bytes_read = out.len, .eof = eof };
+    }
+
+    fn readDiskExtentsLocked(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        inode: ondisk.InodeItem,
+        out: []u8,
+        off: u64,
+    ) !void {
         const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
-        const end_off = off + to_read;
+        const end_off = off + out.len;
         const verify_data_csum = (inode.flags & c.inode_nodatasum) == 0;
+        const sector_size: u64 = self.sb.sectorsize;
 
-        var extents: std.ArrayList(ondisk.FileExtent) = .empty;
-        defer extents.deinit(self.allocator);
-
+        // Zero-allocation single-extent fast path (covers ~99.9% of 4K/64K/256K reads without scanRange or ArrayList!).
         if (try self.searchLower(ri.bytenr, .{ .objectid = ino, .key_type = c.extent_data_key, .offset = off })) |prev| {
+            defer prev.deinit();
             if (prev.key.objectid == ino and prev.key.key_type == c.extent_data_key) {
                 const fe = try ondisk.FileExtent.parse(prev.key.offset, prev.data);
+                if (fe.file_offset <= off and fe.file_offset + fe.num_bytes >= end_off) {
+                    const in_ext_off = off - fe.file_offset;
+                    switch (fe.extent_type) {
+                        c.file_extent_prealloc => return,
+                        c.file_extent_inline => {
+                            if (fe.compression != c.compress_none) {
+                                const plain = try compress.decompressExtent(self.allocator, fe.compression, fe.inline_data, @intCast(fe.ram_bytes), @intCast(sector_size));
+                                defer self.allocator.free(plain);
+                                if (in_ext_off < plain.len) {
+                                    const take = @min(out.len, plain.len - @as(usize, @intCast(in_ext_off)));
+                                    @memcpy(out[0..take], plain[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
+                                }
+                            } else if (in_ext_off < fe.inline_data.len) {
+                                const take = @min(out.len, fe.inline_data.len - @as(usize, @intCast(in_ext_off)));
+                                @memcpy(out[0..take], fe.inline_data[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
+                            }
+                            return;
+                        },
+                        c.file_extent_reg => {
+                            if (fe.disk_bytenr == 0) return;
+                            if (fe.compression != c.compress_none) {
+                                const comp_blk = try self.readCompressedExtentCachedLocked(fe, verify_data_csum);
+                                defer comp_blk.release();
+                                const plain = comp_blk.data();
+                                const s_start = fe.offset + in_ext_off;
+                                if (s_start < plain.len) {
+                                    const s_end = @min(s_start + out.len, plain.len);
+                                    const take: usize = @intCast(s_end - s_start);
+                                    @memcpy(out[0..take], plain[@intCast(s_start)..@intCast(s_end)]);
+                                }
+                                return;
+                            }
+                            const logical_start = fe.disk_bytenr + fe.offset + in_ext_off;
+                            const logical_end = logical_start + out.len;
+                            const aligned_start = (logical_start / sector_size) * sector_size;
+                            const aligned_end = ((logical_end + sector_size - 1) / sector_size) * sector_size;
+                            if (aligned_start == logical_start and aligned_end == logical_end) {
+                                try self.readExtentVerifiedLocked(aligned_start, out, verify_data_csum);
+                            } else {
+                                const buf = try self.allocator.alloc(u8, @intCast(aligned_end - aligned_start));
+                                defer self.allocator.free(buf);
+                                try self.readExtentVerifiedLocked(aligned_start, buf, verify_data_csum);
+                                const lead: usize = @intCast(logical_start - aligned_start);
+                                @memcpy(out, buf[lead .. lead + out.len]);
+                            }
+                            return;
+                        },
+                        else => return FsError.CorruptFilesystem,
+                    }
+                }
+            }
+        }
+
+        // General multi-extent / sparse-hole path.
+        const ExtRec = struct {
+            fe: ondisk.FileExtent,
+            inline_buf: []u8 = &.{},
+        };
+        var extents: std.ArrayList(ExtRec) = .empty;
+        defer {
+            for (extents.items) |er| {
+                if (er.inline_buf.len > 0) self.allocator.free(er.inline_buf);
+            }
+            extents.deinit(self.allocator);
+        }
+
+        if (try self.searchLower(ri.bytenr, .{ .objectid = ino, .key_type = c.extent_data_key, .offset = off })) |prev| {
+            defer prev.deinit();
+            if (prev.key.objectid == ino and prev.key.key_type == c.extent_data_key) {
+                var fe = try ondisk.FileExtent.parse(prev.key.offset, prev.data);
                 if (fe.file_offset + fe.num_bytes > off) {
-                    try extents.append(self.allocator, fe);
+                    var ibuf: []u8 = &.{};
+                    if (fe.extent_type == c.file_extent_inline and fe.inline_data.len > 0) {
+                        ibuf = try self.allocator.dupe(u8, fe.inline_data);
+                        fe.inline_data = ibuf;
+                    }
+                    try extents.append(self.allocator, .{ .fe = fe, .inline_buf = ibuf });
                 }
             }
         }
@@ -708,10 +1316,15 @@ pub const FS = struct {
         if (end_off > scan_start) {
             const Ctx = struct {
                 alloc: std.mem.Allocator,
-                list: *std.ArrayList(ondisk.FileExtent),
-                fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
-                    const fe = try ondisk.FileExtent.parse(item.key.offset, item.data);
-                    try ctx.list.append(ctx.alloc, fe);
+                list: *std.ArrayList(ExtRec),
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                    var fe = try ondisk.FileExtent.parse(item.key.offset, item.data);
+                    var ibuf: []u8 = &.{};
+                    if (fe.extent_type == c.file_extent_inline and fe.inline_data.len > 0) {
+                        ibuf = try ctx.alloc.dupe(u8, fe.inline_data);
+                        fe.inline_data = ibuf;
+                    }
+                    try ctx.list.append(ctx.alloc, .{ .fe = fe, .inline_buf = ibuf });
                 }
             };
             var ctx: Ctx = .{ .alloc = self.allocator, .list = &extents };
@@ -724,8 +1337,8 @@ pub const FS = struct {
             );
         }
 
-        const sector_size: u64 = self.sb.sectorsize;
-        for (extents.items) |fe| {
+        for (extents.items) |er| {
+            const fe = er.fe;
             const ext_start = fe.file_offset;
             const ext_end = fe.file_offset + fe.num_bytes;
             if (ext_end <= off or ext_start >= end_off) continue;
@@ -754,11 +1367,9 @@ pub const FS = struct {
                 c.file_extent_reg => {
                     if (fe.disk_bytenr == 0) continue;
                     if (fe.compression != c.compress_none) {
-                        const comp_buf = try self.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
-                        defer self.allocator.free(comp_buf);
-                        try self.readExtentVerifiedLocked(fe.disk_bytenr, comp_buf, verify_data_csum);
-                        const plain = try compress.decompressExtent(self.allocator, fe.compression, comp_buf, @intCast(fe.ram_bytes), @intCast(sector_size));
-                        defer self.allocator.free(plain);
+                        const comp_blk = try self.readCompressedExtentCachedLocked(fe, verify_data_csum);
+                        defer comp_blk.release();
+                        const plain = comp_blk.data();
                         const s_start = fe.offset + in_ext_off;
                         if (s_start < plain.len) {
                             const s_end = @min(s_start + in_ext_len, plain.len);
@@ -770,18 +1381,43 @@ pub const FS = struct {
                         const logical_end = logical_start + in_ext_len;
                         const aligned_start = (logical_start / sector_size) * sector_size;
                         const aligned_end = ((logical_end + sector_size - 1) / sector_size) * sector_size;
-                        const buf = try self.allocator.alloc(u8, @intCast(aligned_end - aligned_start));
-                        defer self.allocator.free(buf);
-                        try self.readExtentVerifiedLocked(aligned_start, buf, verify_data_csum);
-                        const lead: usize = @intCast(logical_start - aligned_start);
-                        @memcpy(dst_slice, buf[lead .. lead + @as(usize, @intCast(in_ext_len))]);
+                        // Zero-copy direct read into caller buffer when sector-aligned!
+                        if (aligned_start == logical_start and aligned_end == logical_end) {
+                            try self.readExtentVerifiedLocked(aligned_start, dst_slice, verify_data_csum);
+                        } else {
+                            const buf = try self.allocator.alloc(u8, @intCast(aligned_end - aligned_start));
+                            defer self.allocator.free(buf);
+                            try self.readExtentVerifiedLocked(aligned_start, buf, verify_data_csum);
+                            const lead: usize = @intCast(logical_start - aligned_start);
+                            @memcpy(dst_slice, buf[lead .. lead + @as(usize, @intCast(in_ext_len))]);
+                        }
                     }
                 },
                 else => return FsError.CorruptFilesystem,
             }
         }
+    }
 
-        return .{ .bytes_read = @intCast(to_read), .eof = eof };
+    fn readCompressedExtentCachedLocked(self: *FS, fe: ondisk.FileExtent, verify_csum: bool) !*cache.CompBlock {
+        const key: cache.CompKey = .{ .disk_bytenr = fe.disk_bytenr, .generation = fe.generation };
+        if (self.comp_cache.get(key)) |hit| return hit;
+
+        const comp_buf = try self.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
+        defer self.allocator.free(comp_buf);
+        try self.readExtentVerifiedLocked(fe.disk_bytenr, comp_buf, verify_csum);
+
+        const plain = try compress.decompressExtent(
+            self.allocator,
+            fe.compression,
+            comp_buf,
+            @intCast(fe.ram_bytes),
+            self.sb.sectorsize,
+        );
+        defer self.allocator.free(plain);
+
+        const blk = try cache.CompBlock.createFromSlice(self.allocator, plain);
+        self.comp_cache.put(key, blk) catch {};
+        return blk;
     }
 
     pub fn readExtentVerifiedLocked(self: *FS, logical: u64, buf: []u8, verify_csum: bool) !void {
@@ -790,9 +1426,16 @@ pub const FS = struct {
             try self.chunks.readLogical(self.dev, logical, buf, {}, null);
             return;
         }
-        const expected_csums = try self.lookupDataCsumsLocked(logical, buf.len);
-        defer self.allocator.free(expected_csums);
         const csum_sz = try csum.csumSize(self.sb.csum_type);
+        const num_sectors: usize = @intCast((buf.len + sector_size - 1) / sector_size);
+
+        var stack_csums: [16 * 32]u8 = undefined;
+        const need_bytes = num_sectors * csum_sz;
+        const heap_csums: ?[]u8 = if (need_bytes > stack_csums.len) try self.allocator.alloc(u8, need_bytes) else null;
+        defer if (heap_csums) |hc| self.allocator.free(hc);
+        const expected_csums = if (heap_csums) |hc| hc else stack_csums[0..need_bytes];
+
+        try self.lookupDataCsumsIntoLocked(logical, num_sectors, csum_sz, expected_csums);
 
         const ValCtx = struct {
             csum_type: u16,
@@ -818,17 +1461,14 @@ pub const FS = struct {
         }, ValCtx.validate);
     }
 
-    fn lookupDataCsumsLocked(self: *FS, logical: u64, length: u64) ![]u8 {
+    fn lookupDataCsumsIntoLocked(self: *FS, logical: u64, num_sectors: usize, csum_sz: usize, out: []u8) !void {
         const sector_size: u64 = self.sb.sectorsize;
-        const csum_sz = try csum.csumSize(self.sb.csum_type);
-        const num_sectors: usize = @intCast((length + sector_size - 1) / sector_size);
-        const out = try self.allocator.alloc(u8, num_sectors * csum_sz);
-        errdefer self.allocator.free(out);
         @memset(out, 0);
 
-        const filled = try self.allocator.alloc(bool, num_sectors);
-        defer self.allocator.free(filled);
-        @memset(filled, false);
+        var stack_bits: [4]u64 = @splat(0);
+        const heap_filled: ?[]bool = if (num_sectors > 256) try self.allocator.alloc(bool, num_sectors) else null;
+        defer if (heap_filled) |hf| self.allocator.free(hf);
+        if (heap_filled) |hf| @memset(hf, false);
 
         const end_addr = logical + @as(u64, num_sectors) * sector_size;
 
@@ -838,31 +1478,48 @@ pub const FS = struct {
             sector_size: u64,
             csum_sz: usize,
             out: []u8,
-            filled: []bool,
+            stack_bits: *[4]u64,
+            heap_filled: ?[]bool,
+            filled_count: usize = 0,
 
-            fn fillFromItem(ctx: *@This(), item: btree.LeafItem) void {
-                if (item.key.objectid != c.extent_csum_objectid or item.key.key_type != c.extent_csum_key) return;
-                const item_start = item.key.offset;
-                const item_sectors: u64 = item.data.len / ctx.csum_sz;
+            fn fillFromItem(ctx: *@This(), key: ondisk.DiskKey, data: []const u8) void {
+                if (key.objectid != c.extent_csum_objectid or key.key_type != c.extent_csum_key) return;
+                const item_start = key.offset;
+                const item_sectors: u64 = data.len / ctx.csum_sz;
                 const item_end = item_start + item_sectors * ctx.sector_size;
                 if (item_end <= ctx.logical or item_start >= ctx.end_addr) return;
 
                 const ov_start = @max(item_start, ctx.logical);
                 const ov_end = @min(item_end, ctx.end_addr);
-                var addr = ov_start;
-                while (addr < ov_end) : (addr += ctx.sector_size) {
-                    const src_idx: usize = @intCast((addr - item_start) / ctx.sector_size);
-                    const dst_idx: usize = @intCast((addr - ctx.logical) / ctx.sector_size);
-                    @memcpy(
-                        ctx.out[dst_idx * ctx.csum_sz .. (dst_idx + 1) * ctx.csum_sz],
-                        item.data[src_idx * ctx.csum_sz .. (src_idx + 1) * ctx.csum_sz],
-                    );
-                    ctx.filled[dst_idx] = true;
+                const src_base: usize = @intCast((ov_start - item_start) / ctx.sector_size);
+                const dst_base: usize = @intCast((ov_start - ctx.logical) / ctx.sector_size);
+                const count: usize = @intCast((ov_end - ov_start) / ctx.sector_size);
+
+                @memcpy(
+                    ctx.out[dst_base * ctx.csum_sz .. (dst_base + count) * ctx.csum_sz],
+                    data[src_base * ctx.csum_sz .. (src_base + count) * ctx.csum_sz],
+                );
+                if (ctx.heap_filled) |hf| {
+                    for (dst_base .. dst_base + count) |i| {
+                        if (!hf[i]) {
+                            hf[i] = true;
+                            ctx.filled_count += 1;
+                        }
+                    }
+                } else {
+                    for (dst_base .. dst_base + count) |i| {
+                        const word = i >> 6;
+                        const bit: u64 = @as(u64, 1) << @intCast(i & 63);
+                        if ((ctx.stack_bits[word] & bit) == 0) {
+                            ctx.stack_bits[word] |= bit;
+                            ctx.filled_count += 1;
+                        }
+                    }
                 }
             }
 
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
-                ctx.fillFromItem(item);
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                ctx.fillFromItem(item.key, item.data);
             }
         };
 
@@ -872,7 +1529,8 @@ pub const FS = struct {
             .sector_size = sector_size,
             .csum_sz = csum_sz,
             .out = out,
-            .filled = filled,
+            .stack_bits = &stack_bits,
+            .heap_filled = heap_filled,
         };
 
         if (try self.searchLower(self.csum_root.bytenr, .{
@@ -880,8 +1538,11 @@ pub const FS = struct {
             .key_type = c.extent_csum_key,
             .offset = logical,
         })) |prev| {
-            ctx.fillFromItem(prev);
+            defer prev.deinit();
+            ctx.fillFromItem(prev.key, prev.data);
         }
+
+        if (ctx.filled_count == num_sectors) return;
 
         if (end_addr > logical + 1) {
             try self.scanRange(
@@ -893,10 +1554,7 @@ pub const FS = struct {
             );
         }
 
-        for (filled) |ok| {
-            if (!ok) return FsError.MissingCsum;
-        }
-        return out;
+        if (ctx.filled_count != num_sectors) return FsError.MissingCsum;
     }
 
     pub fn blockGroups(self: *FS, allocator: std.mem.Allocator) ![]ondisk.BlockGroupItem {
@@ -917,7 +1575,7 @@ pub const FS = struct {
         const Ctx = struct {
             alloc: std.mem.Allocator,
             bgs: std.ArrayList(ondisk.BlockGroupItem) = .empty,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type != c.block_group_item_key) return;
                 const bg = try ondisk.BlockGroupItem.parse(item.key, item.data);
                 try ctx.bgs.append(ctx.alloc, bg);
@@ -933,7 +1591,7 @@ pub const FS = struct {
         self.lock.lockShared();
         defer self.lock.unlockShared();
         const total = self.sb.total_bytes;
-        const used = self.sb.bytes_used;
+        const used = @min(total, self.sb.bytes_used + self.dirty_bytes_total);
         const free = if (total > used) total - used else 0;
         const lbl = self.sb.labelSlice();
         var info: StatFSInfo = .{
@@ -974,7 +1632,7 @@ pub const FS = struct {
         const Ctx = struct {
             alloc: std.mem.Allocator,
             map: *std.AutoHashMapUnmanaged(u64, Backref),
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type != c.root_backref_key) return;
                 const rr = try ondisk.RootRef.parse(item.data);
                 const dup = try ctx.alloc.dupe(u8, rr.name);
@@ -1075,7 +1733,7 @@ pub const FS = struct {
                 alloc: std.mem.Allocator,
                 parent: u64 = 0,
                 name: ?[]u8 = null,
-                fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                     const refs = ondisk.InodeRef.parseAll(ctx.alloc, item.data) catch return;
                     defer ctx.alloc.free(refs);
                     if (refs.len > 0) {
@@ -1114,6 +1772,9 @@ pub const FS = struct {
     }
 
     pub fn verify(self: *FS) !VerifyReport {
+        if (!self.read_only and self.dirty_count_atomic.load(.acquire) > 0) {
+            try self.flush(false);
+        }
         self.lock.lockShared();
         defer self.lock.unlockShared();
 
@@ -1152,7 +1813,7 @@ pub const FS = struct {
                 rep: *VerifyReport,
                 sector_size: u64,
 
-                fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                     switch (item.key.key_type) {
                         c.inode_item_key => {
                             const in = try ondisk.InodeItem.parse(item.data);
@@ -1216,26 +1877,36 @@ pub const FS = struct {
             .key_type = c.dir_item_key,
             .offset = csum.nameHash(name),
         };
-        const item = (try self.search(ri.bytenr, key)) orelse return null;
-        const dis = try ondisk.DirItem.parseAll(self.allocator, item.data);
+        const hit = (try self.search(ri.bytenr, key)) orelse return null;
+        defer hit.deinit();
+        const dis = try ondisk.DirItem.parseAll(self.allocator, hit.data);
         defer self.allocator.free(dis);
         for (dis) |di| {
-            if (std.mem.eql(u8, di.name, name)) return di;
+            if (std.mem.eql(u8, di.name, name)) {
+                return .{
+                    .location = di.location,
+                    .transid = di.transid,
+                    .data_len = di.data_len,
+                    .name_len = di.name_len,
+                    .file_type = di.file_type,
+                };
+            }
         }
         return null;
     }
 
-    fn getInodeLocked(self: *FS, subvol_id: u64, ino: u64) !ondisk.InodeItem {
+    pub fn getInodeLocked(self: *FS, subvol_id: u64, ino: u64) !ondisk.InodeItem {
         if (ino == c.empty_subvol_dir_objectid) {
             return .{ .mode = c.mode_dir | 0o555, .nlink = 2 };
         }
         const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
         const key: ondisk.DiskKey = .{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 };
-        const item = (try self.search(ri.bytenr, key)) orelse return FsError.NotFound;
-        return ondisk.InodeItem.parse(item.data);
+        const hit = (try self.search(ri.bytenr, key)) orelse return FsError.NotFound;
+        defer hit.deinit();
+        return ondisk.InodeItem.parse(hit.data);
     }
 
-    fn resolvePathLocked(self: *FS, allocator: std.mem.Allocator, start_subvol: u64, p: []const u8) !ResolvedInode {
+    pub fn resolvePathLocked(self: *FS, allocator: std.mem.Allocator, start_subvol: u64, p: []const u8) !ResolvedInode {
         var parts = try splitPath(allocator, p);
         defer freeSplitPath(allocator, &parts);
 
@@ -1280,7 +1951,8 @@ pub const FS = struct {
             cur_name = comp;
         }
 
-        const in = try self.getInodeLocked(cur_subvol, cur_ino);
+        var in = try self.getInodeLocked(cur_subvol, cur_ino);
+        if (!cur_stub) self.applyDirtyToInodeLocked(cur_subvol, cur_ino, &in);
         return .{
             .subvol_id = cur_subvol,
             .ino = cur_ino,
@@ -1295,12 +1967,15 @@ pub const FS = struct {
         return @min(m, 2048);
     }
 
-    // --- Single-device COW Write Operations ---
+    // --- Single-Device COW Write & Writeback Operations ---
 
     const write_ops = @import("write.zig");
 
     pub fn createFile(self: *FS, p: []const u8, mode: u32) !void {
         return write_ops.createFile(self, p, mode);
+    }
+    pub fn createFileReturningStat(self: *FS, p: []const u8, mode: u32) !StatInfo {
+        return write_ops.createFileReturningStat(self, p, mode);
     }
     pub fn writeFile(self: *FS, p: []const u8, data: []const u8, mode: u32) !void {
         return write_ops.writeFile(self, p, data, mode);
@@ -1308,11 +1983,20 @@ pub const FS = struct {
     pub fn writeAt(self: *FS, p: []const u8, data: []const u8, off: u64) !usize {
         return write_ops.writeAt(self, p, data, off);
     }
+    pub fn writeAtByInoExt(self: *FS, subvol_id: u64, ino: u64, data: []const u8, off: u64, write_to_eof: bool, constrained_io: bool) !WriteByInoResult {
+        return write_ops.writeAtByInoExt(self, subvol_id, ino, data, off, write_to_eof, constrained_io);
+    }
     pub fn truncate(self: *FS, p: []const u8, size: u64) !void {
         return write_ops.truncate(self, p, size);
     }
+    pub fn truncateByIno(self: *FS, subvol_id: u64, ino: u64, new_size: u64, set_alloc_only: bool) !StatInfo {
+        return write_ops.truncateByIno(self, subvol_id, ino, new_size, set_alloc_only);
+    }
     pub fn mkdir(self: *FS, p: []const u8, mode: u32) !void {
         return write_ops.mkdir(self, p, mode);
+    }
+    pub fn mkdirReturningStat(self: *FS, p: []const u8, mode: u32) !StatInfo {
+        return write_ops.mkdirReturningStat(self, p, mode);
     }
     pub fn symlink(self: *FS, target: []const u8, link_path: []const u8) !void {
         return write_ops.symlink(self, target, link_path);
@@ -1328,6 +2012,21 @@ pub const FS = struct {
     }
     pub fn chmod(self: *FS, p: []const u8, perm: u32) !void {
         return write_ops.chmod(self, p, perm);
+    }
+    pub fn setBasicByIno(self: *FS, subvol_id: u64, ino: u64, atime: ?ondisk.Timespec, mtime: ?ondisk.Timespec, ctime: ?ondisk.Timespec, new_perm: ?u32) !StatInfo {
+        return write_ops.setBasicByIno(self, subvol_id, ino, atime, mtime, ctime, new_perm);
+    }
+    pub fn flush(self: *FS, do_sync: bool) !void {
+        return write_ops.flush(self, do_sync);
+    }
+    pub fn flushIfOlderThan(self: *FS, max_age_ms: u64, do_sync: bool) !void {
+        if (self.dirty_count_atomic.load(.acquire) == 0) return;
+        const since = self.dirty_since_ms.load(.acquire);
+        if (since == 0) return;
+        const now = GetTickCount64();
+        if (now >= since and now - since >= max_age_ms) {
+            try write_ops.flush(self, do_sync);
+        }
     }
 };
 
@@ -1383,6 +2082,25 @@ pub fn modeToFileType(mode: u32) u8 {
         c.mode_blkdev => c.ft_blkdev,
         c.mode_sock => c.ft_sock,
         else => c.ft_unknown,
+    };
+}
+
+pub fn statInfoFromInode(subvol_id: u64, ino: u64, item: ondisk.InodeItem) StatInfo {
+    return .{
+        .subvol_id = subvol_id,
+        .ino = ino,
+        .size = item.size,
+        .nbytes = item.nbytes,
+        .nlink = item.nlink,
+        .uid = item.uid,
+        .gid = item.gid,
+        .mode = item.mode,
+        .flags = item.flags,
+        .file_type = modeToFileType(item.mode),
+        .atime = item.atime,
+        .mtime = item.mtime,
+        .ctime = item.ctime,
+        .otime = item.otime,
     };
 }
 

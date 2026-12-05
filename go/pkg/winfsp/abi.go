@@ -84,8 +84,18 @@ const (
 	VolFlagUmFileContextIsUserContext2 uint32 = 1 << 16
 	VolFlagUmFileContextIsFullContext  uint32 = 1 << 17
 	VolFlagUmNoReparsePointsDirCheck   uint32 = 1 << 18
-	VolFlagAllowOpenInKernelMode       uint32 = 1 << 24
-	VolFlagSupportsPosixUnlinkRename   uint32 = 1 << 29
+	VolFlagAllowOpenInKernelMode             uint32 = 1 << 24
+	VolFlagSupportsPosixUnlinkRename         uint32 = 1 << 29
+	VolFlagPostDispositionWhenNecessaryOnly  uint32 = 1 << 30
+)
+
+// VolumeParams V1 bitfield flags (FSP_FSCTL_VOLUME_PARAMS V1 Flags at offset 456).
+const (
+	VolV1VolumeInfoTimeoutValid uint32 = 1 << 0
+	VolV1DirInfoTimeoutValid    uint32 = 1 << 1
+	VolV1SecurityTimeoutValid   uint32 = 1 << 2
+	VolV1StreamInfoTimeoutValid uint32 = 1 << 3
+	VolV1EaTimeoutValid         uint32 = 1 << 4
 )
 
 // WinFsp control device name for local disk filesystems.

@@ -46,10 +46,11 @@ type tx struct {
 	trees map[uint64]*cowTree
 
 	// Pending extent tree updates & data csum updates
-	delayedRefs   []delayedRef
-	csumWrites    []csumWrite
-	csumRemoves   []interval // logical [start, end) ranges whose data extents reached refcount 0
-	pendingDataIO []dataWrite
+	delayedRefs     []delayedRef
+	csumWrites      []csumWrite
+	csumRemoves     []interval // logical [start, end) ranges whose data extents reached refcount 0
+	pendingDataIO   []dataWrite
+	freedTreeBlocks []uint64
 
 	// Track chunk tree changes when a dynamic chunk is allocated
 	chunkTreeDirty bool
@@ -61,11 +62,11 @@ type dataWrite struct {
 	data    []byte
 }
 
-func (fs *FS) beginTx() (*tx, error) {
+func (fs *FS) beginTxLocked() (*tx, error) {
 	if fs.readOnly {
 		return nil, ErrReadOnlyFS
 	}
-	alloc, err := newSpaceAllocator(fs)
+	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -173,8 +174,13 @@ func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsu
 		return 0, err
 	}
 
-	padded := make([]byte, length)
-	copy(padded, data)
+	var padded []byte
+	if uint64(len(data)) == length {
+		padded = data
+	} else {
+		padded = make([]byte, length)
+		copy(padded, data)
+	}
 	t.pendingDataIO = append(t.pendingDataIO, dataWrite{logical: addr, data: padded})
 	t.delayedRefs = append(t.delayedRefs, delayedRef{
 		kind:       refDataAlloc,
@@ -289,7 +295,10 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 	}
 
 	const oneMiB = 1024 * 1024
-	desiredLen := uint64(16 * oneMiB)
+	desiredLen := uint64(32 * oneMiB)
+	if kind == BlockGroupMetadata {
+		desiredLen = uint64(16 * oneMiB)
+	}
 	minLen := uint64(4 * oneMiB)
 	devTotal := t.fs.sb.DevItem.TotalBytes
 
@@ -650,15 +659,62 @@ func (t *tx) commit() error {
 		return fmt.Errorf("btrfs: sync superblocks: %w", err)
 	}
 
-	// 8. Commit in-memory FS state.
+	// 8. Commit in-memory FS state incrementally (no full ROOT_TREE rescan).
 	newSB.Bytenr = SuperblockOffset0
 	t.fs.sb = &newSB
+	for _, oldBytenr := range t.freedTreeBlocks {
+		t.fs.nodeCache.Delete(oldBytenr)
+	}
 	for bytenr, node := range t.dirtyNodes {
-		t.fs.nodeCache[bytenr] = node
+		t.fs.nodeCache.Put(bytenr, node)
 	}
-	if err := t.fs.loadRootTree(); err != nil {
-		return fmt.Errorf("btrfs: reload root tree after commit: %w", err)
+	for owner, ct := range t.trees {
+		if !ct.dirty {
+			continue
+		}
+		switch owner {
+		case RootTreeObjectID, ChunkTreeObjectID:
+			// Already updated in newSB.
+		case ExtentTreeObjectID:
+			t.fs.extentRoot.Bytenr = ct.root
+			t.fs.extentRoot.Level = ct.level
+			t.fs.extentRoot.BytesUsed = ct.bytesUsed
+			t.fs.extentRoot.Generation = t.gen
+		case DevTreeObjectID:
+			t.fs.devRoot.Bytenr = ct.root
+			t.fs.devRoot.Level = ct.level
+			t.fs.devRoot.BytesUsed = ct.bytesUsed
+			t.fs.devRoot.Generation = t.gen
+		case CsumTreeObjectID:
+			t.fs.csumRoot.Bytenr = ct.root
+			t.fs.csumRoot.Level = ct.level
+			t.fs.csumRoot.BytesUsed = ct.bytesUsed
+			t.fs.csumRoot.Generation = t.gen
+		case FreeSpaceTreeObjectID:
+			t.fs.freeSpaceRoot.Bytenr = ct.root
+			t.fs.freeSpaceRoot.Level = ct.level
+			t.fs.freeSpaceRoot.BytesUsed = ct.bytesUsed
+			t.fs.freeSpaceRoot.Generation = t.gen
+		case BlockGroupTreeObjectID:
+			t.fs.blockGroupRoot.Bytenr = ct.root
+			t.fs.blockGroupRoot.Level = ct.level
+			t.fs.blockGroupRoot.BytesUsed = ct.bytesUsed
+			t.fs.blockGroupRoot.Generation = t.gen
+		default:
+			if ri, ok := t.fs.subvols[owner]; ok {
+				ri.Bytenr = ct.root
+				ri.Level = ct.level
+				ri.BytesUsed = ct.bytesUsed
+				ri.Generation = t.gen
+				if ri.IsV2 {
+					ri.GenerationV2 = t.gen
+					ri.CTransID = t.gen
+				}
+				t.fs.subvols[owner] = ri
+			}
+		}
 	}
+	t.alloc.unpinAll()
 	return nil
 }
 
@@ -835,6 +891,7 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				if err := t.alloc.freeRange(ref.bytenr, nodeSize, pin); err != nil {
 					return err
 				}
+				t.freedTreeBlocks = append(t.freedTreeBlocks, ref.bytenr)
 			}
 
 		case refDataAlloc:
@@ -969,6 +1026,9 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				pin := ei.Generation < t.gen
 				if err := t.alloc.freeRange(ref.bytenr, ref.length, pin); err != nil {
 					return err
+				}
+				if t.fs.compCache != nil {
+					t.fs.compCache.EvictBytenr(ref.bytenr)
 				}
 				t.csumRemoves = append(t.csumRemoves, interval{start: ref.bytenr, end: ref.bytenr + ref.length})
 			}

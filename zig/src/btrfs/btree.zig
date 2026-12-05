@@ -14,6 +14,200 @@ pub const TreeError = error{
     OutOfMemory,
 };
 
+/// Borrowed read-only leaf item view backed directly by a BlockNode's raw nodesize buffer (zero copies).
+pub const ConstLeafItem = struct {
+    key: ondisk.DiskKey,
+    data: []const u8,
+};
+
+/// Single-allocation, zero-copy immutable B-tree block with atomic refcounting.
+/// The entire `nodesize` raw block lives immediately after the BlockNode header in one allocation,
+/// eliminating 100+ per-item heap allocations per leaf and maximizing CPU L1/L2 locality.
+pub const BlockNode = struct {
+    allocator: std.mem.Allocator,
+    refcount: std.atomic.Value(u32) = .init(1),
+    raw_len: usize,
+    header: ondisk.Header = .{},
+
+    const raw_offset: usize = std.mem.alignForward(usize, @sizeOf(BlockNode), 16);
+
+    /// Allocates an unparsed BlockNode with a contiguous `node_size` byte payload buffer.
+    pub fn allocRaw(allocator: std.mem.Allocator, node_size: usize) std.mem.Allocator.Error!*BlockNode {
+        const mem = try allocator.alignedAlloc(u8, .@"16", raw_offset + node_size);
+        const self: *BlockNode = @ptrCast(mem.ptr);
+        self.* = .{
+            .allocator = allocator,
+            .refcount = .init(1),
+            .raw_len = node_size,
+        };
+        return self;
+    }
+
+    pub inline fn rawBufMut(self: *BlockNode) []u8 {
+        const base: [*]u8 = @ptrCast(self);
+        return base[raw_offset .. raw_offset + self.raw_len];
+    }
+
+    pub inline fn rawBuf(self: *const BlockNode) []const u8 {
+        const base: [*]const u8 = @ptrCast(self);
+        return base[raw_offset .. raw_offset + self.raw_len];
+    }
+
+    pub inline fn acquire(self: *BlockNode) *BlockNode {
+        _ = self.refcount.fetchAdd(1, .monotonic);
+        return self;
+    }
+
+    pub fn release(self: *BlockNode) void {
+        if (self.refcount.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            const total = raw_offset + self.raw_len;
+            const base: [*]align(16) u8 = @ptrCast(@alignCast(self));
+            alloc.free(base[0..total]);
+        }
+    }
+
+    /// Validates checksum, header, and all item/keyptr bounds in-place on `self.rawBuf()`.
+    pub fn validateInPlace(
+        self: *BlockNode,
+        csum_type: u16,
+        expected_uuid: [16]u8,
+        expected_bytenr: u64,
+    ) TreeError!void {
+        const raw = self.rawBuf();
+        if (raw.len < c.header_size) return TreeError.TooShort;
+        csum.verifyCsum(csum_type, raw[0x20..], raw[0x00..0x20]) catch |err| switch (err) {
+            error.UnsupportedCsumType => return TreeError.UnsupportedCsumType,
+            error.ChecksumMismatch => return TreeError.ChecksumMismatch,
+        };
+        const hdr = ondisk.Header.parse(raw) catch return TreeError.TooShort;
+        if (expected_bytenr != 0 and hdr.bytenr != expected_bytenr) return TreeError.BytenrMismatch;
+        if (!std.mem.eql(u8, &hdr.fsid, &expected_uuid)) return TreeError.FsidMismatch;
+
+        const node_size = raw.len;
+        if (hdr.level == 0) {
+            const headers_end = c.header_size + @as(usize, hdr.nritems) * c.item_size;
+            if (headers_end > node_size) return TreeError.CorruptTreeBlock;
+            for (0..hdr.nritems) |i| {
+                const off = c.header_size + i * c.item_size;
+                const ih = ondisk.ItemHeader.parse(raw[off .. off + c.item_size]);
+                const data_start = c.header_size + @as(usize, ih.offset);
+                const data_end = data_start + @as(usize, ih.size);
+                if (data_start < headers_end or data_end > node_size or data_start > data_end) {
+                    return TreeError.CorruptTreeBlock;
+                }
+            }
+        } else {
+            const ptrs_end = c.header_size + @as(usize, hdr.nritems) * c.key_ptr_size;
+            if (ptrs_end > node_size) return TreeError.CorruptTreeBlock;
+        }
+        self.header = hdr;
+    }
+
+    pub inline fn itemCount(self: *const BlockNode) usize {
+        return self.header.nritems;
+    }
+
+    pub inline fn itemKey(self: *const BlockNode, idx: usize) ondisk.DiskKey {
+        const raw = self.rawBuf();
+        const off = c.header_size + idx * c.item_size;
+        return ondisk.DiskKey.parse(raw[off .. off + c.disk_key_size]);
+    }
+
+    pub inline fn leafItem(self: *const BlockNode, idx: usize) ConstLeafItem {
+        const raw = self.rawBuf();
+        const off = c.header_size + idx * c.item_size;
+        const ih = ondisk.ItemHeader.parse(raw[off .. off + c.item_size]);
+        const data_start = c.header_size + @as(usize, ih.offset);
+        return .{
+            .key = ih.key,
+            .data = raw[data_start .. data_start + ih.size],
+        };
+    }
+
+    pub inline fn keyPtr(self: *const BlockNode, idx: usize) ondisk.KeyPtr {
+        const raw = self.rawBuf();
+        const off = c.header_size + idx * c.key_ptr_size;
+        return ondisk.KeyPtr.parse(raw[off .. off + c.key_ptr_size]);
+    }
+
+    pub inline fn keyPtrKey(self: *const BlockNode, idx: usize) ondisk.DiskKey {
+        const raw = self.rawBuf();
+        const off = c.header_size + idx * c.key_ptr_size;
+        return ondisk.DiskKey.parse(raw[off .. off + c.disk_key_size]);
+    }
+
+    /// Binary search: first leaf index i where itemKey(i) >= target.
+    pub fn lowerBoundItems(self: *const BlockNode, target: ondisk.DiskKey) usize {
+        var lo: usize = 0;
+        var hi: usize = self.header.nritems;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.itemKey(mid).order(target) == .lt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Binary search: first leaf index i where itemKey(i) > target.
+    pub fn upperBoundItems(self: *const BlockNode, target: ondisk.DiskKey) usize {
+        var lo: usize = 0;
+        var hi: usize = self.header.nritems;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.itemKey(mid).order(target) != .gt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Binary search: first internal index i where keyPtrKey(i) > target.
+    pub fn upperBoundKeyPtrs(self: *const BlockNode, target: ondisk.DiskKey) usize {
+        var lo: usize = 0;
+        var hi: usize = self.header.nritems;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.keyPtrKey(mid).order(target) != .gt) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    /// Materializes this immutable block into a mutable TreeNode inside a COW transaction arena.
+    pub fn toMutable(self: *const BlockNode, allocator: std.mem.Allocator) std.mem.Allocator.Error!*TreeNode {
+        const dst = try allocator.create(TreeNode);
+        errdefer allocator.destroy(dst);
+        dst.* = .{ .header = self.header };
+        errdefer dst.deinit(allocator);
+
+        if (self.header.level == 0) {
+            const n = self.header.nritems;
+            try dst.items.ensureTotalCapacity(allocator, n);
+            for (0..n) |i| {
+                const it = self.leafItem(i);
+                const dup: []u8 = if (it.data.len > 0) try allocator.dupe(u8, it.data) else &.{};
+                dst.items.appendAssumeCapacity(.{ .key = it.key, .data = dup });
+            }
+        } else {
+            const n = self.header.nritems;
+            try dst.key_ptrs.ensureTotalCapacity(allocator, n);
+            for (0..n) |i| {
+                dst.key_ptrs.appendAssumeCapacity(self.keyPtr(i));
+            }
+        }
+        return dst;
+    }
+};
+
 pub const LeafItem = struct {
     key: ondisk.DiskKey,
     data: []u8,
@@ -29,6 +223,7 @@ pub const LeafItem = struct {
     }
 };
 
+/// Mutable COW tree node used exclusively inside an active transaction (allocated in the Tx arena).
 pub const TreeNode = struct {
     header: ondisk.Header = .{},
     items: std.ArrayList(LeafItem) = .empty,
@@ -69,64 +264,17 @@ pub const TreeNode = struct {
     }
 };
 
-pub fn parseTreeNode(
-    allocator: std.mem.Allocator,
-    raw: []const u8,
-    csum_type: u16,
-    expected_uuid: [16]u8,
-    expected_bytenr: u64,
-) TreeError!*TreeNode {
-    if (raw.len < c.header_size) return TreeError.TooShort;
-    csum.verifyCsum(csum_type, raw[0x20..], raw[0x00..0x20]) catch |err| switch (err) {
-        error.UnsupportedCsumType => return TreeError.UnsupportedCsumType,
-        error.ChecksumMismatch => return TreeError.ChecksumMismatch,
-    };
-
-    const hdr = ondisk.Header.parse(raw) catch return TreeError.TooShort;
-    if (expected_bytenr != 0 and hdr.bytenr != expected_bytenr) return TreeError.BytenrMismatch;
-    if (!std.mem.eql(u8, &hdr.fsid, &expected_uuid)) return TreeError.FsidMismatch;
-
-    const node = try allocator.create(TreeNode);
-    errdefer allocator.destroy(node);
-    node.* = .{ .header = hdr };
-    errdefer node.deinit(allocator);
-
-    const node_size = raw.len;
-    if (hdr.level == 0) {
-        const headers_end = c.header_size + @as(usize, hdr.nritems) * c.item_size;
-        if (headers_end > node_size) return TreeError.CorruptTreeBlock;
-        try node.items.ensureTotalCapacity(allocator, hdr.nritems);
-        for (0..hdr.nritems) |i| {
-            const off = c.header_size + i * c.item_size;
-            const ih = ondisk.ItemHeader.parse(raw[off .. off + c.item_size]);
-            const data_start = c.header_size + @as(usize, ih.offset);
-            const data_end = data_start + @as(usize, ih.size);
-            if (data_start < headers_end or data_end > node_size or data_start > data_end) {
-                return TreeError.CorruptTreeBlock;
-            }
-            const data: []u8 = if (ih.size > 0) try allocator.dupe(u8, raw[data_start..data_end]) else &.{};
-            try node.items.append(allocator, .{ .key = ih.key, .data = data });
-        }
-    } else {
-        const ptrs_end = c.header_size + @as(usize, hdr.nritems) * c.key_ptr_size;
-        if (ptrs_end > node_size) return TreeError.CorruptTreeBlock;
-        try node.key_ptrs.ensureTotalCapacity(allocator, hdr.nritems);
-        for (0..hdr.nritems) |i| {
-            const off = c.header_size + i * c.key_ptr_size;
-            try node.key_ptrs.append(allocator, ondisk.KeyPtr.parse(raw[off .. off + c.key_ptr_size]));
-        }
-    }
-    return node;
-}
-
-pub fn marshalTreeNode(
+/// Serializes a mutable TreeNode directly into a single-allocation BlockNode ready for both disk write and cache insert!
+pub fn marshalToBlockNode(
     allocator: std.mem.Allocator,
     node: *const TreeNode,
     node_size: usize,
     csum_type: u16,
-) TreeError![]u8 {
-    const raw = try allocator.alloc(u8, node_size);
-    errdefer allocator.free(raw);
+) TreeError!*BlockNode {
+    const blk = try BlockNode.allocRaw(allocator, node_size);
+    errdefer blk.release();
+
+    const raw = blk.rawBufMut();
     @memset(raw, 0);
 
     var hdr = node.header;
@@ -162,7 +310,9 @@ pub fn marshalTreeNode(
     hdr.write(raw[0..c.header_size]);
     const computed = csum.computeCsum(csum_type, raw[0x20..]) catch return TreeError.UnsupportedCsumType;
     @memcpy(raw[0x00..0x20], &computed.bytes);
-    return raw;
+    @memcpy(&hdr.csum, &computed.bytes);
+    blk.header = hdr;
+    return blk;
 }
 
 /// Binary search: first index i where items[i].key >= target.

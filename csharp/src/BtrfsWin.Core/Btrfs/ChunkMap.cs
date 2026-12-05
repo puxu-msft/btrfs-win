@@ -1,16 +1,27 @@
+using System.Runtime.CompilerServices;
 using BtrfsWin.Core.BlockDev;
 
 namespace BtrfsWin.Core.Btrfs;
 
+[SkipLocalsInit]
 public sealed class ChunkMap
 {
-    private readonly List<ChunkItem> _chunks = [];
+    private readonly List<ChunkItem> _chunks;
     private readonly ulong _devId;
 
     public ChunkMap(ulong devId)
     {
         _devId = devId;
+        _chunks = [];
     }
+
+    private ChunkMap(ulong devId, List<ChunkItem> chunks)
+    {
+        _devId = devId;
+        _chunks = chunks;
+    }
+
+    public ChunkMap Clone() => new(_devId, new List<ChunkItem>(_chunks));
 
     public void Add(ChunkItem chunk)
     {
@@ -48,12 +59,14 @@ public sealed class ChunkMap
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ChunkItem FindChunk(ulong logical, ulong length)
     {
-        if (_chunks.Count == 0)
+        int count = _chunks.Count;
+        if (count == 0)
             throw new BtrfsException(BtrfsErrorKind.UnmappedLogical, $"btrfs: logical address 0x{logical:x} not mapped");
 
-        int lo = 0, hi = _chunks.Count;
+        int lo = 0, hi = count;
         while (lo < hi)
         {
             int mid = lo + ((hi - lo) >> 1);
@@ -72,7 +85,10 @@ public sealed class ChunkMap
         return c;
     }
 
-    public long[] MapPhysical(ulong logical, ulong length)
+    /// <summary>
+    /// Zero-allocation mapping into a caller-provided stackalloc span (returns stripe count).
+    /// </summary>
+    public int MapPhysical(ulong logical, ulong length, Span<long> dest)
     {
         var c = FindChunk(logical, length);
         ulong profile = c.Type & BtrfsConstants.BlockGroupProfileMask;
@@ -82,9 +98,10 @@ public sealed class ChunkMap
                 $"btrfs: chunk at 0x{c.Logical:x} has unsupported profile {BtrfsFormatting.BlockGroupFlagsString(c.Type)}");
         if (c.Stripes.Length == 0)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: chunk at 0x{c.Logical:x} has no stripes");
+        if (c.Stripes.Length > dest.Length)
+            throw new BtrfsException(BtrfsErrorKind.UnsupportedProfile, $"btrfs: chunk has {c.Stripes.Length} stripes");
 
         ulong rel = logical - c.Logical;
-        var offsets = new long[c.Stripes.Length];
         for (int i = 0; i < c.Stripes.Length; i++)
         {
             var s = c.Stripes[i];
@@ -92,20 +109,28 @@ public sealed class ChunkMap
                 throw new BtrfsException(
                     BtrfsErrorKind.UnsupportedProfile,
                     $"btrfs: stripe references devid={s.DevId} (expected single device {_devId})");
-            offsets[i] = checked((long)(s.Offset + rel));
+            dest[i] = checked((long)(s.Offset + rel));
         }
-        return offsets;
+        return c.Stripes.Length;
+    }
+
+    public long[] MapPhysical(ulong logical, ulong length)
+    {
+        Span<long> tmp = stackalloc long[4];
+        int count = MapPhysical(logical, length, tmp);
+        return tmp[..count].ToArray();
     }
 
     public void ReadLogical(IBlockDevice dev, ulong logical, Span<byte> buf, Action<ReadOnlySpan<byte>>? validate = null)
     {
-        var offsets = MapPhysical(logical, (ulong)buf.Length);
+        Span<long> offsets = stackalloc long[4];
+        int count = MapPhysical(logical, (ulong)buf.Length, offsets);
         Exception? lastErr = null;
-        foreach (long phys in offsets)
+        for (int i = 0; i < count; i++)
         {
             try
             {
-                dev.ReadAt(buf, phys);
+                dev.ReadAt(buf, offsets[i]);
                 validate?.Invoke(buf);
                 return;
             }
@@ -119,10 +144,9 @@ public sealed class ChunkMap
 
     public void WriteLogical(IBlockDevice dev, ulong logical, ReadOnlySpan<byte> data)
     {
-        var offsets = MapPhysical(logical, (ulong)data.Length);
-        foreach (long phys in offsets)
-        {
-            dev.WriteAt(data, phys);
-        }
+        Span<long> offsets = stackalloc long[4];
+        int count = MapPhysical(logical, (ulong)data.Length, offsets);
+        for (int i = 0; i < count; i++)
+            dev.WriteAt(data, offsets[i]);
     }
 }

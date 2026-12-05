@@ -72,7 +72,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  mv <image> <oldpath> <newpath>        Rename file or directory")
 	fmt.Fprintln(os.Stderr, "  truncate <image> <path> <size>        Truncate file to <size> bytes")
 	fmt.Fprintln(os.Stderr, "  symlink <image> <target> <linkpath>   Create symbolic link")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-volname NAME] [-debug] <image-or-dev> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-volname NAME] [-debug] <image-or-dev> <mountpoint>")
 }
 
 func openRW(imagePath string) (*btrfs.FS, blockdev.Device, error) {
@@ -368,6 +368,7 @@ func cmdSymlink(args []string) error {
 func cmdMount(args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
 	ro := fl.Bool("ro", false, "mount read-only")
+	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
 	volName := fl.String("volname", "", "override Windows volume label")
 	debugLog := fl.Bool("debug", false, "enable WinFsp debug log")
 	readyFile := fl.String("ready-file", "", "write effective mountpoint to this file once mounted")
@@ -377,7 +378,7 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-volname NAME] [-debug] [-ready-file PATH] [-stop-file PATH] <image-or-dev> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-volname NAME] [-debug] [-ready-file PATH] [-stop-file PATH] <image-or-dev> [mountpoint]")
 	}
 	src := rest[0]
 	mountPoint := ""
@@ -397,10 +398,17 @@ func cmdMount(args []string) error {
 	}
 	defer fs.Close()
 
+	if !*ro && *syncMode {
+		if err := fs.SetSyncMode(true); err != nil {
+			return err
+		}
+	}
+
 	host, err := winfsp.Mount(fs, dev, winfsp.MountOptions{
 		MountPoint: mountPoint,
 		VolumeName: *volName,
 		ReadOnly:   *ro,
+		SyncMode:   *syncMode,
 		DebugLog:   *debugLog,
 	})
 	if err != nil {
@@ -419,9 +427,11 @@ func cmdMount(args []string) error {
 		}
 	}
 
-	modeStr := "read-write"
+	modeStr := "read-write (writeback)"
 	if *ro {
 		modeStr = "read-only"
+	} else if *syncMode {
+		modeStr = "read-write (sync)"
 	}
 	fmt.Printf("Mounted %s at %s (%s). Press Ctrl+C to unmount.\n", src, effectiveMP, modeStr)
 

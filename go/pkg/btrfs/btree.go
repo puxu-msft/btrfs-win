@@ -16,9 +16,11 @@ type TreeNode struct {
 	Header  Header
 	Items   []LeafItem // populated when Header.Level == 0
 	KeyPtrs []KeyPtr   // populated when Header.Level > 0
+	rawBuf  []byte     // backing buffer sliced by zero-copy LeafItem.Data
 }
 
 // ParseTreeNode parses and validates a raw nodesize tree block.
+// The returned TreeNode takes ownership of raw so LeafItem.Data slices it with zero extra heap allocations.
 func ParseTreeNode(raw []byte, csumType uint16, expectedUUID [16]byte, expectedBytenr uint64) (*TreeNode, error) {
 	if len(raw) < HeaderSize {
 		return nil, fmt.Errorf("btrfs: tree block too short (%d)", len(raw))
@@ -38,7 +40,7 @@ func ParseTreeNode(raw []byte, csumType uint16, expectedUUID [16]byte, expectedB
 			hdr.Bytenr, FormatUUID(hdr.FSID), FormatUUID(expectedUUID))
 	}
 
-	node := &TreeNode{Header: hdr}
+	node := &TreeNode{Header: hdr, rawBuf: raw}
 	nodeSize := len(raw)
 
 	if hdr.Level == 0 {
@@ -56,11 +58,10 @@ func ParseTreeNode(raw []byte, csumType uint16, expectedUUID [16]byte, expectedB
 				return nil, fmt.Errorf("btrfs: leaf 0x%x item %d bounds [%d,%d) invalid (headersEnd=%d nodeSize=%d)",
 					hdr.Bytenr, i, dataStart, dataEnd, headersEnd, nodeSize)
 			}
-			data := make([]byte, ih.Size)
-			copy(data, raw[dataStart:dataEnd])
+			// Full slice expression caps capacity so appends never alias adjacent item bytes in rawBuf.
 			node.Items[i] = LeafItem{
 				Key:  ih.Key,
-				Data: data,
+				Data: raw[dataStart:dataEnd:dataEnd],
 			}
 		}
 	} else {
@@ -116,9 +117,15 @@ func MarshalTreeNode(node *TreeNode, nodeSize int, csumType uint16) ([]byte, err
 	return raw, nil
 }
 
-// readNode loads a tree node by logical address, using cache when available.
+// readNode loads a tree node by logical address, checking active uncommitted tx nodes first,
+// then the concurrent sharded LRU nodeCache. Safe under fs.mu.RLock() and fs.mu.Lock().
 func (fs *FS) readNode(logical uint64) (*TreeNode, error) {
-	if cached, ok := fs.nodeCache[logical]; ok {
+	if fs.activeTx != nil {
+		if n, ok := fs.activeTx.dirtyNodes[logical]; ok {
+			return n, nil
+		}
+	}
+	if cached, ok := fs.nodeCache.Get(logical); ok {
 		return cached, nil
 	}
 	buf := make([]byte, fs.sb.NodeSize)
@@ -135,7 +142,7 @@ func (fs *FS) readNode(logical uint64) (*TreeNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	fs.nodeCache[logical] = parsed
+	fs.nodeCache.Put(logical, parsed)
 	return parsed, nil
 }
 

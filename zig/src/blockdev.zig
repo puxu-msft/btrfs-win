@@ -116,6 +116,23 @@ const FILE_BEGIN: DWORD = 0;
 const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: DWORD = 0x000700a0;
 const IOCTL_DISK_GET_LENGTH_INFO: DWORD = 0x0007405c;
 
+const OVERLAPPED = extern struct {
+    internal: usize = 0,
+    internal_high: usize = 0,
+    offset: u32 = 0,
+    offset_high: u32 = 0,
+    h_event: ?HANDLE = null,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(OVERLAPPED) == 32);
+        std.debug.assert(@offsetOf(OVERLAPPED, "offset") == 16);
+        std.debug.assert(@offsetOf(OVERLAPPED, "offset_high") == 20);
+        std.debug.assert(@offsetOf(OVERLAPPED, "h_event") == 24);
+    }
+}
+
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: DWORD,
@@ -131,7 +148,7 @@ extern "kernel32" fn ReadFile(
     lpBuffer: [*]u8,
     nNumberOfBytesToRead: DWORD,
     lpNumberOfBytesRead: ?*DWORD,
-    lpOverlapped: ?*anyopaque,
+    lpOverlapped: ?*OVERLAPPED,
 ) callconv(.winapi) BOOL;
 
 extern "kernel32" fn WriteFile(
@@ -139,7 +156,7 @@ extern "kernel32" fn WriteFile(
     lpBuffer: [*]const u8,
     nNumberOfBytesToWrite: DWORD,
     lpNumberOfBytesWritten: ?*DWORD,
-    lpOverlapped: ?*anyopaque,
+    lpOverlapped: ?*OVERLAPPED,
 ) callconv(.winapi) BOOL;
 
 extern "kernel32" fn SetFilePointerEx(
@@ -167,6 +184,45 @@ extern "kernel32" fn DeviceIoControl(
     lpBytesReturned: ?*DWORD,
     lpOverlapped: ?*anyopaque,
 ) callconv(.winapi) BOOL;
+
+/// Single-syscall positional read using synchronous HANDLE + stack OVERLAPPED offset.
+/// Preserves host NTFS Cache Manager read-ahead and avoids ERROR_IO_PENDING + event overhead.
+fn readPositionalExact(handle: HANDLE, buf: []u8, off: u64) Error!void {
+    var total: usize = 0;
+    while (total < buf.len) {
+        const cur_off = off + total;
+        const chunk: DWORD = @intCast(@min(buf.len - total, 0x40000000));
+        var ov: OVERLAPPED = .{
+            .offset = @truncate(cur_off),
+            .offset_high = @truncate(cur_off >> 32),
+        };
+        var done: DWORD = 0;
+        if (ReadFile(handle, buf[total..].ptr, chunk, &done, &ov) == 0) {
+            return Error.IoFailed;
+        }
+        if (done == 0) return Error.IoFailed;
+        total += done;
+    }
+}
+
+/// Single-syscall positional write using synchronous HANDLE + stack OVERLAPPED offset.
+fn writePositionalExact(handle: HANDLE, data: []const u8, off: u64) Error!void {
+    var total: usize = 0;
+    while (total < data.len) {
+        const cur_off = off + total;
+        const chunk: DWORD = @intCast(@min(data.len - total, 0x40000000));
+        var ov: OVERLAPPED = .{
+            .offset = @truncate(cur_off),
+            .offset_high = @truncate(cur_off >> 32),
+        };
+        var done: DWORD = 0;
+        if (WriteFile(handle, data[total..].ptr, chunk, &done, &ov) == 0) {
+            return Error.IoFailed;
+        }
+        if (done == 0) return Error.IoFailed;
+        total += done;
+    }
+}
 
 fn utf8ToWideZ(allocator: std.mem.Allocator, s: []const u8) Error![:0]u16 {
     return std.unicode.wtf8ToWtf16LeAllocZ(allocator, s) catch |err| switch (err) {
@@ -234,10 +290,17 @@ pub const OpenedDevice = union(enum) {
     }
 };
 
-/// Regular disk image file backed by Win32 HANDLE (thread-safe via SRWLOCK).
+/// Regular disk image file backed by a 16-handle synchronous read pool + dedicated write handle.
+/// Each slot executes single-syscall ReadFile(OVERLAPPED) with zero cross-thread contention,
+/// zero ERROR_IO_PENDING event overhead, and full host NTFS Cache Manager sequential read-ahead!
 pub const FileDevice = struct {
-    lock: RwLock = .{},
-    handle: HANDLE,
+    const read_pool_size: usize = 16;
+    const pool_mask: u32 = (@as(u32, 1) << read_pool_size) - 1;
+
+    write_lock: RwLock = .{},
+    write_handle: HANDLE,
+    read_handles: [read_pool_size]HANDLE = @splat(INVALID_HANDLE_VALUE),
+    read_in_use: std.atomic.Value(u32) = .init(0),
     file_size: u64,
     sector_size: usize = default_sector_size,
     read_only: bool,
@@ -250,23 +313,51 @@ pub const FileDevice = struct {
         if (!read_only) access |= GENERIC_WRITE;
         const share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
-        const h = CreateFileW(wpath.ptr, access, share, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
-        if (h == INVALID_HANDLE_VALUE) {
+        const main_h = CreateFileW(
+            wpath.ptr,
+            access,
+            share,
+            null,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (main_h == INVALID_HANDLE_VALUE) {
             return Error.OpenFailed;
         }
 
         var sz: i64 = 0;
-        if (GetFileSizeEx(h, &sz) == 0 or sz < 0) {
-            _ = CloseHandle(h);
+        if (GetFileSizeEx(main_h, &sz) == 0 or sz < 0) {
+            _ = CloseHandle(main_h);
             return Error.IoFailed;
         }
 
-        return .{
-            .handle = h,
+        var dev: FileDevice = .{
+            .write_handle = main_h,
             .file_size = @intCast(sz),
             .sector_size = default_sector_size,
             .read_only = read_only,
         };
+
+        for (0..read_pool_size) |i| {
+            const rh = CreateFileW(
+                wpath.ptr,
+                GENERIC_READ,
+                share,
+                null,
+                OPEN_EXISTING,
+                FILE_ATTRIBUTE_NORMAL,
+                null,
+            );
+            if (rh == INVALID_HANDLE_VALUE) {
+                for (0..i) |j| _ = CloseHandle(dev.read_handles[j]);
+                _ = CloseHandle(main_h);
+                return Error.OpenFailed;
+            }
+            dev.read_handles[i] = rh;
+        }
+
+        return dev;
     }
 
     pub fn device(self: *FileDevice) Device {
@@ -274,11 +365,17 @@ pub const FileDevice = struct {
     }
 
     pub fn close(self: *FileDevice) void {
-        self.lock.lockExclusive();
-        defer self.lock.unlockExclusive();
-        if (self.handle != INVALID_HANDLE_VALUE) {
-            _ = CloseHandle(self.handle);
-            self.handle = INVALID_HANDLE_VALUE;
+        self.write_lock.lockExclusive();
+        defer self.write_lock.unlockExclusive();
+        for (&self.read_handles) |*rh| {
+            if (rh.* != INVALID_HANDLE_VALUE) {
+                _ = CloseHandle(rh.*);
+                rh.* = INVALID_HANDLE_VALUE;
+            }
+        }
+        if (self.write_handle != INVALID_HANDLE_VALUE) {
+            _ = CloseHandle(self.write_handle);
+            self.write_handle = INVALID_HANDLE_VALUE;
         }
     }
 
@@ -296,9 +393,31 @@ pub const FileDevice = struct {
         const self: *FileDevice = @ptrCast(@alignCast(ctx));
         if (buf.len == 0) return 0;
         if (off > self.file_size or buf.len > self.file_size - off) return Error.OutOfBounds;
-        self.lock.lockExclusive();
-        defer self.lock.unlockExclusive();
-        try seekAndReadExact(self.handle, buf, off);
+
+        // Lock-free atomic slot claim: always prefers slot 0 for single-threaded sequential read-ahead locality!
+        var claimed: ?u5 = null;
+        while (true) {
+            const mask = self.read_in_use.load(.acquire);
+            const free_mask = (~mask) & pool_mask;
+            if (free_mask == 0) break;
+            const idx: u5 = @intCast(@ctz(free_mask));
+            const bit: u32 = @as(u32, 1) << idx;
+            if (self.read_in_use.cmpxchgWeak(mask, mask | bit, .acq_rel, .acquire) == null) {
+                claimed = idx;
+                break;
+            }
+        }
+
+        if (claimed) |idx| {
+            defer _ = self.read_in_use.fetchAnd(~(@as(u32, 1) << idx), .release);
+            try readPositionalExact(self.read_handles[idx], buf, off);
+            return buf.len;
+        }
+
+        // >16 concurrent readers fallback: serialize on dedicated write_handle (also opened with GENERIC_READ).
+        self.write_lock.lockExclusive();
+        defer self.write_lock.unlockExclusive();
+        try readPositionalExact(self.write_handle, buf, off);
         return buf.len;
     }
 
@@ -307,9 +426,9 @@ pub const FileDevice = struct {
         if (self.read_only) return Error.ReadOnly;
         if (data.len == 0) return 0;
         if (off > self.file_size or data.len > self.file_size - off) return Error.OutOfBounds;
-        self.lock.lockExclusive();
-        defer self.lock.unlockExclusive();
-        try seekAndWriteExact(self.handle, data, off);
+        self.write_lock.lockExclusive();
+        defer self.write_lock.unlockExclusive();
+        try writePositionalExact(self.write_handle, data, off);
         return data.len;
     }
 
@@ -331,9 +450,9 @@ pub const FileDevice = struct {
     fn syncImpl(ctx: *anyopaque) Error!void {
         const self: *FileDevice = @ptrCast(@alignCast(ctx));
         if (self.read_only) return;
-        self.lock.lockExclusive();
-        defer self.lock.unlockExclusive();
-        if (FlushFileBuffers(self.handle) == 0) return Error.IoFailed;
+        self.write_lock.lockExclusive();
+        defer self.write_lock.unlockExclusive();
+        if (FlushFileBuffers(self.write_handle) == 0) return Error.IoFailed;
     }
 
     fn closeImpl(ctx: *anyopaque) void {
@@ -600,4 +719,48 @@ test "MemoryDevice read/write/bounds/readonly" {
 
     var ro_dev = MemoryDevice.init(&backing, 512, true);
     try std.testing.expectError(Error.ReadOnly, ro_dev.device().writeAt("x", 0));
+}
+
+test "FileDevice lock-free OVERLAPPED concurrent reads" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-opt");
+    const path = "..\\tmp\\zig-opt\\overlapped_test.bin";
+
+    const total_size: usize = 256 * 1024;
+    const data = try alloc.alloc(u8, total_size);
+    defer alloc.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate((i *% 251) +% 7);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
+
+    var fd = try FileDevice.open(alloc, path, true);
+    defer fd.close();
+    const dev = fd.device();
+
+    const Worker = struct {
+        fn run(d: Device, expected: []const u8, seed: usize, failed: *std.atomic.Value(bool)) void {
+            var buf: [4096]u8 = undefined;
+            var i: usize = 0;
+            while (i < 200) : (i += 1) {
+                const off: usize = ((seed * 4096) +% (i * 131)) % (expected.len - buf.len);
+                const n = d.readAt(&buf, off) catch {
+                    failed.store(true, .release);
+                    return;
+                };
+                if (n != buf.len or !std.mem.eql(u8, &buf, expected[off .. off + buf.len])) {
+                    failed.store(true, .release);
+                    return;
+                }
+            }
+        }
+    };
+
+    var failed: std.atomic.Value(bool) = .init(false);
+    var threads: [8]std.Thread = undefined;
+    for (&threads, 0..) |*t, idx| {
+        t.* = try std.Thread.spawn(.{}, Worker.run, .{ dev, data, idx, &failed });
+    }
+    for (&threads) |*t| t.join();
+    try std.testing.expect(!failed.load(.acquire));
 }

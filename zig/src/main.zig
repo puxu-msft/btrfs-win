@@ -95,7 +95,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  mv <image> <oldpath> <newpath>        Rename file or directory
         \\  truncate <image> <path> <size>        Truncate file to <size> bytes
         \\  symlink <image> <target> <linkpath>   Create symbolic link
-        \\  mount [-ro] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]
+        \\  mount [-ro] [-sync] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]
         \\
     );
 }
@@ -386,6 +386,7 @@ fn cmdSymlink(allocator: std.mem.Allocator, args: []const []const u8) !void {
 
 fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var ro = false;
+    var strict_sync = false;
     var debug_log = false;
     var vol_name: []const u8 = "";
     var ready_file: []const u8 = "";
@@ -399,6 +400,8 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         const a = args[i];
         if (isFlag(a, "ro")) {
             ro = true;
+        } else if (isFlag(a, "sync")) {
+            strict_sync = true;
         } else if (isFlag(a, "debug")) {
             debug_log = true;
         } else if (isFlag(a, "volname")) {
@@ -425,13 +428,18 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     var dev_holder = try blockdev.OpenedDevice.open(allocator, src, ro);
     defer dev_holder.close();
 
-    const fs = try btrfs.FS.open(allocator, dev_holder.device());
+    const use_writeback = !ro and !strict_sync;
+    const fs = try btrfs.FS.openWithOptions(allocator, dev_holder.device(), .{
+        .writeback = use_writeback,
+    });
     defer fs.close();
 
     const host = try winfsp.Host.mount(allocator, fs, dev_holder.device(), .{
         .mount_point = mount_point,
         .volume_name = vol_name,
         .read_only = ro,
+        .writeback = use_writeback,
+        .sync_mode = strict_sync,
         .debug_log = debug_log,
     });
     defer host.deinit();
@@ -453,7 +461,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         }
     }
 
-    const mode_str = if (ro) "read-only" else "read-write";
+    const mode_str = if (ro) "read-only" else if (use_writeback) "read-write, writeback" else "read-write, sync";
     try out.print("Mounted {s} at {s} ({s}). Press Ctrl+C to unmount.\n", .{ src, eff_mp, mode_str });
     try out.flush();
 

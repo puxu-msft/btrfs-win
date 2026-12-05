@@ -1,0 +1,309 @@
+const std = @import("std");
+const ondisk = @import("ondisk.zig");
+
+pub const FileKey = struct {
+    subvol_id: u64,
+    ino: u64,
+};
+
+/// Maximum contiguous run size before splitting into a new run (matches 8 MiB extent target).
+pub const max_run_bytes: usize = 8 * 1024 * 1024;
+
+pub const DirtyRun = struct {
+    offset: u64,
+    data: std.ArrayList(u8) = .empty,
+
+    pub inline fn end(self: *const DirtyRun) u64 {
+        return self.offset + self.data.items.len;
+    }
+
+    pub fn deinit(self: *DirtyRun, allocator: std.mem.Allocator) void {
+        self.data.deinit(allocator);
+    }
+};
+
+/// Per-file writeback buffer supporting coalesced sequential writes, random in-place overwrites,
+/// sparse writes, truncates (shrink + regrow), metadata updates, and exact read-your-own-writes.
+pub const DirtyFile = struct {
+    subvol_id: u64,
+    ino: u64,
+    committed_size: u64,
+    min_disk_size: u64,
+    virtual_size: u64,
+    size_dirty: bool = false,
+
+    atime: ?ondisk.Timespec = null,
+    mtime: ?ondisk.Timespec = null,
+    ctime: ?ondisk.Timespec = null,
+    perm: ?u32 = null, // POSIX permission bits 0o7777
+
+    runs: std.ArrayList(DirtyRun) = .empty,
+    buffered_bytes: usize = 0,
+    first_dirty_tick_ms: u64 = 0,
+
+    pub fn init(subvol_id: u64, ino: u64, committed_size: u64, tick_ms: u64) DirtyFile {
+        return .{
+            .subvol_id = subvol_id,
+            .ino = ino,
+            .committed_size = committed_size,
+            .min_disk_size = committed_size,
+            .virtual_size = committed_size,
+            .first_dirty_tick_ms = tick_ms,
+        };
+    }
+
+    pub fn deinit(self: *DirtyFile, allocator: std.mem.Allocator) void {
+        for (self.runs.items) |*r| r.deinit(allocator);
+        self.runs.deinit(allocator);
+        self.buffered_bytes = 0;
+    }
+
+    /// Buffers `data` at `[off, off + data.len)` and returns the net delta in buffered bytes.
+    pub fn write(self: *DirtyFile, allocator: std.mem.Allocator, off: u64, data: []const u8, now: ondisk.Timespec) std.mem.Allocator.Error!isize {
+        if (data.len == 0) return 0;
+        const old_bytes = self.buffered_bytes;
+        const write_end = off + data.len;
+
+        // Fast path 1: sequential append or disjoint write at/after end of last run.
+        if (self.runs.items.len == 0) {
+            var run: DirtyRun = .{ .offset = off };
+            errdefer run.deinit(allocator);
+            try run.data.ensureTotalCapacity(allocator, @max(data.len, 65536));
+            run.data.appendSliceAssumeCapacity(data);
+            try self.runs.append(allocator, run);
+            self.buffered_bytes += data.len;
+        } else {
+            const last = &self.runs.items[self.runs.items.len - 1];
+            if (off == last.end() and last.data.items.len + data.len <= max_run_bytes) {
+                try last.data.appendSlice(allocator, data);
+                self.buffered_bytes += data.len;
+            } else if (off >= last.end()) {
+                var run: DirtyRun = .{ .offset = off };
+                errdefer run.deinit(allocator);
+                try run.data.ensureTotalCapacity(allocator, @max(data.len, 65536));
+                run.data.appendSliceAssumeCapacity(data);
+                try self.runs.append(allocator, run);
+                self.buffered_bytes += data.len;
+            } else {
+                try self.writeGeneral(allocator, off, data);
+            }
+        }
+
+        if (write_end > self.virtual_size) {
+            self.virtual_size = write_end;
+            self.size_dirty = true;
+        }
+        self.mtime = now;
+        self.ctime = now;
+        return @as(isize, @intCast(self.buffered_bytes)) - @as(isize, @intCast(old_bytes));
+    }
+
+    fn writeGeneral(self: *DirtyFile, allocator: std.mem.Allocator, off: u64, data: []const u8) std.mem.Allocator.Error!void {
+        const write_end = off + data.len;
+
+        // Binary search: first run with run.end() >= off (adjacent or overlapping).
+        var lo: usize = 0;
+        var hi: usize = self.runs.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.runs.items[mid].end() < off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        const first = lo;
+
+        // Find end of runs that touch or overlap [off, write_end].
+        var last = first;
+        while (last < self.runs.items.len and self.runs.items[last].offset <= write_end) : (last += 1) {}
+
+        // Disjoint insertion before `first`.
+        if (first == last) {
+            var run: DirtyRun = .{ .offset = off };
+            errdefer run.deinit(allocator);
+            try run.data.appendSlice(allocator, data);
+            try self.runs.insert(allocator, first, run);
+            self.buffered_bytes += data.len;
+            return;
+        }
+
+        // Fast in-place overwrite inside a single existing run (zero allocation!).
+        if (last == first + 1) {
+            const r = &self.runs.items[first];
+            if (off >= r.offset and write_end <= r.end()) {
+                const rel: usize = @intCast(off - r.offset);
+                @memcpy(r.data.items[rel .. rel + data.len], data);
+                return;
+            }
+            if (off >= r.offset and write_end - r.offset <= max_run_bytes) {
+                const new_len: usize = @intCast(write_end - r.offset);
+                const extra = new_len - r.data.items.len;
+                try r.data.resize(allocator, new_len);
+                const rel: usize = @intCast(off - r.offset);
+                @memcpy(r.data.items[rel .. rel + data.len], data);
+                self.buffered_bytes += extra;
+                return;
+            }
+        }
+
+        // Merge [first..last) with [off, write_end). Every byte in [merged_start, merged_end)
+        // is covered by either an existing run in [first..last) or the new write (connected union).
+        const merged_start = @min(off, self.runs.items[first].offset);
+        const merged_end = @max(write_end, self.runs.items[last - 1].end());
+        const merged_len: usize = @intCast(merged_end - merged_start);
+
+        var merged_data: std.ArrayList(u8) = .empty;
+        errdefer merged_data.deinit(allocator);
+        try merged_data.resize(allocator, merged_len);
+
+        var old_span_bytes: usize = 0;
+        for (self.runs.items[first..last]) |r| {
+            const dst_off: usize = @intCast(r.offset - merged_start);
+            @memcpy(merged_data.items[dst_off .. dst_off + r.data.items.len], r.data.items);
+            old_span_bytes += r.data.items.len;
+        }
+        const new_rel: usize = @intCast(off - merged_start);
+        @memcpy(merged_data.items[new_rel .. new_rel + data.len], data);
+
+        // Replace runs[first..last) with the merged run.
+        for (self.runs.items[first..last]) |*r| r.deinit(allocator);
+        self.runs.items[first] = .{ .offset = merged_start, .data = merged_data };
+        const remove_count = last - first - 1;
+        if (remove_count > 0) {
+            const tail_start = first + 1 + remove_count;
+            const tail_len = self.runs.items.len - tail_start;
+            if (tail_len > 0) {
+                std.mem.copyForwards(DirtyRun, self.runs.items[first + 1 .. first + 1 + tail_len], self.runs.items[tail_start..]);
+            }
+            self.runs.shrinkRetainingCapacity(self.runs.items.len - remove_count);
+        }
+
+        self.buffered_bytes = self.buffered_bytes - old_span_bytes + merged_len;
+    }
+
+    /// Applies truncate to `new_size` in memory and returns net delta in buffered bytes.
+    pub fn truncate(self: *DirtyFile, allocator: std.mem.Allocator, new_size: u64, now: ondisk.Timespec) isize {
+        if (new_size == self.virtual_size) return 0;
+        const old_bytes = self.buffered_bytes;
+
+        if (new_size < self.virtual_size) {
+            var keep: usize = self.runs.items.len;
+            while (keep > 0) {
+                const r = &self.runs.items[keep - 1];
+                if (r.offset >= new_size) {
+                    self.buffered_bytes -= r.data.items.len;
+                    r.deinit(allocator);
+                    keep -= 1;
+                } else if (r.end() > new_size) {
+                    const keep_len: usize = @intCast(new_size - r.offset);
+                    self.buffered_bytes -= (r.data.items.len - keep_len);
+                    r.data.shrinkRetainingCapacity(keep_len);
+                    break;
+                } else {
+                    break;
+                }
+            }
+            self.runs.shrinkRetainingCapacity(keep);
+            if (new_size < self.min_disk_size) {
+                self.min_disk_size = new_size;
+            }
+        }
+
+        self.virtual_size = new_size;
+        self.size_dirty = true;
+        self.mtime = now;
+        self.ctime = now;
+        return @as(isize, @intCast(self.buffered_bytes)) - @as(isize, @intCast(old_bytes));
+    }
+
+    /// Returns true if `[off, off + len)` is completely covered by a single buffered DirtyRun.
+    pub fn findCoveringRun(self: *const DirtyFile, off: u64, len: usize) ?*const DirtyRun {
+        if (self.runs.items.len == 0 or len == 0) return null;
+        const end_off = off + len;
+        var lo: usize = 0;
+        var hi: usize = self.runs.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.runs.items[mid].offset <= off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const r = &self.runs.items[lo - 1];
+        if (r.offset <= off and r.end() >= end_off) return r;
+        return null;
+    }
+
+    /// Overlays all dirty bytes overlapping `[off, off + out.len)` onto `out`.
+    pub fn overlayRead(self: *const DirtyFile, off: u64, out: []u8) void {
+        if (self.runs.items.len == 0 or out.len == 0) return;
+        const end_off = off + out.len;
+
+        // Binary search first run with run.end() > off.
+        var lo: usize = 0;
+        var hi: usize = self.runs.items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (self.runs.items[mid].end() <= off) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+
+        var idx = lo;
+        while (idx < self.runs.items.len) : (idx += 1) {
+            const r = &self.runs.items[idx];
+            if (r.offset >= end_off) break;
+            const ov_start = @max(r.offset, off);
+            const ov_end = @min(r.end(), end_off);
+            if (ov_end <= ov_start) continue;
+            const src_off: usize = @intCast(ov_start - r.offset);
+            const dst_off: usize = @intCast(ov_start - off);
+            const n: usize = @intCast(ov_end - ov_start);
+            @memcpy(out[dst_off .. dst_off + n], r.data.items[src_off .. src_off + n]);
+        }
+    }
+};
+
+test "DirtyFile coalescing, random overwrite, truncate shrink+regrow, and overlayRead" {
+    const alloc = std.testing.allocator;
+    const now: ondisk.Timespec = .{ .sec = 1000, .nsec = 0 };
+
+    var df = DirtyFile.init(5, 256, 20000, 0);
+    defer df.deinit(alloc);
+
+    // Coalesced sequential writes -> single run
+    _ = try df.write(alloc, 0, "aaaa", now);
+    _ = try df.write(alloc, 4, "bbbb", now);
+    _ = try df.write(alloc, 8, "cccc", now);
+    try std.testing.expectEqual(@as(usize, 1), df.runs.items.len);
+    try std.testing.expectEqual(@as(usize, 12), df.buffered_bytes);
+
+    // Mid-run in-place overwrite
+    _ = try df.write(alloc, 2, "XXXX", now);
+    try std.testing.expectEqual(@as(usize, 1), df.runs.items.len);
+    try std.testing.expectEqualStrings("aaXXXXbbcccc", df.runs.items[0].data.items);
+
+    // Disjoint run + bridging write merges both runs
+    _ = try df.write(alloc, 20, "ZZZZ", now);
+    try std.testing.expectEqual(@as(usize, 2), df.runs.items.len);
+    _ = try df.write(alloc, 10, "0123456789AB", now);
+    try std.testing.expectEqual(@as(usize, 1), df.runs.items.len);
+    try std.testing.expectEqualStrings("aaXXXXbbcc0123456789ABZZ", df.runs.items[0].data.items);
+
+    // Truncate shrink + regrow
+    _ = df.truncate(alloc, 6, now);
+    try std.testing.expectEqual(@as(u64, 6), df.min_disk_size);
+    try std.testing.expectEqual(@as(u64, 6), df.virtual_size);
+    _ = df.truncate(alloc, 10, now);
+    try std.testing.expectEqual(@as(u64, 6), df.min_disk_size);
+    try std.testing.expectEqual(@as(u64, 10), df.virtual_size);
+
+    var out: [10]u8 = @splat(0);
+    df.overlayRead(0, &out);
+    try std.testing.expectEqualSlices(u8, "aaXXXX\x00\x00\x00\x00", &out);
+}

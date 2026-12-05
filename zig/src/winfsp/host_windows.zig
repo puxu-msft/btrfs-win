@@ -4,6 +4,7 @@ const btrfs = @import("../btrfs/btrfs.zig");
 const abi = @import("abi.zig");
 
 const HANDLE = std.os.windows.HANDLE;
+const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 const HMODULE = *anyopaque;
 const HKEY = *anyopaque;
 const DWORD = u32;
@@ -18,6 +19,15 @@ const REG_EXPAND_SZ: DWORD = 2;
 const SDDL_REVISION_1: DWORD = 1;
 const INFINITE: DWORD = 0xFFFFFFFF;
 
+const GENERIC_READ: DWORD = 0x80000000;
+const GENERIC_WRITE: DWORD = 0x40000000;
+const FILE_SHARE_READ: DWORD = 0x00000001;
+const FILE_SHARE_WRITE: DWORD = 0x00000002;
+const FILE_SHARE_DELETE: DWORD = 0x00000004;
+const OPEN_EXISTING: DWORD = 3;
+const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
+const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+
 extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
@@ -25,6 +35,17 @@ extern "kernel32" fn CreateEventW(lpAttr: ?*anyopaque, bManualReset: BOOL, bInit
 extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
 extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+extern "kernel32" fn CreateFileW(
+    lpFileName: [*:0]const u16,
+    dwDesiredAccess: DWORD,
+    dwShareMode: DWORD,
+    lpSecurityAttributes: ?*anyopaque,
+    dwCreationDisposition: DWORD,
+    dwFlagsAndAttributes: DWORD,
+    hTemplateFile: ?HANDLE,
+) callconv(.winapi) HANDLE;
+extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) callconv(.winapi) BOOL;
 
 extern "advapi32" fn RegOpenKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, ulOptions: DWORD, samDesired: DWORD, phkResult: *HKEY) callconv(.winapi) LONG;
 extern "advapi32" fn RegQueryValueExW(hKey: HKEY, lpValueName: [*:0]const u16, lpReserved: ?*DWORD, lpType: ?*DWORD, lpData: ?[*]u8, lpcbData: ?*DWORD) callconv(.winapi) LONG;
@@ -40,6 +61,9 @@ pub const MountOptions = struct {
     mount_point: []const u8 = "",
     volume_name: []const u8 = "",
     read_only: bool = false,
+    writeback: bool = true,
+    sync_mode: bool = false,
+    flush_interval_ms: u64 = 1000,
     debug_log: bool = false,
 };
 
@@ -108,7 +132,6 @@ fn queryInstallDirFromReg(allocator: std.mem.Allocator, subkey: [*:0]const u16, 
         allocator.free(buf);
         return null;
     }
-    // Strip trailing NULs
     var end: usize = out_len / 2;
     while (end > 0 and buf[end - 1] == 0) : (end -= 1) {}
     const trimmed = allocator.realloc(buf, end) catch buf[0..end];
@@ -191,12 +214,94 @@ fn buildDefaultSD(allocator: std.mem.Allocator) WinFspError![]u8 {
     return out;
 }
 
-const OpenHandle = struct {
-    path: []u8,
-    is_dir: bool,
+/// Pre-sorted, pre-encoded directory entry row cached on directory FileNode for O(1) paginated ReadDirectory.
+const DirRow = struct {
+    name: []u8,
+    name_u16: []u16,
+    file_info: abi.FileInfo,
+
+    fn deinit(self: *DirRow, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.name_u16);
+    }
 };
 
-const ResolveError = error{ParentPathNotFound};
+const DirSnapshot = struct {
+    rows: []DirRow = &.{},
+    last_idx: ?usize = null,
+
+    fn deinit(self: *DirSnapshot, allocator: std.mem.Allocator) void {
+        for (self.rows) |*r| r.deinit(allocator);
+        if (self.rows.len > 0) allocator.free(self.rows);
+        self.rows = &.{};
+        self.last_idx = null;
+    }
+};
+
+const NodeKey = struct {
+    subvol_id: u64,
+    ino: u64,
+};
+
+/// Refcounted WinFsp FileNode uniquely identifying one open (subvol_id, ino).
+/// Returning the exact same *FileNode pointer across concurrent or repeated opens lets
+/// WinFsp FSD and Windows Cache Manager share FCB state, retain clean page cache across opens,
+/// and accelerate I/O via CcReadAhead + FspFastIoRead/Write!
+const FileNode = struct {
+    lock: blockdev.RwLock = .{}, // only protects mutable `path` and `dir_snap`
+    ref_count: u32 = 1, // protected by Host.handle_lock
+    deleted: bool = false, // protected by Host.handle_lock
+    path: []u8,
+    subvol_id: u64,
+    ino: u64,
+    is_dir: bool,
+    is_empty_subvol_stub: bool,
+    is_hidden: std.atomic.Value(bool),
+    dir_snap: ?DirSnapshot = null,
+
+    fn baseNameHint(self: *const FileNode) []const u8 {
+        return if (self.is_hidden.load(.monotonic)) ".h" else "f";
+    }
+
+    fn copyPath(self: *FileNode, allocator: std.mem.Allocator) ![]u8 {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return allocator.dupe(u8, self.path);
+    }
+
+    fn setPath(self: *FileNode, allocator: std.mem.Allocator, new_path: []const u8) void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        if (std.mem.eql(u8, self.path, new_path)) return;
+        if (allocator.dupe(u8, new_path)) |np| {
+            allocator.free(self.path);
+            self.path = np;
+            self.is_hidden.store(isHiddenName(np), .monotonic);
+            if (self.dir_snap) |*snap| {
+                snap.deinit(allocator);
+                self.dir_snap = null;
+            }
+        } else |_| {}
+    }
+
+    fn deinit(self: *FileNode, allocator: std.mem.Allocator) void {
+        if (self.dir_snap) |*snap| snap.deinit(allocator);
+        allocator.free(self.path);
+    }
+};
+
+fn isHiddenName(p: []const u8) bool {
+    const base = baseNameOf(p);
+    return base.len > 0 and base[0] == '.' and !std.mem.eql(u8, base, ".") and !std.mem.eql(u8, base, "..");
+}
+
+fn baseNameOf(p: []const u8) []const u8 {
+    if (std.mem.eql(u8, p, "/")) return "/";
+    if (std.mem.lastIndexOfScalar(u8, p, '/')) |idx| {
+        return p[idx + 1 ..];
+    }
+    return p;
+}
 
 pub const Host = struct {
     allocator: std.mem.Allocator,
@@ -204,6 +309,9 @@ pub const Host = struct {
     fs: *btrfs.FS,
     dev: blockdev.Device,
     read_only: bool,
+    writeback: bool,
+    sync_mode: bool,
+    flush_interval_ms: u64,
     sector_size: u64,
     vol_label: []u8,
     mount_point_req: []u8,
@@ -213,12 +321,47 @@ pub const Host = struct {
     params: abi.VolumeParams = .{},
     iface: abi.FileSystemInterface = .{},
 
+    // Registry of live *FileNode objects (shared by NodeKey{subvol_id, ino}); untouched on Read/Write/GetFileInfo!
     handle_lock: blockdev.RwLock = .{},
-    next_handle: std.atomic.Value(usize) = .init(0),
-    handles: std.AutoHashMapUnmanaged(usize, *OpenHandle) = .empty,
+    handles: std.AutoHashMapUnmanaged(*FileNode, void) = .empty,
+    nodes_by_ino: std.AutoHashMapUnmanaged(NodeKey, *FileNode) = .empty,
 
+    flusher_thread: ?std.Thread = null,
+    stopping: std.atomic.Value(bool) = .init(false),
     stopped_event: HANDLE,
     stopped: std.atomic.Value(bool) = .init(false),
+
+    pub fn buildVolumeParams(sb: btrfs.ondisk.Superblock, read_only: bool, sync_mode: bool) abi.VolumeParams {
+        // Standard WinFsp FileNode model (UmFileContextIsUserContext2 = 0) + AllowOpenInKernelMode +
+        // PostDispositionWhenNecessaryOnly, without FlushAndPurgeOnCleanup so Windows Cache Manager
+        // retains clean pages across opens and activates CcReadAhead + FspFastIoRead/Write!
+        var flags: u32 = abi.vol_flag_case_preserved_names |
+            abi.vol_flag_unicode_on_disk |
+            abi.vol_flag_post_cleanup_when_modified_only |
+            abi.vol_flag_post_disposition_when_necessary_only |
+            abi.vol_flag_allow_open_in_kernel_mode;
+        if (read_only) flags |= abi.vol_flag_read_only_volume;
+
+        // FileInfoTimeout = INFINITE (0xFFFFFFFF) enables full Windows Cache Manager (FO_CACHE_SUPPORTED)
+        // because our Btrfs engine exclusively owns the backing image/device (just like NTFS & memfs).
+        // In -sync mode, use 1000ms so writes bypass Cache Manager lazy writer and commit synchronously.
+        // Keep VolumeInfoTimeout at 1000ms via V1 flags so free-space queries stay fresh.
+        const file_info_timeout: u32 = if (!read_only and sync_mode) 1000 else INFINITE;
+        var params: abi.VolumeParams = .{
+            .version = @sizeOf(abi.VolumeParams), // V1 VolumeParams (504 bytes)
+            .sector_size = @intCast(sb.sectorsize),
+            .sectors_per_allocation_unit = 1,
+            .max_component_length = 255,
+            .volume_creation_time = abi.timespecToFileTime(btrfs.ondisk.Timespec.nowUtc()),
+            .volume_serial_number = std.mem.readInt(u32, sb.fsid[0..4], .little),
+            .file_info_timeout = file_info_timeout,
+            .flags = flags,
+            .flags_v1 = abi.vol_flag_v1_volume_info_timeout_valid,
+            .volume_info_timeout = 1000,
+        };
+        _ = abi.copyUtf16Fixed(&params.file_system_name, "Btrfs");
+        return params;
+    }
 
     pub fn mount(allocator: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, opts: MountOptions) !*Host {
         const api = try loadWinFspApi(allocator);
@@ -227,6 +370,10 @@ pub const Host = struct {
 
         const sb = fs.superblock();
         const read_only = opts.read_only or dev.readOnly();
+        const sync_mode = opts.sync_mode or !opts.writeback;
+        const writeback = !read_only and !sync_mode;
+        fs.setWriteback(writeback);
+
         const raw_label = if (opts.volume_name.len > 0)
             opts.volume_name
         else if (sb.labelSlice().len > 0)
@@ -246,36 +393,20 @@ pub const Host = struct {
         const host = try allocator.create(Host);
         errdefer allocator.destroy(host);
 
-        var flags: u32 = abi.vol_flag_case_preserved_names |
-            abi.vol_flag_unicode_on_disk |
-            abi.vol_flag_post_cleanup_when_modified_only |
-            abi.vol_flag_flush_and_purge_on_cleanup |
-            abi.vol_flag_um_file_context_is_user_context2;
-        if (read_only) flags |= abi.vol_flag_read_only_volume;
-
-        var params: abi.VolumeParams = .{
-            .version = 0,
-            .sector_size = @intCast(sb.sectorsize),
-            .sectors_per_allocation_unit = 1,
-            .max_component_length = 255,
-            .volume_creation_time = abi.timespecToFileTime(btrfs.ondisk.Timespec.nowUtc()),
-            .volume_serial_number = std.mem.readInt(u32, sb.fsid[0..4], .little),
-            .file_info_timeout = 1000,
-            .flags = flags,
-        };
-        _ = abi.copyUtf16Fixed(&params.file_system_name, "Btrfs");
-
         host.* = .{
             .allocator = allocator,
             .api = api,
             .fs = fs,
             .dev = dev,
             .read_only = read_only,
+            .writeback = writeback,
+            .sync_mode = sync_mode,
+            .flush_interval_ms = if (opts.flush_interval_ms == 0) 1000 else opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
             .mount_point_req = mp_req,
             .default_sd = sd_bytes,
-            .params = params,
+            .params = buildVolumeParams(sb, read_only, sync_mode),
             .iface = .{
                 .get_volume_info = cbGetVolumeInfo,
                 .get_security_by_name = cbGetSecurityByName,
@@ -316,8 +447,9 @@ pub const Host = struct {
             }
         }
 
+        // Fine-grained guard strategy allows multi-threaded concurrent reads across WinFsp worker threads.
         if (api.fs_set_guard_strategy_f) |set_guard| {
-            set_guard(fs_ptr.?, abi.op_guard_strategy_coarse);
+            set_guard(fs_ptr.?, abi.op_guard_strategy_fine);
         }
         if (opts.debug_log) {
             if (api.fs_set_debug_log_f) |set_dbg| {
@@ -346,7 +478,19 @@ pub const Host = struct {
             return WinFspError.StartDispatcherFailed;
         }
 
+        if (writeback) {
+            host.flusher_thread = std.Thread.spawn(.{}, flusherLoop, .{host}) catch null;
+        }
+
         return host;
+    }
+
+    fn flusherLoop(self: *Host) void {
+        while (!self.stopping.load(.acquire)) {
+            Sleep(50);
+            if (self.stopping.load(.acquire)) break;
+            self.fs.flushIfOlderThan(self.flush_interval_ms, true) catch {};
+        }
     }
 
     pub fn effectiveMountPoint(self: *Host, allocator: std.mem.Allocator) ![]u8 {
@@ -370,10 +514,78 @@ pub const Host = struct {
         return self.stopped.load(.acquire);
     }
 
+    /// Sends IRP_MJ_FLUSH_BUFFERS to the mounted volume/root while WinFsp dispatcher is still active,
+    /// forcing Windows Cache Manager to drain all lazy-writer dirty pages through cbWrite + cbFlush
+    /// before unmount tears down the dispatcher.
+    fn flushVolumeCache(self: *Host) void {
+        if (self.read_only) return;
+        const mp = self.effectiveMountPoint(self.allocator) catch return;
+        defer self.allocator.free(mp);
+        if (mp.len == 0) return;
+
+        const Target = struct { path: []u8, flags: DWORD };
+        var targets: [2]?Target = .{ null, null };
+        defer for (targets) |t_opt| {
+            if (t_opt) |t| self.allocator.free(t.path);
+        };
+
+        if (mp.len >= 2 and mp[1] == ':') {
+            targets[0] = .{
+                .path = std.fmt.allocPrint(self.allocator, "\\\\.\\{s}", .{mp[0..2]}) catch return,
+                .flags = FILE_ATTRIBUTE_NORMAL,
+            };
+            targets[1] = .{
+                .path = std.fmt.allocPrint(self.allocator, "{s}\\", .{mp[0..2]}) catch return,
+                .flags = FILE_FLAG_BACKUP_SEMANTICS,
+            };
+        } else {
+            const trimmed = std.mem.trimEnd(u8, mp, "\\");
+            targets[0] = .{
+                .path = std.fmt.allocPrint(self.allocator, "{s}\\", .{trimmed}) catch return,
+                .flags = FILE_FLAG_BACKUP_SEMANTICS,
+            };
+        }
+
+        const share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        for (targets) |t_opt| {
+            const t = t_opt orelse continue;
+            const wpath = std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, t.path) catch continue;
+            defer self.allocator.free(wpath);
+            const vh = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, share, null, OPEN_EXISTING, t.flags, null);
+            if (vh == INVALID_HANDLE_VALUE) continue;
+            const ok = FlushFileBuffers(vh);
+            _ = CloseHandle(vh);
+            if (ok != 0) return;
+        }
+    }
+
     pub fn stop(self: *Host) void {
         if (self.stopped.swap(true, .acq_rel)) return;
+        self.stopping.store(true, .release);
+
+        // 1. Force Windows Cache Manager to flush every dirty page while WinFsp dispatcher is live.
+        if (self.fs_ptr != null) {
+            self.flushVolumeCache();
+        }
+
+        // 2. Stop WinFsp dispatcher so all in-flight callbacks complete cleanly.
         if (self.fs_ptr) |fp| {
             self.api.fs_stop_dispatcher(fp);
+        }
+
+        // 3. Join background writeback flusher thread cleanly.
+        if (self.flusher_thread) |th| {
+            th.join();
+            self.flusher_thread = null;
+        }
+
+        // 4. Atomically commit and sync all remaining buffered writeback data to disk.
+        if (!self.read_only) {
+            self.fs.flush(true) catch {};
+        }
+
+        // 5. Remove mount point and free WinFsp object.
+        if (self.fs_ptr) |fp| {
             self.api.fs_remove_mount_point(fp);
             fp.user_context = null;
             self.api.fs_delete(fp);
@@ -388,12 +600,13 @@ pub const Host = struct {
         {
             self.handle_lock.lockExclusive();
             defer self.handle_lock.unlockExclusive();
-            var it = self.handles.valueIterator();
-            while (it.next()) |oh_ptr| {
-                alloc.free(oh_ptr.*.path);
-                alloc.destroy(oh_ptr.*);
+            var it = self.handles.keyIterator();
+            while (it.next()) |node_ptr| {
+                node_ptr.*.deinit(alloc);
+                alloc.destroy(node_ptr.*);
             }
             self.handles.deinit(alloc);
+            self.nodes_by_ino.deinit(alloc);
         }
         _ = CloseHandle(self.stopped_event);
         alloc.free(self.default_sd);
@@ -402,60 +615,106 @@ pub const Host = struct {
         alloc.destroy(self);
     }
 
-    fn allocHandle(self: *Host, p: []const u8, is_dir: bool) !?*anyopaque {
-        const id = self.next_handle.fetchAdd(1, .acq_rel) + 1;
-        const oh = try self.allocator.create(OpenHandle);
-        errdefer self.allocator.destroy(oh);
-        oh.* = .{
-            .path = try self.allocator.dupe(u8, p),
-            .is_dir = is_dir,
-        };
-        errdefer self.allocator.free(oh.path);
+    /// Acquires or creates the unique refcounted FileNode for `(subvol_id, ino)`.
+    fn acquireFileNode(self: *Host, p: []const u8, subvol_id: u64, ino: u64, is_dir: bool, is_stub: bool) !?*anyopaque {
+        const key: NodeKey = .{ .subvol_id = subvol_id, .ino = ino };
+        {
+            self.handle_lock.lockExclusive();
+            defer self.handle_lock.unlockExclusive();
+            if (self.nodes_by_ino.get(key)) |existing| {
+                if (!existing.deleted) {
+                    existing.ref_count += 1;
+                    existing.setPath(self.allocator, p);
+                    return existing;
+                }
+            }
+            const node = try self.allocator.create(FileNode);
+            errdefer self.allocator.destroy(node);
+            node.* = .{
+                .ref_count = 1,
+                .deleted = false,
+                .path = try self.allocator.dupe(u8, p),
+                .subvol_id = subvol_id,
+                .ino = ino,
+                .is_dir = is_dir,
+                .is_empty_subvol_stub = is_stub,
+                .is_hidden = .init(isHiddenName(p)),
+            };
+            errdefer self.allocator.free(node.path);
 
-        self.handle_lock.lockExclusive();
-        defer self.handle_lock.unlockExclusive();
-        try self.handles.put(self.allocator, id, oh);
-        return @ptrFromInt(id);
-    }
-
-    fn getHandleCopy(self: *Host, ctx: ?*anyopaque, allocator: std.mem.Allocator) !?OpenHandle {
-        const id = @intFromPtr(ctx);
-        if (id == 0) return null;
-        self.handle_lock.lockShared();
-        defer self.handle_lock.unlockShared();
-        const oh = self.handles.get(id) orelse return null;
-        return .{
-            .path = try allocator.dupe(u8, oh.path),
-            .is_dir = oh.is_dir,
-        };
-    }
-
-    fn freeHandle(self: *Host, ctx: ?*anyopaque) void {
-        const id = @intFromPtr(ctx);
-        if (id == 0) return;
-        self.handle_lock.lockExclusive();
-        defer self.handle_lock.unlockExclusive();
-        if (self.handles.fetchRemove(id)) |kv| {
-            self.allocator.free(kv.value.path);
-            self.allocator.destroy(kv.value);
+            try self.handles.put(self.allocator, node, {});
+            errdefer _ = self.handles.remove(node);
+            try self.nodes_by_ino.put(self.allocator, key, node);
+            return node;
         }
     }
 
-    fn updateHandlesOnRename(self: *Host, old_path: []const u8, new_path: []const u8) void {
+    inline fn nodeFromCtx(ctx: ?*anyopaque) ?*FileNode {
+        const p = ctx orelse return null;
+        return @ptrCast(@alignCast(p));
+    }
+
+    fn markNodeDeleted(self: *Host, node: *FileNode) void {
+        const key: NodeKey = .{ .subvol_id = node.subvol_id, .ino = node.ino };
         self.handle_lock.lockExclusive();
         defer self.handle_lock.unlockExclusive();
-        var it = self.handles.valueIterator();
-        while (it.next()) |oh_ptr| {
-            const oh = oh_ptr.*;
-            if (std.mem.eql(u8, oh.path, old_path)) {
+        node.deleted = true;
+        if (self.nodes_by_ino.get(key)) |cur| {
+            if (cur == node) _ = self.nodes_by_ino.remove(key);
+        }
+    }
+
+    fn releaseFileNode(self: *Host, ctx: ?*anyopaque) void {
+        const node = nodeFromCtx(ctx) orelse return;
+        var should_destroy = false;
+        {
+            self.handle_lock.lockExclusive();
+            defer self.handle_lock.unlockExclusive();
+            if (node.ref_count > 1) {
+                node.ref_count -= 1;
+            } else {
+                node.ref_count = 0;
+                _ = self.handles.remove(node);
+                const key: NodeKey = .{ .subvol_id = node.subvol_id, .ino = node.ino };
+                if (self.nodes_by_ino.get(key)) |cur| {
+                    if (cur == node) _ = self.nodes_by_ino.remove(key);
+                }
+                should_destroy = true;
+            }
+        }
+        if (should_destroy) {
+            node.deinit(self.allocator);
+            self.allocator.destroy(node);
+        }
+    }
+
+    fn updateNodesOnRename(self: *Host, old_path: []const u8, new_path: []const u8) void {
+        self.handle_lock.lockShared();
+        defer self.handle_lock.unlockShared();
+        var it = self.handles.keyIterator();
+        while (it.next()) |node_ptr| {
+            const node = node_ptr.*;
+            node.lock.lockExclusive();
+            defer node.lock.unlockExclusive();
+            if (std.mem.eql(u8, node.path, old_path)) {
                 if (self.allocator.dupe(u8, new_path)) |np| {
-                    self.allocator.free(oh.path);
-                    oh.path = np;
+                    self.allocator.free(node.path);
+                    node.path = np;
+                    node.is_hidden.store(isHiddenName(np), .monotonic);
+                    if (node.dir_snap) |*snap| {
+                        snap.deinit(self.allocator);
+                        node.dir_snap = null;
+                    }
                 } else |_| {}
-            } else if (oh.path.len > old_path.len and std.mem.startsWith(u8, oh.path, old_path) and oh.path[old_path.len] == '/') {
-                if (std.mem.concat(self.allocator, u8, &.{ new_path, oh.path[old_path.len..] })) |np| {
-                    self.allocator.free(oh.path);
-                    oh.path = np;
+            } else if (node.path.len > old_path.len and std.mem.startsWith(u8, node.path, old_path) and node.path[old_path.len] == '/') {
+                if (std.mem.concat(self.allocator, u8, &.{ new_path, node.path[old_path.len..] })) |np| {
+                    self.allocator.free(node.path);
+                    node.path = np;
+                    node.is_hidden.store(isHiddenName(np), .monotonic);
+                    if (node.dir_snap) |*snap| {
+                        snap.deinit(self.allocator);
+                        node.dir_snap = null;
+                    }
                 } else |_| {}
             }
         }
@@ -477,71 +736,11 @@ pub const Host = struct {
         return abi.status_success;
     }
 
-    const ResolvedCI = struct {
-        path: []u8,
-        fi: btrfs.FileInfo,
-
-        fn deinit(self: *ResolvedCI, allocator: std.mem.Allocator) void {
-            allocator.free(self.path);
-            self.fi.deinit(allocator);
-        }
-    };
-
-    /// Resolves a Windows path with exact match first, falling back to case-insensitive match.
-    /// Distinguishes missing parent directory (ParentPathNotFound) from missing leaf (NotFound).
-    fn resolveCaseInsensitive(self: *Host, allocator: std.mem.Allocator, raw_win_path: []const u8) !ResolvedCI {
+    /// Resolves a Windows path via Btrfs FS's single-lock O(1) cached case-insensitive resolver.
+    fn resolveCaseInsensitive(self: *Host, allocator: std.mem.Allocator, raw_win_path: []const u8) !btrfs.fs.ResolvedCI {
         const p = try abi.winPathToBtrfs(allocator, raw_win_path);
-        errdefer allocator.free(p);
-
-        if (self.fs.stat(allocator, p)) |fi| {
-            return .{ .path = p, .fi = fi };
-        } else |err| {
-            if (err != btrfs.FsError.NotFound or std.mem.eql(u8, p, "/")) return err;
-        }
-
-        var parts = try btrfs.fs.splitPath(allocator, p);
-        defer btrfs.fs.freeSplitPath(allocator, &parts);
-
-        var cur = try allocator.dupe(u8, "/");
-        errdefer allocator.free(cur);
-
-        for (parts.items, 0..) |part, i| {
-            const candidate = try joinPosix(allocator, cur, part);
-            if (self.fs.stat(allocator, candidate)) |fi_tmp| {
-                var f = fi_tmp;
-                f.deinit(allocator);
-                allocator.free(cur);
-                cur = candidate;
-                continue;
-            } else |_| {
-                allocator.free(candidate);
-            }
-
-            const entries = self.fs.readDir(allocator, cur) catch {
-                if (i + 1 < parts.items.len) return ResolveError.ParentPathNotFound;
-                return btrfs.FsError.NotFound;
-            };
-            defer btrfs.freeDirEntries(allocator, entries);
-
-            var matched: ?[]const u8 = null;
-            for (entries) |e| {
-                if (eqlIgnoreCaseAscii(e.name, part)) {
-                    matched = e.name;
-                    break;
-                }
-            }
-            const m = matched orelse {
-                if (i + 1 < parts.items.len) return ResolveError.ParentPathNotFound;
-                return btrfs.FsError.NotFound;
-            };
-            const next_cur = try joinPosix(allocator, cur, m);
-            allocator.free(cur);
-            cur = next_cur;
-        }
-
-        const fi = try self.fs.stat(allocator, cur);
-        allocator.free(p);
-        return .{ .path = cur, .fi = fi };
+        defer allocator.free(p);
+        return self.fs.resolveCaseInsensitive(allocator, p);
     }
 
     fn resolveParentCaseInsensitive(self: *Host, allocator: std.mem.Allocator, raw_win_path: []const u8) ![]u8 {
@@ -553,8 +752,8 @@ pub const Host = struct {
         const dir = if (last_slash == 0) "/" else p[0..last_slash];
         const base = p[last_slash + 1 ..];
 
-        var resolved_dir = self.resolveCaseInsensitive(allocator, dir) catch |err| {
-            if (err == btrfs.FsError.NotFound) return ResolveError.ParentPathNotFound;
+        var resolved_dir = self.fs.resolveCaseInsensitive(allocator, dir) catch |err| {
+            if (err == btrfs.FsError.NotFound) return btrfs.fs.ResolveCIError.ParentPathNotFound;
             return err;
         };
         defer resolved_dir.deinit(allocator);
@@ -576,14 +775,6 @@ fn dirNamePosix(p: []const u8) []const u8 {
     return p[0..idx];
 }
 
-fn eqlIgnoreCaseAscii(a: []const u8, b: []const u8) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |ca, cb| {
-        if (std.ascii.toLower(ca) != std.ascii.toLower(cb)) return false;
-    }
-    return true;
-}
-
 fn readWideStringAlloc(allocator: std.mem.Allocator, ptr: ?[*:0]const u16) ![]u8 {
     const p = ptr orelse return allocator.alloc(u8, 0);
     const slice = std.mem.span(p);
@@ -595,9 +786,9 @@ fn lookupHost(fs_ptr: *abi.FileSystem) ?*Host {
     return @ptrCast(@alignCast(uc));
 }
 
-fn fillOpenFileInfo(allocator: std.mem.Allocator, ofi_opt: ?*abi.OpenFileInfo, resolved_btrfs_path: []const u8, fi: btrfs.FileInfo, sector_size: u64) void {
+fn fillOpenFileInfoFromStat(allocator: std.mem.Allocator, ofi_opt: ?*abi.OpenFileInfo, resolved_btrfs_path: []const u8, st: btrfs.StatInfo, name_hint: []const u8, sector_size: u64) void {
     const ofi = ofi_opt orelse return;
-    abi.fillFileInfo(&ofi.file_info, fi, sector_size);
+    abi.fillFileInfoFromStat(&ofi.file_info, st, name_hint, sector_size);
     if (ofi.normalized_name) |dst_ptr| {
         if (ofi.normalized_name_size > 0) {
             const win_path = abi.btrfsPathToWin(allocator, resolved_btrfs_path) catch return;
@@ -642,7 +833,7 @@ fn cbGetSecurityByName(
 
     if (p_file_attrs) |pa| {
         var fsp_fi: abi.FileInfo = .{};
-        abi.fillFileInfo(&fsp_fi, resolved.fi, h.sector_size);
+        abi.fillFileInfoFromStat(&fsp_fi, resolved.stat, baseNameOf(resolved.path), h.sector_size);
         pa.* = fsp_fi.file_attributes;
     }
     return h.copySD(sec_desc, p_sec_desc_size);
@@ -663,16 +854,22 @@ fn cbOpen(
     var resolved = h.resolveCaseInsensitive(h.allocator, raw) catch |err| return abi.mapErrorToNtStatus(err);
     defer resolved.deinit(h.allocator);
 
-    if ((create_options & abi.file_directory_file) != 0 and !resolved.fi.isDir()) {
+    if ((create_options & abi.file_directory_file) != 0 and !resolved.stat.isDir()) {
         return abi.status_not_a_directory;
     }
-    if ((create_options & abi.file_non_directory_file) != 0 and resolved.fi.isDir()) {
+    if ((create_options & abi.file_non_directory_file) != 0 and resolved.stat.isDir()) {
         return abi.status_file_is_a_directory;
     }
 
-    const handle = h.allocHandle(resolved.path, resolved.fi.isDir()) catch return abi.status_internal_error;
-    p_file_ctx.* = handle;
-    fillOpenFileInfo(h.allocator, open_file_info, resolved.path, resolved.fi, h.sector_size);
+    const node = h.acquireFileNode(
+        resolved.path,
+        resolved.stat.subvol_id,
+        resolved.stat.ino,
+        resolved.stat.isDir(),
+        resolved.is_empty_subvol_stub,
+    ) catch return abi.status_internal_error;
+    p_file_ctx.* = node;
+    fillOpenFileInfoFromStat(h.allocator, open_file_info, resolved.path, resolved.stat, baseNameOf(resolved.path), h.sector_size);
     return abi.status_success;
 }
 
@@ -697,19 +894,16 @@ fn cbCreate(
     defer h.allocator.free(target_path);
 
     const is_dir = (create_options & abi.file_directory_file) != 0;
-    if (is_dir) {
-        h.fs.mkdir(target_path, 0o755) catch |err| return abi.mapErrorToNtStatus(err);
-    } else {
+    const st = if (is_dir)
+        h.fs.mkdirReturningStat(target_path, 0o755) catch |err| return abi.mapErrorToNtStatus(err)
+    else blk: {
         const mode: u32 = if ((file_attrs & abi.file_attribute_readonly) != 0) 0o444 else 0o644;
-        h.fs.createFile(target_path, mode) catch |err| return abi.mapErrorToNtStatus(err);
-    }
+        break :blk h.fs.createFileReturningStat(target_path, mode) catch |err| return abi.mapErrorToNtStatus(err);
+    };
 
-    var fi = h.fs.stat(h.allocator, target_path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-
-    const handle = h.allocHandle(target_path, fi.isDir()) catch return abi.status_internal_error;
-    p_file_ctx.* = handle;
-    fillOpenFileInfo(h.allocator, open_file_info, target_path, fi, h.sector_size);
+    const node = h.acquireFileNode(target_path, st.subvol_id, st.ino, st.isDir(), false) catch return abi.status_internal_error;
+    p_file_ctx.* = node;
+    fillOpenFileInfoFromStat(h.allocator, open_file_info, target_path, st, baseNameOf(target_path), h.sector_size);
     return abi.status_success;
 }
 
@@ -723,15 +917,11 @@ fn cbOverwrite(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    if (node.is_dir) return abi.status_file_is_a_directory;
 
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (oh.is_dir) return abi.status_file_is_a_directory;
-
-    h.fs.truncate(oh.path, 0) catch |err| return abi.mapErrorToNtStatus(err);
-    var fi = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-    abi.fillFileInfo(file_info, fi, h.sector_size);
+    const st = h.fs.truncateByIno(node.subvol_id, node.ino, 0, false) catch |err| return abi.mapErrorToNtStatus(err);
+    abi.fillFileInfoFromStat(file_info, st, node.baseNameHint(), h.sector_size);
     return abi.status_success;
 }
 
@@ -743,19 +933,21 @@ fn cbCleanup(
 ) callconv(.winapi) void {
     const h = lookupHost(fs_ptr) orelse return;
     if ((flags & abi.fsp_cleanup_delete) != 0 and !h.read_only) {
-        const oh_opt = h.getHandleCopy(file_ctx, h.allocator) catch return;
-        if (oh_opt) |oh| {
-            defer h.allocator.free(oh.path);
-            h.fs.remove(oh.path) catch {};
-        }
+        const node = Host.nodeFromCtx(file_ctx) orelse return;
+        const p = node.copyPath(h.allocator) catch return;
+        defer h.allocator.free(p);
+        if (h.fs.remove(p)) {
+            h.markNodeDeleted(node);
+        } else |_| {}
     }
 }
 
 fn cbClose(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque) callconv(.winapi) void {
     const h = lookupHost(fs_ptr) orelse return;
-    h.freeHandle(file_ctx);
+    h.releaseFileNode(file_ctx);
 }
 
+/// Zero-copy, lock-free-node, zero-path-resolution Read callback!
 fn cbRead(
     fs_ptr: *abi.FileSystem,
     file_ctx: ?*anyopaque,
@@ -766,18 +958,17 @@ fn cbRead(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (oh.is_dir) return abi.status_file_is_a_directory;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    if (node.is_dir) return abi.status_file_is_a_directory;
     if (length == 0) return abi.status_success;
 
-    const dst = buf_ptr[0..length];
-    const res = h.fs.readAt(oh.path, dst, offset) catch |err| return abi.mapErrorToNtStatus(err);
+    const res = h.fs.readAtByIno(node.subvol_id, node.ino, buf_ptr[0..length], offset) catch |err| return abi.mapErrorToNtStatus(err);
     if (res.bytes_read == 0 and res.eof) return abi.status_end_of_file;
     p_bytes_transferred.* = @intCast(res.bytes_read);
     return abi.status_success;
 }
 
+/// Zero-copy, zero-path-resolution Write callback backed by writeback coalescing!
 fn cbWrite(
     fs_ptr: *abi.FileSystem,
     file_ctx: ?*anyopaque,
@@ -792,66 +983,45 @@ fn cbWrite(
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    if (node.is_dir) return abi.status_file_is_a_directory;
 
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (oh.is_dir) return abi.status_file_is_a_directory;
+    const res = h.fs.writeAtByInoExt(
+        node.subvol_id,
+        node.ino,
+        buf_ptr[0..length],
+        offset,
+        write_to_eof != 0,
+        constrained_io != 0,
+    ) catch |err| return abi.mapErrorToNtStatus(err);
 
-    var fi = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-
-    var write_off = offset;
-    var req_len: u64 = length;
-    if (write_to_eof != 0) write_off = fi.size;
-    if (constrained_io != 0) {
-        if (write_off >= fi.size) {
-            abi.fillFileInfo(file_info, fi, h.sector_size);
-            return abi.status_success;
-        }
-        if (write_off + req_len > fi.size) req_len = fi.size - write_off;
-    }
-    if (req_len == 0) {
-        abi.fillFileInfo(file_info, fi, h.sector_size);
-        return abi.status_success;
-    }
-
-    const src = buf_ptr[0..@intCast(req_len)];
-    const n = h.fs.writeAt(oh.path, src, write_off) catch |err| return abi.mapErrorToNtStatus(err);
-    p_bytes_transferred.* = @intCast(n);
-
-    var fi2 = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi2.deinit(h.allocator);
-    abi.fillFileInfo(file_info, fi2, h.sector_size);
+    p_bytes_transferred.* = @intCast(res.written);
+    abi.fillFileInfoFromStat(file_info, res.stat, node.baseNameHint(), h.sector_size);
     return abi.status_success;
 }
 
 fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.FileInfo) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (!h.read_only) {
-        h.dev.sync() catch return abi.status_internal_error;
+        h.fs.flush(true) catch return abi.status_internal_error;
     }
     if (file_ctx != null and file_info != null) {
-        const oh_opt = h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_success;
-        if (oh_opt) |oh| {
-            defer h.allocator.free(oh.path);
-            if (h.fs.stat(h.allocator, oh.path)) |fi_tmp| {
-                var fi = fi_tmp;
-                defer fi.deinit(h.allocator);
-                abi.fillFileInfo(file_info, fi, h.sector_size);
+        if (Host.nodeFromCtx(file_ctx)) |node| {
+            if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |st| {
+                abi.fillFileInfoFromStat(file_info, st, node.baseNameHint(), h.sector_size);
             } else |_| {}
         }
     }
     return abi.status_success;
 }
 
+/// Zero-allocation, zero-path-resolution GetFileInfo callback!
 fn cbGetFileInfo(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: *abi.FileInfo) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
-    var fi = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-    abi.fillFileInfo(file_info, fi, h.sector_size);
+    const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+    abi.fillFileInfoFromStat(file_info, st, node.baseNameHint(), h.sector_size);
     return abi.status_success;
 }
 
@@ -867,36 +1037,30 @@ fn cbSetBasicInfo(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     const atime = abi.fileTimeToTimespec(last_access_time);
     const mtime = abi.fileTimeToTimespec(last_write_time);
     const ctime = abi.fileTimeToTimespec(change_time);
-    if (atime != null or mtime != null or ctime != null) {
-        h.fs.setTimes(oh.path, atime, mtime, ctime) catch |err| return abi.mapErrorToNtStatus(err);
+
+    var new_perm: ?u32 = null;
+    if (file_attrs != abi.invalid_file_attributes and file_attrs != 0 and !node.is_dir) {
+        const cur = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+        var perm = cur.mode & 0o7777;
+        if ((file_attrs & abi.file_attribute_readonly) != 0) {
+            perm &= ~@as(u32, 0o222);
+        } else {
+            perm |= 0o200;
+        }
+        if (perm != (cur.mode & 0o7777)) new_perm = perm;
     }
 
-    if (file_attrs != abi.invalid_file_attributes and file_attrs != 0 and !oh.is_dir) {
-        if (h.fs.stat(h.allocator, oh.path)) |fi_tmp| {
-            var fi = fi_tmp;
-            defer fi.deinit(h.allocator);
-            var perm = fi.mode & 0o7777;
-            if ((file_attrs & abi.file_attribute_readonly) != 0) {
-                perm &= ~@as(u32, 0o222);
-            } else {
-                perm |= 0o200;
-            }
-            if (perm != (fi.mode & 0o7777)) {
-                h.fs.chmod(oh.path, perm) catch |err| return abi.mapErrorToNtStatus(err);
-            }
-        } else |_| {}
-    }
+    const st = if (atime != null or mtime != null or ctime != null or new_perm != null)
+        h.fs.setBasicByIno(node.subvol_id, node.ino, atime, mtime, ctime, new_perm) catch |err| return abi.mapErrorToNtStatus(err)
+    else
+        h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
 
-    var fi2 = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi2.deinit(h.allocator);
-    abi.fillFileInfo(file_info, fi2, h.sector_size);
+    abi.fillFileInfoFromStat(file_info, st, node.baseNameHint(), h.sector_size);
     return abi.status_success;
 }
 
@@ -909,43 +1073,28 @@ fn cbSetFileSize(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    if (node.is_dir) return abi.status_file_is_a_directory;
 
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (oh.is_dir) return abi.status_file_is_a_directory;
-
-    var fi = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-
-    if (set_alloc_size != 0) {
-        if (new_size < fi.size) {
-            h.fs.truncate(oh.path, new_size) catch |err| return abi.mapErrorToNtStatus(err);
-        }
-    } else {
-        h.fs.truncate(oh.path, new_size) catch |err| return abi.mapErrorToNtStatus(err);
-    }
-
-    var fi2 = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi2.deinit(h.allocator);
-    abi.fillFileInfo(file_info, fi2, h.sector_size);
+    const st = h.fs.truncateByIno(node.subvol_id, node.ino, new_size, set_alloc_size != 0) catch |err| return abi.mapErrorToNtStatus(err);
+    abi.fillFileInfoFromStat(file_info, st, node.baseNameHint(), h.sector_size);
     return abi.status_success;
 }
 
 fn cbCanDelete(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, _: [*:0]const u16) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (std.mem.eql(u8, oh.path, "/")) return abi.status_access_denied;
+    {
+        node.lock.lockShared();
+        defer node.lock.unlockShared();
+        if (std.mem.eql(u8, node.path, "/")) return abi.status_access_denied;
+    }
 
-    var fi = h.fs.stat(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer fi.deinit(h.allocator);
-
-    if (fi.isDir()) {
-        const entries = h.fs.readDir(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-        defer btrfs.freeDirEntries(h.allocator, entries);
-        if (entries.len > 0) return abi.status_directory_not_empty;
+    if (node.is_dir) {
+        const empty = h.fs.isDirEmptyByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+        if (!empty) return abi.status_directory_not_empty;
     }
     return abi.status_success;
 }
@@ -959,9 +1108,10 @@ fn cbRename(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
+    const old_path = node.copyPath(h.allocator) catch return abi.status_internal_error;
+    defer h.allocator.free(old_path);
 
     const new_raw = readWideStringAlloc(h.allocator, new_file_name_w) catch return abi.status_internal_error;
     defer h.allocator.free(new_raw);
@@ -972,7 +1122,7 @@ fn cbRename(
     if (h.resolveCaseInsensitive(h.allocator, new_raw)) |existing_val| {
         var existing = existing_val;
         defer existing.deinit(h.allocator);
-        if (!std.mem.eql(u8, existing.path, oh.path)) {
+        if (!std.mem.eql(u8, existing.path, old_path)) {
             if (replace_if_exists == 0) return abi.status_object_name_collision;
             const replacement = h.allocator.dupe(u8, existing.path) catch return abi.status_internal_error;
             h.allocator.free(new_path);
@@ -980,8 +1130,8 @@ fn cbRename(
         }
     } else |_| {}
 
-    h.fs.rename(oh.path, new_path) catch |err| return abi.mapErrorToNtStatus(err);
-    h.updateHandlesOnRename(oh.path, new_path);
+    h.fs.rename(old_path, new_path) catch |err| return abi.mapErrorToNtStatus(err);
+    h.updateNodesOnRename(old_path, new_path);
     return abi.status_success;
 }
 
@@ -1012,6 +1162,64 @@ fn dirRank(name: []const u8) u8 {
     return 2;
 }
 
+fn compareDirName(a: []const u8, b: []const u8) std.math.Order {
+    const ra = dirRank(a);
+    const rb = dirRank(b);
+    if (ra != rb) return std.math.order(ra, rb);
+    return std.mem.order(u8, a, b);
+}
+
+fn buildDirSnapshot(h: *Host, node: *FileNode) !DirSnapshot {
+    const cur_path = node.path; // caller holds node.lock exclusively
+    const entries = try h.fs.readDirWithStatsByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub);
+    defer btrfs.freeDirEntryStats(h.allocator, entries);
+    std.mem.sort(btrfs.DirEntryStat, entries, {}, btrfs.DirEntryStat.lessThan);
+
+    var rows: std.ArrayList(DirRow) = .empty;
+    errdefer {
+        for (rows.items) |*r| r.deinit(h.allocator);
+        rows.deinit(h.allocator);
+    }
+    try rows.ensureTotalCapacity(h.allocator, entries.len + 2);
+
+    if (!std.mem.eql(u8, cur_path, "/")) {
+        if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |dot_st| {
+            var fi: abi.FileInfo = .{};
+            abi.fillFileInfoFromStat(&fi, dot_st, ".", h.sector_size);
+            const name_dup = try h.allocator.dupe(u8, ".");
+            errdefer h.allocator.free(name_dup);
+            const u16_dup = try std.unicode.wtf8ToWtf16LeAlloc(h.allocator, ".");
+            rows.appendAssumeCapacity(.{ .name = name_dup, .name_u16 = u16_dup, .file_info = fi });
+        } else |_| {}
+
+        if (h.fs.stat(h.allocator, dirNamePosix(cur_path))) |dd_fi_val| {
+            var dd_fi = dd_fi_val;
+            defer dd_fi.deinit(h.allocator);
+            var fi: abi.FileInfo = .{};
+            abi.fillFileInfoFromStat(&fi, dd_fi.toStatInfo(), "..", h.sector_size);
+            const name_dup = try h.allocator.dupe(u8, "..");
+            errdefer h.allocator.free(name_dup);
+            const u16_dup = try std.unicode.wtf8ToWtf16LeAlloc(h.allocator, "..");
+            rows.appendAssumeCapacity(.{ .name = name_dup, .name_u16 = u16_dup, .file_info = fi });
+        } else |_| {}
+    }
+
+    for (entries) |e| {
+        const u16_name = std.unicode.wtf8ToWtf16LeAlloc(h.allocator, e.name) catch continue;
+        errdefer h.allocator.free(u16_name);
+        const name_dup = try h.allocator.dupe(u8, e.name);
+        var fi: abi.FileInfo = .{};
+        abi.fillFileInfoFromStat(&fi, e.stat, e.name, h.sector_size);
+        rows.appendAssumeCapacity(.{ .name = name_dup, .name_u16 = u16_name, .file_info = fi });
+    }
+
+    return .{
+        .rows = try rows.toOwnedSlice(h.allocator),
+        .last_idx = null,
+    };
+}
+
+/// O(1) Marker-continuation directory listing via per-FileNode cached sorted DirSnapshot!
 fn cbReadDirectory(
     fs_ptr: *abi.FileSystem,
     file_ctx: ?*anyopaque,
@@ -1023,102 +1231,84 @@ fn cbReadDirectory(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const oh = (h.getHandleCopy(file_ctx, h.allocator) catch return abi.status_internal_error) orelse return abi.status_invalid_parameter;
-    defer h.allocator.free(oh.path);
-    if (!oh.is_dir) return abi.status_not_a_directory;
+    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    if (!node.is_dir) return abi.status_not_a_directory;
 
     const marker = readWideStringAlloc(h.allocator, marker_w) catch return abi.status_internal_error;
     defer h.allocator.free(marker);
 
-    const entries = h.fs.readDir(h.allocator, oh.path) catch |err| return abi.mapErrorToNtStatus(err);
-    defer btrfs.freeDirEntries(h.allocator, entries);
-    std.mem.sort(btrfs.DirEntry, entries, {}, btrfs.DirEntry.lessThan);
+    node.lock.lockExclusive();
+    defer node.lock.unlockExclusive();
 
-    const Row = struct {
-        name: []const u8,
-        fi: btrfs.FileInfo,
-    };
-    var rows: std.ArrayList(Row) = .empty;
-    defer {
-        for (rows.items) |*r| r.fi.deinit(h.allocator);
-        rows.deinit(h.allocator);
+    if (marker.len == 0 or node.dir_snap == null) {
+        if (node.dir_snap) |*old| old.deinit(h.allocator);
+        node.dir_snap = buildDirSnapshot(h, node) catch |err| return abi.mapErrorToNtStatus(err);
     }
 
-    if (!std.mem.eql(u8, oh.path, "/")) {
-        if (h.fs.stat(h.allocator, oh.path)) |dot_fi| {
-            rows.append(h.allocator, .{ .name = ".", .fi = dot_fi }) catch {
-                var f = dot_fi;
-                f.deinit(h.allocator);
-            };
-        } else |_| {}
-        if (h.fs.stat(h.allocator, dirNamePosix(oh.path))) |dd_fi| {
-            rows.append(h.allocator, .{ .name = "..", .fi = dd_fi }) catch {
-                var f = dd_fi;
-                f.deinit(h.allocator);
-            };
-        } else |_| {}
-    }
-
-    for (entries) |e| {
-        const child_path = joinPosix(h.allocator, oh.path, e.name) catch continue;
-        defer h.allocator.free(child_path);
-        if (h.fs.stat(h.allocator, child_path)) |fi| {
-            rows.append(h.allocator, .{ .name = e.name, .fi = fi }) catch {
-                var f = fi;
-                f.deinit(h.allocator);
-            };
-        } else |_| {}
-    }
-
+    const snap = &node.dir_snap.?;
     var start_idx: usize = 0;
     if (marker.len > 0) {
-        const m_rank = dirRank(marker);
-        start_idx = rows.items.len;
-        for (rows.items, 0..) |r, i| {
-            const r_rank = dirRank(r.name);
-            if (r_rank > m_rank or (r_rank == m_rank and std.mem.order(u8, r.name, marker) == .gt)) {
-                start_idx = i;
-                break;
+        if (snap.last_idx) |li| {
+            if (li < snap.rows.len and std.mem.eql(u8, snap.rows[li].name, marker)) {
+                start_idx = li + 1;
+            } else {
+                start_idx = upperBoundDirRows(snap.rows, marker);
             }
+        } else {
+            start_idx = upperBoundDirRows(snap.rows, marker);
         }
     }
 
     const hdr_size = @sizeOf(abi.DirInfoHeader);
     var scratch: [hdr_size + 512 * 2]u8 align(8) = undefined;
 
-    for (rows.items[start_idx..]) |r| {
-        const u16_name = std.unicode.wtf8ToWtf16LeAlloc(h.allocator, r.name) catch continue;
-        defer h.allocator.free(u16_name);
-
-        const name_bytes = u16_name.len * 2;
+    for (start_idx..snap.rows.len) |i| {
+        const r = &snap.rows[i];
+        const name_bytes = r.name_u16.len * 2;
         const total_size = hdr_size + name_bytes;
         if (total_size > scratch.len) continue;
 
         @memset(scratch[0..total_size], 0);
         const hdr: *abi.DirInfoHeader = @ptrCast(@alignCast(&scratch[0]));
         hdr.size = @intCast(total_size);
-        abi.fillFileInfo(&hdr.file_info, r.fi, h.sector_size);
+        hdr.file_info = r.file_info;
 
         const dst_u16: [*]u16 = @ptrCast(@alignCast(&scratch[hdr_size]));
-        @memcpy(dst_u16[0..u16_name.len], u16_name);
+        @memcpy(dst_u16[0..r.name_u16.len], r.name_u16);
 
         const ok_add = h.api.fs_add_dir_info(&scratch[0], buf_ptr, length, p_bytes_transferred);
         if (ok_add == 0) {
             return abi.status_success;
         }
+        snap.last_idx = i;
     }
 
     _ = h.api.fs_add_dir_info(null, buf_ptr, length, p_bytes_transferred);
     return abi.status_success;
 }
 
+fn upperBoundDirRows(rows: []const DirRow, marker: []const u8) usize {
+    var lo: usize = 0;
+    var hi: usize = rows.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (compareDirName(rows[mid].name, marker) != .gt) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 fn cbDispatcherStopped(fs_ptr: *abi.FileSystem, _: abi.BOOLEAN) callconv(.winapi) void {
     const h = lookupHost(fs_ptr) orelse return;
+    h.stopping.store(true, .release);
     h.stopped.store(true, .release);
     _ = SetEvent(h.stopped_event);
 }
 
-// --- Offline WinFsp callback semantics & pagination tests (no WinFsp kernel driver required) ---
+// --- Offline WinFsp FileNode, Cache Manager V1 params, O(1) DirCaseCache & pagination tests ---
 
 fn mockAddDirInfo(dir_info_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(.winapi) abi.BOOLEAN {
     const dir_info = dir_info_opt orelse return 1;
@@ -1147,11 +1337,14 @@ fn dummyFsStartDispatcher(_: *abi.FileSystem, _: u32) callconv(.winapi) abi.NTST
 }
 fn dummyFsStopDispatcher(_: *abi.FileSystem) callconv(.winapi) void {}
 
-fn makeTestHost(alloc: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, read_only: bool) !struct { host: *Host, fsp_fs: abi.FileSystem } {
+fn makeTestHost(alloc: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, read_only: bool, sync_mode: bool) !struct { host: *Host, fsp_fs: abi.FileSystem } {
     const sd = try buildDefaultSD(alloc);
     errdefer alloc.free(sd);
     const ev = CreateEventW(null, 1, 0, null) orelse return WinFspError.EventCreationFailed;
     errdefer _ = CloseHandle(ev);
+
+    const writeback = !read_only and !sync_mode;
+    fs.setWriteback(writeback);
 
     const h = try alloc.create(Host);
     errdefer alloc.destroy(h);
@@ -1173,10 +1366,14 @@ fn makeTestHost(alloc: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, r
         .fs = fs,
         .dev = dev,
         .read_only = read_only,
+        .writeback = writeback,
+        .sync_mode = sync_mode,
+        .flush_interval_ms = 1000,
         .sector_size = fs.superblock().sectorsize,
         .vol_label = try alloc.dupe(u8, "BtrfsTest"),
         .mount_point_req = try alloc.dupe(u8, "Z:"),
         .default_sd = sd,
+        .params = Host.buildVolumeParams(fs.superblock(), read_only, sync_mode),
         .stopped_event = ev,
     };
     var fsp_fs: abi.FileSystem = .{};
@@ -1184,11 +1381,11 @@ fn makeTestHost(alloc: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, r
     return .{ .host = h, .fsp_fs = fsp_fs };
 }
 
-test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker pagination, RO enforcement, case-only rename, DeleteOnClose" {
+test "WinFsp FileNode sharing, Cache Manager V1 INFINITE params, O(1) pagination, Writeback Flush, and DeleteOnClose" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    // 1. Test RO callbacks & multi-page ReadDirectory Marker pagination on default_crc32c.img (160 files in many_files)
+    // 1. RO callbacks, V1 Cache Manager params, FileNode refcount sharing, & multi-page pagination
     {
         const raw = std.Io.Dir.cwd().readFileAlloc(io, "..\\tests\\fixtures\\default_crc32c.img", alloc, .limited(256 * 1024 * 1024)) catch {
             return error.SkipZigTest;
@@ -1199,46 +1396,63 @@ test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker
         const fs = try btrfs.FS.open(alloc, mem_dev.device());
         defer fs.close();
 
-        var th = try makeTestHost(alloc, fs, mem_dev.device(), true);
+        var th = try makeTestHost(alloc, fs, mem_dev.device(), true, false);
         defer th.host.deinit();
 
-        // GetVolumeInfo
+        // Verify full Windows Cache Manager V1 VolumeParams configuration!
+        try std.testing.expectEqual(@as(u16, 504), th.host.params.version);
+        try std.testing.expectEqual(INFINITE, th.host.params.file_info_timeout);
+        try std.testing.expectEqual(@as(u32, 0), th.host.params.flags & abi.vol_flag_um_file_context_is_user_context2);
+        try std.testing.expectEqual(@as(u32, 0), th.host.params.flags & abi.vol_flag_flush_and_purge_on_cleanup);
+        try std.testing.expect((th.host.params.flags & abi.vol_flag_allow_open_in_kernel_mode) != 0);
+        try std.testing.expect((th.host.params.flags & abi.vol_flag_post_disposition_when_necessary_only) != 0);
+        try std.testing.expectEqual(abi.vol_flag_v1_volume_info_timeout_valid, th.host.params.flags_v1);
+        try std.testing.expectEqual(@as(u32, 1000), th.host.params.volume_info_timeout);
+
+        // Sync-mode RW params must fall back to 1000ms file_info_timeout
+        const sync_params = Host.buildVolumeParams(fs.superblock(), false, true);
+        try std.testing.expectEqual(@as(u32, 1000), sync_params.file_info_timeout);
+
         var vi: abi.VolumeInfo = .{};
         try std.testing.expectEqual(abi.status_success, cbGetVolumeInfo(&th.fsp_fs, &vi));
         try std.testing.expect(vi.total_size > 0);
-        try std.testing.expectEqual(@as(u16, 18), vi.volume_label_length); // "BtrfsTest" * 2
+        try std.testing.expectEqual(@as(u16, 18), vi.volume_label_length);
 
-        // Case-insensitive Open + Read on \DIR1\DIR2\DIR3\DEEP.TXT
-        const deep_w = std.unicode.utf8ToUtf16LeStringLiteral("\\DIR1\\DIR2\\DIR3\\DEEP.TXT");
-        var ctx: ?*anyopaque = null;
+        // Two opens of the same file (different cases!) MUST share the exact same FileNode pointer!
+        const deep_w1 = std.unicode.utf8ToUtf16LeStringLiteral("\\DIR1\\DIR2\\DIR3\\DEEP.TXT");
+        const deep_w2 = std.unicode.utf8ToUtf16LeStringLiteral("\\dir1\\dir2\\dir3\\deep.txt");
+        var ctx1: ?*anyopaque = null;
+        var ctx2: ?*anyopaque = null;
         var norm_buf: [64]u16 = @splat(0);
         var ofi: abi.OpenFileInfo = .{
             .normalized_name = &norm_buf,
             .normalized_name_size = norm_buf.len * 2,
         };
-        try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, deep_w, 0, 0, &ctx, &ofi));
-        defer cbClose(&th.fsp_fs, ctx);
+        try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, deep_w1, 0, 0, &ctx1, &ofi));
+        try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, deep_w2, 0, 0, &ctx2, null));
+        try std.testing.expectEqual(ctx1, ctx2);
 
         const norm_utf8 = try std.unicode.wtf16LeToWtf8Alloc(alloc, norm_buf[0 .. ofi.normalized_name_size / 2]);
         defer alloc.free(norm_utf8);
         try std.testing.expectEqualStrings("\\dir1\\dir2\\dir3\\deep.txt", norm_utf8);
 
+        // Closing ctx1 decrements refcount to 1; ctx2 remains valid!
+        cbClose(&th.fsp_fs, ctx1);
         var rbuf: [64]u8 = undefined;
         var transferred: u32 = 0;
-        try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, ctx, &rbuf, 0, rbuf.len, &transferred));
+        try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, ctx2, &rbuf, 0, rbuf.len, &transferred));
         try std.testing.expectEqualStrings("deeply nested content\n", rbuf[0..transferred]);
+        cbClose(&th.fsp_fs, ctx2);
 
-        // Missing parent vs missing leaf NTSTATUS distinction
         const bad_parent = std.unicode.utf8ToUtf16LeStringLiteral("\\no_such_dir\\file.txt");
         const bad_leaf = std.unicode.utf8ToUtf16LeStringLiteral("\\no_such_file.txt");
         try std.testing.expectEqual(abi.status_object_path_not_found, cbGetSecurityByName(&th.fsp_fs, bad_parent, null, null, null));
         try std.testing.expectEqual(abi.status_object_name_not_found, cbGetSecurityByName(&th.fsp_fs, bad_leaf, null, null, null));
 
-        // RO mount rejects Create
         var ro_ctx: ?*anyopaque = null;
         try std.testing.expectEqual(abi.status_media_write_protected, cbCreate(&th.fsp_fs, bad_leaf, 0, 0, 0, null, 0, &ro_ctx, null));
 
-        // Multi-page ReadDirectory Marker pagination on \many_files (160 files + "." + ".." = 162 entries)
+        // Multi-page O(1) ReadDirectory Marker pagination on \many_files (160 files + "." + ".." = 162 entries)
         const many_w = std.unicode.utf8ToUtf16LeStringLiteral("\\many_files");
         var dir_ctx: ?*anyopaque = null;
         try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, many_w, abi.file_directory_file, 0, &dir_ctx, null));
@@ -1251,7 +1465,6 @@ test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker
             seen.deinit(alloc);
         }
 
-        // Small 1024-byte page buffer forces ~25 pages across 162 entries
         var page_buf: [1024]u8 align(8) = undefined;
         var marker_w: ?[:0]u16 = null;
         defer if (marker_w) |m| alloc.free(m);
@@ -1296,7 +1509,7 @@ test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker
         try std.testing.expectEqual(@as(usize, 162), seen.count());
     }
 
-    // 2. Test RW callbacks: Create, Write (append), SetBasicInfo (ReadOnly toggle + timestamp), Case-only Rename, DeleteOnClose
+    // 2. RW callbacks with writeback + INFINITE Cache Manager params: Create, Write (RYOW), SetBasicInfo, Case-only Rename, Flush, DeleteOnClose
     {
         const raw = std.Io.Dir.cwd().readFileAlloc(io, "..\\tests\\fixtures\\rw_base_default.img", alloc, .limited(256 * 1024 * 1024)) catch {
             return error.SkipZigTest;
@@ -1307,10 +1520,11 @@ test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker
         const fs = try btrfs.FS.open(alloc, mem_dev.device());
         defer fs.close();
 
-        var th = try makeTestHost(alloc, fs, mem_dev.device(), false);
+        var th = try makeTestHost(alloc, fs, mem_dev.device(), false, false);
         defer th.host.deinit();
 
-        // Create \win_case.txt, write, then case-only rename to \WIN_CASE.TXT
+        try std.testing.expectEqual(INFINITE, th.host.params.file_info_timeout);
+
         const f1_w = std.unicode.utf8ToUtf16LeStringLiteral("\\win_case.txt");
         const f2_w = std.unicode.utf8ToUtf16LeStringLiteral("\\WIN_CASE.TXT");
         var ctx: ?*anyopaque = null;
@@ -1323,28 +1537,37 @@ test "WinFsp callbacks: case-insensitive lookup, multi-page ReadDirectory Marker
         try std.testing.expectEqual(abi.status_success, cbWrite(&th.fsp_fs, ctx, payload.ptr, 0, payload.len, 1, 0, &written, &fi_out));
         try std.testing.expectEqual(@as(u32, payload.len), written);
 
-        // Toggle ReadOnly attribute on and off
+        var rbuf: [64]u8 = undefined;
+        var rlen: u32 = 0;
+        try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, ctx, &rbuf, 0, rbuf.len, &rlen));
+        try std.testing.expectEqualStrings(payload, rbuf[0..rlen]);
+
         try std.testing.expectEqual(abi.status_success, cbSetBasicInfo(&th.fsp_fs, ctx, abi.file_attribute_readonly, 0, 0, 0, 0, &fi_out));
         try std.testing.expect((fi_out.file_attributes & abi.file_attribute_readonly) != 0);
         try std.testing.expectEqual(abi.status_success, cbSetBasicInfo(&th.fsp_fs, ctx, abi.file_attribute_normal, 0, 0, 0, 0, &fi_out));
         try std.testing.expect((fi_out.file_attributes & abi.file_attribute_readonly) == 0);
 
-        // Case-only rename win_case.txt -> WIN_CASE.TXT (replace_if_exists = 0!)
+        // Case-only rename while buffered in writeback (exercises DirCaseCache incremental update!)
         try std.testing.expectEqual(abi.status_success, cbRename(&th.fsp_fs, ctx, f1_w, f2_w, 0));
+        try std.testing.expectEqual(abi.status_success, cbFlush(&th.fsp_fs, ctx, &fi_out));
 
-        // Verify exact casing updated on Btrfs
         var st_upper = try fs.stat(alloc, "/WIN_CASE.TXT");
         defer st_upper.deinit(alloc);
+        try std.testing.expectEqual(@as(u64, payload.len), st_upper.size);
         try std.testing.expectError(btrfs.FsError.NotFound, fs.stat(alloc, "/win_case.txt"));
 
-        // Simulate DeleteOnClose via CanDelete + Cleanup(FspCleanupDelete) + Close
+        // Verify case-insensitive lookup finds updated WIN_CASE.TXT via DirCaseCache
+        var ci_hit = try fs.resolveCaseInsensitive(alloc, "/win_case.txt");
+        defer ci_hit.deinit(alloc);
+        try std.testing.expectEqualStrings("/WIN_CASE.TXT", ci_hit.path);
+
+        // Simulate DeleteOnClose (marks FileNode deleted so inode reuse never collides)
         try std.testing.expectEqual(abi.status_success, cbCanDelete(&th.fsp_fs, ctx, f2_w));
         cbCleanup(&th.fsp_fs, ctx, f2_w, abi.fsp_cleanup_delete);
         cbClose(&th.fsp_fs, ctx);
-
         try std.testing.expectError(btrfs.FsError.NotFound, fs.stat(alloc, "/WIN_CASE.TXT"));
+        try std.testing.expectError(btrfs.FsError.NotFound, fs.resolveCaseInsensitive(alloc, "/win_case.txt"));
 
-        // Non-empty directory CanDelete must return STATUS_DIRECTORY_NOT_EMPTY
         const ed_w = std.unicode.utf8ToUtf16LeStringLiteral("\\existing_dir");
         var ed_ctx: ?*anyopaque = null;
         try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, ed_w, abi.file_directory_file, 0, &ed_ctx, null));

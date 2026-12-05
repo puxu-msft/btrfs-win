@@ -13,6 +13,7 @@ type MountOptions struct {
 	MountPoint string
 	VolumeName string
 	ReadOnly   bool
+	SyncMode   bool
 	DebugLog   bool
 }
 

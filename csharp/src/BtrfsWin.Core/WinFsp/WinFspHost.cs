@@ -12,20 +12,40 @@ public sealed class WinFspMountOptions
     public string MountPoint { get; init; } = string.Empty;
     public string VolumeName { get; init; } = string.Empty;
     public bool ReadOnly { get; init; }
+    public bool SyncMode { get; init; }
     public bool DebugLog { get; init; }
 }
 
+[SkipLocalsInit]
 public sealed unsafe class WinFspHost : IDisposable
 {
-    private sealed class OpenHandle
+    internal sealed class OpenHandle
     {
+        public nint Id { get; }
         public string Path { get; set; }
+        public string Name { get; set; }
+        public ulong SubvolId { get; }
+        public ulong Ino { get; }
         public bool IsDir { get; }
+        public bool IsEmptySubvolStub { get; }
+        public int RefCount;
 
-        public OpenHandle(string path, bool isDir)
+        // Per-FileNode cached directory snapshot for O(1) multi-page ReadDirectory Marker continuation.
+        public readonly Lock DirLock = new();
+        public List<(string Name, BtrfsFileInfo Fi)>? DirSnapshot;
+        public int LastDirIndex;
+        public string? LastDirMarker;
+
+        public OpenHandle(nint id, string path, string name, ulong subvolId, ulong ino, bool isDir, bool isEmptySubvolStub)
         {
+            Id = id;
             Path = path;
+            Name = name;
+            SubvolId = subvolId;
+            Ino = ino;
             IsDir = isDir;
+            IsEmptySubvolStub = isEmptySubvolStub;
+            RefCount = 1;
         }
     }
 
@@ -42,13 +62,15 @@ public sealed unsafe class WinFspHost : IDisposable
     private readonly byte[] _defaultSd;
 
     private nint _fsPtr;
-    private readonly ReaderWriterLockSlim _handleLock = new();
     private long _nextHandle;
-    private readonly Dictionary<nint, OpenHandle> _handles = [];
+    private readonly Lock _nodeLock = new();
+    private readonly ConcurrentDictionary<nint, OpenHandle> _handles = new();
+    private readonly Dictionary<(ulong SubvolId, ulong Ino), OpenHandle> _nodesByIno = [];
     private int _stopped;
+    private int _dispatcherStoppedExternally;
     private readonly ManualResetEventSlim _stoppedEvent = new(false);
 
-    // Internal constructor used for offline unit testing of path resolution without winfsp-x64.dll.
+    // Internal constructor used for offline unit testing without winfsp-x64.dll.
     internal WinFspHost(BtrfsFileSystem fs, IBlockDevice dev, ulong sectorSize)
     {
         _fs = fs;
@@ -113,28 +135,36 @@ public sealed unsafe class WinFspHost : IDisposable
 
         var sb = fs.Superblock;
         bool readOnly = opts.ReadOnly || dev.ReadOnly;
+        bool syncMode = opts.SyncMode || fs.Options.SyncMode;
         string volLabel = !string.IsNullOrEmpty(opts.VolumeName)
             ? opts.VolumeName
             : (!string.IsNullOrEmpty(sb.LabelString) ? sb.LabelString : "Btrfs");
 
+        // Standard FileNode model (UmFileContextIsUserContext2 = 0) + AllowOpenInKernelMode
+        // + PostDispositionWhenNecessaryOnly + FileInfoTimeout = INFINITE (1000 in -sync mode)
+        // + FlushAndPurgeOnCleanup = 0 enables full Windows Cache Manager (FO_CACHE_SUPPORTED,
+        // kernel Read-Ahead, FspFastIoRead / FspFastIoWrite). Clean unmount flushes kernel cache
+        // via FlushFileBuffers on the root handle before StopDispatcher.
         uint flags = WinFspAbi.VolFlagCasePreservedNames |
                      WinFspAbi.VolFlagUnicodeOnDisk |
                      WinFspAbi.VolFlagPostCleanupWhenModifiedOnly |
-                     WinFspAbi.VolFlagFlushAndPurgeOnCleanup |
-                     WinFspAbi.VolFlagUmFileContextIsUserContext2;
+                     WinFspAbi.VolFlagAllowOpenInKernelMode |
+                     WinFspAbi.VolFlagPostDispositionWhenNecessaryOnly;
         if (readOnly)
             flags |= WinFspAbi.VolFlagReadOnlyVolume;
 
         var volParams = new FspVolumeParams
         {
-            Version = 0,
+            Version = (ushort)sizeof(FspVolumeParams), // V1 (504 bytes)
             SectorSize = (ushort)sb.SectorSize,
             SectorsPerAllocationUnit = 1,
             MaxComponentLength = 255,
             VolumeCreationTime = WinFspAbi.DateTimeToFileTime(DateTime.UtcNow),
             VolumeSerialNumber = BinaryPrimitives.ReadUInt32LittleEndian(sb.Fsid.AsSpan(0, 4)),
-            FileInfoTimeout = 1000,
+            FileInfoTimeout = syncMode ? 1000u : WinFspAbi.FileInfoTimeoutInfinite,
             Flags = flags,
+            FlagsV1 = WinFspAbi.VolFlagV1VolumeInfoTimeoutValid,
+            VolumeInfoTimeout = 1000,
         };
         WinFspAbi.CopyUtf16Fixed(volParams.FileSystemName, 16, "Btrfs");
 
@@ -154,13 +184,15 @@ public sealed unsafe class WinFspHost : IDisposable
             MountPoint = opts.MountPoint,
             VolumeName = volLabel,
             ReadOnly = readOnly,
+            SyncMode = syncMode,
             DebugLog = opts.DebugLog,
         };
         var host = new WinFspHost(api, fs, dev, effectiveOpts, sb.SectorSize, volLabel, sdBytes, fsPtr);
         ActiveHosts[fsPtr] = host;
 
+        // Fine-grained guard strategy enables full multi-threaded concurrent I/O dispatch!
         if (api.FsSetGuardStrategyF != null)
-            api.FsSetGuardStrategyF(fsPtr, WinFspAbi.OpGuardStrategyCoarse);
+            api.FsSetGuardStrategyF(fsPtr, WinFspAbi.OpGuardStrategyFine);
         if (opts.DebugLog && api.FsSetDebugLogF != null)
             api.FsSetDebugLogF(fsPtr, 0xFFFFFFFFu);
 
@@ -230,65 +262,170 @@ public sealed unsafe class WinFspHost : IDisposable
     {
         if (Interlocked.Exchange(ref _stopped, 1) != 0)
             return;
+
         if (_fsPtr != 0 && _api is not null)
         {
+            // Flush Windows Cache Manager dirty pages through WinFsp FspFsvolFlushBuffers BEFORE stopping dispatcher!
+            if (!_opts.ReadOnly && Volatile.Read(ref _dispatcherStoppedExternally) == 0)
+                FlushVolumeCacheBeforeStop(MountPoint);
+
             nint ptr = _fsPtr;
             _fsPtr = 0;
             _api.FsStopDispatcher(ptr);
+
+            // Commit any remaining writeback buffers once all callbacks have drained.
+            if (!_opts.ReadOnly)
+            {
+                try { _fs.Flush(); }
+                catch { }
+            }
+
             _api.FsRemoveMountPoint(ptr);
             _api.FsDelete(ptr);
             ActiveHosts.TryRemove(ptr, out _);
         }
+        else if (!_opts.ReadOnly)
+        {
+            try { _fs.Flush(); }
+            catch { }
+        }
         _stoppedEvent.Set();
+    }
+
+    private static void FlushVolumeCacheBeforeStop(string mountPoint)
+    {
+        if (string.IsNullOrWhiteSpace(mountPoint))
+            return;
+        try
+        {
+            string rootPath = mountPoint;
+            if (rootPath.Length == 2 && rootPath[1] == ':')
+                rootPath += @"\";
+
+            const uint genericWrite = 0x40000000u;
+            const uint fileShareAll = 0x00000007u;
+            const uint openExisting = 3u;
+            const uint fileFlagBackupSemantics = 0x02000000u;
+            nint invalidHandle = new(-1);
+
+            nint handle;
+            fixed (char* pPath = rootPath)
+            {
+                handle = CreateFileW(pPath, genericWrite, fileShareAll, null, openExisting, fileFlagBackupSemantics, 0);
+            }
+            if (handle != 0 && handle != invalidHandle)
+            {
+                try
+                {
+                    FlushFileBuffers(handle);
+                }
+                finally
+                {
+                    CloseHandle(handle);
+                }
+            }
+        }
+        catch
+        {
+            // Best-effort kernel cache flush; Stop proceeds cleanly regardless.
+        }
     }
 
     public void Dispose()
     {
         Stop();
-        _handleLock.Dispose();
         _stoppedEvent.Dispose();
     }
 
-    private nint AllocHandle(string path, bool isDir)
+    /// <summary>
+    /// Standard WinFsp FileNode acquisition: reuses the exact same FileNode context ID with reference counting
+    /// across concurrent opens of the same (SubvolId, Ino).
+    /// </summary>
+    internal nint AllocHandle(string path, BtrfsFileInfo fi)
     {
-        nint id = (nint)Interlocked.Increment(ref _nextHandle);
-        _handleLock.EnterWriteLock();
-        try { _handles[id] = new OpenHandle(path, isDir); }
-        finally { _handleLock.ExitWriteLock(); }
-        return id;
+        bool isStub = fi.Ino == BtrfsConstants.EmptySubvolDirObjectId;
+        var inoKey = (fi.SubvolId, fi.Ino);
+        lock (_nodeLock)
+        {
+            if (!isStub && _nodesByIno.TryGetValue(inoKey, out var existing))
+            {
+                existing.RefCount++;
+                existing.Path = path;
+                existing.Name = fi.Name;
+                return existing.Id;
+            }
+
+            nint id = (nint)Interlocked.Increment(ref _nextHandle);
+            var node = new OpenHandle(id, path, fi.Name, fi.SubvolId, fi.Ino, fi.IsDir, isStub);
+            _handles[id] = node;
+            if (!isStub)
+                _nodesByIno[inoKey] = node;
+            return id;
+        }
     }
 
-    private bool TryGetHandle(nint id, out OpenHandle handle)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetHandle(nint id, out OpenHandle handle) => _handles.TryGetValue(id, out handle!);
+
+    internal void FreeHandle(nint id)
     {
-        _handleLock.EnterReadLock();
-        try { return _handles.TryGetValue(id, out handle!); }
-        finally { _handleLock.ExitReadLock(); }
+        lock (_nodeLock)
+        {
+            if (!_handles.TryGetValue(id, out var node))
+                return;
+            if (--node.RefCount > 0)
+                return;
+            _handles.TryRemove(id, out _);
+            if (!node.IsEmptySubvolStub &&
+                _nodesByIno.TryGetValue((node.SubvolId, node.Ino), out var mapped) &&
+                ReferenceEquals(mapped, node))
+            {
+                _nodesByIno.Remove((node.SubvolId, node.Ino));
+            }
+        }
     }
 
-    private void FreeHandle(nint id)
+    internal void DetachDeletedNode(OpenHandle node)
     {
-        _handleLock.EnterWriteLock();
-        try { _handles.Remove(id); }
-        finally { _handleLock.ExitWriteLock(); }
+        if (node.IsEmptySubvolStub)
+            return;
+        lock (_nodeLock)
+        {
+            if (_nodesByIno.TryGetValue((node.SubvolId, node.Ino), out var mapped) &&
+                ReferenceEquals(mapped, node))
+            {
+                _nodesByIno.Remove((node.SubvolId, node.Ino));
+            }
+        }
     }
 
-    private void UpdateHandlesOnRename(string oldPath, string newPath)
+    private void UpdateHandlesOnRename(string oldPath, string newPath, OpenHandle renamedNode)
     {
         string prefix = oldPath + "/";
-        _handleLock.EnterWriteLock();
-        try
+        lock (_nodeLock)
         {
             foreach (var oh in _handles.Values)
             {
                 if (oh.Path == oldPath)
+                {
                     oh.Path = newPath;
+                    oh.Name = PosixBase(newPath);
+                }
                 else if (oh.Path.StartsWith(prefix, StringComparison.Ordinal))
+                {
                     oh.Path = newPath + oh.Path[oldPath.Length..];
+                }
+                else if (oh.Path == newPath && !ReferenceEquals(oh, renamedNode))
+                {
+                    // Destination victim was unlinked by atomic overwrite rename; detach from inode map.
+                    if (!oh.IsEmptySubvolStub &&
+                        _nodesByIno.TryGetValue((oh.SubvolId, oh.Ino), out var mapped) &&
+                        ReferenceEquals(mapped, oh))
+                    {
+                        _nodesByIno.Remove((oh.SubvolId, oh.Ino));
+                    }
+                }
             }
-        }
-        finally
-        {
-            _handleLock.ExitWriteLock();
         }
     }
 
@@ -318,7 +455,6 @@ public sealed unsafe class WinFspHost : IDisposable
         }
         catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NotFound && p != "/")
         {
-            // Fall through to case-insensitive segment resolution.
         }
         catch (Exception ex)
         {
@@ -339,7 +475,6 @@ public sealed unsafe class WinFspHost : IDisposable
             }
             catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NotFound)
             {
-                // Try case-insensitive scan of cur.
             }
             catch (Exception ex)
             {
@@ -393,9 +528,7 @@ public sealed unsafe class WinFspHost : IDisposable
         string baseName = PosixBase(p);
         var (resolvedDir, _, st) = ResolveCaseInsensitive(dir);
         if (st != WinFspAbi.StatusSuccess)
-        {
             return (string.Empty, st == WinFspAbi.StatusObjectNameNotFound ? WinFspAbi.StatusObjectPathNotFound : st);
-        }
         return (PosixJoin(resolvedDir, baseName), WinFspAbi.StatusSuccess);
     }
 
@@ -437,8 +570,99 @@ public sealed unsafe class WinFspHost : IDisposable
 
     private static string ReadWideString(char* ptr) => ptr == null ? string.Empty : new string(ptr);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static WinFspHost? LookupHost(nint fsPtr) =>
         ActiveHosts.TryGetValue(fsPtr, out var host) ? host : null;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int DirOrderRank(string name) => name switch
+    {
+        "." => 0,
+        ".." => 1,
+        _ => 2,
+    };
+
+    private static int CompareDirOrder(string a, string b)
+    {
+        int ra = DirOrderRank(a);
+        int rb = DirOrderRank(b);
+        return ra != rb ? ra.CompareTo(rb) : string.CompareOrdinal(a, b);
+    }
+
+    private List<(string Name, BtrfsFileInfo Fi)> BuildDirSnapshot(OpenHandle oh)
+    {
+        var children = _fs.ReadDirWithStatByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
+        if (oh.Path == "/")
+            return children;
+
+        var rows = new List<(string Name, BtrfsFileInfo Fi)>(children.Count + 2);
+        try { rows.Add((".", _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub))); } catch { }
+        try { rows.Add(("..", _fs.Stat(PosixDir(oh.Path)))); } catch { }
+        rows.AddRange(children);
+        return rows;
+    }
+
+    /// <summary>
+    /// Shared O(1) cursor / O(log N) marker pagination helper (also testable offline without winfsp-x64.dll).
+    /// </summary>
+    internal List<string> ReadDirectoryPageForTest(nint fileCtx, string? marker, int maxItemsPerPage, out bool reachedEnd)
+    {
+        if (!TryGetHandle(fileCtx, out var oh) || !oh.IsDir)
+            throw new InvalidOperationException("Invalid directory handle");
+
+        var output = new List<string>(maxItemsPerPage);
+        lock (oh.DirLock)
+        {
+            if (string.IsNullOrEmpty(marker) || oh.DirSnapshot is null)
+            {
+                oh.DirSnapshot = BuildDirSnapshot(oh);
+                oh.LastDirIndex = 0;
+                oh.LastDirMarker = null;
+            }
+
+            var rows = oh.DirSnapshot;
+            int startIdx = FindDirStartIndex(oh, rows, marker ?? string.Empty);
+
+            int i = startIdx;
+            for (; i < rows.Count && output.Count < maxItemsPerPage; i++)
+                output.Add(rows[i].Name);
+
+            if (i < rows.Count)
+            {
+                oh.LastDirIndex = i;
+                oh.LastDirMarker = i > 0 ? rows[i - 1].Name : null;
+                reachedEnd = false;
+            }
+            else
+            {
+                oh.DirSnapshot = null;
+                oh.LastDirIndex = 0;
+                oh.LastDirMarker = null;
+                reachedEnd = true;
+            }
+        }
+        return output;
+    }
+
+    private static int FindDirStartIndex(OpenHandle oh, List<(string Name, BtrfsFileInfo Fi)> rows, string markerStr)
+    {
+        if (string.IsNullOrEmpty(markerStr))
+            return 0;
+
+        // O(1) sequential pagination fast path!
+        if (oh.LastDirMarker == markerStr && oh.LastDirIndex <= rows.Count)
+            return oh.LastDirIndex;
+
+        // O(log N) binary search fallback for arbitrary/repositioned marker.
+        int lo = 0, hi = rows.Count;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (CompareDirOrder(rows[mid].Name, markerStr) <= 0) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
 
     // --- UnmanagedCallersOnly WinFsp Callbacks ---
 
@@ -494,7 +718,7 @@ public sealed unsafe class WinFspHost : IDisposable
             if ((createOptions & WinFspAbi.FileNonDirectoryFile) != 0 && fi.IsDir)
                 return WinFspAbi.StatusFileIsADirectory;
 
-            *pFileContext = h.AllocHandle(resolved, fi.IsDir);
+            *pFileContext = h.AllocHandle(resolved, fi);
             FillOpenFileInfo(fileInfo, resolved, fi, h._sectorSize);
             return WinFspAbi.StatusSuccess;
         }
@@ -514,18 +738,18 @@ public sealed unsafe class WinFspHost : IDisposable
             if (status != WinFspAbi.StatusSuccess) return status;
 
             bool isDir = (createOptions & WinFspAbi.FileDirectoryFile) != 0;
+            BtrfsFileInfo fi;
             if (isDir)
             {
-                h._fs.Mkdir(targetPath, 0x1ED); // 0755
+                fi = h._fs.MkdirAndStat(targetPath, 0x1ED); // 0755
             }
             else
             {
-                uint mode = (fileAttrs & WinFspAbi.FileAttributeReadOnly) != 0 ? 0x124u : 0x1A4u; // 0444 or 0644
-                h._fs.CreateFile(targetPath, mode);
+                uint mode = (fileAttrs & WinFspAbi.FileAttributeReadOnly) != 0 ? 0x124u : 0x1A4u;
+                fi = h._fs.CreateFileAndStat(targetPath, mode);
             }
 
-            var fi = h._fs.Stat(targetPath);
-            *pFileContext = h.AllocHandle(targetPath, fi.IsDir);
+            *pFileContext = h.AllocHandle(targetPath, fi);
             FillOpenFileInfo(fileInfo, targetPath, fi, h._sectorSize);
             return WinFspAbi.StatusSuccess;
         }
@@ -543,10 +767,12 @@ public sealed unsafe class WinFspHost : IDisposable
             if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
             if (oh.IsDir) return WinFspAbi.StatusFileIsADirectory;
 
-            h._fs.Truncate(oh.Path, 0);
-            var fi = h._fs.Stat(oh.Path);
+            h._fs.TruncateByIno(oh.SubvolId, oh.Ino, 0);
             if (fileInfo != null)
+            {
+                var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+            }
             return WinFspAbi.StatusSuccess;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
@@ -562,12 +788,14 @@ public sealed unsafe class WinFspHost : IDisposable
             if ((flags & WinFspAbi.FspCleanupDelete) != 0 && !h._opts.ReadOnly)
             {
                 if (h.TryGetHandle(fileCtx, out var oh))
+                {
                     h._fs.Remove(oh.Path);
+                    h.DetachDeletedNode(oh);
+                }
             }
         }
         catch
         {
-            // Cleanup has void return in WinFsp.
         }
     }
 
@@ -594,7 +822,8 @@ public sealed unsafe class WinFspHost : IDisposable
             *pBytesTransferred = 0;
             if (length == 0) return WinFspAbi.StatusSuccess;
 
-            int n = h._fs.ReadAt(oh.Path, new Span<byte>(buf, checked((int)length)), checked((long)offset), out bool eof);
+            // Zero-copy Span<byte> directly wrapping WinFsp's native buffer + direct inode lookup!
+            int n = h._fs.ReadAtByIno(oh.SubvolId, oh.Ino, new Span<byte>(buf, checked((int)length)), checked((long)offset), out bool eof);
             if (n == 0 && eof)
                 return WinFspAbi.StatusEndOfFile;
             *pBytesTransferred = (uint)n;
@@ -615,32 +844,49 @@ public sealed unsafe class WinFspHost : IDisposable
             if (oh.IsDir) return WinFspAbi.StatusFileIsADirectory;
 
             *pBytesTransferred = 0;
-            var fi = h._fs.Stat(oh.Path);
-
-            ulong writeOff = writeToEof != 0 ? fi.Size : offset;
+            ulong writeOff = offset;
             ulong reqLen = length;
-            if (constrainedIo != 0)
+
+            if (writeToEof != 0 || constrainedIo != 0)
             {
-                if (writeOff >= fi.Size)
+                var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                if (writeToEof != 0)
+                    writeOff = curFi.Size;
+                if (constrainedIo != 0)
                 {
-                    if (fileInfo != null) WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+                    if (writeOff >= curFi.Size)
+                    {
+                        if (fileInfo != null) WinFspAbi.FillFileInfo(ref *fileInfo, curFi, h._sectorSize);
+                        return WinFspAbi.StatusSuccess;
+                    }
+                    if (writeOff + reqLen > curFi.Size)
+                        reqLen = curFi.Size - writeOff;
+                }
+                if (reqLen == 0)
+                {
+                    if (fileInfo != null) WinFspAbi.FillFileInfo(ref *fileInfo, curFi, h._sectorSize);
                     return WinFspAbi.StatusSuccess;
                 }
-                if (writeOff + reqLen > fi.Size)
-                    reqLen = fi.Size - writeOff;
             }
-            if (reqLen == 0)
+            else if (reqLen == 0)
             {
-                if (fileInfo != null) WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+                if (fileInfo != null)
+                {
+                    var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                    WinFspAbi.FillFileInfo(ref *fileInfo, curFi, h._sectorSize);
+                }
                 return WinFspAbi.StatusSuccess;
             }
 
-            int n = h._fs.WriteAt(oh.Path, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
+            // Zero-copy ReadOnlySpan<byte> straight from WinFsp native buffer into writeback/COW engine!
+            int n = h._fs.WriteAtByIno(oh.SubvolId, oh.Ino, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
             *pBytesTransferred = (uint)n;
 
-            fi = h._fs.Stat(oh.Path);
             if (fileInfo != null)
+            {
+                var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+            }
             return WinFspAbi.StatusSuccess;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
@@ -654,10 +900,10 @@ public sealed unsafe class WinFspHost : IDisposable
             var h = LookupHost(fsPtr);
             if (h is null) return WinFspAbi.StatusInvalidParameter;
             if (!h._opts.ReadOnly)
-                h._dev.Sync();
+                h._fs.Flush();
             if (fileCtx != 0 && fileInfo != null && h.TryGetHandle(fileCtx, out var oh))
             {
-                var fi = h._fs.Stat(oh.Path);
+                var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
             }
             return WinFspAbi.StatusSuccess;
@@ -673,7 +919,7 @@ public sealed unsafe class WinFspHost : IDisposable
             var h = LookupHost(fsPtr);
             if (h is null || fileInfo == null) return WinFspAbi.StatusInvalidParameter;
             if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-            var fi = h._fs.Stat(oh.Path);
+            var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
             WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
             return WinFspAbi.StatusSuccess;
         }
@@ -694,23 +940,25 @@ public sealed unsafe class WinFspHost : IDisposable
             DateTime? mtime = WinFspAbi.FileTimeToDateTime(lastWriteTime);
             DateTime? ctime = WinFspAbi.FileTimeToDateTime(changeTime);
             if (atime.HasValue || mtime.HasValue || ctime.HasValue)
-                h._fs.SetTimes(oh.Path, atime, mtime, ctime);
+                h._fs.SetTimesByIno(oh.SubvolId, oh.Ino, atime, mtime, ctime);
 
             if (fileAttrs != WinFspAbi.InvalidFileAttributes && fileAttrs != 0 && !oh.IsDir)
             {
-                var curFi = h._fs.Stat(oh.Path);
+                var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 uint perm = curFi.Mode & 0x0FFFu;
                 if ((fileAttrs & WinFspAbi.FileAttributeReadOnly) != 0)
                     perm &= ~0x92u; // clear 0222
                 else
                     perm |= 0x80u;  // set 0200
                 if (perm != (curFi.Mode & 0x0FFFu))
-                    h._fs.Chmod(oh.Path, perm);
+                    h._fs.ChmodByIno(oh.SubvolId, oh.Ino, perm);
             }
 
-            var fi = h._fs.Stat(oh.Path);
             if (fileInfo != null)
+            {
+                var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+            }
             return WinFspAbi.StatusSuccess;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
@@ -727,20 +975,22 @@ public sealed unsafe class WinFspHost : IDisposable
             if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
             if (oh.IsDir) return WinFspAbi.StatusFileIsADirectory;
 
-            var fi = h._fs.Stat(oh.Path);
             if (setAllocSize != 0)
             {
-                if (newSize < fi.Size)
-                    h._fs.Truncate(oh.Path, newSize);
+                var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                if (newSize < curFi.Size)
+                    h._fs.TruncateByIno(oh.SubvolId, oh.Ino, newSize);
             }
             else
             {
-                h._fs.Truncate(oh.Path, newSize);
+                h._fs.TruncateByIno(oh.SubvolId, oh.Ino, newSize);
             }
 
-            fi = h._fs.Stat(oh.Path);
             if (fileInfo != null)
+            {
+                var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
                 WinFspAbi.FillFileInfo(ref *fileInfo, fi, h._sectorSize);
+            }
             return WinFspAbi.StatusSuccess;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
@@ -757,10 +1007,9 @@ public sealed unsafe class WinFspHost : IDisposable
             if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
             if (oh.Path == "/") return WinFspAbi.StatusAccessDenied;
 
-            var fi = h._fs.Stat(oh.Path);
-            if (fi.IsDir)
+            if (oh.IsDir)
             {
-                var entries = h._fs.ReadDir(oh.Path);
+                var entries = h._fs.ReadDirByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
                 if (entries.Count > 0)
                     return WinFspAbi.StatusDirectoryNotEmpty;
             }
@@ -793,7 +1042,7 @@ public sealed unsafe class WinFspHost : IDisposable
             }
 
             h._fs.Rename(oldPath, newPath);
-            h.UpdateHandlesOnRename(oldPath, newPath);
+            h.UpdateHandlesOnRename(oldPath, newPath, oh);
             return WinFspAbi.StatusSuccess;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
@@ -834,66 +1083,51 @@ public sealed unsafe class WinFspHost : IDisposable
             if (!oh.IsDir) return WinFspAbi.StatusNotADirectory;
 
             string markerStr = ReadWideString(marker);
-            var entries = h._fs.ReadDir(oh.Path);
-            entries.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
 
-            var rows = new List<(string Name, BtrfsFileInfo Fi)>(entries.Count + 2);
-            if (oh.Path != "/")
+            lock (oh.DirLock)
             {
-                try { rows.Add((".", h._fs.Stat(oh.Path))); } catch { }
-                try { rows.Add(("..", h._fs.Stat(PosixDir(oh.Path)))); } catch { }
-            }
-            foreach (var e in entries)
-            {
-                try { rows.Add((e.Name, h._fs.Stat(PosixJoin(oh.Path, e.Name)))); } catch { }
-            }
-
-            static (int Rank, string Name) DirOrder(string name) => name switch
-            {
-                "." => (0, string.Empty),
-                ".." => (1, string.Empty),
-                _ => (2, name),
-            };
-
-            int startIdx = 0;
-            if (!string.IsNullOrEmpty(markerStr))
-            {
-                var (mRank, mName) = DirOrder(markerStr);
-                startIdx = rows.Count;
-                for (int i = 0; i < rows.Count; i++)
+                if (string.IsNullOrEmpty(markerStr) || oh.DirSnapshot is null)
                 {
-                    var (rRank, rName) = DirOrder(rows[i].Name);
-                    if (rRank > mRank || (rRank == mRank && string.CompareOrdinal(rName, mName) > 0))
+                    oh.DirSnapshot = h.BuildDirSnapshot(oh);
+                    oh.LastDirIndex = 0;
+                    oh.LastDirMarker = null;
+                }
+
+                var rows = oh.DirSnapshot;
+                int startIdx = FindDirStartIndex(oh, rows, markerStr);
+
+                int hdrSize = sizeof(FspDirInfoHeader);
+                Span<byte> scratch = stackalloc byte[hdrSize + 512 * 2];
+
+                fixed (byte* pScratch = scratch)
+                {
+                    for (int i = startIdx; i < rows.Count; i++)
                     {
-                        startIdx = i;
-                        break;
+                        var (name, fi) = rows[i];
+                        int nameBytes = name.Length * 2;
+                        int totalSize = hdrSize + nameBytes;
+                        if (totalSize > scratch.Length)
+                            continue;
+
+                        scratch[..totalSize].Clear();
+                        var hdr = (FspDirInfoHeader*)pScratch;
+                        hdr->Size = (ushort)totalSize;
+                        WinFspAbi.FillFileInfo(ref hdr->FileInfo, fi, h._sectorSize);
+                        name.AsSpan().CopyTo(new Span<char>(pScratch + hdrSize, name.Length));
+
+                        byte ok = h._api.FsAddDirInfo(pScratch, buf, length, pBytesTransferred);
+                        if (ok == 0)
+                        {
+                            oh.LastDirIndex = i;
+                            oh.LastDirMarker = i > 0 ? rows[i - 1].Name : null;
+                            return WinFspAbi.StatusSuccess;
+                        }
                     }
                 }
-            }
 
-            int hdrSize = sizeof(FspDirInfoHeader);
-            Span<byte> scratch = stackalloc byte[hdrSize + 512 * 2];
-
-            fixed (byte* pScratch = scratch)
-            {
-                for (int i = startIdx; i < rows.Count; i++)
-                {
-                    var (name, fi) = rows[i];
-                    int nameBytes = name.Length * 2;
-                    int totalSize = hdrSize + nameBytes;
-                    if (totalSize > scratch.Length)
-                        continue;
-
-                    scratch[..totalSize].Clear();
-                    var hdr = (FspDirInfoHeader*)pScratch;
-                    hdr->Size = (ushort)totalSize;
-                    WinFspAbi.FillFileInfo(ref hdr->FileInfo, fi, h._sectorSize);
-                    name.AsSpan().CopyTo(new Span<char>(pScratch + hdrSize, name.Length));
-
-                    byte ok = h._api.FsAddDirInfo(pScratch, buf, length, pBytesTransferred);
-                    if (ok == 0)
-                        return WinFspAbi.StatusSuccess;
-                }
+                oh.DirSnapshot = null;
+                oh.LastDirIndex = 0;
+                oh.LastDirMarker = null;
             }
 
             h._api.FsAddDirInfo(null, buf, length, pBytesTransferred);
@@ -907,8 +1141,32 @@ public sealed unsafe class WinFspHost : IDisposable
     {
         try
         {
-            LookupHost(fsPtr)?._stoppedEvent.Set();
+            var h = LookupHost(fsPtr);
+            if (h is not null)
+            {
+                if (normally == 0)
+                    Volatile.Write(ref h._dispatcherStoppedExternally, 1);
+                h._stoppedEvent.Set();
+            }
         }
         catch { }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern nint CreateFileW(
+        char* lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        void* lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool FlushFileBuffers(nint hFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 }

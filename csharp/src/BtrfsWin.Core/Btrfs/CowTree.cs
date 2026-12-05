@@ -1,5 +1,9 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+
 namespace BtrfsWin.Core.Btrfs;
 
+[SkipLocalsInit]
 internal sealed class CowTree
 {
     public BtrfsTransaction Tx { get; }
@@ -18,22 +22,25 @@ internal sealed class CowTree
         BytesUsed = bytesUsed;
     }
 
-    private int MaxLeafPayload => (int)Tx.Fs.Sb.NodeSize - BtrfsConstants.HeaderSize;
-    private int MaxKeyPtrs => ((int)Tx.Fs.Sb.NodeSize - BtrfsConstants.HeaderSize) / BtrfsConstants.KeyPtrSize;
+    private int MaxLeafPayload => (int)Tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize;
+    private int MaxKeyPtrs => ((int)Tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize) / BtrfsConstants.KeyPtrSize;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int LeafBytes(List<LeafItem> items)
     {
-        int n = 0;
-        for (int i = 0; i < items.Count; i++)
-            n += BtrfsConstants.ItemSize + items[i].Data.Length;
+        var span = CollectionsMarshal.AsSpan(items);
+        int n = span.Length * BtrfsConstants.ItemSize;
+        for (int i = 0; i < span.Length; i++)
+            n += span[i].Length;
         return n;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private TreeNode ReadNode(ulong bytenr)
     {
         if (Tx.DirtyNodes.TryGetValue(bytenr, out var dirty))
             return dirty;
-        return Tx.Fs.ReadNode(bytenr);
+        return Tx.Fs.ReadNodeSnap(Tx.BaseSnap, bytenr);
     }
 
     private TreeNode CowNode(ulong bytenr)
@@ -52,8 +59,8 @@ internal sealed class CowTree
         cloned.Header.Generation = Tx.Gen;
         cloned.Header.Owner = Owner;
         cloned.Header.Flags = BtrfsConstants.HeaderFlagWritten | BtrfsConstants.HeaderBackrefRev1;
-        cloned.Header.Fsid = (byte[])Tx.Fs.Sb.EffectiveMetadataUuid.Clone();
-        cloned.Header.ChunkTreeUuid = (byte[])Tx.Fs.ChunkTreeUuid.Clone();
+        cloned.Header.Fsid = (byte[])Tx.BaseSnap.Sb.EffectiveMetadataUuid.Clone();
+        cloned.Header.ChunkTreeUuid = (byte[])Tx.BaseSnap.ChunkTreeUuid.Clone();
 
         Tx.DirtyNodes[newBytenr] = cloned;
         Tx.QueueTreeAlloc(newBytenr, Owner, cloned.Header.Level, cloned.FirstKey());
@@ -69,17 +76,17 @@ internal sealed class CowTree
         {
             Header = new TreeHeader
             {
-                Fsid = (byte[])Tx.Fs.Sb.EffectiveMetadataUuid.Clone(),
+                Fsid = (byte[])Tx.BaseSnap.Sb.EffectiveMetadataUuid.Clone(),
                 Bytenr = bytenr,
                 Flags = BtrfsConstants.HeaderFlagWritten | BtrfsConstants.HeaderBackrefRev1,
-                ChunkTreeUuid = (byte[])Tx.Fs.ChunkTreeUuid.Clone(),
+                ChunkTreeUuid = (byte[])Tx.BaseSnap.ChunkTreeUuid.Clone(),
                 Generation = Tx.Gen,
                 Owner = Owner,
                 Level = level,
             },
         };
         Tx.DirtyNodes[bytenr] = node;
-        BytesUsed += Tx.Fs.Sb.NodeSize;
+        BytesUsed += Tx.BaseSnap.Sb.NodeSize;
         Dirty = true;
         return node;
     }
@@ -89,7 +96,7 @@ internal sealed class CowTree
         ulong bytenr = node.Header.Bytenr;
         Tx.DirtyNodes.Remove(bytenr);
         Tx.QueueTreeFree(bytenr, Owner, node.Header.Level, node.Header.Generation);
-        ulong nodeSize = Tx.Fs.Sb.NodeSize;
+        ulong nodeSize = Tx.BaseSnap.Sb.NodeSize;
         if (BytesUsed >= nodeSize)
             BytesUsed -= nodeSize;
         Dirty = true;
@@ -103,27 +110,29 @@ internal sealed class CowTree
             var node = ReadNode(cur);
             if (node.Header.Level == 0)
             {
-                int idx = BtrfsFileSystem.LowerBoundItems(node.Items, target);
-                if (idx < node.Items.Count && node.Items[idx].Key == target)
+                var items = CollectionsMarshal.AsSpan(node.Items);
+                int idx = BtrfsFileSystem.LowerBoundItems(items, target);
+                if (idx < items.Length && items[idx].Key == target)
                 {
-                    result = node.Items[idx];
+                    result = items[idx];
                     return true;
                 }
-                result = default!;
+                result = default;
                 return false;
             }
-            if (node.KeyPtrs.Count == 0)
+            var ptrs = CollectionsMarshal.AsSpan(node.KeyPtrs);
+            if (ptrs.Length == 0)
             {
-                result = default!;
+                result = default;
                 return false;
             }
-            int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(node.KeyPtrs, target) - 1;
+            int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(ptrs, target) - 1;
             if (childIdx < 0)
             {
-                result = default!;
+                result = default;
                 return false;
             }
-            cur = node.KeyPtrs[childIdx].BlockPtr;
+            cur = ptrs[childIdx].BlockPtr;
         }
     }
 
@@ -137,32 +146,34 @@ internal sealed class CowTree
         var node = ReadNode(bytenr);
         if (node.Header.Level == 0)
         {
-            int idx = BtrfsFileSystem.UpperBoundItems(node.Items, target) - 1;
+            var items = CollectionsMarshal.AsSpan(node.Items);
+            int idx = BtrfsFileSystem.UpperBoundItems(items, target) - 1;
             if (idx < 0)
             {
-                result = default!;
+                result = default;
                 return false;
             }
-            result = node.Items[idx];
+            result = items[idx];
             return true;
         }
-        if (node.KeyPtrs.Count == 0)
+        var ptrs = CollectionsMarshal.AsSpan(node.KeyPtrs);
+        if (ptrs.Length == 0)
         {
-            result = default!;
+            result = default;
             return false;
         }
-        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(node.KeyPtrs, target) - 1;
+        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(ptrs, target) - 1;
         if (childIdx < 0)
         {
-            result = default!;
+            result = default;
             return false;
         }
         for (int i = childIdx; i >= 0; i--)
         {
-            if (SearchLowerNode(node.KeyPtrs[i].BlockPtr, target, out result))
+            if (SearchLowerNode(ptrs[i].BlockPtr, target, out result))
                 return true;
         }
-        result = default!;
+        result = default;
         return false;
     }
 
@@ -176,10 +187,11 @@ internal sealed class CowTree
         var node = ReadNode(bytenr);
         if (node.Header.Level == 0)
         {
-            int start = BtrfsFileSystem.LowerBoundItems(node.Items, minKey);
-            for (int i = start; i < node.Items.Count; i++)
+            var items = node.Items;
+            int start = BtrfsFileSystem.LowerBoundItems(CollectionsMarshal.AsSpan(items), minKey);
+            for (int i = start; i < items.Count; i++)
             {
-                var it = node.Items[i];
+                var it = items[i];
                 if (it.Key.CompareTo(maxKey) > 0)
                     return false;
                 if (!visitor(it))
@@ -187,29 +199,31 @@ internal sealed class CowTree
             }
             return true;
         }
-        if (node.KeyPtrs.Count == 0)
+        var ptrs = node.KeyPtrs;
+        if (ptrs.Count == 0)
             return true;
 
-        int startChild = BtrfsFileSystem.UpperBoundKeyPtrs(node.KeyPtrs, minKey) - 1;
+        int startChild = BtrfsFileSystem.UpperBoundKeyPtrs(CollectionsMarshal.AsSpan(ptrs), minKey) - 1;
         if (startChild < 0) startChild = 0;
 
-        for (int i = startChild; i < node.KeyPtrs.Count; i++)
+        for (int i = startChild; i < ptrs.Count; i++)
         {
-            if (node.KeyPtrs[i].Key.CompareTo(maxKey) > 0)
+            if (ptrs[i].Key.CompareTo(maxKey) > 0)
                 return false;
-            if (!ScanRangeNode(node.KeyPtrs[i].BlockPtr, minKey, maxKey, visitor))
+            if (!ScanRangeNode(ptrs[i].BlockPtr, minKey, maxKey, visitor))
                 return false;
         }
         return true;
     }
 
-    public void Put(DiskKey key, byte[] data)
-    {
-        byte[] itemData = data.Length > 0 ? (byte[])data.Clone() : [];
-        if (BtrfsConstants.ItemSize + itemData.Length > MaxLeafPayload)
-            throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: item {key} size {itemData.Length} exceeds max leaf payload {MaxLeafPayload}");
+    public void Put(DiskKey key, byte[] data) => Put(key, (ReadOnlyMemory<byte>)data);
 
-        var (rootNode, rightSib) = PutRec(Root, key, itemData);
+    public void Put(DiskKey key, ReadOnlyMemory<byte> data)
+    {
+        if (BtrfsConstants.ItemSize + data.Length > MaxLeafPayload)
+            throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: item {key} size {data.Length} exceeds max leaf payload {MaxLeafPayload}");
+
+        var (rootNode, rightSib) = PutRec(Root, key, data);
         if (rightSib is not null)
         {
             var newRoot = AllocNewNode((byte)(rootNode.Header.Level + 1));
@@ -229,14 +243,14 @@ internal sealed class CowTree
         }
     }
 
-    private (TreeNode Left, TreeNode? Right) PutRec(ulong bytenr, DiskKey key, byte[] data)
+    private (TreeNode Left, TreeNode? Right) PutRec(ulong bytenr, DiskKey key, ReadOnlyMemory<byte> data)
     {
         var node = CowNode(bytenr);
         if (node.Header.Level == 0)
         {
-            int idx = BtrfsFileSystem.LowerBoundItems(node.Items, key);
+            int idx = BtrfsFileSystem.LowerBoundItems(CollectionsMarshal.AsSpan(node.Items), key);
             if (idx < node.Items.Count && node.Items[idx].Key == key)
-                node.Items[idx].Data = data;
+                node.Items[idx] = new LeafItem(key, data);
             else
                 node.Items.Insert(idx, new LeafItem(key, data));
 
@@ -251,7 +265,7 @@ internal sealed class CowTree
             return (node, sib);
         }
 
-        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(node.KeyPtrs, key) - 1;
+        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(CollectionsMarshal.AsSpan(node.KeyPtrs), key) - 1;
         if (childIdx < 0) childIdx = 0;
 
         var (childLeft, childRight) = PutRec(node.KeyPtrs[childIdx].BlockPtr, key, data);
@@ -277,14 +291,15 @@ internal sealed class CowTree
 
     private static int ChooseLeafSplit(List<LeafItem> items, int maxBytes)
     {
+        var span = CollectionsMarshal.AsSpan(items);
         int total = LeafBytes(items);
         int target = total / 2;
         int leftBytes = 0;
         int best = 1;
         int bestDist = total + 1;
-        for (int i = 1; i < items.Count; i++)
+        for (int i = 1; i < span.Length; i++)
         {
-            leftBytes += BtrfsConstants.ItemSize + items[i - 1].Data.Length;
+            leftBytes += BtrfsConstants.ItemSize + span[i - 1].Length;
             int rightBytes = total - leftBytes;
             if (leftBytes <= maxBytes && rightBytes <= maxBytes)
             {
@@ -323,7 +338,7 @@ internal sealed class CowTree
         var orig = ReadNode(bytenr);
         if (orig.Header.Level == 0)
         {
-            int idx = BtrfsFileSystem.LowerBoundItems(orig.Items, key);
+            int idx = BtrfsFileSystem.LowerBoundItems(CollectionsMarshal.AsSpan(orig.Items), key);
             if (idx >= orig.Items.Count || orig.Items[idx].Key != key)
                 return (orig, false);
             var node = CowNode(bytenr);
@@ -334,7 +349,7 @@ internal sealed class CowTree
         if (orig.KeyPtrs.Count == 0)
             return (orig, false);
 
-        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(orig.KeyPtrs, key) - 1;
+        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(CollectionsMarshal.AsSpan(orig.KeyPtrs), key) - 1;
         if (childIdx < 0)
             return (orig, false);
 

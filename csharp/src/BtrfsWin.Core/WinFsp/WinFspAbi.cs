@@ -71,6 +71,17 @@ public static class WinFspAbi
     public const uint VolFlagUmNoReparsePointsDirCheck = 1u << 18;
     public const uint VolFlagAllowOpenInKernelMode = 1u << 24;
     public const uint VolFlagSupportsPosixUnlinkRename = 1u << 29;
+    public const uint VolFlagPostDispositionWhenNecessaryOnly = 1u << 30;
+
+    // FileInfoTimeout = INFINITE unlocks WinFsp kernel Cache Manager (FO_CACHE_SUPPORTED + Read-Ahead + FastIo).
+    public const uint FileInfoTimeoutInfinite = 0xFFFFFFFFu;
+
+    // FSP_FSCTL_VOLUME_PARAMS V1 Flags at offset 456 (0x1C8)
+    public const uint VolFlagV1VolumeInfoTimeoutValid = 1u << 0;
+    public const uint VolFlagV1DirInfoTimeoutValid = 1u << 1;
+    public const uint VolFlagV1SecurityTimeoutValid = 1u << 2;
+    public const uint VolFlagV1StreamInfoTimeoutValid = 1u << 3;
+    public const uint VolFlagV1EaTimeoutValid = 1u << 4;
 
     public const string DiskDeviceName = "WinFsp.Disk";
 

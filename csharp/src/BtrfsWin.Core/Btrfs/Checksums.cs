@@ -1,13 +1,24 @@
 using System.Buffers.Binary;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
 
 namespace BtrfsWin.Core.Btrfs;
 
+[SkipLocalsInit]
 public static class Checksums
 {
     private static readonly uint[] Crc32cTable = BuildCrc32cTable();
+
+    // Precomputed GF(2) CRC32C zero-shift polynomials: K(len) = x^(8*len - 32) mod P_crc32c(x) in reflected form.
+    // Combining adjacent chunks: crc_combined = crc32q(0, pclmulqdq(crcA, K(lenB)) << 1) ^ crcB.
+    private static readonly ulong K256 = ComputeShiftPoly(256);
+    private static readonly ulong K512 = ComputeShiftPoly(512);
+    private static readonly ulong K1024 = ComputeShiftPoly(1024);
+    private static readonly ulong K2048 = ComputeShiftPoly(2048);
 
     private static uint[] BuildCrc32cTable()
     {
@@ -23,6 +34,30 @@ public static class Checksums
         return table;
     }
 
+    private static ulong ComputeShiftPoly(int byteLen)
+    {
+        // In reflected bit order, x^0 = 0x80000000u.
+        // Stepping 1 zero byte multiplies by x^8 mod P(x).
+        // crc32q(0, pclmulqdq(A, K) << 1) evaluates A(x) * K(x) * x^32 mod P(x),
+        // so K(x) = x^(8 * byteLen - 32) mod P(x) = (byteLen - 4) zero-byte steps from x^0.
+        uint k = 0x80000000u;
+        uint[] tab = Crc32cTable;
+        for (int i = 0; i < byteLen - 4; i++)
+            k = tab[k & 0xFF] ^ (k >> 8);
+        return k;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ShiftCrc(ulong crc, ulong shiftPoly)
+    {
+        Vector128<ulong> prod = Pclmulqdq.CarrylessMultiply(
+            Vector128.CreateScalar(crc),
+            Vector128.CreateScalar(shiftPoly),
+            0x00);
+        return Sse42.X64.Crc32(0UL, prod.ToScalar() << 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int CsumSize(ushort csumType) => csumType switch
     {
         BtrfsConstants.CsumTypeCrc32c => 4,
@@ -42,56 +77,142 @@ public static class Checksums
     };
 
     /// <summary>
-    /// Raw Castagnoli CRC32C update without pre- or post-inversion.
+    /// Scalar reference Castagnoli CRC32C (used as fallback and test oracle).
     /// </summary>
-    public static uint Crc32cUpdateRaw(uint crc, ReadOnlySpan<byte> data)
+    internal static uint Crc32cUpdateRawScalar(uint crc, ReadOnlySpan<byte> data)
     {
-        int i = 0;
-        if (Sse42.X64.IsSupported)
-        {
-            ulong c64 = crc;
-            while (i + 8 <= data.Length)
-            {
-                c64 = Sse42.X64.Crc32(c64, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(i, 8)));
-                i += 8;
-            }
-            crc = (uint)c64;
-        }
-        if (Sse42.IsSupported)
-        {
-            while (i + 4 <= data.Length)
-            {
-                crc = Sse42.Crc32(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i, 4)));
-                i += 4;
-            }
-            while (i < data.Length)
-            {
-                crc = Sse42.Crc32(crc, data[i++]);
-            }
-            return crc;
-        }
-
         uint[] tab = Crc32cTable;
-        for (; i < data.Length; i++)
-        {
+        for (int i = 0; i < data.Length; i++)
             crc = tab[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
-        }
         return crc;
     }
 
     /// <summary>
-    /// Standard CRC32C (initial 0xFFFFFFFF, final invert).
+    /// Hardware-accelerated Castagnoli CRC32C update using 3-way parallel SSE4.2 + PCLMULQDQ lanes
+    /// to saturate 1 CRC32Q per cycle on x86-64 CPUs.
     /// </summary>
+    public static uint Crc32cUpdateRaw(uint crc, ReadOnlySpan<byte> data)
+    {
+        int len = data.Length;
+        if (len == 0)
+            return crc;
+
+        if (Sse42.X64.IsSupported)
+        {
+            ref byte src = ref MemoryMarshal.GetReference(data);
+            nuint pos = 0;
+            ulong c0 = crc;
+
+            if (Pclmulqdq.IsSupported)
+            {
+                // 3-way x 1024-byte stride = 3072 bytes per iteration
+                while ((nuint)len - pos >= 3072)
+                {
+                    ulong c1 = 0;
+                    ulong c2 = 0;
+                    ref byte p0 = ref Unsafe.Add(ref src, pos);
+                    ref byte p1 = ref Unsafe.Add(ref p0, 1024);
+                    ref byte p2 = ref Unsafe.Add(ref p0, 2048);
+
+                    for (nuint j = 0; j < 1024; j += 32)
+                    {
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j)));
+
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j + 8)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j + 8)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j + 8)));
+
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j + 16)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j + 16)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j + 16)));
+
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j + 24)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j + 24)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j + 24)));
+                    }
+
+                    c0 = ShiftCrc(c0, K2048) ^ ShiftCrc(c1, K1024) ^ c2;
+                    pos += 3072;
+                }
+
+                // 3-way x 256-byte stride = 768 bytes (handles remainder of 4096B = 3072 + 768 + 256)
+                while ((nuint)len - pos >= 768)
+                {
+                    ulong c1 = 0;
+                    ulong c2 = 0;
+                    ref byte p0 = ref Unsafe.Add(ref src, pos);
+                    ref byte p1 = ref Unsafe.Add(ref p0, 256);
+                    ref byte p2 = ref Unsafe.Add(ref p0, 512);
+
+                    for (nuint j = 0; j < 256; j += 16)
+                    {
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j)));
+
+                        c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p0, j + 8)));
+                        c1 = Sse42.X64.Crc32(c1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p1, j + 8)));
+                        c2 = Sse42.X64.Crc32(c2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p2, j + 8)));
+                    }
+
+                    c0 = ShiftCrc(c0, K512) ^ ShiftCrc(c1, K256) ^ c2;
+                    pos += 768;
+                }
+            }
+
+            while ((nuint)len - pos >= 32)
+            {
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 8)));
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 16)));
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 24)));
+                pos += 32;
+            }
+            while ((nuint)len - pos >= 8)
+            {
+                c0 = Sse42.X64.Crc32(c0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
+                pos += 8;
+            }
+
+            uint c32 = (uint)c0;
+            if ((nuint)len - pos >= 4)
+            {
+                c32 = Sse42.Crc32(c32, Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, pos)));
+                pos += 4;
+            }
+            while (pos < (nuint)len)
+            {
+                c32 = Sse42.Crc32(c32, Unsafe.Add(ref src, pos));
+                pos++;
+            }
+            return c32;
+        }
+
+        if (Sse42.IsSupported)
+        {
+            int i = 0;
+            while (i + 4 <= len)
+            {
+                crc = Sse42.Crc32(crc, BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(i, 4)));
+                i += 4;
+            }
+            while (i < len)
+                crc = Sse42.Crc32(crc, data[i++]);
+            return crc;
+        }
+
+        return Crc32cUpdateRawScalar(crc, data);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static uint Crc32c(ReadOnlySpan<byte> data) => ~Crc32cUpdateRaw(0xFFFFFFFFu, data);
 
-    /// <summary>
-    /// Btrfs DIR_ITEM / XATTR / INODE_EXTREF name hash: raw crc32c(~1, name) without final invert.
-    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong NameHash(ReadOnlySpan<byte> name) => Crc32cUpdateRaw(0xFFFFFFFEu, name);
 
-    /// <summary>
-    /// Btrfs keyed EXTENT_DATA_REF_KEY offset hash: raw crc32c(~1, root || objectid || offset).
-    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong ExtentDataRefHash(ulong root, ulong objectId, ulong offset)
     {
         Span<byte> buf = stackalloc byte[24];
@@ -101,6 +222,7 @@ public static class Checksums
         return Crc32cUpdateRaw(0xFFFFFFFEu, buf);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int ComputeCsum(ushort csumType, ReadOnlySpan<byte> data, Span<byte> dest32)
     {
         if (dest32.Length < 32)
@@ -126,23 +248,137 @@ public static class Checksums
         }
     }
 
+    /// <summary>
+    /// Fast sector-by-sector checksum calculation directly into a packed csum buffer.
+    /// </summary>
+    public static void ComputeSectorCsums(ushort csumType, ReadOnlySpan<byte> data, int sectorSize, Span<byte> dest)
+    {
+        int numSectors = data.Length / sectorSize;
+        switch (csumType)
+        {
+            case BtrfsConstants.CsumTypeCrc32c:
+                for (int i = 0; i < numSectors; i++)
+                {
+                    uint sum = Crc32c(data.Slice(i * sectorSize, sectorSize));
+                    BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice(i * 4, 4), sum);
+                }
+                break;
+            case BtrfsConstants.CsumTypeXxHash:
+                for (int i = 0; i < numSectors; i++)
+                {
+                    ulong sum = XxHash64(data.Slice(i * sectorSize, sectorSize));
+                    BinaryPrimitives.WriteUInt64LittleEndian(dest.Slice(i * 8, 8), sum);
+                }
+                break;
+            case BtrfsConstants.CsumTypeSha256:
+                for (int i = 0; i < numSectors; i++)
+                    SHA256.HashData(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                break;
+            case BtrfsConstants.CsumTypeBlake2:
+                for (int i = 0; i < numSectors; i++)
+                    Blake2b256(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                break;
+            default:
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported csum type {csumType}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void VerifyCsum(ushort csumType, ReadOnlySpan<byte> data, ReadOnlySpan<byte> expected, string? context = null)
     {
+        if (csumType == BtrfsConstants.CsumTypeCrc32c)
+        {
+            if (expected.Length < 4)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: expected csum slice too short ({expected.Length} < 4)");
+            uint got32 = Crc32c(data);
+            uint want32 = BinaryPrimitives.ReadUInt32LittleEndian(expected);
+            if (got32 != want32)
+                ThrowMismatch(csumType, got32, want32, context);
+            return;
+        }
+        if (csumType == BtrfsConstants.CsumTypeXxHash)
+        {
+            if (expected.Length < 8)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: expected csum slice too short ({expected.Length} < 8)");
+            ulong got64 = XxHash64(data);
+            ulong want64 = BinaryPrimitives.ReadUInt64LittleEndian(expected);
+            if (got64 != want64)
+                ThrowMismatch64(csumType, got64, want64, context);
+            return;
+        }
+
         Span<byte> got = stackalloc byte[32];
         int sz = ComputeCsum(csumType, data, got);
         if (expected.Length < sz)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: expected csum slice too short ({expected.Length} < {sz})");
         if (!got[..sz].SequenceEqual(expected[..sz]))
-        {
-            string prefix = string.IsNullOrEmpty(context) ? "" : $"{context}: ";
-            throw new BtrfsException(
-                BtrfsErrorKind.CorruptData,
-                $"btrfs: {prefix}{CsumTypeName(csumType)} checksum mismatch: got {Convert.ToHexStringLower(got[..sz])} want {Convert.ToHexStringLower(expected[..sz])}");
-        }
+            ThrowMismatchBytes(csumType, got[..sz], expected[..sz], context);
     }
 
     /// <summary>
-    /// XXHash64 with seed = 0 (standard XXH64 specification).
+    /// Zero-allocation sector checksum verifier (defers hex formatting to the cold mismatch throw path).
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void VerifySectorCsum(ushort csumType, ReadOnlySpan<byte> data, ReadOnlySpan<byte> expected, ulong logicalAddr)
+    {
+        if (csumType == BtrfsConstants.CsumTypeCrc32c)
+        {
+            if (expected.Length < 4)
+                ThrowShortExpected(expected.Length, 4);
+            uint got32 = Crc32c(data);
+            uint want32 = BinaryPrimitives.ReadUInt32LittleEndian(expected);
+            if (got32 != want32)
+                ThrowMismatch(csumType, got32, want32, $"data sector 0x{logicalAddr:x}");
+            return;
+        }
+        if (csumType == BtrfsConstants.CsumTypeXxHash)
+        {
+            if (expected.Length < 8)
+                ThrowShortExpected(expected.Length, 8);
+            ulong got64 = XxHash64(data);
+            ulong want64 = BinaryPrimitives.ReadUInt64LittleEndian(expected);
+            if (got64 != want64)
+                ThrowMismatch64(csumType, got64, want64, $"data sector 0x{logicalAddr:x}");
+            return;
+        }
+
+        Span<byte> got = stackalloc byte[32];
+        int sz = ComputeCsum(csumType, data, got);
+        if (expected.Length < sz)
+            ThrowShortExpected(expected.Length, sz);
+        if (!got[..sz].SequenceEqual(expected[..sz]))
+            ThrowMismatchBytes(csumType, got[..sz], expected[..sz], $"data sector 0x{logicalAddr:x}");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowShortExpected(int len, int need) =>
+        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: expected csum slice too short ({len} < {need})");
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowMismatchBytes(ushort csumType, ReadOnlySpan<byte> got, ReadOnlySpan<byte> want, string? context)
+    {
+        string prefix = string.IsNullOrEmpty(context) ? "" : $"{context}: ";
+        throw new BtrfsException(
+            BtrfsErrorKind.CorruptData,
+            $"btrfs: {prefix}{CsumTypeName(csumType)} checksum mismatch: got {Convert.ToHexStringLower(got)} want {Convert.ToHexStringLower(want)}");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowMismatch(ushort csumType, uint got, uint want, string? context)
+    {
+        string prefix = string.IsNullOrEmpty(context) ? "" : $"{context}: ";
+        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: {prefix}{CsumTypeName(csumType)} checksum mismatch: got 0x{got:x8} want 0x{want:x8}");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowMismatch64(ushort csumType, ulong got, ulong want, string? context)
+    {
+        string prefix = string.IsNullOrEmpty(context) ? "" : $"{context}: ";
+        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: {prefix}{CsumTypeName(csumType)} checksum mismatch: got 0x{got:x16} want 0x{want:x16}");
+    }
+
+    /// <summary>
+    /// Zero-bounds-check XXHash64 (seed = 0).
     /// </summary>
     public static ulong XxHash64(ReadOnlySpan<byte> data, ulong seed = 0)
     {
@@ -153,7 +389,8 @@ public static class Checksums
         const ulong p5 = 2870177450012600261UL;
 
         int len = data.Length;
-        int pos = 0;
+        ref byte src = ref MemoryMarshal.GetReference(data);
+        nuint pos = 0;
         ulong h64;
 
         if (len >= 32)
@@ -163,13 +400,14 @@ public static class Checksums
             ulong v3 = seed;
             ulong v4 = unchecked(seed - p1);
 
-            int limit = len - 32;
+            nuint limit = (nuint)(len - 32);
             while (pos <= limit)
             {
-                v1 = XxhRound(v1, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8))); pos += 8;
-                v2 = XxhRound(v2, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8))); pos += 8;
-                v3 = XxhRound(v3, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8))); pos += 8;
-                v4 = XxhRound(v4, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8))); pos += 8;
+                v1 = XxhRound(v1, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
+                v2 = XxhRound(v2, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 8)));
+                v3 = XxhRound(v3, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 16)));
+                v4 = XxhRound(v4, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos + 24)));
+                pos += 32;
             }
 
             h64 = unchecked(BitOperations.RotateLeft(v1, 1)
@@ -189,24 +427,24 @@ public static class Checksums
 
         h64 = unchecked(h64 + (ulong)len);
 
-        while (pos + 8 <= len)
+        while (pos + 8 <= (nuint)len)
         {
-            ulong k1 = XxhRound(0, BinaryPrimitives.ReadUInt64LittleEndian(data.Slice(pos, 8)));
+            ulong k1 = XxhRound(0, Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, pos)));
             h64 ^= k1;
             h64 = unchecked(BitOperations.RotateLeft(h64, 27) * p1 + p4);
             pos += 8;
         }
 
-        if (pos + 4 <= len)
+        if (pos + 4 <= (nuint)len)
         {
-            h64 ^= unchecked(BinaryPrimitives.ReadUInt32LittleEndian(data.Slice(pos, 4)) * p1);
+            h64 ^= unchecked(Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, pos)) * p1);
             h64 = unchecked(BitOperations.RotateLeft(h64, 23) * p2 + p3);
             pos += 4;
         }
 
-        while (pos < len)
+        while (pos < (nuint)len)
         {
-            h64 ^= unchecked(data[pos++] * p5);
+            h64 ^= unchecked(Unsafe.Add(ref src, pos++) * p5);
             h64 = unchecked(BitOperations.RotateLeft(h64, 11) * p1);
         }
 
@@ -217,6 +455,7 @@ public static class Checksums
         h64 ^= h64 >> 32;
         return h64;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static ulong XxhRound(ulong acc, ulong input)
         {
             acc = unchecked(acc + input * p2);
@@ -224,6 +463,7 @@ public static class Checksums
             return unchecked(acc * p1);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static ulong XxhMergeRound(ulong acc, ulong val)
         {
             val = XxhRound(0, val);
@@ -264,7 +504,6 @@ public static class Checksums
 
         Span<ulong> h = stackalloc ulong[8];
         Blake2bIV.CopyTo(h);
-        // Parameter block word 0: digest_length=32, key_length=0, fanout=1, depth=1
         h[0] ^= 0x01010020UL;
 
         Span<ulong> m = stackalloc ulong[16];
@@ -295,10 +534,12 @@ public static class Checksums
         for (int i = 0; i < 4; i++)
             BinaryPrimitives.WriteUInt64LittleEndian(dest32.Slice(i * 8, 8), h[i]);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void LoadWords(ReadOnlySpan<byte> block, Span<ulong> words)
         {
+            ref byte src = ref MemoryMarshal.GetReference(block);
             for (int i = 0; i < 16; i++)
-                words[i] = BinaryPrimitives.ReadUInt64LittleEndian(block.Slice(i * 8, 8));
+                words[i] = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, i * 8));
         }
 
         static void Compress(Span<ulong> state, ReadOnlySpan<ulong> msg, Span<ulong> work, ulong ctr0, ulong ctr1, bool isLast)
@@ -331,6 +572,7 @@ public static class Checksums
                 state[i] ^= work[i] ^ work[i + 8];
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void G(Span<ulong> w, int a, int b, int c, int d, ulong x, ulong y)
         {
             w[a] = unchecked(w[a] + w[b] + x);

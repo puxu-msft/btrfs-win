@@ -39,7 +39,14 @@ pub const CsumWrite = struct {
 
 pub const DataWrite = struct {
     logical: u64,
-    data: []u8,
+    data: []const u8,
+};
+
+pub const DirCacheOp = struct {
+    subvol_id: u64,
+    dir_ino: u64,
+    name: []u8,
+    is_add: bool,
 };
 
 pub const TxError = error{
@@ -50,8 +57,11 @@ pub const TxError = error{
 };
 
 /// Atomic single-device Copy-on-Write transaction at generation `fs.sb.generation + 1`.
+/// Uses a dedicated ArenaAllocator for all in-tx COW nodes and temporary buffers (O(1) teardown)
+/// and reuses the FS-resident incremental SpaceAllocator (zero per-tx EXTENT_TREE rescan).
 pub const Tx = struct {
-    allocator: std.mem.Allocator,
+    arena: std.heap.ArenaAllocator,
+    allocator: std.mem.Allocator = undefined,
     fs: *FS,
     gen: u64,
     space: *SpaceAllocator,
@@ -64,34 +74,32 @@ pub const Tx = struct {
     csum_writes: std.ArrayList(CsumWrite) = .empty,
     csum_removes: std.ArrayList(Interval) = .empty,
     pending_data_io: std.ArrayList(DataWrite) = .empty,
+    dir_cache_ops: std.ArrayList(DirCacheOp) = .empty,
 
     chunk_tree_dirty: bool = false,
     committed: bool = false,
 
     pub fn begin(fs: *FS) !*Tx {
         if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-        const space = try SpaceAllocator.init(fs.allocator, fs);
-        errdefer space.deinit();
+        const space = try fs.ensureSpaceAllocatorLocked();
 
         const self = try fs.allocator.create(Tx);
         self.* = .{
-            .allocator = fs.allocator,
+            .arena = std.heap.ArenaAllocator.init(fs.allocator),
             .fs = fs,
             .gen = fs.sb.generation + 1,
             .space = space,
             .orig_dev_bytes_used = fs.sb.dev_item.bytes_used,
         };
+        self.allocator = self.arena.allocator();
         return self;
     }
 
     pub fn deinit(self: *Tx) void {
-        const alloc = self.allocator;
+        const backing = self.fs.allocator;
         if (!self.committed) {
-            var nit = self.dirty_nodes.valueIterator();
-            while (nit.next()) |n_ptr| {
-                n_ptr.*.deinit(alloc);
-                alloc.destroy(n_ptr.*);
-            }
+            // Invalidate resident SpaceAllocator on aborted tx so next tx rebuilds cleanly from disk.
+            self.fs.invalidateSpaceAllocatorLocked();
             if (self.chunk_tree_dirty) {
                 self.fs.sb.dev_item.bytes_used = self.orig_dev_bytes_used;
                 self.fs.chunks.clear();
@@ -99,20 +107,8 @@ pub const Tx = struct {
                 self.fs.loadChunkTreeLocked() catch {};
             }
         }
-        self.dirty_nodes.deinit(alloc);
-
-        var tit = self.trees.valueIterator();
-        while (tit.next()) |t_ptr| alloc.destroy(t_ptr.*);
-        self.trees.deinit(alloc);
-
-        self.delayed_refs.deinit(alloc);
-        for (self.csum_writes.items) |cw| alloc.free(cw.csums);
-        self.csum_writes.deinit(alloc);
-        self.csum_removes.deinit(alloc);
-        for (self.pending_data_io.items) |dw| alloc.free(dw.data);
-        self.pending_data_io.deinit(alloc);
-        self.space.deinit();
-        alloc.destroy(self);
+        self.arena.deinit();
+        backing.destroy(self);
     }
 
     pub fn tree(self: *Tx, owner: u64) !*CowTree {
@@ -203,11 +199,14 @@ pub const Tx = struct {
             return err;
         };
 
-        const padded = try self.allocator.alloc(u8, @intCast(length));
-        errdefer self.allocator.free(padded);
-        @memset(padded, 0);
-        @memcpy(padded[0..data.len], data);
-        try self.pending_data_io.append(self.allocator, .{ .logical = addr, .data = padded });
+        // Zero-copy fast path when data is already sector-aligned (lifetime covers Tx.commit).
+        const write_slice: []const u8 = if (data.len == length) data else blk: {
+            const padded = try self.allocator.alloc(u8, @intCast(length));
+            @memcpy(padded[0..data.len], data);
+            @memset(padded[data.len..], 0);
+            break :blk padded;
+        };
+        try self.pending_data_io.append(self.allocator, .{ .logical = addr, .data = write_slice });
 
         try self.delayed_refs.append(self.allocator, .{
             .kind = .data_alloc,
@@ -222,11 +221,17 @@ pub const Tx = struct {
             const csum_sz = try csum.csumSize(self.fs.sb.csum_type);
             const num_sectors: usize = @intCast(length / sector_size);
             const csums = try self.allocator.alloc(u8, num_sectors * csum_sz);
-            errdefer self.allocator.free(csums);
             const ss_usize: usize = @intCast(sector_size);
-            for (0..num_sectors) |i| {
-                const sum = try csum.computeCsum(self.fs.sb.csum_type, padded[i * ss_usize .. (i + 1) * ss_usize]);
-                @memcpy(csums[i * csum_sz .. (i + 1) * csum_sz], sum.slice());
+            if (self.fs.sb.csum_type == c.csum_type_crc32c) {
+                for (0..num_sectors) |i| {
+                    const sum = csum.crc32c(write_slice[i * ss_usize .. (i + 1) * ss_usize]);
+                    std.mem.writeInt(u32, csums[i * 4 ..][0..4], sum, .little);
+                }
+            } else {
+                for (0..num_sectors) |i| {
+                    const sum = try csum.computeCsum(self.fs.sb.csum_type, write_slice[i * ss_usize .. (i + 1) * ss_usize]);
+                    @memcpy(csums[i * csum_sz .. (i + 1) * csum_sz], sum.slice());
+                }
             }
             try self.csum_writes.append(self.allocator, .{ .logical = addr, .csums = csums });
         }
@@ -277,6 +282,16 @@ pub const Tx = struct {
         });
     }
 
+    pub fn recordDirCacheOp(self: *Tx, subvol_id: u64, dir_ino: u64, name: []const u8, is_add: bool) !void {
+        const dup = try self.allocator.dupe(u8, name);
+        try self.dir_cache_ops.append(self.allocator, .{
+            .subvol_id = subvol_id,
+            .dir_ino = dir_ino,
+            .name = dup,
+            .is_add = is_add,
+        });
+    }
+
     /// Dynamically allocates a fresh DATA (SINGLE) or METADATA (DUP or SINGLE) chunk on the single device.
     fn allocateNewChunk(self: *Tx, kind: u64) anyerror!void {
         const dev_tree = try self.tree(c.dev_tree_objectid);
@@ -289,7 +304,7 @@ pub const Tx = struct {
         const ScanCtx = struct {
             alloc: std.mem.Allocator,
             list: *std.ArrayList(Interval),
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 const de = try extent_ondisk.DevExtent.parse(item.data);
                 try alloc_mod.insertInterval(ctx.alloc, ctx.list, .{
                     .start = item.key.offset,
@@ -318,7 +333,7 @@ pub const Tx = struct {
         }
 
         const one_mib: u64 = 1024 * 1024;
-        const desired_len: u64 = 16 * one_mib;
+        const desired_len: u64 = 32 * one_mib;
         const min_len: u64 = 4 * one_mib;
         const dev_total = self.fs.sb.dev_item.total_bytes;
 
@@ -378,8 +393,9 @@ pub const Tx = struct {
             if (end > new_logical) new_logical = alloc_mod.alignUp(end, one_mib);
         }
 
-        const owned_stripes = try self.allocator.dupe(ondisk.Stripe, stripes_arr[0..num_stripes]);
-        errdefer self.allocator.free(owned_stripes);
+        // owned_stripes transfers to fs.chunks (outlives Tx arena), so allocate with fs.allocator!
+        const owned_stripes = try self.fs.allocator.dupe(ondisk.Stripe, stripes_arr[0..num_stripes]);
+        errdefer self.fs.allocator.free(owned_stripes);
 
         const new_chunk: ondisk.ChunkItem = .{
             .logical = new_logical,
@@ -445,11 +461,12 @@ pub const Tx = struct {
     ///   1. Write new data extents to disk (into newly allocated, uncommitted blocks).
     ///   2. Flush CSUM_TREE additions.
     ///   3. Convergence loop: EXTENT_TREE -> CSUM_TREE removals -> BLOCK_GROUP_TREE -> FREE_SPACE_TREE -> ROOT_TREE.
-    ///   4. Serialize & write all dirty gen==tx.gen tree blocks (to all DUP mirrors).
-    ///   5. Barrier sync.
+    ///   4. Serialize dirty tree blocks directly into zero-copy BlockNodes & write to disk (all DUP mirrors).
+    ///   5. Optional barrier sync (`do_sync`).
     ///   6. Update & write Superblock (with rotated backup roots) to all valid superblock offsets.
-    ///   7. Barrier sync & promote dirty nodes into FS in-memory cache.
-    pub fn commit(self: *Tx) !void {
+    ///   7. Optional final barrier sync (`do_sync`).
+    ///   8. Incrementally update FS roots/subvols/SpaceAllocator and insert new BlockNodes into ShardedNodeCache.
+    pub fn commit(self: *Tx, do_sync: bool) !void {
         for (self.pending_data_io.items) |dw| {
             try self.fs.chunks.writeLogical(self.fs.dev, dw.logical, dw.data);
         }
@@ -466,30 +483,21 @@ pub const Tx = struct {
 
         const RootSnap = struct { bytenr: u64, level: u8, bytes_used: u64 };
         var written_roots: std.AutoHashMapUnmanaged(u64, RootSnap) = .empty;
-        defer written_roots.deinit(self.allocator);
-
         var written_bg_used: std.AutoHashMapUnmanaged(u64, u64) = .empty;
-        defer written_bg_used.deinit(self.allocator);
-
         var written_non_skinny_fk: std.AutoHashMapUnmanaged(u64, ondisk.DiskKey) = .empty;
-        defer written_non_skinny_fk.deinit(self.allocator);
-
         var written_fst: std.AutoHashMapUnmanaged(u64, u64) = .empty;
-        defer written_fst.deinit(self.allocator);
 
         for (0..max_iters) |iter| {
             var changed = false;
 
             if (self.delayed_refs.items.len > 0) {
                 const refs = try self.delayed_refs.toOwnedSlice(self.allocator);
-                defer self.allocator.free(refs);
                 try self.applyDelayedRefs(refs, is_skinny, &written_non_skinny_fk);
                 changed = true;
             }
 
             if (self.csum_removes.items.len > 0) {
                 const rems = try self.csum_removes.toOwnedSlice(self.allocator);
-                defer self.allocator.free(rems);
                 try self.applyCsumRemoves(rems);
                 changed = true;
             }
@@ -497,9 +505,7 @@ pub const Tx = struct {
             if (!is_skinny) {
                 const ext_tree = try self.tree(c.extent_tree_objectid);
                 const node_size: u64 = self.fs.sb.nodesize;
-                // Collect snapshot of keys so ext_tree.put mutating dirty_nodes never invalidates iteration.
                 var to_fix: std.ArrayList(struct { bytenr: u64, fk: ondisk.DiskKey }) = .empty;
-                defer to_fix.deinit(self.allocator);
                 var nit = self.dirty_nodes.iterator();
                 while (nit.next()) |e| {
                     const fk = e.value_ptr.*.firstKey();
@@ -511,12 +517,11 @@ pub const Tx = struct {
                 }
                 for (to_fix.items) |fix| {
                     const key: ondisk.DiskKey = .{ .objectid = fix.bytenr, .key_type = c.extent_item_key, .offset = node_size };
-                    if (try ext_tree.get(key)) |item| {
-                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, item.data, node_size);
-                        defer ei.deinit(self.allocator);
+                    if (try ext_tree.get(key)) |hit| {
+                        defer hit.deinit();
+                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
                         ei.first_key = fix.fk;
                         const m = try ei.marshal(self.allocator);
-                        defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                         try written_non_skinny_fk.put(self.allocator, fix.bytenr, fix.fk);
                         changed = true;
@@ -545,7 +550,6 @@ pub const Tx = struct {
                 for (self.space.groups.items) |bg| {
                     if (!bg.dirty) continue;
                     const free_ivs = try alloc_mod.freeSpaceIntervals(self.allocator, bg);
-                    defer self.allocator.free(free_ivs);
                     const fp = intervalsHash(free_ivs);
                     if (written_fst.get(bg.item.start)) |prev_fp| {
                         if (prev_fp == fp) continue;
@@ -557,7 +561,6 @@ pub const Tx = struct {
             }
 
             var dirty_owners: std.ArrayList(u64) = .empty;
-            defer dirty_owners.deinit(self.allocator);
             var tit = self.trees.iterator();
             while (tit.next()) |e| {
                 const owner = e.key_ptr.*;
@@ -581,18 +584,26 @@ pub const Tx = struct {
             if (iter == max_iters - 1) return TxError.CommitConvergenceFailed;
         }
 
-        // 4. Serialize and write all dirty tree blocks to disk (every mirror for DUP).
+        // 4. Serialize dirty tree blocks into refcounted BlockNodes (allocated on fs.allocator) and write to disk.
         const node_size: usize = self.fs.sb.nodesize;
         const csum_type = self.fs.sb.csum_type;
+        const StagedBlock = struct { bytenr: u64, blk: *btree.BlockNode };
+        var staged: std.ArrayList(StagedBlock) = .empty;
+        errdefer {
+            for (staged.items) |sb| sb.blk.release();
+        }
+        try staged.ensureTotalCapacity(self.allocator, self.dirty_nodes.count());
+
         var nit = self.dirty_nodes.iterator();
         while (nit.next()) |e| {
-            const raw = try btree.marshalTreeNode(self.allocator, e.value_ptr.*, node_size, csum_type);
-            defer self.allocator.free(raw);
-            try self.fs.chunks.writeLogical(self.fs.dev, e.key_ptr.*, raw);
+            const blk = try btree.marshalToBlockNode(self.fs.allocator, e.value_ptr.*, node_size, csum_type);
+            errdefer blk.release();
+            try self.fs.chunks.writeLogical(self.fs.dev, e.key_ptr.*, blk.rawBuf());
+            staged.appendAssumeCapacity(.{ .bytenr = e.key_ptr.*, .blk = blk });
         }
 
-        // 5. Barrier sync before superblock writes.
-        try self.fs.dev.sync();
+        // 5. Barrier sync before superblock writes (when durable sync requested).
+        if (do_sync) try self.fs.dev.sync();
 
         // 6. Prepare updated superblock and write to all mirrors.
         var new_sb = self.fs.sb;
@@ -624,17 +635,58 @@ pub const Tx = struct {
         }
 
         // 7. Final barrier sync.
-        try self.fs.dev.sync();
+        if (do_sync) try self.fs.dev.sync();
 
-        // 8. Promote committed state to FS memory.
+        // 8. Incrementally update in-memory FS roots & cache (zero ROOT_TREE rescan!).
         new_sb.bytenr = c.superblock_offset_0;
         self.fs.sb = new_sb;
-        var commit_it = self.dirty_nodes.iterator();
-        while (commit_it.next()) |e| {
-            try self.fs.cachePutNode(e.key_ptr.*, e.value_ptr.*);
+        for (staged.items) |sb_item| {
+            self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
+            sb_item.blk.release();
         }
+        staged.clearRetainingCapacity();
+
+        var root_it = self.trees.iterator();
+        while (root_it.next()) |e| {
+            const owner = e.key_ptr.*;
+            const ct = e.value_ptr.*;
+            if (!ct.dirty) continue;
+            switch (owner) {
+                c.root_tree_objectid, c.chunk_tree_objectid => {},
+                c.extent_tree_objectid => applyRootUpdate(&self.fs.extent_root, ct, self.gen, false),
+                c.dev_tree_objectid => applyRootUpdate(&self.fs.dev_root, ct, self.gen, false),
+                c.csum_tree_objectid => applyRootUpdate(&self.fs.csum_root, ct, self.gen, false),
+                c.free_space_tree_objectid => applyRootUpdate(&self.fs.free_space_root, ct, self.gen, false),
+                c.block_group_tree_objectid => applyRootUpdate(&self.fs.block_group_root, ct, self.gen, false),
+                else => {
+                    if (self.fs.subvols.getPtr(owner)) |sv| {
+                        applyRootUpdate(sv, ct, self.gen, true);
+                    }
+                },
+            }
+        }
+
+        for (self.dir_cache_ops.items) |op| {
+            if (op.is_add) {
+                self.fs.dirCaseCacheOnAddLocked(op.subvol_id, op.dir_ino, op.name);
+            } else {
+                self.fs.dirCaseCacheOnRemoveLocked(op.subvol_id, op.dir_ino, op.name);
+            }
+        }
+
+        self.space.onTxCommitted();
         self.committed = true;
-        try self.fs.loadRootTreeLocked();
+    }
+
+    fn applyRootUpdate(ri: *ondisk.RootItem, ct: *const CowTree, gen: u64, is_subvol: bool) void {
+        ri.generation = gen;
+        if (ri.is_v2) {
+            ri.generation_v2 = gen;
+            if (is_subvol) ri.ctransid = gen;
+        }
+        ri.bytenr = ct.root;
+        ri.level = ct.level;
+        ri.bytes_used = ct.bytes_used;
     }
 
     fn updateSuperRoots(self: *Tx, sb: *ondisk.Superblock) void {
@@ -722,14 +774,12 @@ pub const Tx = struct {
             alloc: std.mem.Allocator,
             target_key: ondisk.DiskKey = .{},
             raw_item: ?[]u8 = null,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 ctx.target_key = item.key;
-                if (ctx.raw_item) |old| ctx.alloc.free(old);
                 ctx.raw_item = try ctx.alloc.dupe(u8, item.data);
             }
         };
         var sctx: ScanCtx = .{ .alloc = self.allocator };
-        defer if (sctx.raw_item) |r| self.allocator.free(r);
 
         try root_tree.scanRange(
             .{ .objectid = owner, .key_type = c.root_item_key, .offset = 0 },
@@ -751,7 +801,6 @@ pub const Tx = struct {
         ri.bytes_used = ct.bytes_used;
 
         const marshaled = try ri.marshal(self.allocator);
-        defer self.allocator.free(marshaled);
         try root_tree.put(sctx.target_key, marshaled);
     }
 
@@ -818,9 +867,9 @@ pub const Tx = struct {
                 },
                 .data_alloc => {
                     const key: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_item_key, .offset = ref.length };
-                    if (try ext_tree.get(key)) |item| {
-                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, item.data, node_size);
-                        defer ei.deinit(self.allocator);
+                    if (try ext_tree.get(key)) |hit| {
+                        defer hit.deinit();
+                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
                         ei.refs += 1;
                         var merged = false;
                         for (ei.inline_refs.items) |*r| {
@@ -844,7 +893,6 @@ pub const Tx = struct {
                             });
                         }
                         const m = try ei.marshal(self.allocator);
-                        defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                     } else {
                         var ei: extent_ondisk.ExtentItem = .{
@@ -855,7 +903,6 @@ pub const Tx = struct {
                             .generation = self.gen,
                             .flags = c.extent_flag_data,
                         };
-                        defer ei.deinit(self.allocator);
                         try ei.inline_refs.append(self.allocator, .{
                             .ref_type = c.extent_data_ref_key,
                             .data_root = ref.owner,
@@ -864,15 +911,16 @@ pub const Tx = struct {
                             .data_count = 1,
                         });
                         const m = try ei.marshal(self.allocator);
-                        defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                     }
                 },
                 .data_free => {
                     const key: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_item_key, .offset = ref.length };
-                    const item = (try ext_tree.get(key)) orelse return TxError.MissingExtentItem;
-                    var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, item.data, node_size);
-                    defer ei.deinit(self.allocator);
+                    const hit = (try ext_tree.get(key)) orelse return TxError.MissingExtentItem;
+                    var ei = blk: {
+                        defer hit.deinit();
+                        break :blk try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                    };
 
                     var removed_ref = false;
                     for (ei.inline_refs.items, 0..) |*r, i| {
@@ -893,8 +941,11 @@ pub const Tx = struct {
                     if (!removed_ref) {
                         const h = csum.extentDataRefHash(ref.owner, ref.data_objid, ref.data_offset);
                         const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_data_ref_key, .offset = h };
-                        if (try ext_tree.get(k_ref)) |kr_item| {
-                            var kr = try extent_ondisk.parseKeyedExtentDataRef(kr_item.data);
+                        if (try ext_tree.get(k_ref)) |kr_hit| {
+                            var kr = blk: {
+                                defer kr_hit.deinit();
+                                break :blk try extent_ondisk.parseKeyedExtentDataRef(kr_hit.data);
+                            };
                             if (kr.data_count > 1) {
                                 kr.data_count -= 1;
                                 const kb = extent_ondisk.marshalKeyedExtentDataRef(kr);
@@ -910,7 +961,6 @@ pub const Tx = struct {
                     if (ei.refs > 1) {
                         ei.refs -= 1;
                         const m = try ei.marshal(self.allocator);
-                        defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                     } else {
                         _ = try ext_tree.delete(key);
@@ -933,7 +983,7 @@ pub const Tx = struct {
             alloc: std.mem.Allocator,
             node_size: u64,
             res: ?FoundExtent = null,
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type != c.extent_item_key and item.key.key_type != c.metadata_item_key) return;
                 const ei = try extent_ondisk.ExtentItem.parse(ctx.alloc, item.key, item.data, ctx.node_size);
                 ctx.res = .{ .ei = ei, .key = item.key };
@@ -970,7 +1020,6 @@ pub const Tx = struct {
                     .offset = addr,
                 }, slice);
             }
-            self.allocator.free(cw.csums);
         }
         self.csum_writes.clearRetainingCapacity();
     }
@@ -982,20 +1031,18 @@ pub const Tx = struct {
 
         for (rems) |rem| {
             var overlapping: std.ArrayList(btree.LeafItem) = .empty;
-            defer {
-                for (overlapping.items) |*it| it.deinit(self.allocator);
-                overlapping.deinit(self.allocator);
-            }
 
             if (try csum_tree.searchLower(.{
                 .objectid = c.extent_csum_objectid,
                 .key_type = c.extent_csum_key,
                 .offset = rem.start,
             })) |prev| {
+                defer prev.deinit();
                 if (prev.key.objectid == c.extent_csum_objectid and prev.key.key_type == c.extent_csum_key) {
                     const item_end = prev.key.offset + (prev.data.len / csum_sz) * sector_size;
                     if (item_end > rem.start) {
-                        try overlapping.append(self.allocator, try prev.clone(self.allocator));
+                        const dup: []u8 = if (prev.data.len > 0) try self.allocator.dupe(u8, prev.data) else &.{};
+                        try overlapping.append(self.allocator, .{ .key = prev.key, .data = dup });
                     }
                 }
             }
@@ -1005,8 +1052,9 @@ pub const Tx = struct {
                 const ScanCtx = struct {
                     alloc: std.mem.Allocator,
                     list: *std.ArrayList(btree.LeafItem),
-                    fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
-                        try ctx.list.append(ctx.alloc, try item.clone(ctx.alloc));
+                    fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                        const dup: []u8 = if (item.data.len > 0) try ctx.alloc.dupe(u8, item.data) else &.{};
+                        try ctx.list.append(ctx.alloc, .{ .key = item.key, .data = dup });
                     }
                 };
                 var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &overlapping };
@@ -1051,12 +1099,11 @@ pub const Tx = struct {
         const bg_end = bg.item.start + bg.item.length;
 
         var to_delete: std.ArrayList(ondisk.DiskKey) = .empty;
-        defer to_delete.deinit(self.allocator);
 
         const ScanCtx = struct {
             alloc: std.mem.Allocator,
             list: *std.ArrayList(ondisk.DiskKey),
-            fn onItem(ctx: *@This(), item: btree.LeafItem) anyerror!void {
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 switch (item.key.key_type) {
                     c.free_space_info_key, c.free_space_extent_key, c.free_space_bitmap_key => {
                         try ctx.list.append(ctx.alloc, item.key);

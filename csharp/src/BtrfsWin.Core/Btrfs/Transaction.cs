@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 
 namespace BtrfsWin.Core.Btrfs;
 
@@ -22,31 +24,35 @@ internal readonly record struct DelayedRef(
     ulong DataOffset = 0);
 
 internal readonly record struct CsumWrite(ulong Logical, byte[] Csums);
-internal readonly record struct DataWrite(ulong Logical, byte[] Data);
 
+[SkipLocalsInit]
 internal sealed class BtrfsTransaction
 {
     public BtrfsFileSystem Fs { get; }
+    public FsSnapshot BaseSnap { get; }
     public ulong Gen { get; }
     public SpaceAllocator Alloc { get; }
+    public ChunkMap ActiveChunks { get; private set; }
     public Dictionary<ulong, TreeNode> DirtyNodes { get; } = [];
     public Dictionary<ulong, CowTree> Trees { get; } = [];
     public List<DelayedRef> DelayedRefs { get; } = [];
     public List<CsumWrite> CsumWrites { get; } = [];
     public List<ByteInterval> CsumRemoves { get; } = [];
-    public List<DataWrite> PendingDataIo { get; } = [];
     public bool ChunkTreeDirty { get; set; }
 
     private ulong _devBytesUsed;
+    private readonly Dictionary<ulong, RootItem> _updatedRoots = [];
 
-    public BtrfsTransaction(BtrfsFileSystem fs)
+    public BtrfsTransaction(BtrfsFileSystem fs, FsSnapshot baseSnap, SpaceAllocator alloc)
     {
         if (fs.ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
         Fs = fs;
-        Gen = fs.Sb.Generation + 1;
-        Alloc = SpaceAllocator.Create(fs);
-        _devBytesUsed = fs.Sb.DevItem.BytesUsed;
+        BaseSnap = baseSnap;
+        Gen = baseSnap.Sb.Generation + 1;
+        Alloc = alloc;
+        ActiveChunks = baseSnap.ChunksMap;
+        _devBytesUsed = baseSnap.Sb.DevItem.BytesUsed;
     }
 
     public CowTree Tree(ulong owner)
@@ -61,46 +67,46 @@ internal sealed class BtrfsTransaction
         switch (owner)
         {
             case BtrfsConstants.RootTreeObjectId:
-                root = Fs.Sb.Root;
-                level = Fs.Sb.RootLevel;
+                root = BaseSnap.Sb.Root;
+                level = BaseSnap.Sb.RootLevel;
                 bytesUsed = 0;
                 break;
             case BtrfsConstants.ChunkTreeObjectId:
-                root = Fs.Sb.ChunkRoot;
-                level = Fs.Sb.ChunkRootLevel;
+                root = BaseSnap.Sb.ChunkRoot;
+                level = BaseSnap.Sb.ChunkRootLevel;
                 bytesUsed = 0;
                 break;
             case BtrfsConstants.ExtentTreeObjectId:
-                root = Fs.ExtentRoot.Bytenr;
-                level = Fs.ExtentRoot.Level;
-                bytesUsed = Fs.ExtentRoot.BytesUsed;
+                root = BaseSnap.ExtentRoot.Bytenr;
+                level = BaseSnap.ExtentRoot.Level;
+                bytesUsed = BaseSnap.ExtentRoot.BytesUsed;
                 break;
             case BtrfsConstants.DevTreeObjectId:
-                root = Fs.DevRoot.Bytenr;
-                level = Fs.DevRoot.Level;
-                bytesUsed = Fs.DevRoot.BytesUsed;
+                root = BaseSnap.DevRoot.Bytenr;
+                level = BaseSnap.DevRoot.Level;
+                bytesUsed = BaseSnap.DevRoot.BytesUsed;
                 break;
             case BtrfsConstants.CsumTreeObjectId:
-                root = Fs.CsumRoot.Bytenr;
-                level = Fs.CsumRoot.Level;
-                bytesUsed = Fs.CsumRoot.BytesUsed;
+                root = BaseSnap.CsumRoot.Bytenr;
+                level = BaseSnap.CsumRoot.Level;
+                bytesUsed = BaseSnap.CsumRoot.BytesUsed;
                 break;
             case BtrfsConstants.FreeSpaceTreeObjectId:
-                if (!Fs.HasFreeSpace)
+                if (!BaseSnap.HasFreeSpace)
                     throw new BtrfsException(BtrfsErrorKind.Internal, "btrfs: filesystem has no FREE_SPACE_TREE");
-                root = Fs.FreeSpaceRoot.Bytenr;
-                level = Fs.FreeSpaceRoot.Level;
-                bytesUsed = Fs.FreeSpaceRoot.BytesUsed;
+                root = BaseSnap.FreeSpaceRoot.Bytenr;
+                level = BaseSnap.FreeSpaceRoot.Level;
+                bytesUsed = BaseSnap.FreeSpaceRoot.BytesUsed;
                 break;
             case BtrfsConstants.BlockGroupTreeObjectId:
-                if (!Fs.HasBlockGroup)
+                if (!BaseSnap.HasBlockGroup)
                     throw new BtrfsException(BtrfsErrorKind.Internal, "btrfs: filesystem has no BLOCK_GROUP_TREE");
-                root = Fs.BlockGroupRoot.Bytenr;
-                level = Fs.BlockGroupRoot.Level;
-                bytesUsed = Fs.BlockGroupRoot.BytesUsed;
+                root = BaseSnap.BlockGroupRoot.Bytenr;
+                level = BaseSnap.BlockGroupRoot.Level;
+                bytesUsed = BaseSnap.BlockGroupRoot.BytesUsed;
                 break;
             default:
-                if (!Fs.Subvols.TryGetValue(owner, out var ri))
+                if (!BaseSnap.Subvols.TryGetValue(owner, out var ri))
                     throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs: subvolume {owner} not found");
                 if ((ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
                     throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {owner} is read-only");
@@ -117,55 +123,128 @@ internal sealed class BtrfsTransaction
 
     public ulong AllocTreeBlock(ulong owner)
     {
-        ulong nodeSize = Fs.Sb.NodeSize;
+        ulong nodeSize = BaseSnap.Sb.NodeSize;
+        uint sectorSize = BaseSnap.Sb.SectorSize;
         ulong reqType = owner == BtrfsConstants.ChunkTreeObjectId
             ? BtrfsConstants.BlockGroupSystem
             : BtrfsConstants.BlockGroupMetadata;
         try
         {
-            return Alloc.AllocRange(reqType, nodeSize, nodeSize);
+            return Alloc.AllocRange(ActiveChunks, reqType, nodeSize, nodeSize, sectorSize);
         }
         catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace && reqType == BtrfsConstants.BlockGroupMetadata)
         {
             AllocateNewChunk(BtrfsConstants.BlockGroupMetadata);
-            return Alloc.AllocRange(reqType, nodeSize, nodeSize);
+            return Alloc.AllocRange(ActiveChunks, reqType, nodeSize, nodeSize, sectorSize);
         }
     }
 
+    /// <summary>
+    /// Allocates a new uncommitted COW data extent, writes it directly to disk (zero extra RAM buffering!),
+    /// queues EXTENT_TREE backref, and computes sector checksums using SIMD fast paths.
+    /// </summary>
     public ulong AllocDataExtent(ReadOnlySpan<byte> data, ulong owner, ulong ino, ulong origOffset, bool withCsum)
     {
-        ulong sectorSize = Fs.Sb.SectorSize;
+        uint sectorSize = BaseSnap.Sb.SectorSize;
         ulong length = SpaceAllocator.AlignUp((ulong)data.Length, sectorSize);
         ulong addr;
         try
         {
-            addr = Alloc.AllocRange(BtrfsConstants.BlockGroupData, length, sectorSize);
+            addr = Alloc.AllocRange(ActiveChunks, BtrfsConstants.BlockGroupData, length, sectorSize, sectorSize);
         }
         catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace)
         {
             AllocateNewChunk(BtrfsConstants.BlockGroupData);
-            addr = Alloc.AllocRange(BtrfsConstants.BlockGroupData, length, sectorSize);
+            addr = Alloc.AllocRange(ActiveChunks, BtrfsConstants.BlockGroupData, length, sectorSize, sectorSize);
         }
 
-        var padded = new byte[checked((int)length)];
-        data.CopyTo(padded);
-        PendingDataIo.Add(new DataWrite(addr, padded));
-        DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, addr, length, owner, DataObjId: ino, DataOffset: origOffset));
-
-        if (withCsum)
+        int lenInt = checked((int)length);
+        if (data.Length == lenInt)
         {
-            int csumSz = Checksums.CsumSize(Fs.Sb.CsumType);
-            int numSectors = checked((int)(length / sectorSize));
-            var csums = new byte[numSectors * csumSz];
-            Span<byte> tmp = stackalloc byte[32];
-            for (int i = 0; i < numSectors; i++)
-            {
-                Checksums.ComputeCsum(Fs.Sb.CsumType, padded.AsSpan(i * (int)sectorSize, (int)sectorSize), tmp);
-                tmp[..csumSz].CopyTo(csums.AsSpan(i * csumSz, csumSz));
-            }
-            CsumWrites.Add(new CsumWrite(addr, csums));
+            // Zero-copy direct write to uncommitted COW logical address!
+            ActiveChunks.WriteLogical(Fs.Dev, addr, data);
+            if (withCsum)
+                QueueCsums(addr, data, (int)sectorSize);
         }
+        else
+        {
+            byte[] padded = ArrayPool<byte>.Shared.Rent(lenInt);
+            try
+            {
+                Span<byte> padSpan = padded.AsSpan(0, lenInt);
+                data.CopyTo(padSpan);
+                padSpan[data.Length..].Clear();
+                ActiveChunks.WriteLogical(Fs.Dev, addr, padSpan);
+                if (withCsum)
+                    QueueCsums(addr, padSpan, (int)sectorSize);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(padded);
+            }
+        }
+
+        DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, addr, length, owner, DataObjId: ino, DataOffset: origOffset));
         return addr;
+    }
+
+    /// <summary>
+    /// Zero-copy multi-segment extent allocation: allocates ONE contiguous extent up to 8 MiB on disk
+    /// and streams contiguous sector-aligned 1 MiB DirtySegments directly into it without allocating an 8 MiB buffer!
+    /// </summary>
+    public ulong AllocMultiSegmentDataExtent(
+        List<DirtySegment> segments,
+        int startIdx,
+        int endIdx,
+        ulong totalLength,
+        ulong owner,
+        ulong ino,
+        ulong origOffset,
+        bool withCsum)
+    {
+        uint sectorSize = BaseSnap.Sb.SectorSize;
+        ulong addr;
+        try
+        {
+            addr = Alloc.AllocRange(ActiveChunks, BtrfsConstants.BlockGroupData, totalLength, sectorSize, sectorSize);
+        }
+        catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace)
+        {
+            AllocateNewChunk(BtrfsConstants.BlockGroupData);
+            addr = Alloc.AllocRange(ActiveChunks, BtrfsConstants.BlockGroupData, totalLength, sectorSize, sectorSize);
+        }
+
+        int csumSz = withCsum ? Checksums.CsumSize(BaseSnap.Sb.CsumType) : 0;
+        byte[]? csums = withCsum ? new byte[checked((int)(totalLength / sectorSize)) * csumSz] : null;
+        ulong relOff = 0;
+        int csumOffset = 0;
+        for (int i = startIdx; i < endIdx; i++)
+        {
+            var seg = segments[i];
+            ReadOnlySpan<byte> segSpan = seg.Buffer.AsSpan(0, seg.Length);
+            ActiveChunks.WriteLogical(Fs.Dev, addr + relOff, segSpan);
+            if (csums is not null)
+            {
+                int segSectors = seg.Length / (int)sectorSize;
+                Checksums.ComputeSectorCsums(BaseSnap.Sb.CsumType, segSpan, (int)sectorSize, csums.AsSpan(csumOffset, segSectors * csumSz));
+                csumOffset += segSectors * csumSz;
+            }
+            relOff += (ulong)seg.Length;
+        }
+        if (csums is not null)
+            CsumWrites.Add(new CsumWrite(addr, csums));
+
+        DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, addr, totalLength, owner, DataObjId: ino, DataOffset: origOffset));
+        return addr;
+    }
+
+    private void QueueCsums(ulong addr, ReadOnlySpan<byte> alignedData, int sectorSize)
+    {
+        int csumSz = Checksums.CsumSize(BaseSnap.Sb.CsumType);
+        int numSectors = alignedData.Length / sectorSize;
+        var csums = new byte[numSectors * csumSz];
+        Checksums.ComputeSectorCsums(BaseSnap.Sb.CsumType, alignedData, sectorSize, csums);
+        CsumWrites.Add(new CsumWrite(addr, csums));
     }
 
     public void QueueDataFree(ulong bytenr, ulong length, ulong owner, ulong ino, ulong origOffset)
@@ -175,25 +254,25 @@ internal sealed class BtrfsTransaction
         => DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, bytenr, length, owner, DataObjId: ino, DataOffset: origOffset));
 
     public void QueueTreeAlloc(ulong bytenr, ulong owner, byte level, DiskKey firstKey)
-        => DelayedRefs.Add(new DelayedRef(DelayedRefKind.TreeAlloc, bytenr, Fs.Sb.NodeSize, owner, Level: level, FirstKey: firstKey));
+        => DelayedRefs.Add(new DelayedRef(DelayedRefKind.TreeAlloc, bytenr, BaseSnap.Sb.NodeSize, owner, Level: level, FirstKey: firstKey));
 
     public void QueueTreeFree(ulong bytenr, ulong owner, byte level, ulong origGen)
-        => DelayedRefs.Add(new DelayedRef(DelayedRefKind.TreeFree, bytenr, Fs.Sb.NodeSize, owner, Level: level, OrigGen: origGen));
+        => DelayedRefs.Add(new DelayedRef(DelayedRefKind.TreeFree, bytenr, BaseSnap.Sb.NodeSize, owner, Level: level, OrigGen: origGen));
 
     private void AllocateNewChunk(ulong kind)
     {
         var devTree = Tree(BtrfsConstants.DevTreeObjectId);
         var chunkTree = Tree(BtrfsConstants.ChunkTreeObjectId);
 
-        ulong devId = Fs.Sb.DevItem.DevId;
+        ulong devId = BaseSnap.Sb.DevItem.DevId;
         var usedPhys = new List<ByteInterval>();
         devTree.ScanRange(
             new DiskKey(devId, BtrfsConstants.DevExtentKey, 0),
             new DiskKey(devId, BtrfsConstants.DevExtentKey, ulong.MaxValue),
             item =>
             {
-                var de = DevExtent.Parse(item.Data);
-                usedPhys = SpaceAllocator.InsertInterval(usedPhys, new ByteInterval(item.Key.Offset, item.Key.Offset + de.Length));
+                var de = DevExtent.Parse(item.Span);
+                SpaceAllocator.InsertIntervalInPlace(usedPhys, new ByteInterval(item.Key.Offset, item.Key.Offset + de.Length));
                 return true;
             });
 
@@ -201,7 +280,7 @@ internal sealed class BtrfsTransaction
         ulong chunkType = kind;
         if (kind == BtrfsConstants.BlockGroupMetadata)
         {
-            foreach (var c in Fs.ChunksMap.Chunks)
+            foreach (var c in ActiveChunks.Chunks)
             {
                 if ((c.Type & BtrfsConstants.BlockGroupMetadata) != 0 && (c.Type & BtrfsConstants.BlockGroupDup) != 0)
                 {
@@ -215,9 +294,9 @@ internal sealed class BtrfsTransaction
         const ulong oneMiB = 1024 * 1024;
         const ulong desiredLen = 16 * oneMiB;
         const ulong minLen = 4 * oneMiB;
-        ulong devTotal = Fs.Sb.DevItem.TotalBytes;
+        ulong devTotal = BaseSnap.Sb.DevItem.TotalBytes;
 
-        usedPhys = SpaceAllocator.InsertInterval(usedPhys, new ByteInterval(0, oneMiB));
+        SpaceAllocator.InsertIntervalInPlace(usedPhys, new ByteInterval(0, oneMiB));
 
         bool FindPhysStripe(ulong targetLen, out ulong bestOff, out ulong bestLen)
         {
@@ -275,25 +354,25 @@ internal sealed class BtrfsTransaction
             if (!FindPhysStripe(desiredLen, out ulong off, out ulong len))
                 throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs: no free device space for new chunk");
             chunkLen = len;
-            stripes = [new Stripe { DevId = devId, Offset = off, DevUuid = (byte[])Fs.Sb.DevItem.Uuid.Clone() }];
+            stripes = [new Stripe { DevId = devId, Offset = off, DevUuid = (byte[])BaseSnap.Sb.DevItem.Uuid.Clone() }];
         }
         else
         {
             if (!FindPhysStripe(desiredLen, out ulong off1, out ulong l1))
                 throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs: no free device space for DUP stripe 0");
-            usedPhys = SpaceAllocator.InsertInterval(usedPhys, new ByteInterval(off1, off1 + l1));
+            SpaceAllocator.InsertIntervalInPlace(usedPhys, new ByteInterval(off1, off1 + l1));
             if (!FindPhysStripe(l1, out ulong off2, out ulong l2))
                 throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs: no free device space for DUP stripe 1");
             chunkLen = Math.Min(l1, l2);
             stripes =
             [
-                new Stripe { DevId = devId, Offset = off1, DevUuid = (byte[])Fs.Sb.DevItem.Uuid.Clone() },
-                new Stripe { DevId = devId, Offset = off2, DevUuid = (byte[])Fs.Sb.DevItem.Uuid.Clone() },
+                new Stripe { DevId = devId, Offset = off1, DevUuid = (byte[])BaseSnap.Sb.DevItem.Uuid.Clone() },
+                new Stripe { DevId = devId, Offset = off2, DevUuid = (byte[])BaseSnap.Sb.DevItem.Uuid.Clone() },
             ];
         }
 
         ulong newLogical = oneMiB;
-        foreach (var c in Fs.ChunksMap.Chunks)
+        foreach (var c in ActiveChunks.Chunks)
         {
             ulong end = c.Logical + c.Length;
             if (end > newLogical)
@@ -309,16 +388,22 @@ internal sealed class BtrfsTransaction
             Type = chunkType,
             IoAlign = 65536,
             IoWidth = 65536,
-            SectorSize = Fs.Sb.SectorSize,
+            SectorSize = BaseSnap.Sb.SectorSize,
             NumStripes = (ushort)stripes.Length,
             SubStripes = 1,
             Stripes = stripes,
         };
 
+        // Copy-on-write clone ChunkMap on first chunk allocation in this tx so BaseSnap stays immutable.
+        if (ReferenceEquals(ActiveChunks, BaseSnap.ChunksMap))
+            ActiveChunks = BaseSnap.ChunksMap.Clone();
+        ActiveChunks.Add(newChunk);
+        ChunkTreeDirty = true;
+
         chunkTree.Put(new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, newLogical), newChunk.Marshal());
 
         _devBytesUsed += chunkLen * (ulong)stripes.Length;
-        var devItem = Fs.Sb.DevItem.Clone();
+        var devItem = BaseSnap.Sb.DevItem.Clone();
         devItem.BytesUsed = _devBytesUsed;
         var devBuf = new byte[BtrfsConstants.DevItemSize];
         devItem.WriteTo(devBuf);
@@ -332,13 +417,11 @@ internal sealed class BtrfsTransaction
                 ChunkObjectId = BtrfsConstants.FirstChunkTreeObjectId,
                 ChunkOffset = newLogical,
                 Length = chunkLen,
-                ChunkTreeUuid = (byte[])Fs.ChunkTreeUuid.Clone(),
+                ChunkTreeUuid = (byte[])BaseSnap.ChunkTreeUuid.Clone(),
             };
             devTree.Put(new DiskKey(devId, BtrfsConstants.DevExtentKey, s.Offset), de.Marshal());
         }
 
-        Fs.ChunksMap.Add(newChunk);
-        ChunkTreeDirty = true;
         Alloc.AddBg(new BlockGroupItem
         {
             Start = newLogical,
@@ -349,23 +432,23 @@ internal sealed class BtrfsTransaction
         });
     }
 
-    public void Commit()
+    /// <summary>
+    /// Commits the COW transaction and publishes a new immutable FsSnapshot with ZERO ROOT_TREE rescan.
+    /// When <paramref name="syncToDisk"/> is true, executes both pre-superblock and post-superblock Dev.Sync barriers.
+    /// </summary>
+    public FsSnapshot Commit(bool syncToDisk)
     {
-        // 1. Write all new file data blocks to uncommitted disk blocks.
-        foreach (var dw in PendingDataIo)
-            Fs.ChunksMap.WriteLogical(Fs.Dev, dw.Logical, dw.Data);
-
-        // 2. Apply pending CSUM_TREE additions.
+        // 1. Apply pending CSUM_TREE additions (data extents were already written directly to uncommitted blocks).
         FlushCsumWrites();
 
-        // 3. Convergence loop across EXTENT_TREE -> CSUM_TREE removals -> BGT -> FST -> ROOT_TREE.
+        // 2. Convergence loop across EXTENT_TREE -> CSUM_TREE removals -> BGT -> FST -> ROOT_TREE.
         const int maxIters = 16;
-        bool isSkinny = (Fs.Sb.IncompatFlags & BtrfsConstants.IncompatSkinnyMetadata) != 0;
-        bool hasFst = (Fs.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTree) != 0 &&
-                      (Fs.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTreeValid) != 0 &&
-                      Fs.HasFreeSpace;
-        bool hasBgt = (Fs.Sb.CompatRoFlags & BtrfsConstants.CompatRoBlockGroupTree) != 0 &&
-                      Fs.HasBlockGroup;
+        bool isSkinny = (BaseSnap.Sb.IncompatFlags & BtrfsConstants.IncompatSkinnyMetadata) != 0;
+        bool hasFst = (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTree) != 0 &&
+                      (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTreeValid) != 0 &&
+                      BaseSnap.HasFreeSpace;
+        bool hasBgt = (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoBlockGroupTree) != 0 &&
+                      BaseSnap.HasBlockGroup;
 
         var writtenRoots = new Dictionary<ulong, (ulong Bytenr, byte Level, ulong BytesUsed)>();
         var writtenBgUsed = new Dictionary<ulong, ulong>();
@@ -395,8 +478,7 @@ internal sealed class BtrfsTransaction
             if (!isSkinny)
             {
                 var extTree = Tree(BtrfsConstants.ExtentTreeObjectId);
-                ulong nodeSize = Fs.Sb.NodeSize;
-                // Snapshot keys since extTree.Put may add to DirtyNodes.
+                ulong nodeSize = BaseSnap.Sb.NodeSize;
                 foreach (ulong bytenr in DirtyNodes.Keys.ToArray())
                 {
                     if (!DirtyNodes.TryGetValue(bytenr, out var node)) continue;
@@ -406,7 +488,7 @@ internal sealed class BtrfsTransaction
                         var key = new DiskKey(bytenr, BtrfsConstants.ExtentItemKey, nodeSize);
                         if (extTree.TryGet(key, out var item))
                         {
-                            var ei = ExtentItem.Parse(key, item.Data, nodeSize);
+                            var ei = ExtentItem.Parse(key, item.Span, nodeSize);
                             ei.FirstKey = fk;
                             var (k2, raw) = ei.Marshal();
                             extTree.Put(k2, raw);
@@ -467,20 +549,22 @@ internal sealed class BtrfsTransaction
                 throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: transaction commit failed to converge after {maxIters} iterations");
         }
 
-        // 4. Serialize and write all dirty tree blocks (to all DUP stripes).
-        int nodeSizeInt = (int)Fs.Sb.NodeSize;
-        ushort csumType = Fs.Sb.CsumType;
+        // 3. Serialize, freeze, write all dirty tree blocks (to all DUP stripes), and warm the LRU node cache.
+        int nodeSizeInt = (int)BaseSnap.Sb.NodeSize;
+        ushort csumType = BaseSnap.Sb.CsumType;
         foreach (var (bytenr, node) in DirtyNodes)
         {
-            byte[] raw = node.Marshal(nodeSizeInt, csumType);
-            Fs.ChunksMap.WriteLogical(Fs.Dev, bytenr, raw);
+            byte[] raw = node.MarshalAndFreeze(nodeSizeInt, csumType);
+            ActiveChunks.WriteLogical(Fs.Dev, bytenr, raw);
+            Fs.NodeCache.Put(bytenr, node, 1);
         }
 
-        // 5. Barrier sync before superblock write.
-        Fs.Dev.Sync();
+        // 4. Optional pre-superblock barrier sync.
+        if (syncToDisk)
+            Fs.Dev.Sync();
 
-        // 6. Prepare and write updated superblock mirrors.
-        var newSb = Fs.Sb.Clone();
+        // 5. Prepare and write updated superblock mirrors.
+        var newSb = BaseSnap.Sb.Clone();
         newSb.Generation = Gen;
         newSb.BytesUsed = Alloc.TotalUsedBytes();
         newSb.DevItem.BytesUsed = _devBytesUsed;
@@ -508,15 +592,59 @@ internal sealed class BtrfsTransaction
             Fs.Dev.WriteAt(rawSb, sbOff);
         }
 
-        // 7. Final barrier sync.
-        Fs.Dev.Sync();
+        // 6. Optional post-superblock barrier sync.
+        if (syncToDisk)
+            Fs.Dev.Sync();
 
-        // 8. Commit in-memory FS state.
+        // 7. Build next immutable FsSnapshot incrementally (ZERO ROOT_TREE rescan!).
         newSb.Bytenr = BtrfsConstants.SuperblockOffset0;
-        Fs.Sb = newSb;
-        foreach (var (bytenr, node) in DirtyNodes)
-            Fs.NodeCache[bytenr] = node;
-        Fs.LoadRootTree();
+        var nextSubvols = BaseSnap.Subvols;
+        bool clonedSubvols = false;
+
+        RootItem nextExtent = BaseSnap.ExtentRoot;
+        RootItem nextDev = BaseSnap.DevRoot;
+        RootItem nextCsum = BaseSnap.CsumRoot;
+        RootItem nextFst = BaseSnap.FreeSpaceRoot;
+        RootItem nextBgt = BaseSnap.BlockGroupRoot;
+
+        foreach (var (owner, ri) in _updatedRoots)
+        {
+            switch (owner)
+            {
+                case BtrfsConstants.ExtentTreeObjectId: nextExtent = ri; break;
+                case BtrfsConstants.DevTreeObjectId: nextDev = ri; break;
+                case BtrfsConstants.CsumTreeObjectId: nextCsum = ri; break;
+                case BtrfsConstants.FreeSpaceTreeObjectId: nextFst = ri; break;
+                case BtrfsConstants.BlockGroupTreeObjectId: nextBgt = ri; break;
+                default:
+                    if (!clonedSubvols)
+                    {
+                        nextSubvols = new Dictionary<ulong, RootItem>(BaseSnap.Subvols);
+                        clonedSubvols = true;
+                    }
+                    nextSubvols[owner] = ri;
+                    break;
+            }
+        }
+
+        Alloc.OnCommitSucceeded();
+
+        return new FsSnapshot
+        {
+            Sb = newSb,
+            ChunksMap = ActiveChunks,
+            ChunkTreeUuid = BaseSnap.ChunkTreeUuid,
+            ExtentRoot = nextExtent,
+            DevRoot = nextDev,
+            CsumRoot = nextCsum,
+            FreeSpaceRoot = nextFst,
+            HasFreeSpace = BaseSnap.HasFreeSpace,
+            BlockGroupRoot = nextBgt,
+            HasBlockGroup = BaseSnap.HasBlockGroup,
+            Subvols = nextSubvols,
+            SubvolLinks = BaseSnap.SubvolLinks,
+            DefaultSubvol = BaseSnap.DefaultSubvol,
+        };
     }
 
     private void UpdateSuperRoots(Superblock sb)
@@ -531,20 +659,20 @@ internal sealed class BtrfsTransaction
 
         (ulong extRoot, ulong extGen, byte extLvl) = Trees.TryGetValue(BtrfsConstants.ExtentTreeObjectId, out var ec) && ec.Dirty
             ? (ec.Root, Gen, ec.Level)
-            : (Fs.ExtentRoot.Bytenr, Fs.ExtentRoot.Generation, Fs.ExtentRoot.Level);
+            : (BaseSnap.ExtentRoot.Bytenr, BaseSnap.ExtentRoot.Generation, BaseSnap.ExtentRoot.Level);
 
-        var fsRi = Fs.Subvols[BtrfsConstants.FsTreeObjectId];
+        var fsRi = BaseSnap.Subvols[BtrfsConstants.FsTreeObjectId];
         (ulong fsRoot, ulong fsGen, byte fsLvl) = Trees.TryGetValue(BtrfsConstants.FsTreeObjectId, out var fc) && fc.Dirty
             ? (fc.Root, Gen, fc.Level)
             : (fsRi.Bytenr, fsRi.Generation, fsRi.Level);
 
         (ulong devRoot, ulong devGen, byte devLvl) = Trees.TryGetValue(BtrfsConstants.DevTreeObjectId, out var dc) && dc.Dirty
             ? (dc.Root, Gen, dc.Level)
-            : (Fs.DevRoot.Bytenr, Fs.DevRoot.Generation, Fs.DevRoot.Level);
+            : (BaseSnap.DevRoot.Bytenr, BaseSnap.DevRoot.Generation, BaseSnap.DevRoot.Level);
 
         (ulong csumRoot, ulong csumGen, byte csumLvl) = Trees.TryGetValue(BtrfsConstants.CsumTreeObjectId, out var cc) && cc.Dirty
             ? (cc.Root, Gen, cc.Level)
-            : (Fs.CsumRoot.Bytenr, Fs.CsumRoot.Generation, Fs.CsumRoot.Level);
+            : (BaseSnap.CsumRoot.Bytenr, BaseSnap.CsumRoot.Generation, BaseSnap.CsumRoot.Level);
 
         sb.SuperRoots[nextSlot] = new RootBackup
         {
@@ -576,7 +704,8 @@ internal sealed class BtrfsTransaction
     {
         var rootTree = Tree(BtrfsConstants.RootTreeObjectId);
         DiskKey targetKey = default;
-        byte[]? rawItem = null;
+        ReadOnlyMemory<byte> rawItem = default;
+        bool found = false;
         rootTree.ScanRange(
             new DiskKey(owner, BtrfsConstants.RootItemKey, 0),
             new DiskKey(owner, BtrfsConstants.RootItemKey, ulong.MaxValue),
@@ -584,12 +713,13 @@ internal sealed class BtrfsTransaction
             {
                 targetKey = item.Key;
                 rawItem = item.Data;
+                found = true;
                 return true;
             });
-        if (rawItem is null)
+        if (!found)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: ROOT_ITEM for owner {owner} not found in ROOT_TREE");
 
-        var ri = RootItem.Parse(rawItem);
+        var ri = RootItem.Parse(rawItem.Span);
         ri.Generation = Gen;
         if (ri.IsV2)
         {
@@ -601,12 +731,13 @@ internal sealed class BtrfsTransaction
         ri.Level = ct.Level;
         ri.BytesUsed = ct.BytesUsed;
         rootTree.Put(targetKey, ri.Marshal());
+        _updatedRoots[owner] = ri;
     }
 
     private void ApplyDelayedRefs(DelayedRef[] refs, bool isSkinny, Dictionary<ulong, DiskKey> writtenFirstKey)
     {
         var extTree = Tree(BtrfsConstants.ExtentTreeObjectId);
-        ulong nodeSize = Fs.Sb.NodeSize;
+        ulong nodeSize = BaseSnap.Sb.NodeSize;
 
         foreach (var r in refs)
         {
@@ -703,7 +834,7 @@ internal sealed class BtrfsTransaction
                     }
                     else
                     {
-                        var ei = ExtentItem.Parse(key, item.Data, nodeSize);
+                        var ei = ExtentItem.Parse(key, item.Span, nodeSize);
                         ei.Refs++;
                         bool merged = false;
                         foreach (var ir in ei.InlineRefs)
@@ -740,7 +871,7 @@ internal sealed class BtrfsTransaction
                     var key = new DiskKey(r.Bytenr, BtrfsConstants.ExtentItemKey, r.Length);
                     if (!extTree.TryGet(key, out var item))
                         throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: data extent 0x{r.Bytenr:x} (len {r.Length}) not found in EXTENT_TREE");
-                    var ei = ExtentItem.Parse(key, item.Data, nodeSize);
+                    var ei = ExtentItem.Parse(key, item.Span, nodeSize);
 
                     bool removedRef = false;
                     for (int i = 0; i < ei.InlineRefs.Count; i++)
@@ -763,7 +894,7 @@ internal sealed class BtrfsTransaction
                         var kRef = new DiskKey(r.Bytenr, BtrfsConstants.ExtentDataRefKey, h);
                         if (extTree.TryGet(kRef, out var krItem))
                         {
-                            var kr = ExtentInlineRef.ParseKeyedDataRef(krItem.Data);
+                            var kr = ExtentInlineRef.ParseKeyedDataRef(krItem.Span);
                             if (kr.DataCount > 1)
                             {
                                 kr.DataCount--;
@@ -810,7 +941,7 @@ internal sealed class BtrfsTransaction
             {
                 if (item.Key.Type != BtrfsConstants.ExtentItemKey && item.Key.Type != BtrfsConstants.MetadataItemKey)
                     return true;
-                foundEi = ExtentItem.Parse(item.Key, item.Data, nodeSize);
+                foundEi = ExtentItem.Parse(item.Key, item.Span, nodeSize);
                 foundKey = item.Key;
                 return false;
             });
@@ -829,8 +960,8 @@ internal sealed class BtrfsTransaction
     {
         if (CsumWrites.Count == 0) return;
         var csumTree = Tree(BtrfsConstants.CsumTreeObjectId);
-        ulong sectorSize = Fs.Sb.SectorSize;
-        int csumSz = Checksums.CsumSize(Fs.Sb.CsumType);
+        ulong sectorSize = BaseSnap.Sb.SectorSize;
+        int csumSz = Checksums.CsumSize(BaseSnap.Sb.CsumType);
         int maxSectorsPerItem = Math.Max(1, 4096 / csumSz);
 
         foreach (var cw in CsumWrites)
@@ -840,7 +971,7 @@ internal sealed class BtrfsTransaction
             {
                 int n = Math.Min(maxSectorsPerItem, totalSectors - sec);
                 ulong addr = cw.Logical + (ulong)sec * sectorSize;
-                byte[] slice = cw.Csums.AsSpan(sec * csumSz, n * csumSz).ToArray();
+                ReadOnlyMemory<byte> slice = new(cw.Csums, sec * csumSz, n * csumSz);
                 csumTree.Put(new DiskKey(BtrfsConstants.ExtentCsumObjectId, BtrfsConstants.ExtentCsumKey, addr), slice);
             }
         }
@@ -850,8 +981,8 @@ internal sealed class BtrfsTransaction
     private void ApplyCsumRemoves(ByteInterval[] rems)
     {
         var csumTree = Tree(BtrfsConstants.CsumTreeObjectId);
-        ulong sectorSize = Fs.Sb.SectorSize;
-        int csumSz = Checksums.CsumSize(Fs.Sb.CsumType);
+        ulong sectorSize = BaseSnap.Sb.SectorSize;
+        int csumSz = Checksums.CsumSize(BaseSnap.Sb.CsumType);
 
         foreach (var rem in rems)
         {
@@ -860,7 +991,7 @@ internal sealed class BtrfsTransaction
                 prev.Key.ObjectId == BtrfsConstants.ExtentCsumObjectId &&
                 prev.Key.Type == BtrfsConstants.ExtentCsumKey)
             {
-                ulong itemEnd = prev.Key.Offset + (ulong)(prev.Data.Length / csumSz) * sectorSize;
+                ulong itemEnd = prev.Key.Offset + (ulong)(prev.Length / csumSz) * sectorSize;
                 if (itemEnd > rem.Start)
                     overlapping.Add(prev);
             }
@@ -881,7 +1012,7 @@ internal sealed class BtrfsTransaction
             foreach (var it in overlapping)
             {
                 ulong itemStart = it.Key.Offset;
-                ulong itemSectors = (ulong)(it.Data.Length / csumSz);
+                ulong itemSectors = (ulong)(it.Length / csumSz);
                 ulong itemEnd = itemStart + itemSectors * sectorSize;
                 if (itemEnd <= rem.Start || itemStart >= rem.End)
                     continue;
@@ -890,13 +1021,13 @@ internal sealed class BtrfsTransaction
                 if (itemStart < rem.Start)
                 {
                     int leftSectors = checked((int)((rem.Start - itemStart) / sectorSize));
-                    byte[] leftData = it.Data.AsSpan(0, leftSectors * csumSz).ToArray();
+                    ReadOnlyMemory<byte> leftData = it.Data.Slice(0, leftSectors * csumSz);
                     csumTree.Put(new DiskKey(BtrfsConstants.ExtentCsumObjectId, BtrfsConstants.ExtentCsumKey, itemStart), leftData);
                 }
                 if (itemEnd > rem.End)
                 {
                     int skipSectors = checked((int)((rem.End - itemStart) / sectorSize));
-                    byte[] rightData = it.Data.AsSpan(skipSectors * csumSz).ToArray();
+                    ReadOnlyMemory<byte> rightData = it.Data.Slice(skipSectors * csumSz);
                     csumTree.Put(new DiskKey(BtrfsConstants.ExtentCsumObjectId, BtrfsConstants.ExtentCsumKey, rem.End), rightData);
                 }
             }
@@ -925,7 +1056,7 @@ internal sealed class BtrfsTransaction
         var info = new FreeSpaceInfo((uint)freeIvs.Count, 0);
         fst.Put(new DiskKey(bgStart, BtrfsConstants.FreeSpaceInfoKey, bg.Item.Length), info.Marshal());
         foreach (var iv in freeIvs)
-            fst.Put(new DiskKey(iv.Start, BtrfsConstants.FreeSpaceExtentKey, iv.End - iv.Start), []);
+            fst.Put(new DiskKey(iv.Start, BtrfsConstants.FreeSpaceExtentKey, iv.End - iv.Start), ReadOnlyMemory<byte>.Empty);
     }
 
     private static string IntervalsFingerprint(List<ByteInterval> ivs)

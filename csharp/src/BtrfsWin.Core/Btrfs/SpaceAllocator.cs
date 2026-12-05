@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+
 namespace BtrfsWin.Core.Btrfs;
 
 internal readonly record struct ByteInterval(ulong Start, ulong End);
@@ -7,14 +9,21 @@ internal sealed class BlockGroupState
     public BlockGroupItem Item { get; }
     public List<ByteInterval> Allocated { get; set; } = [];
     public List<ByteInterval> Pinned { get; set; } = [];
+    public ulong HintCursor { get; set; }
     public bool Dirty { get; set; }
 
     public BlockGroupState(BlockGroupItem item)
     {
         Item = item;
+        HintCursor = item.Start;
     }
 }
 
+/// <summary>
+/// Persistent incremental space allocator held on BtrfsFileSystem across transactions.
+/// Eliminates per-transaction full EXTENT_TREE scans and supports O(1) tail-append allocation via HintCursor.
+/// </summary>
+[SkipLocalsInit]
 internal sealed class SpaceAllocator
 {
     private readonly BtrfsFileSystem _fs;
@@ -26,9 +35,9 @@ internal sealed class SpaceAllocator
         Groups = groups;
     }
 
-    public static SpaceAllocator Create(BtrfsFileSystem fs)
+    public static SpaceAllocator Create(BtrfsFileSystem fs, FsSnapshot snap)
     {
-        var bgs = fs.LoadBlockGroupsLocked();
+        var bgs = fs.LoadBlockGroupsFromSnapshot(snap);
         bgs.Sort((a, b) => a.Start.CompareTo(b.Start));
         var groups = new List<BlockGroupState>(bgs.Count);
         foreach (var bg in bgs)
@@ -36,10 +45,10 @@ internal sealed class SpaceAllocator
 
         var alloc = new SpaceAllocator(fs, groups);
 
-        ulong nodeSize = fs.Sb.NodeSize;
+        ulong nodeSize = snap.Sb.NodeSize;
         var minKey = new DiskKey(0, 0, 0);
         var maxKey = new DiskKey(ulong.MaxValue, byte.MaxValue, ulong.MaxValue);
-        fs.ScanRange(fs.ExtentRoot.Bytenr, minKey, maxKey, item =>
+        fs.ScanRangeSnap(snap, snap.ExtentRoot.Bytenr, minKey, maxKey, item =>
         {
             ulong length;
             if (item.Key.Type == BtrfsConstants.ExtentItemKey)
@@ -51,7 +60,7 @@ internal sealed class SpaceAllocator
 
             var bg = alloc.FindBg(item.Key.ObjectId)
                 ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: extent at 0x{item.Key.ObjectId:x} (len {length}) has no matching block group");
-            bg.Allocated = InsertInterval(bg.Allocated, new ByteInterval(item.Key.ObjectId, item.Key.ObjectId + length));
+            InsertIntervalInPlace(bg.Allocated, new ByteInterval(item.Key.ObjectId, item.Key.ObjectId + length));
             return true;
         });
 
@@ -61,10 +70,30 @@ internal sealed class SpaceAllocator
             foreach (var iv in bg.Allocated)
                 sum += iv.End - iv.Start;
             bg.Item.Used = sum;
+            bg.HintCursor = bg.Allocated.Count > 0 ? bg.Allocated[^1].End : bg.Item.Start;
         }
         return alloc;
     }
 
+    /// <summary>
+    /// Releases pinned extents from the committed transaction so they become reusable in the next generation.
+    /// </summary>
+    public void OnCommitSucceeded()
+    {
+        foreach (var bg in Groups)
+        {
+            if (bg.Pinned.Count > 0)
+            {
+                ulong firstFreed = bg.Pinned[0].Start;
+                if (firstFreed < bg.HintCursor)
+                    bg.HintCursor = firstFreed;
+                bg.Pinned.Clear();
+            }
+            bg.Dirty = false;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BlockGroupState? FindBg(ulong addr)
     {
         int lo = 0, hi = Groups.Count;
@@ -102,21 +131,22 @@ internal sealed class SpaceAllocator
         return total;
     }
 
-    private bool OverlapsSuperblock(ulong logical, ulong length)
+    private bool OverlapsSuperblock(ChunkMap chunks, ulong logical, ulong length)
     {
-        long[] offsets;
+        Span<long> offsets = stackalloc long[4];
+        int count;
         try
         {
-            offsets = _fs.ChunksMap.MapPhysical(logical, length);
+            count = chunks.MapPhysical(logical, length, offsets);
         }
         catch
         {
             return true;
         }
-        foreach (long phys in offsets)
+        for (int i = 0; i < count; i++)
         {
-            long pStart = phys;
-            long pEnd = phys + (long)length;
+            long pStart = offsets[i];
+            long pEnd = pStart + (long)length;
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
                 long sbEnd = sbOff + BtrfsConstants.SuperblockSize;
@@ -127,9 +157,9 @@ internal sealed class SpaceAllocator
         return false;
     }
 
-    public ulong AllocRange(ulong requiredType, ulong length, ulong align)
+    public ulong AllocRange(ChunkMap chunks, ulong requiredType, ulong length, ulong align, uint sectorSize)
     {
-        if (align == 0) align = _fs.Sb.SectorSize;
+        if (align == 0) align = sectorSize;
         foreach (var bg in Groups)
         {
             if ((bg.Item.Flags & requiredType) == 0)
@@ -137,54 +167,95 @@ internal sealed class SpaceAllocator
             if (bg.Item.Length - bg.Item.Used < length)
                 continue;
 
-            var busy = UnionIntervals(bg.Allocated, bg.Pinned);
             ulong bgStart = bg.Item.Start;
             ulong bgEnd = bg.Item.Start + bg.Item.Length;
 
-            ulong cursor = AlignUp(bgStart, align);
-            int busyIdx = 0;
-            while (cursor + length <= bgEnd)
+            // Try starting from HintCursor first (O(1) tail fast-path), then wrap around from bgStart.
+            ulong hint = Math.Clamp(bg.HintCursor, bgStart, bgEnd);
+            if (TryFindFreeGap(bg, chunks, hint, bgEnd, length, align, out ulong found) ||
+                (hint > bgStart && TryFindFreeGap(bg, chunks, bgStart, Math.Min(bgEnd, hint + length), length, align, out found)))
             {
-                while (busyIdx < busy.Count && busy[busyIdx].End <= cursor)
-                    busyIdx++;
-                if (busyIdx < busy.Count && busy[busyIdx].Start < cursor + length)
-                {
-                    cursor = AlignUp(busy[busyIdx].End, align);
-                    continue;
-                }
-                if (OverlapsSuperblock(cursor, length))
-                {
-                    cursor = AlignUp(cursor + BtrfsConstants.SuperblockSize, align);
-                    continue;
-                }
-                bg.Allocated = InsertInterval(bg.Allocated, new ByteInterval(cursor, cursor + length));
+                InsertIntervalInPlace(bg.Allocated, new ByteInterval(found, found + length));
                 bg.Item.Used += length;
+                bg.HintCursor = found + length;
                 bg.Dirty = true;
-                return cursor;
+                return found;
             }
         }
         throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: no space to allocate {length} bytes for {BtrfsFormatting.BlockGroupFlagsString(requiredType)}");
+    }
+
+    private bool TryFindFreeGap(BlockGroupState bg, ChunkMap chunks, ulong scanStart, ulong scanEnd, ulong length, ulong align, out ulong result)
+    {
+        ulong cursor = AlignUp(scanStart, align);
+        if (cursor + length > scanEnd)
+        {
+            result = 0;
+            return false;
+        }
+
+        // Fast path when Pinned is empty (common for DATA allocations).
+        List<ByteInterval> busy = bg.Pinned.Count == 0
+            ? bg.Allocated
+            : UnionIntervals(bg.Allocated, bg.Pinned);
+
+        // Binary search to first busy interval whose End > cursor.
+        int lo = 0, hi = busy.Count;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (busy[mid].End <= cursor) lo = mid + 1;
+            else hi = mid;
+        }
+
+        int busyIdx = lo;
+        while (cursor + length <= scanEnd)
+        {
+            while (busyIdx < busy.Count && busy[busyIdx].End <= cursor)
+                busyIdx++;
+            if (busyIdx < busy.Count && busy[busyIdx].Start < cursor + length)
+            {
+                cursor = AlignUp(busy[busyIdx].End, align);
+                continue;
+            }
+            if (OverlapsSuperblock(chunks, cursor, length))
+            {
+                cursor = AlignUp(cursor + BtrfsConstants.SuperblockSize, align);
+                continue;
+            }
+            result = cursor;
+            return true;
+        }
+
+        result = 0;
+        return false;
     }
 
     public void FreeRange(ulong addr, ulong length, bool pin)
     {
         var bg = FindBg(addr)
             ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: freeRange 0x{addr:x} len {length}: no owning block group");
-        (bg.Allocated, ulong removed) = RemoveInterval(bg.Allocated, new ByteInterval(addr, addr + length));
+        ulong removed = RemoveIntervalInPlace(bg.Allocated, new ByteInterval(addr, addr + length));
         if (removed > 0)
         {
             bg.Item.Used = bg.Item.Used >= removed ? bg.Item.Used - removed : 0;
             bg.Dirty = true;
         }
         if (pin)
-            bg.Pinned = InsertInterval(bg.Pinned, new ByteInterval(addr, addr + length));
+        {
+            InsertIntervalInPlace(bg.Pinned, new ByteInterval(addr, addr + length));
+        }
+        else if (addr < bg.HintCursor)
+        {
+            bg.HintCursor = addr;
+        }
     }
 
     public static List<ByteInterval> FreeSpaceIntervals(BlockGroupState bg)
     {
         ulong bgStart = bg.Item.Start;
         ulong bgEnd = bg.Item.Start + bg.Item.Length;
-        var free = new List<ByteInterval>();
+        var free = new List<ByteInterval>(bg.Allocated.Count + 1);
         ulong cur = bgStart;
         foreach (var iv in bg.Allocated)
         {
@@ -198,81 +269,149 @@ internal sealed class SpaceAllocator
         return free;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong AlignUp(ulong v, ulong align)
     {
         if (align <= 1) return v;
         return ((v + align - 1) / align) * align;
     }
 
-    public static List<ByteInterval> InsertInterval(List<ByteInterval> list, ByteInterval iv)
+    /// <summary>
+    /// In-place interval insert with O(1) tail-append/merge fast path and binary search for interior inserts.
+    /// </summary>
+    public static void InsertIntervalInPlace(List<ByteInterval> list, ByteInterval iv)
     {
-        if (iv.End <= iv.Start) return list;
-        var res = new List<ByteInterval>(list.Count + 1);
-        bool inserted = false;
-        foreach (var cur in list)
+        if (iv.End <= iv.Start) return;
+        int n = list.Count;
+        if (n == 0)
         {
-            if (cur.End < iv.Start)
-            {
-                res.Add(cur);
-            }
-            else if (iv.End < cur.Start)
-            {
-                if (!inserted)
-                {
-                    res.Add(iv);
-                    inserted = true;
-                }
-                res.Add(cur);
-            }
-            else
-            {
-                iv = new ByteInterval(Math.Min(cur.Start, iv.Start), Math.Max(cur.End, iv.End));
-            }
+            list.Add(iv);
+            return;
         }
-        if (!inserted) res.Add(iv);
-        return res;
+
+        // O(1) fast path: sequential allocation at the end of the block group.
+        var last = list[n - 1];
+        if (iv.Start > last.End)
+        {
+            list.Add(iv);
+            return;
+        }
+        if (iv.Start >= last.Start)
+        {
+            if (iv.End > last.End)
+                list[n - 1] = new ByteInterval(last.Start, iv.End);
+            return;
+        }
+
+        // Binary search for first interval with End >= iv.Start.
+        int lo = 0, hi = n;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (list[mid].End < iv.Start) lo = mid + 1;
+            else hi = mid;
+        }
+
+        int mergeStart = lo;
+        int mergeEnd = lo;
+        ulong newStart = iv.Start;
+        ulong newEnd = iv.End;
+        while (mergeEnd < n && list[mergeEnd].Start <= newEnd)
+        {
+            if (list[mergeEnd].Start < newStart) newStart = list[mergeEnd].Start;
+            if (list[mergeEnd].End > newEnd) newEnd = list[mergeEnd].End;
+            mergeEnd++;
+        }
+
+        var merged = new ByteInterval(newStart, newEnd);
+        if (mergeStart == mergeEnd)
+        {
+            list.Insert(mergeStart, merged);
+        }
+        else
+        {
+            list[mergeStart] = merged;
+            int extra = mergeEnd - mergeStart - 1;
+            if (extra > 0)
+                list.RemoveRange(mergeStart + 1, extra);
+        }
     }
 
-    public static (List<ByteInterval> List, ulong Removed) RemoveInterval(List<ByteInterval> list, ByteInterval iv)
+    /// <summary>
+    /// In-place interval subtraction using binary search; returns total bytes removed.
+    /// </summary>
+    public static ulong RemoveIntervalInPlace(List<ByteInterval> list, ByteInterval iv)
     {
-        if (iv.End <= iv.Start) return (list, 0);
-        var res = new List<ByteInterval>(list.Count + 1);
-        ulong removed = 0;
-        foreach (var cur in list)
+        if (iv.End <= iv.Start || list.Count == 0) return 0;
+
+        int lo = 0, hi = list.Count;
+        while (lo < hi)
         {
-            if (cur.End <= iv.Start || cur.Start >= iv.End)
-            {
-                res.Add(cur);
-                continue;
-            }
+            int mid = lo + ((hi - lo) >> 1);
+            if (list[mid].End <= iv.Start) lo = mid + 1;
+            else hi = mid;
+        }
+
+        ulong removed = 0;
+        int i = lo;
+        while (i < list.Count && list[i].Start < iv.End)
+        {
+            var cur = list[i];
             ulong ovStart = Math.Max(cur.Start, iv.Start);
             ulong ovEnd = Math.Min(cur.End, iv.End);
             removed += ovEnd - ovStart;
-            if (cur.Start < iv.Start) res.Add(new ByteInterval(cur.Start, iv.Start));
-            if (cur.End > iv.End) res.Add(new ByteInterval(iv.End, cur.End));
+
+            bool hasLeft = cur.Start < iv.Start;
+            bool hasRight = cur.End > iv.End;
+
+            if (hasLeft && hasRight)
+            {
+                list[i] = new ByteInterval(cur.Start, iv.Start);
+                list.Insert(i + 1, new ByteInterval(iv.End, cur.End));
+                return removed;
+            }
+            if (hasLeft)
+            {
+                list[i] = new ByteInterval(cur.Start, iv.Start);
+                i++;
+            }
+            else if (hasRight)
+            {
+                list[i] = new ByteInterval(iv.End, cur.End);
+                i++;
+            }
+            else
+            {
+                list.RemoveAt(i);
+            }
         }
-        return (res, removed);
+        return removed;
+    }
+
+    public static List<ByteInterval> InsertInterval(List<ByteInterval> list, ByteInterval iv)
+    {
+        InsertIntervalInPlace(list, iv);
+        return list;
     }
 
     public static List<ByteInterval> UnionIntervals(List<ByteInterval> a, List<ByteInterval> b)
     {
         if (b.Count == 0) return a;
         if (a.Count == 0) return b;
-        var all = new List<ByteInterval>(a.Count + b.Count);
-        all.AddRange(a);
-        all.AddRange(b);
-        all.Sort((x, y) =>
+        var merged = new List<ByteInterval>(a.Count + b.Count);
+        int ia = 0, ib = 0;
+        while (ia < a.Count || ib < b.Count)
         {
-            int c = x.Start.CompareTo(y.Start);
-            return c != 0 ? c : x.End.CompareTo(y.End);
-        });
-        var merged = new List<ByteInterval>(all.Count);
-        foreach (var iv in all)
-        {
-            if (merged.Count == 0 || merged[^1].End < iv.Start)
-                merged.Add(iv);
-            else if (iv.End > merged[^1].End)
-                merged[^1] = new ByteInterval(merged[^1].Start, iv.End);
+            ByteInterval next;
+            if (ib >= b.Count || (ia < a.Count && a[ia].Start <= b[ib].Start))
+                next = a[ia++];
+            else
+                next = b[ib++];
+
+            if (merged.Count == 0 || merged[^1].End < next.Start)
+                merged.Add(next);
+            else if (next.End > merged[^1].End)
+                merged[^1] = new ByteInterval(merged[^1].Start, next.End);
         }
         return merged;
     }

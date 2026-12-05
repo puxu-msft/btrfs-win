@@ -5,9 +5,20 @@ const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const tx_mod = @import("tx.zig");
 
+/// Zero-copy read hit from a CowTree (may borrow from an in-tx dirty TreeNode or a refcounted cached BlockNode).
+pub const CowHit = struct {
+    key: ondisk.DiskKey,
+    data: []const u8,
+    blk: ?*btree.BlockNode = null,
+
+    pub fn deinit(self: CowHit) void {
+        if (self.blk) |b| b.release();
+    }
+};
+
 /// Copy-on-Write B-tree mutation handle scoped to a single transaction.
-/// Maintains exact Btrfs invariants: COW on prior-gen nodes, in-place mutation on current-gen
-/// nodes, leaf/internal splits, sibling merges, and single-child root collapse.
+/// Unmodified blocks are read zero-copy straight from cached BlockNodes; modified blocks are
+/// materialized in the transaction's ArenaAllocator for O(1) bulk cleanup.
 pub const CowTree = struct {
     tx: *tx_mod.Tx,
     owner: u64,
@@ -30,25 +41,76 @@ pub const CowTree = struct {
         return n;
     }
 
-    pub fn readNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
-        if (self.tx.dirty_nodes.get(bytenr)) |n| return n;
-        return self.tx.fs.readNode(bytenr);
+    const NodeView = union(enum) {
+        mutable: *btree.TreeNode,
+        immutable: *btree.BlockNode,
+
+        fn release(self: NodeView) void {
+            switch (self) {
+                .mutable => {},
+                .immutable => |b| b.release(),
+            }
+        }
+
+        fn level(self: NodeView) u8 {
+            return switch (self) {
+                .mutable => |n| n.header.level,
+                .immutable => |b| b.header.level,
+            };
+        }
+
+        fn generation(self: NodeView) u64 {
+            return switch (self) {
+                .mutable => |n| n.header.generation,
+                .immutable => |b| b.header.generation,
+            };
+        }
+
+        fn bytenr(self: NodeView) u64 {
+            return switch (self) {
+                .mutable => |n| n.header.bytenr,
+                .immutable => |b| b.header.bytenr,
+            };
+        }
+
+        fn itemCount(self: NodeView) usize {
+            return switch (self) {
+                .mutable => |n| if (n.header.level == 0) n.items.items.len else n.key_ptrs.items.len,
+                .immutable => |b| b.header.nritems,
+            };
+        }
+
+        fn leafBytesTotal(self: NodeView) usize {
+            return switch (self) {
+                .mutable => |n| leafBytes(n.items.items),
+                .immutable => |b| blk: {
+                    var total: usize = 0;
+                    for (0..b.header.nritems) |i| {
+                        total += c.item_size + b.leafItem(i).data.len;
+                    }
+                    break :blk total;
+                },
+            };
+        }
+    };
+
+    fn readNodeView(self: *CowTree, bytenr: u64) !NodeView {
+        if (self.tx.dirty_nodes.get(bytenr)) |n| return .{ .mutable = n };
+        const blk = try self.tx.fs.readNode(bytenr);
+        return .{ .immutable = blk };
     }
 
     fn cowNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
-        const orig = try self.readNode(bytenr);
-        if (orig.header.generation == self.tx.gen) {
-            try self.tx.dirty_nodes.put(self.tx.allocator, bytenr, orig);
+        if (self.tx.dirty_nodes.get(bytenr)) |existing| {
             self.dirty = true;
-            return orig;
+            return existing;
         }
 
+        const blk = try self.tx.fs.readNode(bytenr);
+        defer blk.release();
+
         const new_bytenr = try self.tx.allocTreeBlock(self.owner);
-        const cloned = try orig.clone(self.tx.allocator);
-        errdefer {
-            cloned.deinit(self.tx.allocator);
-            self.tx.allocator.destroy(cloned);
-        }
+        const cloned = try blk.toMutable(self.tx.allocator);
         cloned.header.bytenr = new_bytenr;
         cloned.header.generation = self.tx.gen;
         cloned.header.owner = self.owner;
@@ -58,7 +120,7 @@ pub const CowTree = struct {
 
         try self.tx.dirty_nodes.put(self.tx.allocator, new_bytenr, cloned);
         try self.tx.queueTreeAlloc(new_bytenr, self.owner, cloned.header.level, cloned.firstKey());
-        try self.tx.queueTreeFree(bytenr, self.owner, orig.header.level, orig.header.generation);
+        try self.tx.queueTreeFree(bytenr, self.owner, blk.header.level, blk.header.generation);
         self.dirty = true;
         return cloned;
     }
@@ -66,7 +128,6 @@ pub const CowTree = struct {
     fn allocNewNode(self: *CowTree, level: u8) !*btree.TreeNode {
         const bytenr = try self.tx.allocTreeBlock(self.owner);
         const node = try self.tx.allocator.create(btree.TreeNode);
-        errdefer self.tx.allocator.destroy(node);
         node.* = .{
             .header = .{
                 .fsid = self.tx.fs.sb.effectiveMetadataUuid(),
@@ -84,58 +145,104 @@ pub const CowTree = struct {
         return node;
     }
 
-    fn freeNode(self: *CowTree, node: *btree.TreeNode) !void {
-        const bytenr = node.header.bytenr;
-        const level = node.header.level;
-        const orig_gen = node.header.generation;
-        if (self.tx.dirty_nodes.fetchRemove(bytenr)) |kv| {
-            kv.value.deinit(self.tx.allocator);
-            self.tx.allocator.destroy(kv.value);
-        }
+    fn freeNodeView(self: *CowTree, view: NodeView) !void {
+        const bytenr = view.bytenr();
+        const level = view.level();
+        const orig_gen = view.generation();
+        _ = self.tx.dirty_nodes.remove(bytenr);
         try self.tx.queueTreeFree(bytenr, self.owner, level, orig_gen);
         const node_size: u64 = self.tx.fs.sb.nodesize;
         if (self.bytes_used >= node_size) self.bytes_used -= node_size;
         self.dirty = true;
     }
 
-    pub fn get(self: *CowTree, target: ondisk.DiskKey) !?btree.LeafItem {
+    pub fn get(self: *CowTree, target: ondisk.DiskKey) !?CowHit {
         var cur = self.root;
         while (true) {
-            const node = try self.readNode(cur);
-            if (node.header.level == 0) {
-                const idx = btree.lowerBoundItems(node.items.items, target);
-                if (idx < node.items.items.len and node.items.items[idx].key.eql(target)) {
-                    return node.items.items[idx];
-                }
-                return null;
+            const view = try self.readNodeView(cur);
+            switch (view) {
+                .mutable => |node| {
+                    if (node.header.level == 0) {
+                        const idx = btree.lowerBoundItems(node.items.items, target);
+                        if (idx < node.items.items.len and node.items.items[idx].key.eql(target)) {
+                            return .{ .key = node.items.items[idx].key, .data = node.items.items[idx].data, .blk = null };
+                        }
+                        return null;
+                    }
+                    if (node.key_ptrs.items.len == 0) return null;
+                    const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
+                    if (ub == 0) return null;
+                    cur = node.key_ptrs.items[ub - 1].blockptr;
+                },
+                .immutable => |blk| {
+                    if (blk.header.level == 0) {
+                        const idx = blk.lowerBoundItems(target);
+                        if (idx < blk.header.nritems) {
+                            const it = blk.leafItem(idx);
+                            if (it.key.eql(target)) {
+                                // Transfer blk ownership into CowHit
+                                return .{ .key = it.key, .data = it.data, .blk = blk };
+                            }
+                        }
+                        blk.release();
+                        return null;
+                    }
+                    defer blk.release();
+                    if (blk.header.nritems == 0) return null;
+                    const ub = blk.upperBoundKeyPtrs(target);
+                    if (ub == 0) return null;
+                    cur = blk.keyPtr(ub - 1).blockptr;
+                },
             }
-            if (node.key_ptrs.items.len == 0) return null;
-            const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
-            if (ub == 0) return null;
-            cur = node.key_ptrs.items[ub - 1].blockptr;
         }
     }
 
-    pub fn searchLower(self: *CowTree, target: ondisk.DiskKey) !?btree.LeafItem {
+    pub fn searchLower(self: *CowTree, target: ondisk.DiskKey) !?CowHit {
         return self.searchLowerNode(self.root, target);
     }
 
-    fn searchLowerNode(self: *CowTree, bytenr: u64, target: ondisk.DiskKey) anyerror!?btree.LeafItem {
-        const node = try self.readNode(bytenr);
-        if (node.header.level == 0) {
-            const ub = btree.upperBoundItems(node.items.items, target);
-            if (ub == 0) return null;
-            return node.items.items[ub - 1];
+    fn searchLowerNode(self: *CowTree, bytenr: u64, target: ondisk.DiskKey) anyerror!?CowHit {
+        const view = try self.readNodeView(bytenr);
+        switch (view) {
+            .mutable => |node| {
+                if (node.header.level == 0) {
+                    const ub = btree.upperBoundItems(node.items.items, target);
+                    if (ub == 0) return null;
+                    const it = node.items.items[ub - 1];
+                    return .{ .key = it.key, .data = it.data, .blk = null };
+                }
+                if (node.key_ptrs.items.len == 0) return null;
+                const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
+                if (ub == 0) return null;
+                var i: usize = ub;
+                while (i > 0) {
+                    i -= 1;
+                    if (try self.searchLowerNode(node.key_ptrs.items[i].blockptr, target)) |hit| return hit;
+                }
+                return null;
+            },
+            .immutable => |blk| {
+                if (blk.header.level == 0) {
+                    const ub = blk.upperBoundItems(target);
+                    if (ub == 0) {
+                        blk.release();
+                        return null;
+                    }
+                    const it = blk.leafItem(ub - 1);
+                    return .{ .key = it.key, .data = it.data, .blk = blk };
+                }
+                defer blk.release();
+                if (blk.header.nritems == 0) return null;
+                const ub = blk.upperBoundKeyPtrs(target);
+                if (ub == 0) return null;
+                var i: usize = ub;
+                while (i > 0) {
+                    i -= 1;
+                    if (try self.searchLowerNode(blk.keyPtr(i).blockptr, target)) |hit| return hit;
+                }
+                return null;
+            },
         }
-        if (node.key_ptrs.items.len == 0) return null;
-        const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, target);
-        if (ub == 0) return null;
-        var i: usize = ub;
-        while (i > 0) {
-            i -= 1;
-            if (try self.searchLowerNode(node.key_ptrs.items[i].blockptr, target)) |it| return it;
-        }
-        return null;
     }
 
     pub fn scanRange(
@@ -143,7 +250,7 @@ pub const CowTree = struct {
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
         ctx: anytype,
-        comptime callback: fn (@TypeOf(ctx), btree.LeafItem) anyerror!void,
+        comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
         self.scanRangeNode(self.root, min_key, max_key, ctx, callback) catch |err| {
             if (err == fs_mod.ScanError.StopScan) return;
@@ -157,23 +264,47 @@ pub const CowTree = struct {
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
         ctx: anytype,
-        comptime callback: fn (@TypeOf(ctx), btree.LeafItem) anyerror!void,
+        comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
-        const node = try self.readNode(bytenr);
-        if (node.header.level == 0) {
-            const start = btree.lowerBoundItems(node.items.items, min_key);
-            for (node.items.items[start..]) |item| {
-                if (item.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
-                try callback(ctx, item);
-            }
-            return;
-        }
-        if (node.key_ptrs.items.len == 0) return;
-        const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, min_key);
-        const start: usize = if (ub > 0) ub - 1 else 0;
-        for (node.key_ptrs.items[start..]) |kp| {
-            if (kp.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
-            try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+        const view = try self.readNodeView(bytenr);
+        defer view.release();
+        switch (view) {
+            .mutable => |node| {
+                if (node.header.level == 0) {
+                    const start = btree.lowerBoundItems(node.items.items, min_key);
+                    for (node.items.items[start..]) |item| {
+                        if (item.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
+                        try callback(ctx, .{ .key = item.key, .data = item.data });
+                    }
+                    return;
+                }
+                if (node.key_ptrs.items.len == 0) return;
+                const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, min_key);
+                const start: usize = if (ub > 0) ub - 1 else 0;
+                for (node.key_ptrs.items[start..]) |kp| {
+                    if (kp.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
+                    try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+                }
+            },
+            .immutable => |blk| {
+                if (blk.header.level == 0) {
+                    const start = blk.lowerBoundItems(min_key);
+                    for (start..blk.header.nritems) |i| {
+                        const it = blk.leafItem(i);
+                        if (it.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
+                        try callback(ctx, it);
+                    }
+                    return;
+                }
+                if (blk.header.nritems == 0) return;
+                const ub = blk.upperBoundKeyPtrs(min_key);
+                const start: usize = if (ub > 0) ub - 1 else 0;
+                for (start..blk.header.nritems) |i| {
+                    const kp = blk.keyPtr(i);
+                    if (kp.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
+                    try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+                }
+            },
         }
     }
 
@@ -207,13 +338,9 @@ pub const CowTree = struct {
             const owned_data: []u8 = if (data.len > 0) try self.tx.allocator.dupe(u8, data) else &.{};
             const idx = btree.lowerBoundItems(node.items.items, key);
             if (idx < node.items.items.len and node.items.items[idx].key.eql(key)) {
-                if (node.items.items[idx].data.len > 0) self.tx.allocator.free(node.items.items[idx].data);
                 node.items.items[idx].data = owned_data;
             } else {
-                node.items.insert(self.tx.allocator, idx, .{ .key = key, .data = owned_data }) catch |err| {
-                    if (owned_data.len > 0) self.tx.allocator.free(owned_data);
-                    return err;
-                };
+                try node.items.insert(self.tx.allocator, idx, .{ .key = key, .data = owned_data });
             }
 
             if (leafBytes(node.items.items) <= self.maxLeafPayload()) {
@@ -281,12 +408,22 @@ pub const CowTree = struct {
         const res = try self.deleteRec(self.root, key);
         if (!res.deleted) return false;
 
-        var root_node = res.node;
+        var root_node = res.node.?;
         while (root_node.header.level > 0 and root_node.key_ptrs.items.len == 1) {
             const child_bytenr = root_node.key_ptrs.items[0].blockptr;
-            const child_node = try self.readNode(child_bytenr);
-            try self.freeNode(root_node);
-            root_node = child_node;
+            try self.freeNodeView(.{ .mutable = root_node });
+            const child_view = try self.readNodeView(child_bytenr);
+            defer child_view.release();
+            switch (child_view) {
+                .mutable => |cn| {
+                    root_node = cn;
+                },
+                .immutable => |blk| {
+                    self.root = blk.header.bytenr;
+                    self.level = blk.header.level;
+                    return true;
+                },
+            }
         }
         self.root = root_node.header.bytenr;
         self.level = root_node.header.level;
@@ -294,67 +431,123 @@ pub const CowTree = struct {
     }
 
     const DeleteResult = struct {
-        node: *btree.TreeNode,
+        node: ?*btree.TreeNode,
         deleted: bool,
     };
 
     fn deleteRec(self: *CowTree, bytenr: u64, key: ondisk.DiskKey) anyerror!DeleteResult {
-        const orig = try self.readNode(bytenr);
-        if (orig.header.level == 0) {
-            const idx = btree.lowerBoundItems(orig.items.items, key);
-            if (idx >= orig.items.items.len or !orig.items.items[idx].key.eql(key)) {
-                return .{ .node = orig, .deleted = false };
+        // Quick read-only check before COWing the path.
+        var child_ptr: u64 = 0;
+        var child_idx: usize = 0;
+        var is_leaf = false;
+        {
+            const view = try self.readNodeView(bytenr);
+            defer view.release();
+            switch (view) {
+                .mutable => |orig| {
+                    if (orig.header.level == 0) {
+                        const idx = btree.lowerBoundItems(orig.items.items, key);
+                        if (idx >= orig.items.items.len or !orig.items.items[idx].key.eql(key)) {
+                            return .{ .node = null, .deleted = false };
+                        }
+                        is_leaf = true;
+                        child_idx = idx;
+                    } else {
+                        if (orig.key_ptrs.items.len == 0) return .{ .node = null, .deleted = false };
+                        const ub = btree.upperBoundKeyPtrs(orig.key_ptrs.items, key);
+                        if (ub == 0) return .{ .node = null, .deleted = false };
+                        child_idx = ub - 1;
+                        child_ptr = orig.key_ptrs.items[child_idx].blockptr;
+                    }
+                },
+                .immutable => |blk| {
+                    if (blk.header.level == 0) {
+                        const idx = blk.lowerBoundItems(key);
+                        if (idx >= blk.header.nritems or !blk.itemKey(idx).eql(key)) {
+                            return .{ .node = null, .deleted = false };
+                        }
+                        is_leaf = true;
+                        child_idx = idx;
+                    } else {
+                        if (blk.header.nritems == 0) return .{ .node = null, .deleted = false };
+                        const ub = blk.upperBoundKeyPtrs(key);
+                        if (ub == 0) return .{ .node = null, .deleted = false };
+                        child_idx = ub - 1;
+                        child_ptr = blk.keyPtr(child_idx).blockptr;
+                    }
+                },
             }
+        }
+
+        if (is_leaf) {
             const node = try self.cowNode(bytenr);
-            var removed = node.items.orderedRemove(idx);
-            removed.deinit(self.tx.allocator);
+            _ = node.items.orderedRemove(child_idx);
             return .{ .node = node, .deleted = true };
         }
 
-        if (orig.key_ptrs.items.len == 0) return .{ .node = orig, .deleted = false };
-        const ub = btree.upperBoundKeyPtrs(orig.key_ptrs.items, key);
-        if (ub == 0) return .{ .node = orig, .deleted = false };
-        const idx = ub - 1;
-
-        const child_res = try self.deleteRec(orig.key_ptrs.items[idx].blockptr, key);
-        if (!child_res.deleted) return .{ .node = orig, .deleted = false };
+        const child_res = try self.deleteRec(child_ptr, key);
+        if (!child_res.deleted) return .{ .node = null, .deleted = false };
 
         const node = try self.cowNode(bytenr);
-        const child = child_res.node;
+        const child = child_res.node.?;
         const child_empty = (child.header.level == 0 and child.items.items.len == 0) or
             (child.header.level > 0 and child.key_ptrs.items.len == 0);
         if (child_empty) {
-            try self.freeNode(child);
-            _ = node.key_ptrs.orderedRemove(idx);
+            try self.freeNodeView(.{ .mutable = child });
+            _ = node.key_ptrs.orderedRemove(child_idx);
             return .{ .node = node, .deleted = true };
         }
 
-        node.key_ptrs.items[idx] = .{
+        node.key_ptrs.items[child_idx] = .{
             .key = child.firstKey(),
             .blockptr = child.header.bytenr,
             .generation = child.header.generation,
         };
-        try self.tryMergeSiblings(node, idx);
+        try self.tryMergeSiblings(node, child_idx);
         return .{ .node = node, .deleted = true };
+    }
+
+    fn appendItemsFromView(self: *CowTree, dst: *btree.TreeNode, src: NodeView) !void {
+        switch (src) {
+            .mutable => |m| try dst.items.appendSlice(self.tx.allocator, m.items.items),
+            .immutable => |b| {
+                for (0..b.header.nritems) |i| {
+                    const it = b.leafItem(i);
+                    const dup: []u8 = if (it.data.len > 0) try self.tx.allocator.dupe(u8, it.data) else &.{};
+                    try dst.items.append(self.tx.allocator, .{ .key = it.key, .data = dup });
+                }
+            },
+        }
+    }
+
+    fn appendKeyPtrsFromView(self: *CowTree, dst: *btree.TreeNode, src: NodeView) !void {
+        switch (src) {
+            .mutable => |m| try dst.key_ptrs.appendSlice(self.tx.allocator, m.key_ptrs.items),
+            .immutable => |b| {
+                for (0..b.header.nritems) |i| {
+                    try dst.key_ptrs.append(self.tx.allocator, b.keyPtr(i));
+                }
+            },
+        }
     }
 
     fn tryMergeSiblings(self: *CowTree, parent: *btree.TreeNode, idx: usize) !void {
         if (parent.key_ptrs.items.len < 2) return;
-        const child = try self.readNode(parent.key_ptrs.items[idx].blockptr);
+        const child = try self.readNodeView(parent.key_ptrs.items[idx].blockptr);
+        defer child.release();
 
-        if (child.header.level == 0) {
+        if (child.level() == 0) {
             const max_b = self.maxLeafPayload();
-            const child_b = leafBytes(child.items.items);
+            const child_b = child.leafBytesTotal();
             if (child_b > max_b / 4) return;
 
             if (idx > 0) {
-                const left_sib = try self.readNode(parent.key_ptrs.items[idx - 1].blockptr);
-                if (leafBytes(left_sib.items.items) + child_b <= (max_b * 3) / 4) {
-                    const left_w = try self.cowNode(left_sib.header.bytenr);
-                    for (child.items.items) |it| {
-                        try left_w.items.append(self.tx.allocator, try it.clone(self.tx.allocator));
-                    }
-                    try self.freeNode(child);
+                const left_sib = try self.readNodeView(parent.key_ptrs.items[idx - 1].blockptr);
+                defer left_sib.release();
+                if (left_sib.leafBytesTotal() + child_b <= (max_b * 3) / 4) {
+                    const left_w = try self.cowNode(left_sib.bytenr());
+                    try self.appendItemsFromView(left_w, child);
+                    try self.freeNodeView(child);
                     parent.key_ptrs.items[idx - 1] = .{
                         .key = left_w.firstKey(),
                         .blockptr = left_w.header.bytenr,
@@ -365,13 +558,12 @@ pub const CowTree = struct {
                 }
             }
             if (idx + 1 < parent.key_ptrs.items.len) {
-                const right_sib = try self.readNode(parent.key_ptrs.items[idx + 1].blockptr);
-                if (child_b + leafBytes(right_sib.items.items) <= (max_b * 3) / 4) {
-                    const child_w = try self.cowNode(child.header.bytenr);
-                    for (right_sib.items.items) |it| {
-                        try child_w.items.append(self.tx.allocator, try it.clone(self.tx.allocator));
-                    }
-                    try self.freeNode(right_sib);
+                const right_sib = try self.readNodeView(parent.key_ptrs.items[idx + 1].blockptr);
+                defer right_sib.release();
+                if (child_b + right_sib.leafBytesTotal() <= (max_b * 3) / 4) {
+                    const child_w = try self.cowNode(child.bytenr());
+                    try self.appendItemsFromView(child_w, right_sib);
+                    try self.freeNodeView(right_sib);
                     parent.key_ptrs.items[idx] = .{
                         .key = child_w.firstKey(),
                         .blockptr = child_w.header.bytenr,
@@ -385,13 +577,14 @@ pub const CowTree = struct {
         }
 
         const max_p = self.maxKeyPtrs();
-        if (child.key_ptrs.items.len > max_p / 4) return;
+        if (child.itemCount() > max_p / 4) return;
         if (idx > 0) {
-            const left_sib = try self.readNode(parent.key_ptrs.items[idx - 1].blockptr);
-            if (left_sib.key_ptrs.items.len + child.key_ptrs.items.len <= (max_p * 3) / 4) {
-                const left_w = try self.cowNode(left_sib.header.bytenr);
-                try left_w.key_ptrs.appendSlice(self.tx.allocator, child.key_ptrs.items);
-                try self.freeNode(child);
+            const left_sib = try self.readNodeView(parent.key_ptrs.items[idx - 1].blockptr);
+            defer left_sib.release();
+            if (left_sib.itemCount() + child.itemCount() <= (max_p * 3) / 4) {
+                const left_w = try self.cowNode(left_sib.bytenr());
+                try self.appendKeyPtrsFromView(left_w, child);
+                try self.freeNodeView(child);
                 parent.key_ptrs.items[idx - 1] = .{
                     .key = left_w.firstKey(),
                     .blockptr = left_w.header.bytenr,

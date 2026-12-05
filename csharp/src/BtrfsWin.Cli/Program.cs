@@ -63,7 +63,7 @@ internal static class Program
         Console.Error.WriteLine("  mv <image> <oldpath> <newpath>        Rename file or directory");
         Console.Error.WriteLine("  truncate <image> <path> <size>        Truncate file to <size> bytes");
         Console.Error.WriteLine("  symlink <image> <target> <linkpath>   Create symbolic link");
-        Console.Error.WriteLine("  mount [-ro] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]");
+        Console.Error.WriteLine("  mount [-ro] [-sync] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]");
     }
 
     private static int CmdInspect(string[] args)
@@ -261,6 +261,7 @@ internal static class Program
     private static int CmdMount(string[] args)
     {
         bool ro = false;
+        bool syncMode = false;
         bool debug = false;
         string volName = string.Empty;
         string readyFile = string.Empty;
@@ -294,6 +295,7 @@ internal static class Program
         {
             string a = args[i];
             if (a is "-ro" or "--ro") ro = true;
+            else if (a is "-sync" or "--sync") syncMode = true;
             else if (a is "-debug" or "--debug") debug = true;
             else if (TryFlagVal(args, ref i, "-volname", "--volname", out string v)) volName = v;
             else if (TryFlagVal(args, ref i, "-ready-file", "--ready-file", out string rf)) readyFile = rf;
@@ -310,18 +312,19 @@ internal static class Program
         }
 
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-ready-file PATH] [-stop-file PATH] [-volname NAME] [-debug] <image-or-dev> [mountpoint]");
 
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
 
         using var dev = BlockDeviceFactory.Open(src, readOnly: ro);
-        using var fs = BtrfsFileSystem.Open(dev);
+        using var fs = BtrfsFileSystem.Open(dev, new BtrfsOptions { SyncMode = syncMode });
         using var host = WinFspHost.Mount(fs, dev, new WinFspMountOptions
         {
             MountPoint = mountPoint,
             VolumeName = volName,
             ReadOnly = ro,
+            SyncMode = syncMode,
             DebugLog = debug,
         });
 
@@ -333,7 +336,8 @@ internal static class Program
             File.Move(tmpReady, readyFile, overwrite: true);
         }
 
-        Console.WriteLine($"Mounted {src} at {effectiveMp} ({(ro ? "read-only" : "read-write")}). Press Ctrl+C to unmount.");
+        string modeLabel = ro ? "read-only" : (syncMode ? "read-write, sync" : "read-write, writeback");
+        Console.WriteLine($"Mounted {src} at {effectiveMp} ({modeLabel}). Press Ctrl+C to unmount.");
         Console.Out.Flush();
 
         using var exitSignal = new ManualResetEventSlim(false);

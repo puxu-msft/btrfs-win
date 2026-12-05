@@ -54,3 +54,52 @@ func TestFileDeviceReadWrite(t *testing.T) {
 		t.Fatalf("expected ErrReadOnly, got %v", err)
 	}
 }
+
+func TestFileDeviceConcurrentReadAt(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "concurrent.img")
+	raw := make([]byte, 256*1024)
+	for i := range raw {
+		raw[i] = byte((i * 31) ^ (i >> 8))
+	}
+	if err := os.WriteFile(img, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dev, err := Open(img, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dev.Close()
+
+	// Verify write-then-concurrent-read visibility across pooled handles.
+	patch := []byte("CONCURRENT_VISIBLE_PATCH")
+	if _, err := dev.WriteAt(patch, 4096); err != nil {
+		t.Fatal(err)
+	}
+	copy(raw[4096:], patch)
+
+	errCh := make(chan error, 16)
+	for g := 0; g < 16; g++ {
+		go func(id int) {
+			buf := make([]byte, 4096)
+			for i := 0; i < 64; i++ {
+				off := int64(((id*17 + i*13) % 64) * 4096)
+				if _, err := dev.ReadAt(buf, off); err != nil {
+					errCh <- err
+					return
+				}
+				if !bytes.Equal(buf, raw[off:off+4096]) {
+					errCh <- errors.New("concurrent read data mismatch")
+					return
+				}
+			}
+			errCh <- nil
+		}(g)
+	}
+	for g := 0; g < 16; g++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
