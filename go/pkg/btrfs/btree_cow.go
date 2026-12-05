@@ -78,19 +78,36 @@ func (ct *cowTree) readNode(bytenr uint64) (*TreeNode, error) {
 	return ct.tx.fs.readNode(bytenr)
 }
 
-// cowNode ensures the node at bytenr is writable in tx.gen.
-// If already at tx.gen, returns it directly for in-place mutation.
-// Otherwise allocates a new metadata block, copies its content, queues alloc/free extent refs,
-// and returns the new writable *TreeNode.
+// cowNode ensures the node at bytenr is writable in tx.gen and exclusively owned by ct.owner.
+// If already at tx.gen and exclusively owned by ct.owner, returns it directly for in-place mutation.
+// Otherwise allocates a new metadata block, handles shared-snapshot backref splitting (FULL_BACKREF /
+// SHARED_BLOCK_REF / SHARED_DATA_REF), and returns the new writable *TreeNode.
 func (ct *cowTree) cowNode(bytenr uint64) (*TreeNode, error) {
 	orig, err := ct.readNode(bytenr)
 	if err != nil {
 		return nil, err
 	}
-	if orig.Header.Generation == ct.tx.gen {
+	if orig.Header.Generation == ct.tx.gen && orig.Header.Owner == ct.owner {
 		ct.tx.dirtyNodes[bytenr] = orig
 		ct.dirty = true
 		return orig, nil
+	}
+
+	// Only subvolume/FS trees can share blocks across snapshots.
+	isSubvolTree := ct.owner == FSTreeObjectID || (ct.owner >= FirstFreeObjectID && ct.owner <= LastFreeObjectID)
+	mayBeShared := isSubvolTree && (orig.Header.Owner != ct.owner || len(ct.tx.fs.subvols) > 1)
+
+	var origRefs uint64 = 1
+	var origFull bool
+	if mayBeShared {
+		ei, found, err := ct.tx.inspectTreeBlockExtent(bytenr)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			origRefs = ei.Refs
+			origFull = (ei.Flags & BlockFlagFullBackref) != 0
+		}
 	}
 
 	newBytenr, err := ct.tx.allocTreeBlock(ct.owner)
@@ -107,7 +124,30 @@ func (ct *cowTree) cowNode(bytenr uint64) (*TreeNode, error) {
 
 	ct.tx.dirtyNodes[newBytenr] = cloned
 	ct.tx.queueTreeAlloc(newBytenr, ct.owner, cloned.Header.Level, firstKeyOf(cloned))
-	ct.tx.queueTreeFree(bytenr, ct.owner, orig.Header.Level, orig.Header.Generation)
+
+	if !mayBeShared || (origRefs <= 1 && !origFull && orig.Header.Owner == ct.owner) {
+		// Fast path: exclusive non-full-backref block owned by ct.owner.
+		// Children's direct backrefs (owned by ct.owner) transfer seamlessly to cloned.
+		ct.tx.queueTreeFree(bytenr, ct.owner, orig.Header.Level, orig.Header.Generation, false)
+	} else if orig.Header.Owner == ct.owner && !origFull && origRefs > 1 {
+		// Case A: original owner is COWing a block shared with snapshot(s).
+		// Upgrade old block to FULL_BACKREF so old block's children gain SHARED_*_REF(parent=bytenr),
+		// while cloned inherits the existing direct backrefs owned by ct.owner.
+		ct.tx.queueTreeSetFullBackref(bytenr)
+		if err := ct.tx.addNodeChildrenRefs(orig, 0, true, bytenr); err != nil {
+			return nil, err
+		}
+		ct.tx.queueTreeFree(bytenr, ct.owner, orig.Header.Level, orig.Header.Generation, true)
+	} else {
+		// Case B: snapshot (owner != orig.Header.Owner) or already FULL_BACKREF block.
+		// Add direct backrefs owned by ct.owner for cloned's children, then drop ct.owner's ref on orig
+		// (if orig's refcount reaches 0, orig's own old child refs are released automatically).
+		if err := ct.tx.addNodeChildrenRefs(orig, ct.owner, false, 0); err != nil {
+			return nil, err
+		}
+		ct.tx.queueTreeFree(bytenr, ct.owner, orig.Header.Level, orig.Header.Generation, true)
+	}
+
 	ct.dirty = true
 	return cloned, nil
 }
@@ -135,11 +175,11 @@ func (ct *cowTree) allocNewNode(level uint8) (*TreeNode, error) {
 	return node, nil
 }
 
-// freeNode frees a tree block owned by this tree.
+// freeNode frees an exclusively owned tree block (used for root collapse or empty node pruning).
 func (ct *cowTree) freeNode(node *TreeNode) {
 	bytenr := node.Header.Bytenr
 	delete(ct.tx.dirtyNodes, bytenr)
-	ct.tx.queueTreeFree(bytenr, ct.owner, node.Header.Level, node.Header.Generation)
+	ct.tx.queueTreeFree(bytenr, ct.owner, node.Header.Level, node.Header.Generation, false)
 	nodeSize := uint64(ct.tx.fs.sb.NodeSize)
 	if ct.bytesUsed >= nodeSize {
 		ct.bytesUsed -= nodeSize
@@ -498,6 +538,13 @@ func (ct *cowTree) tryMergeSiblings(parent *TreeNode, idx int) error {
 	if err != nil {
 		return err
 	}
+	// Only merge siblings that are exclusively owned in this transaction to avoid breaking snapshot sharing.
+	isExclusive := func(n *TreeNode) bool {
+		return n.Header.Generation == ct.tx.gen && n.Header.Owner == ct.owner
+	}
+	if !isExclusive(child) {
+		return nil
+	}
 
 	if child.Header.Level == 0 {
 		maxB := ct.maxLeafPayload()
@@ -532,7 +579,7 @@ func (ct *cowTree) tryMergeSiblings(parent *TreeNode, idx int) error {
 			if err != nil {
 				return err
 			}
-			if childB+leafBytes(rightSib.Items) <= (maxB*3)/4 {
+			if isExclusive(rightSib) && childB+leafBytes(rightSib.Items) <= (maxB*3)/4 {
 				childW, err := ct.cowNode(child.Header.Bytenr)
 				if err != nil {
 					return err

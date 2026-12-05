@@ -13,20 +13,25 @@ type delayedRefKind uint8
 const (
 	refTreeAlloc delayedRefKind = iota
 	refTreeFree
+	refTreeRefAdd
+	refTreeSetFullBackref
 	refDataAlloc
 	refDataFree
 )
 
 type delayedRef struct {
-	kind       delayedRefKind
-	bytenr     uint64
-	length     uint64 // nodeSize for tree, numBytes for data
-	owner      uint64 // root objectid
-	level      uint8  // for tree blocks
-	firstKey   DiskKey
-	origGen    uint64 // for tree free (to decide pinning)
-	dataObjID  uint64 // inode number for data ref
-	dataOffset uint64 // orig_offset (file_offset - extent.offset) for data ref
+	kind                  delayedRefKind
+	bytenr                uint64
+	length                uint64 // nodeSize for tree, diskNumBytes for data
+	owner                 uint64 // root objectid (for direct refs)
+	level                 uint8  // for tree blocks
+	firstKey              DiskKey
+	origGen               uint64 // for tree free (to decide pinning)
+	dataObjID             uint64 // inode number for direct data ref
+	dataOffset            uint64 // orig_offset (file_offset - extent.offset) for direct data ref
+	isShared              bool   // true => SHARED_BLOCK_REF / SHARED_DATA_REF using parent
+	parent                uint64 // parent tree block logical bytenr when isShared == true
+	releaseChildrenOnZero bool   // for refTreeFree: recursively drop children refs if block reaches 0 refs
 }
 
 type csumWrite struct {
@@ -55,6 +60,12 @@ type tx struct {
 	// Track chunk tree changes when a dynamic chunk is allocated
 	chunkTreeDirty bool
 	newChunks      []ChunkItem
+
+	// Feature flag / metadata updates accumulated in this tx
+	usedCompressMask uint8 // bitmask of (1 << CompressAlgo)
+	usedExtRef       bool
+	clearLogRoot     bool
+	uuidTreeDirty    bool
 }
 
 type dataWrite struct {
@@ -108,6 +119,13 @@ func (t *tx) tree(owner uint64) (*cowTree, error) {
 		root = t.fs.csumRoot.Bytenr
 		level = t.fs.csumRoot.Level
 		bytesUsed = t.fs.csumRoot.BytesUsed
+	case UUIDTreeObjectID:
+		if !t.fs.hasUUIDTree {
+			return nil, fmt.Errorf("btrfs: filesystem has no UUID_TREE")
+		}
+		root = t.fs.uuidRoot.Bytenr
+		level = t.fs.uuidRoot.Level
+		bytesUsed = t.fs.uuidRoot.BytesUsed
 	case FreeSpaceTreeObjectID:
 		if !t.fs.hasFreeSpace {
 			return nil, fmt.Errorf("btrfs: filesystem has no FREE_SPACE_TREE")
@@ -221,6 +239,16 @@ func (t *tx) queueDataFree(bytenr, length, owner, ino, origOffset uint64) {
 	})
 }
 
+func (t *tx) queueSharedDataFree(bytenr, length, parent uint64) {
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:     refDataFree,
+		bytenr:   bytenr,
+		length:   length,
+		isShared: true,
+		parent:   parent,
+	})
+}
+
 func (t *tx) queueDataRefAdd(bytenr, length, owner, ino, origOffset uint64) {
 	t.delayedRefs = append(t.delayedRefs, delayedRef{
 		kind:       refDataAlloc,
@@ -229,6 +257,16 @@ func (t *tx) queueDataRefAdd(bytenr, length, owner, ino, origOffset uint64) {
 		owner:      owner,
 		dataObjID:  ino,
 		dataOffset: origOffset,
+	})
+}
+
+func (t *tx) queueSharedDataRefAdd(bytenr, length, parent uint64) {
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:     refDataAlloc,
+		bytenr:   bytenr,
+		length:   length,
+		isShared: true,
+		parent:   parent,
 	})
 }
 
@@ -243,15 +281,123 @@ func (t *tx) queueTreeAlloc(bytenr, owner uint64, level uint8, firstKey DiskKey)
 	})
 }
 
-func (t *tx) queueTreeFree(bytenr, owner uint64, level uint8, origGen uint64) {
+func (t *tx) queueTreeRefAdd(bytenr, owner uint64, isShared bool, parent uint64) {
 	t.delayedRefs = append(t.delayedRefs, delayedRef{
-		kind:    refTreeFree,
-		bytenr:  bytenr,
-		length:  uint64(t.fs.sb.NodeSize),
-		owner:   owner,
-		level:   level,
-		origGen: origGen,
+		kind:     refTreeRefAdd,
+		bytenr:   bytenr,
+		length:   uint64(t.fs.sb.NodeSize),
+		owner:    owner,
+		isShared: isShared,
+		parent:   parent,
 	})
+}
+
+func (t *tx) queueTreeSetFullBackref(bytenr uint64) {
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:   refTreeSetFullBackref,
+		bytenr: bytenr,
+		length: uint64(t.fs.sb.NodeSize),
+	})
+}
+
+func (t *tx) queueTreeFree(bytenr, owner uint64, level uint8, origGen uint64, releaseChildren bool) {
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:                  refTreeFree,
+		bytenr:                bytenr,
+		length:                uint64(t.fs.sb.NodeSize),
+		owner:                 owner,
+		level:                 level,
+		origGen:               origGen,
+		releaseChildrenOnZero: releaseChildren,
+	})
+}
+
+func (t *tx) queueSharedTreeFree(bytenr uint64, level uint8, origGen, parent uint64, releaseChildren bool) {
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:                  refTreeFree,
+		bytenr:                bytenr,
+		length:                uint64(t.fs.sb.NodeSize),
+		level:                 level,
+		origGen:               origGen,
+		isShared:              true,
+		parent:                parent,
+		releaseChildrenOnZero: releaseChildren,
+	})
+}
+
+// addNodeChildrenRefs increments backrefs on every direct child (tree block or data extent) of node.
+// When isShared is true, adds SHARED_BLOCK_REF/SHARED_DATA_REF(parent); otherwise adds direct refs for owner.
+func (t *tx) addNodeChildrenRefs(node *TreeNode, owner uint64, isShared bool, parent uint64) error {
+	if node.Header.Level > 0 {
+		for _, kp := range node.KeyPtrs {
+			t.queueTreeRefAdd(kp.BlockPtr, owner, isShared, parent)
+		}
+		return nil
+	}
+	for _, item := range node.Items {
+		if item.Key.Type != ExtentDataKey {
+			continue
+		}
+		fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+		if err != nil {
+			return err
+		}
+		if (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0 {
+			if isShared {
+				t.queueSharedDataRefAdd(fe.DiskBytenr, fe.DiskNumBytes, parent)
+			} else {
+				t.queueDataRefAdd(fe.DiskBytenr, fe.DiskNumBytes, owner, item.Key.ObjectID, fe.FileOffset-fe.Offset)
+			}
+		}
+	}
+	return nil
+}
+
+// inspectTreeBlockExtent returns the current ExtentItem for bytenr after draining any pending delayedRefs.
+func (t *tx) inspectTreeBlockExtent(bytenr uint64) (ExtentItem, bool, error) {
+	if len(t.delayedRefs) > 0 {
+		isSkinny := (t.fs.sb.IncompatFlags & IncompatSkinnyMetadata) != 0
+		refs := t.delayedRefs
+		t.delayedRefs = nil
+		if err := t.applyDelayedRefs(refs, isSkinny, nil); err != nil {
+			return ExtentItem{}, false, err
+		}
+	}
+	extTree, err := t.tree(ExtentTreeObjectID)
+	if err != nil {
+		return ExtentItem{}, false, err
+	}
+	ei, _, found, err := findExtentItem(extTree, bytenr, uint64(t.fs.sb.NodeSize))
+	return ei, found, err
+}
+
+// inspectDataExtentRefs returns the current total refcount of data extent [bytenr, bytenr+length).
+func (t *tx) inspectDataExtentRefs(bytenr, length uint64) (uint64, error) {
+	if len(t.delayedRefs) > 0 {
+		isSkinny := (t.fs.sb.IncompatFlags & IncompatSkinnyMetadata) != 0
+		refs := t.delayedRefs
+		t.delayedRefs = nil
+		if err := t.applyDelayedRefs(refs, isSkinny, nil); err != nil {
+			return 0, err
+		}
+	}
+	extTree, err := t.tree(ExtentTreeObjectID)
+	if err != nil {
+		return 0, err
+	}
+	key := DiskKey{ObjectID: bytenr, Type: ExtentItemKey, Offset: length}
+	item, found, err := extTree.Get(key)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, nil
+	}
+	ei, err := ParseExtentItem(key, item.Data, uint64(t.fs.sb.NodeSize))
+	if err != nil {
+		return 0, err
+	}
+	return ei.Refs, nil
 }
 
 // allocateNewChunk allocates a fresh DATA (SINGLE) or METADATA (DUP or SINGLE) chunk on the single device.
@@ -455,6 +601,21 @@ func (t *tx) commit() error {
 		return err
 	}
 
+	// Ensure ROOT_TREE root block is COWed whenever we commit a new superblock generation
+	// (e.g. log_root-only cleanup where no other tree became dirty), keeping sb.Root's
+	// header.generation strictly equal to sb.Generation.
+	if t.clearLogRoot {
+		rt, err := t.tree(RootTreeObjectID)
+		if err != nil {
+			return err
+		}
+		rn, err := rt.cowNode(rt.root)
+		if err != nil {
+			return err
+		}
+		rt.root = rn.Header.Bytenr
+	}
+
 	// 3. Convergence loop: resolves delayed extent refs, data csum removals, block group items,
 	// free space tree, and root tree updates until a fixed point is reached.
 	const maxIters = 16
@@ -633,6 +794,23 @@ func (t *tx) commit() error {
 		newSB.ChunkRootLevel = ct.level
 		newSB.ChunkRootGeneration = t.gen
 	}
+	if t.usedCompressMask&(1<<CompressZstd) != 0 {
+		newSB.IncompatFlags |= IncompatCompressZstd
+	}
+	if t.usedCompressMask&(1<<CompressLZO) != 0 {
+		newSB.IncompatFlags |= IncompatCompressLZO
+	}
+	if t.usedExtRef {
+		newSB.IncompatFlags |= IncompatExtendedIref
+	}
+	if t.uuidTreeDirty {
+		newSB.UUIDTreeGeneration = t.gen
+	}
+	if t.clearLogRoot {
+		newSB.LogRoot = 0
+		newSB.LogRootTransID = 0
+		newSB.LogRootLevel = 0
+	}
 	// Invalidate v1 free space cache generation on classic layouts so Linux ignores stale v1 space cache.
 	if !hasFST {
 		newSB.CacheGeneration = 0
@@ -690,6 +868,11 @@ func (t *tx) commit() error {
 			t.fs.csumRoot.Level = ct.level
 			t.fs.csumRoot.BytesUsed = ct.bytesUsed
 			t.fs.csumRoot.Generation = t.gen
+		case UUIDTreeObjectID:
+			t.fs.uuidRoot.Bytenr = ct.root
+			t.fs.uuidRoot.Level = ct.level
+			t.fs.uuidRoot.BytesUsed = ct.bytesUsed
+			t.fs.uuidRoot.Generation = t.gen
 		case FreeSpaceTreeObjectID:
 			t.fs.freeSpaceRoot.Bytenr = ct.root
 			t.fs.freeSpaceRoot.Level = ct.level
@@ -810,6 +993,13 @@ func (t *tx) updateRootItem(owner uint64, ct *cowTree) error {
 	return rootTree.Put(targetKey, MarshalRootItem(ri))
 }
 
+func (t *tx) readNodeAny(bytenr uint64) (*TreeNode, error) {
+	if n, ok := t.dirtyNodes[bytenr]; ok {
+		return n, nil
+	}
+	return t.fs.readNode(bytenr)
+}
+
 func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey map[uint64]DiskKey) error {
 	extTree, err := t.tree(ExtentTreeObjectID)
 	if err != nil {
@@ -817,7 +1007,12 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 	}
 	nodeSize := uint64(t.fs.sb.NodeSize)
 
-	for _, ref := range refs {
+	// Use an internal FIFO queue so recursive releaseChildrenOnZero cascades complete cleanly.
+	queue := make([]delayedRef, len(refs))
+	copy(queue, refs)
+
+	for qi := 0; qi < len(queue); qi++ {
+		ref := queue[qi]
 		switch ref.kind {
 		case refTreeAlloc:
 			fk := ref.firstKey
@@ -842,12 +1037,56 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 			if err := extTree.Put(k, b); err != nil {
 				return err
 			}
-			if !isSkinny {
+			if !isSkinny && writtenFirstKey != nil {
 				writtenFirstKey[ref.bytenr] = fk
 			}
 
+		case refTreeSetFullBackref:
+			ei, _, found, err := findExtentItem(extTree, ref.bytenr, nodeSize)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("btrfs: tree block 0x%x not found during SetFullBackref", ref.bytenr)
+			}
+			ei.Flags |= BlockFlagFullBackref
+			k2, b2 := MarshalExtentItem(ei)
+			if err := extTree.Put(k2, b2); err != nil {
+				return err
+			}
+
+		case refTreeRefAdd:
+			ei, _, found, err := findExtentItem(extTree, ref.bytenr, nodeSize)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("btrfs: tree block 0x%x not found during TreeRefAdd", ref.bytenr)
+			}
+			refType := TreeBlockRefKey
+			refOff := ref.owner
+			if ref.isShared {
+				refType = SharedBlockRefKey
+				refOff = ref.parent
+			}
+			// Guard against accidental duplicate tree backref.
+			exists := false
+			for _, r := range ei.InlineRefs {
+				if r.Type == refType && r.Offset == refOff {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				ei.Refs++
+				ei.InlineRefs = append(ei.InlineRefs, ExtentInlineRef{Type: refType, Offset: refOff})
+				k2, b2 := MarshalExtentItem(ei)
+				if err := extTree.Put(k2, b2); err != nil {
+					return err
+				}
+			}
+
 		case refTreeFree:
-			// Locate existing METADATA_ITEM or EXTENT_ITEM for this tree block.
 			ei, key, found, err := findExtentItem(extTree, ref.bytenr, nodeSize)
 			if err != nil {
 				return err
@@ -855,18 +1094,22 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 			if !found {
 				return fmt.Errorf("btrfs: tree block 0x%x not found in EXTENT_TREE during free", ref.bytenr)
 			}
-			// Remove matching TREE_BLOCK_REF (inline or keyed).
+			refType := TreeBlockRefKey
+			refOff := ref.owner
+			if ref.isShared {
+				refType = SharedBlockRefKey
+				refOff = ref.parent
+			}
 			removedRef := false
 			for i := range ei.InlineRefs {
-				if ei.InlineRefs[i].Type == TreeBlockRefKey && ei.InlineRefs[i].Offset == ref.owner {
+				if ei.InlineRefs[i].Type == refType && ei.InlineRefs[i].Offset == refOff {
 					ei.InlineRefs = append(ei.InlineRefs[:i], ei.InlineRefs[i+1:]...)
 					removedRef = true
 					break
 				}
 			}
 			if !removedRef {
-				// Check standalone keyed TREE_BLOCK_REF_KEY.
-				kRef := DiskKey{ObjectID: ref.bytenr, Type: TreeBlockRefKey, Offset: ref.owner}
+				kRef := DiskKey{ObjectID: ref.bytenr, Type: refType, Offset: refOff}
 				if ok, err := extTree.Delete(kRef); err != nil {
 					return err
 				} else if ok {
@@ -874,19 +1117,146 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				}
 			}
 			if !removedRef {
-				return fmt.Errorf("btrfs: missing TREE_BLOCK_REF owner=%d for tree block 0x%x", ref.owner, ref.bytenr)
+				return fmt.Errorf("btrfs: missing tree backref (type=%d off=0x%x) for tree block 0x%x", refType, refOff, ref.bytenr)
 			}
 			if ei.Refs > 1 {
+				// If the original owner is dropping its reference to a non-FULL_BACKREF block
+				// while other snapshots still reference it (e.g. SubvolDelete of the original subvol),
+				// upgrade the surviving block to FULL_BACKREF and migrate its children's backrefs
+				// from direct(node.Header.Owner) to shared(parent=ref.bytenr).
+				wasFull := (ei.Flags & BlockFlagFullBackref) != 0
+				if !wasFull && !ref.isShared && ref.releaseChildrenOnZero {
+					node, nerr := t.readNodeAny(ref.bytenr)
+					if nerr != nil {
+						return fmt.Errorf("btrfs: read surviving shared tree block 0x%x: %w", ref.bytenr, nerr)
+					}
+					if node.Header.Owner == ref.owner {
+						ei.Flags |= BlockFlagFullBackref
+						if node.Header.Level > 0 {
+							for _, kp := range node.KeyPtrs {
+								queue = append(queue, delayedRef{
+									kind:     refTreeRefAdd,
+									bytenr:   kp.BlockPtr,
+									length:   nodeSize,
+									isShared: true,
+									parent:   ref.bytenr,
+								})
+								queue = append(queue, delayedRef{
+									kind:                  refTreeFree,
+									bytenr:                kp.BlockPtr,
+									length:                nodeSize,
+									owner:                 node.Header.Owner,
+									level:                 node.Header.Level - 1,
+									origGen:               kp.Generation,
+									releaseChildrenOnZero: true,
+								})
+							}
+						} else {
+							for _, item := range node.Items {
+								if item.Key.Type != ExtentDataKey {
+									continue
+								}
+								fe, ferr := ParseFileExtent(item.Key.Offset, item.Data)
+								if ferr != nil {
+									return ferr
+								}
+								if (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0 {
+									queue = append(queue, delayedRef{
+										kind:     refDataAlloc,
+										bytenr:   fe.DiskBytenr,
+										length:   fe.DiskNumBytes,
+										isShared: true,
+										parent:   ref.bytenr,
+									})
+									queue = append(queue, delayedRef{
+										kind:       refDataFree,
+										bytenr:     fe.DiskBytenr,
+										length:     fe.DiskNumBytes,
+										owner:      node.Header.Owner,
+										dataObjID:  item.Key.ObjectID,
+										dataOffset: fe.FileOffset - fe.Offset,
+									})
+								}
+							}
+						}
+					}
+				}
 				ei.Refs--
 				k2, b2 := MarshalExtentItem(ei)
 				if err := extTree.Put(k2, b2); err != nil {
 					return err
 				}
 			} else {
+				wasFull := (ei.Flags & BlockFlagFullBackref) != 0
 				if _, err := extTree.Delete(key); err != nil {
 					return err
 				}
-				delete(writtenFirstKey, ref.bytenr)
+				if writtenFirstKey != nil {
+					delete(writtenFirstKey, ref.bytenr)
+				}
+				if ref.releaseChildrenOnZero {
+					node, nerr := t.readNodeAny(ref.bytenr)
+					if nerr != nil {
+						return fmt.Errorf("btrfs: read freed tree block 0x%x to drop children: %w", ref.bytenr, nerr)
+					}
+					if node.Header.Level > 0 {
+						for _, kp := range node.KeyPtrs {
+							if wasFull {
+								queue = append(queue, delayedRef{
+									kind:                  refTreeFree,
+									bytenr:                kp.BlockPtr,
+									length:                nodeSize,
+									level:                 node.Header.Level - 1,
+									origGen:               kp.Generation,
+									isShared:              true,
+									parent:                ref.bytenr,
+									releaseChildrenOnZero: true,
+								})
+							} else {
+								queue = append(queue, delayedRef{
+									kind:                  refTreeFree,
+									bytenr:                kp.BlockPtr,
+									length:                nodeSize,
+									owner:                 node.Header.Owner,
+									level:                 node.Header.Level - 1,
+									origGen:               kp.Generation,
+									releaseChildrenOnZero: true,
+								})
+							}
+						}
+					} else {
+						for _, item := range node.Items {
+							if item.Key.Type != ExtentDataKey {
+								continue
+							}
+							fe, ferr := ParseFileExtent(item.Key.Offset, item.Data)
+							if ferr != nil {
+								return ferr
+							}
+							if (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0 {
+								if wasFull {
+									queue = append(queue, delayedRef{
+										kind:     refDataFree,
+										bytenr:   fe.DiskBytenr,
+										length:   fe.DiskNumBytes,
+										isShared: true,
+										parent:   ref.bytenr,
+									})
+								} else {
+									queue = append(queue, delayedRef{
+										kind:       refDataFree,
+										bytenr:     fe.DiskBytenr,
+										length:     fe.DiskNumBytes,
+										owner:      node.Header.Owner,
+										dataObjID:  item.Key.ObjectID,
+										dataOffset: fe.FileOffset - fe.Offset,
+									})
+								}
+							}
+						}
+					}
+				}
+				delete(t.dirtyNodes, ref.bytenr)
 				pin := ref.origGen < t.gen
 				if err := t.alloc.freeRange(ref.bytenr, nodeSize, pin); err != nil {
 					return err
@@ -901,6 +1271,18 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				return err
 			}
 			if !found {
+				var newRef ExtentInlineRef
+				if ref.isShared {
+					newRef = ExtentInlineRef{Type: SharedDataRefKey, Offset: ref.parent, SharedCount: 1}
+				} else {
+					newRef = ExtentInlineRef{
+						Type:         ExtentDataRefKey,
+						DataRoot:     ref.owner,
+						DataObjectID: ref.dataObjID,
+						DataOffset:   ref.dataOffset,
+						DataCount:    1,
+					}
+				}
 				ei := ExtentItem{
 					Bytenr:     ref.bytenr,
 					Length:     ref.length,
@@ -908,15 +1290,7 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 					Refs:       1,
 					Generation: t.gen,
 					Flags:      ExtentFlagData,
-					InlineRefs: []ExtentInlineRef{
-						{
-							Type:         ExtentDataRefKey,
-							DataRoot:     ref.owner,
-							DataObjectID: ref.dataObjID,
-							DataOffset:   ref.dataOffset,
-							DataCount:    1,
-						},
-					},
+					InlineRefs: []ExtentInlineRef{newRef},
 				}
 				k2, b2 := MarshalExtentItem(ei)
 				if err := extTree.Put(k2, b2); err != nil {
@@ -929,25 +1303,43 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				}
 				ei.Refs++
 				merged := false
-				for i := range ei.InlineRefs {
-					r := &ei.InlineRefs[i]
-					if r.Type == ExtentDataRefKey &&
-						r.DataRoot == ref.owner &&
-						r.DataObjectID == ref.dataObjID &&
-						r.DataOffset == ref.dataOffset {
-						r.DataCount++
-						merged = true
-						break
+				if ref.isShared {
+					for i := range ei.InlineRefs {
+						r := &ei.InlineRefs[i]
+						if r.Type == SharedDataRefKey && r.Offset == ref.parent {
+							r.SharedCount++
+							merged = true
+							break
+						}
 					}
-				}
-				if !merged {
-					ei.InlineRefs = append(ei.InlineRefs, ExtentInlineRef{
-						Type:         ExtentDataRefKey,
-						DataRoot:     ref.owner,
-						DataObjectID: ref.dataObjID,
-						DataOffset:   ref.dataOffset,
-						DataCount:    1,
-					})
+					if !merged {
+						ei.InlineRefs = append(ei.InlineRefs, ExtentInlineRef{
+							Type:        SharedDataRefKey,
+							Offset:      ref.parent,
+							SharedCount: 1,
+						})
+					}
+				} else {
+					for i := range ei.InlineRefs {
+						r := &ei.InlineRefs[i]
+						if r.Type == ExtentDataRefKey &&
+							r.DataRoot == ref.owner &&
+							r.DataObjectID == ref.dataObjID &&
+							r.DataOffset == ref.dataOffset {
+							r.DataCount++
+							merged = true
+							break
+						}
+					}
+					if !merged {
+						ei.InlineRefs = append(ei.InlineRefs, ExtentInlineRef{
+							Type:         ExtentDataRefKey,
+							DataRoot:     ref.owner,
+							DataObjectID: ref.dataObjID,
+							DataOffset:   ref.dataOffset,
+							DataCount:    1,
+						})
+					}
 				}
 				k2, b2 := MarshalExtentItem(ei)
 				if err := extTree.Put(k2, b2); err != nil {
@@ -969,48 +1361,83 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				return err
 			}
 			removedRef := false
-			for i := range ei.InlineRefs {
-				r := &ei.InlineRefs[i]
-				if r.Type == ExtentDataRefKey &&
-					r.DataRoot == ref.owner &&
-					r.DataObjectID == ref.dataObjID &&
-					r.DataOffset == ref.dataOffset {
-					if r.DataCount > 1 {
-						r.DataCount--
-					} else {
-						ei.InlineRefs = append(ei.InlineRefs[:i], ei.InlineRefs[i+1:]...)
+			if ref.isShared {
+				for i := range ei.InlineRefs {
+					r := &ei.InlineRefs[i]
+					if r.Type == SharedDataRefKey && r.Offset == ref.parent {
+						if r.SharedCount > 1 {
+							r.SharedCount--
+						} else {
+							ei.InlineRefs = append(ei.InlineRefs[:i], ei.InlineRefs[i+1:]...)
+						}
+						removedRef = true
+						break
 					}
-					removedRef = true
-					break
 				}
-			}
-			if !removedRef {
-				// Try standalone keyed EXTENT_DATA_REF_KEY.
-				h := ExtentDataRefHash(ref.owner, ref.dataObjID, ref.dataOffset)
-				kRef := DiskKey{ObjectID: ref.bytenr, Type: ExtentDataRefKey, Offset: h}
-				if krItem, ok, err := extTree.Get(kRef); err != nil {
-					return err
-				} else if ok {
-					kr, err := ParseKeyedExtentDataRef(krItem.Data)
-					if err != nil {
+				if !removedRef {
+					kRef := DiskKey{ObjectID: ref.bytenr, Type: SharedDataRefKey, Offset: ref.parent}
+					if krItem, ok, err := extTree.Get(kRef); err != nil {
 						return err
-					}
-					if kr.DataCount > 1 {
-						kr.DataCount--
-						if err := extTree.Put(kRef, MarshalKeyedExtentDataRef(kr)); err != nil {
+					} else if ok {
+						cnt, err := ParseKeyedSharedDataRef(krItem.Data)
+						if err != nil {
 							return err
 						}
-					} else {
-						if _, err := extTree.Delete(kRef); err != nil {
+						if cnt > 1 {
+							if err := extTree.Put(kRef, MarshalKeyedSharedDataRef(cnt-1)); err != nil {
+								return err
+							}
+						} else {
+							if _, err := extTree.Delete(kRef); err != nil {
+								return err
+							}
+						}
+						removedRef = true
+					}
+				}
+			} else {
+				for i := range ei.InlineRefs {
+					r := &ei.InlineRefs[i]
+					if r.Type == ExtentDataRefKey &&
+						r.DataRoot == ref.owner &&
+						r.DataObjectID == ref.dataObjID &&
+						r.DataOffset == ref.dataOffset {
+						if r.DataCount > 1 {
+							r.DataCount--
+						} else {
+							ei.InlineRefs = append(ei.InlineRefs[:i], ei.InlineRefs[i+1:]...)
+						}
+						removedRef = true
+						break
+					}
+				}
+				if !removedRef {
+					h := ExtentDataRefHash(ref.owner, ref.dataObjID, ref.dataOffset)
+					kRef := DiskKey{ObjectID: ref.bytenr, Type: ExtentDataRefKey, Offset: h}
+					if krItem, ok, err := extTree.Get(kRef); err != nil {
+						return err
+					} else if ok {
+						kr, err := ParseKeyedExtentDataRef(krItem.Data)
+						if err != nil {
 							return err
 						}
+						if kr.DataCount > 1 {
+							kr.DataCount--
+							if err := extTree.Put(kRef, MarshalKeyedExtentDataRef(kr)); err != nil {
+								return err
+							}
+						} else {
+							if _, err := extTree.Delete(kRef); err != nil {
+								return err
+							}
+						}
+						removedRef = true
 					}
-					removedRef = true
 				}
 			}
 			if !removedRef {
-				return fmt.Errorf("btrfs: missing EXTENT_DATA_REF (root=%d ino=%d off=%d) for extent 0x%x",
-					ref.owner, ref.dataObjID, ref.dataOffset, ref.bytenr)
+				return fmt.Errorf("btrfs: missing data backref (shared=%v parent=0x%x root=%d ino=%d off=%d) for extent 0x%x",
+					ref.isShared, ref.parent, ref.owner, ref.dataObjID, ref.dataOffset, ref.bytenr)
 			}
 
 			if ei.Refs > 1 {

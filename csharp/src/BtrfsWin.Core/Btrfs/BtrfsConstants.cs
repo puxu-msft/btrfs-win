@@ -60,6 +60,7 @@ public static class BtrfsConstants
     public const byte DevExtentKey = 204;
     public const byte DevItemKey = 216;
     public const byte ChunkItemKey = 228;
+    public const byte UuidKeySubvol = 251;
     public const byte StringItemKey = 253;
 
     // Checksum algorithms

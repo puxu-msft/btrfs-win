@@ -1,11 +1,263 @@
 const std = @import("std");
 const c = @import("constants.zig");
+const zstd_encode = @import("zstd_encode.zig");
 
 pub const DecompressError = error{
     UnsupportedCompression,
     CorruptCompressedData,
     OutOfMemory,
 };
+
+pub const CompressError = error{
+    UnsupportedCompression,
+    CompressFailed,
+    OutOfMemory,
+};
+
+pub fn parseCompressAlgo(name: []const u8) ?u8 {
+    if (std.ascii.eqlIgnoreCase(name, "none") or name.len == 0) return c.compress_none;
+    if (std.ascii.eqlIgnoreCase(name, "zlib")) return c.compress_zlib;
+    if (std.ascii.eqlIgnoreCase(name, "lzo")) return c.compress_lzo;
+    if (std.ascii.eqlIgnoreCase(name, "zstd")) return c.compress_zstd;
+    return null;
+}
+
+pub fn compressAlgoName(algo: u8) []const u8 {
+    return switch (algo) {
+        c.compress_none => "none",
+        c.compress_zlib => "zlib",
+        c.compress_lzo => "lzo",
+        c.compress_zstd => "zstd",
+        else => "unknown",
+    };
+}
+
+/// Compresses a Btrfs extent payload (up to 128 KiB) using pure-Zig zlib, Btrfs-paged LZO1X-1, or RFC 8878 Zstd.
+pub fn compressExtent(
+    allocator: std.mem.Allocator,
+    algo: u8,
+    src: []const u8,
+    sector_size: usize,
+) CompressError![]u8 {
+    return switch (algo) {
+        c.compress_none => allocator.dupe(u8, src) catch return CompressError.OutOfMemory,
+        c.compress_zlib => compressZlib(allocator, src),
+        c.compress_lzo => compressBtrfsLzo(allocator, src, sector_size),
+        c.compress_zstd => zstd_encode.compress(allocator, src) catch return CompressError.OutOfMemory,
+        else => CompressError.UnsupportedCompression,
+    };
+}
+
+fn compressZlib(allocator: std.mem.Allocator, src: []const u8) CompressError![]u8 {
+    var out = std.Io.Writer.Allocating.initCapacity(allocator, @max(@as(usize, 64), src.len / 2 + 64)) catch return CompressError.OutOfMemory;
+    errdefer out.deinit();
+
+    const win_buf = allocator.alloc(u8, std.compress.flate.max_window_len) catch return CompressError.OutOfMemory;
+    defer allocator.free(win_buf);
+
+    // std.compress.flate.Compress is ~224 KiB; allocate on heap to avoid stack pressure.
+    const comp = allocator.create(std.compress.flate.Compress) catch return CompressError.OutOfMemory;
+    defer allocator.destroy(comp);
+
+    comp.* = std.compress.flate.Compress.init(&out.writer, win_buf, .zlib, .default) catch return CompressError.CompressFailed;
+    comp.writer.writeAll(src) catch return CompressError.CompressFailed;
+    comp.finish() catch return CompressError.CompressFailed;
+    return out.toOwnedSlice() catch return CompressError.OutOfMemory;
+}
+
+/// Encodes `src` into Btrfs's paged LZO1X-1 format:
+///   [0..4): total_len (u32 LE, including this 4-byte header)
+///   For each `sector_size` (4 KiB) input page:
+///     If remaining bytes before the next `sector_size` boundary in the output stream are < 4,
+///     pad zeroes up to that boundary (Linux fs/btrfs/lzo.c rule).
+///     Write [seg_len u32 LE][LZO1X-1 compressed bytes].
+fn compressBtrfsLzo(allocator: std.mem.Allocator, src: []const u8, sector_size_in: usize) CompressError![]u8 {
+    const sector_size = if (sector_size_in == 0) 4096 else sector_size_in;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, src.len / 2 + 64);
+
+    // Reserve 4-byte total_len header
+    try out.appendSlice(allocator, &.{ 0, 0, 0, 0 });
+
+    var seg_buf: std.ArrayList(u8) = .empty;
+    defer seg_buf.deinit(allocator);
+
+    var off: usize = 0;
+    while (off < src.len) {
+        const rem_in_page = sector_size - (out.items.len % sector_size);
+        if (rem_in_page < 4) {
+            try out.appendNTimes(allocator, 0, rem_in_page);
+        }
+
+        const page_end = @min(off + sector_size, src.len);
+        seg_buf.clearRetainingCapacity();
+        try compressLzo1xInto(allocator, src[off..page_end], &seg_buf);
+
+        var len_le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len_le, @intCast(seg_buf.items.len), .little);
+        try out.appendSlice(allocator, &len_le);
+        try out.appendSlice(allocator, seg_buf.items);
+        off = page_end;
+    }
+
+    std.mem.writeInt(u32, out.items[0..4], @intCast(out.items.len), .little);
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendLzoExtLen(alloc: std.mem.Allocator, out: *std.ArrayList(u8), rem_in: usize) std.mem.Allocator.Error!void {
+    var rem = rem_in;
+    while (rem > 255) {
+        try out.append(alloc, 0);
+        rem -= 255;
+    }
+    try out.append(alloc, @intCast(rem));
+}
+
+/// Pure-Zig LZO1X-1 compressor producing bitstreams 100% compatible with Linux kernel `lzo1x_decompress_safe`.
+pub fn compressLzo1xInto(allocator: std.mem.Allocator, src: []const u8, out: *std.ArrayList(u8)) std.mem.Allocator.Error!void {
+    const m2_max_offset: usize = 0x0800;
+    const m3_max_offset: usize = 0x4000;
+    const m4_max_offset: usize = 0xbfff;
+
+    if (src.len == 0) {
+        try out.appendSlice(allocator, &.{ 17, 0, 0 });
+        return;
+    }
+
+    var dict: [4096]u32 = @splat(0);
+    var have_dict: [4096]bool = @splat(false);
+
+    var anchor: usize = 0;
+    var ip: usize = 0;
+    var prev_match_state_pos: ?usize = null; // byte index in `out` whose low 2 bits hold trailing literal state (0..3)
+    var first_token = true;
+
+    const emitLiterals = struct {
+        fn call(
+            alloc: std.mem.Allocator,
+            dst: *std.ArrayList(u8),
+            lits: []const u8,
+            state_pos: *?usize,
+            is_first: *bool,
+        ) std.mem.Allocator.Error!void {
+            if (lits.len == 0) {
+                state_pos.* = null;
+                return;
+            }
+            if (lits.len <= 3) {
+                if (state_pos.*) |sp| {
+                    // Encode 1..3 trailing literals directly into previous match's state bits!
+                    dst.items[sp] |= @as(u8, @intCast(lits.len));
+                    try dst.appendSlice(alloc, lits);
+                    state_pos.* = null;
+                    is_first.* = false;
+                    return;
+                }
+                // Very start of stream with 1..3 literals: emit 17 + lit_len
+                std.debug.assert(is_first.*);
+                try dst.append(alloc, @intCast(17 + lits.len));
+                try dst.appendSlice(alloc, lits);
+                state_pos.* = null;
+                is_first.* = false;
+                return;
+            }
+
+            // >= 4 literals
+            state_pos.* = null;
+            if (is_first.* and lits.len <= 238) {
+                try dst.append(alloc, @intCast(17 + lits.len));
+            } else if (lits.len <= 18) {
+                try dst.append(alloc, @intCast(lits.len - 3));
+            } else {
+                try dst.append(alloc, 0);
+                try appendLzoExtLen(alloc, dst, lits.len - 18);
+            }
+            try dst.appendSlice(alloc, lits);
+            is_first.* = false;
+        }
+    }.call;
+
+    const limit = if (src.len >= 4) src.len - 4 else 0;
+    while (src.len >= 4 and ip <= limit) {
+        const v = std.mem.readInt(u32, src[ip..][0..4], .little);
+        const h: usize = @intCast((v *% 0x1824429D) >> 20);
+        const has_prev = have_dict[h];
+        const cand: usize = dict[h];
+        dict[h] = @intCast(ip);
+        have_dict[h] = true;
+
+        if (has_prev and ip > cand) {
+            const dist = ip - cand;
+            if (dist <= m4_max_offset and
+                src[cand] == src[ip] and
+                src[cand + 1] == src[ip + 1] and
+                src[cand + 2] == src[ip + 2])
+            {
+                var ml: usize = 3;
+                while (ip + ml < src.len and src[cand + ml] == src[ip + ml]) : (ml += 1) {}
+
+                // M2 requires dist <= 0x0800 and ml <= 8; M3/M4 require ml >= 3 (dist <= 0x4000 / 0xbfff).
+                // Note: if lit_len is 1..3 and we have no prev match and not first_token, we can't emit 1..3 raw literals;
+                // however after any match prev_match_state_pos IS set, and at start first_token IS true!
+                const lits = src[anchor..ip];
+                try emitLiterals(allocator, out, lits, &prev_match_state_pos, &first_token);
+
+                if (ml <= 8 and dist <= m2_max_offset) {
+                    // M2: [((ml-1)<<5) | ((d&7)<<2), d>>3], state in low 2 bits of first byte (ip-2)!
+                    const d = dist - 1;
+                    const state_idx = out.items.len;
+                    try out.append(allocator, @intCast(((ml - 1) << 5) | ((d & 7) << 2)));
+                    try out.append(allocator, @intCast(d >> 3));
+                    prev_match_state_pos = state_idx;
+                } else if (dist <= m3_max_offset) {
+                    // M3: [32 | (ml-2 or 0+ext)], le16((d<<2) | state); state in low byte of u16 (ip-2)!
+                    const m_len = ml - 2;
+                    if (m_len <= 31) {
+                        try out.append(allocator, @intCast(32 | m_len));
+                    } else {
+                        try out.append(allocator, 32);
+                        try appendLzoExtLen(allocator, out, m_len - 31);
+                    }
+                    const d: u16 = @intCast((dist - 1) << 2);
+                    const state_idx = out.items.len;
+                    try out.append(allocator, @truncate(d));
+                    try out.append(allocator, @truncate(d >> 8));
+                    prev_match_state_pos = state_idx;
+                } else {
+                    // M4: dist in [0x4001..0xbfff]
+                    const d_adj = dist - 0x4000;
+                    const m_len = ml - 2;
+                    const hi_bit: u8 = @intCast((d_adj & 0x4000) >> 11);
+                    if (m_len <= 7) {
+                        try out.append(allocator, @intCast(16 | hi_bit | m_len));
+                    } else {
+                        try out.append(allocator, @intCast(16 | hi_bit));
+                        try appendLzoExtLen(allocator, out, m_len - 7);
+                    }
+                    const d: u16 = @intCast((d_adj & 0x3fff) << 2);
+                    const state_idx = out.items.len;
+                    try out.append(allocator, @truncate(d));
+                    try out.append(allocator, @truncate(d >> 8));
+                    prev_match_state_pos = state_idx;
+                }
+
+                first_token = false;
+                ip += ml;
+                anchor = ip;
+                continue;
+            }
+        }
+        ip += 1;
+    }
+
+    // Flush trailing literals
+    const rem_lits = src[anchor..];
+    try emitLiterals(allocator, out, rem_lits, &prev_match_state_pos, &first_token);
+
+    // Emit M4 EOF marker: 0x11, 0x00, 0x00
+    try out.appendSlice(allocator, &.{ 17, 0, 0 });
+}
 
 /// Decompresses a Btrfs extent (none, zlib, zstd, or lzo) into a newly allocated buffer of up to expected_len bytes.
 pub fn decompressExtent(
@@ -295,3 +547,61 @@ pub fn decompressLzo1x(allocator: std.mem.Allocator, src: []const u8, max_out: u
         }
     }
 }
+
+test "compressExtent round-trip for zlib, lzo, and zstd across edge sizes and patterns" {
+    const alloc = std.testing.allocator;
+    const algos = [_]u8{ c.compress_zlib, c.compress_lzo, c.compress_zstd };
+
+    // Edge sizes covering LZO literal thresholds (1, 3, 4, 18, 238, 239, 273, 274, 4096, 8192, 65536, 131072)
+    const sizes = [_]usize{ 1, 3, 4, 18, 19, 238, 239, 273, 274, 4096, 8192, 65536, 131072 };
+    for (sizes) |sz| {
+        const plain = try alloc.alloc(u8, sz);
+        defer alloc.free(plain);
+        const pat = "Btrfs transparent compression pure Zig test payload 0123456789! ";
+        var pos: usize = 0;
+        while (pos < sz) {
+            const take = @min(pat.len, sz - pos);
+            @memcpy(plain[pos .. pos + take], pat[0..take]);
+            pos += take;
+        }
+
+        for (algos) |algo| {
+            const comp = try compressExtent(alloc, algo, plain, 4096);
+            defer alloc.free(comp);
+            if (sz >= 8192) {
+                // Must achieve strong compression on repetitive text (saving multiple 4 KiB sectors!)
+                try std.testing.expect(comp.len + 4096 <= plain.len);
+            }
+            const dec = try decompressExtent(alloc, algo, comp, sz, 4096);
+            defer alloc.free(dec);
+            try std.testing.expectEqualSlices(u8, plain, dec);
+        }
+    }
+
+    // Incompressible random data (must still round-trip losslessly for all 3 codecs)
+    const rnd_buf = try alloc.alloc(u8, 16384);
+    defer alloc.free(rnd_buf);
+    var prng = std.Random.DefaultPrng.init(0xdeadbeef);
+    prng.random().bytes(rnd_buf);
+    for (algos) |algo| {
+        const comp = try compressExtent(alloc, algo, rnd_buf, 4096);
+        defer alloc.free(comp);
+        const dec = try decompressExtent(alloc, algo, comp, rnd_buf.len, 4096);
+        defer alloc.free(dec);
+        try std.testing.expectEqualSlices(u8, rnd_buf, dec);
+    }
+
+    // Uniform zero block (exercises Zstd RLE_Block + LZO long M2/M3 run + Zlib)
+    const zeros = try alloc.alloc(u8, 65536);
+    defer alloc.free(zeros);
+    @memset(zeros, 0x5A);
+    for (algos) |algo| {
+        const comp = try compressExtent(alloc, algo, zeros, 4096);
+        defer alloc.free(comp);
+        try std.testing.expect(comp.len < 4096);
+        const dec = try decompressExtent(alloc, algo, comp, zeros.len, 4096);
+        defer alloc.free(dec);
+        try std.testing.expectEqualSlices(u8, zeros, dec);
+    }
+}
+

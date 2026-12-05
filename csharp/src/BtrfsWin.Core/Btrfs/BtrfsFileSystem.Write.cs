@@ -23,71 +23,187 @@ public sealed partial class BtrfsFileSystem
         }
     }
 
-    private void RunTxAlreadyLocked(Action<BtrfsTransaction> body, bool syncToDisk)
-    {
-        var baseSnap = CurrentSnapshot();
-        var alloc = GetOrCreateAllocatorLocked(baseSnap);
-        var tx = new BtrfsTransaction(this, baseSnap, alloc);
-        try
-        {
-            body(tx);
-            var nextSnap = tx.Commit(syncToDisk);
-            Volatile.Write(ref _snapshot, nextSnap);
-            Volatile.Write(ref _needsDiskSync, syncToDisk ? 0 : 1);
-        }
-        catch
-        {
-            // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
-            _persistentAllocator = null;
-            throw;
-        }
-    }
-
     /// <summary>
-    /// Atomically commits all buffered writeback dirty files in one COW transaction and syncs the underlying device.
-    /// Safe and fast no-op when nothing is dirty or unsynced.
+    /// Runs a pure FS-tree metadata mutation (CreateFile/Mkdir/Remove/Rename/Symlink/Link/Xattr/Chmod/SetTimes).
+    /// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction and publishes
+    /// a lock-free immutable snapshot view so bulk creates/renames/deletes batch into 1 atomic disk commit!
     /// </summary>
-    public void Flush()
+    private void RunMetadataTx(Action<BtrfsTransaction> body)
     {
+        if (Options.SyncMode)
+        {
+            RunTx(body, forceSync: true);
+            return;
+        }
         if (ReadOnly)
-            return;
-        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
-            return;
+            throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
 
         lock (_commitLock)
         {
-            List<DirtyFileState>? batch = null;
-            lock (_wbLock)
+            if (_stagedTx is null)
             {
-                if (_dirtyFiles.Count > 0)
-                {
-                    batch = new List<DirtyFileState>(_dirtyFiles.Values);
-                    _flushingFiles = new Dictionary<InodeKey, DirtyFileState>(_dirtyFiles);
-                    _dirtyFiles.Clear();
-                    _totalDirtyBytes = 0;
-                    // Keep _hasDirtyData == 1 until new snapshot is published and _flushingFiles is cleared.
-                }
+                var alloc = GetOrCreateAllocatorLocked(_committedSnap);
+                _stagedTx = new BtrfsTransaction(this, _committedSnap, alloc);
+                _stagedClones = new Dictionary<ulong, TreeNode>(16);
+                _stagedOps = 0;
             }
 
-            if (batch is null)
-            {
-                if (Volatile.Read(ref _needsDiskSync) != 0)
-                {
-                    Dev.Sync();
-                    Volatile.Write(ref _needsDiskSync, 0);
-                }
-                return;
-            }
-
-            bool committed = false;
+            _stagedTx.LastOpTouchedNodes.Clear();
+            int prevRefsCount = _stagedTx.DelayedRefs.Count;
             try
             {
-                RunTxAlreadyLocked(tx => ApplyDirtyBatchTx(tx, batch), syncToDisk: true);
-                committed = true;
+                body(_stagedTx);
             }
             catch
             {
-                // Restore unflushed batch back into _dirtyFiles so no buffered data is lost.
+                // If an exception happened AFTER mutating DirtyNodes/DelayedRefs (e.g. disk full mid-split),
+                // roll back the staged transaction cleanly to _committedSnap. Validation errors never mutate!
+                if (_stagedTx.LastOpTouchedNodes.Count > 0 || _stagedTx.DelayedRefs.Count != prevRefsCount)
+                {
+                    _stagedTx = null;
+                    _stagedClones = null;
+                    _stagedOps = 0;
+                    Volatile.Write(ref _hasStagedTx, 0);
+                    Volatile.Write(ref _snapshot, _committedSnap);
+                    _persistentAllocator = null;
+                }
+                throw;
+            }
+
+            // Refresh immutable clones ONLY for nodes touched in this op, and drop freed nodes.
+            var clones = _stagedClones!;
+            foreach (ulong b in _stagedTx.LastOpTouchedNodes)
+            {
+                if (_stagedTx.DirtyNodes.TryGetValue(b, out var live))
+                    clones[b] = live.Clone();
+            }
+            if (clones.Count > _stagedTx.DirtyNodes.Count)
+            {
+                foreach (ulong k in clones.Keys.ToArray())
+                {
+                    if (!_stagedTx.DirtyNodes.ContainsKey(k))
+                        clones.Remove(k);
+                }
+            }
+
+            var stagedSubvols = new Dictionary<ulong, RootItem>(_committedSnap.Subvols);
+            foreach (var (owner, ct) in _stagedTx.Trees)
+            {
+                if (!ct.Dirty || !stagedSubvols.TryGetValue(owner, out var baseRi))
+                    continue;
+                stagedSubvols[owner] = new RootItem
+                {
+                    Inode = baseRi.Inode,
+                    Generation = _stagedTx.Gen,
+                    RootDirId = baseRi.RootDirId,
+                    Bytenr = ct.Root,
+                    ByteLimit = baseRi.ByteLimit,
+                    BytesUsed = ct.BytesUsed,
+                    LastSnapshot = baseRi.LastSnapshot,
+                    Flags = baseRi.Flags,
+                    Refs = baseRi.Refs,
+                    DropProgress = baseRi.DropProgress,
+                    DropLevel = baseRi.DropLevel,
+                    Level = ct.Level,
+                    IsV2 = baseRi.IsV2,
+                    GenerationV2 = _stagedTx.Gen,
+                    Uuid = baseRi.Uuid,
+                    ParentUuid = baseRi.ParentUuid,
+                    ReceivedUuid = baseRi.ReceivedUuid,
+                    CTransId = _stagedTx.Gen,
+                    OTransId = baseRi.OTransId,
+                    STransId = baseRi.STransId,
+                    RTransId = baseRi.RTransId,
+                    CTime = baseRi.CTime,
+                    OTime = baseRi.OTime,
+                    STime = baseRi.STime,
+                    RTime = baseRi.RTime,
+                    Reserved = baseRi.Reserved,
+                };
+            }
+
+            var stagedSnap = new FsSnapshot
+            {
+                Sb = _committedSnap.Sb,
+                ChunksMap = _stagedTx.ActiveChunks,
+                ChunkTreeUuid = _committedSnap.ChunkTreeUuid,
+                ExtentRoot = _committedSnap.ExtentRoot,
+                DevRoot = _committedSnap.DevRoot,
+                CsumRoot = _committedSnap.CsumRoot,
+                FreeSpaceRoot = _committedSnap.FreeSpaceRoot,
+                HasFreeSpace = _committedSnap.HasFreeSpace,
+                BlockGroupRoot = _committedSnap.BlockGroupRoot,
+                HasBlockGroup = _committedSnap.HasBlockGroup,
+                UuidRoot = _committedSnap.UuidRoot,
+                HasUuidTree = _committedSnap.HasUuidTree,
+                Subvols = stagedSubvols,
+                SubvolLinks = _committedSnap.SubvolLinks,
+                DefaultSubvol = _committedSnap.DefaultSubvol,
+                StagedNodes = new Dictionary<ulong, TreeNode>(clones),
+            };
+
+            Volatile.Write(ref _snapshot, stagedSnap);
+            Volatile.Write(ref _hasStagedTx, 1);
+            _stagedOps++;
+
+            // Bound memory for massive bulk creates by committing staged metadata periodically without forcing Dev.Sync.
+            if (_stagedOps >= 512 || _stagedTx.DirtyNodes.Count >= 64 || _stagedTx.DelayedRefs.Count >= 256)
+                CommitStagedAndDirtyAlreadyLocked(syncToDisk: false);
+        }
+    }
+
+    private void CommitStagedAndDirtyAlreadyLocked(bool syncToDisk)
+    {
+        List<DirtyFileState>? batch = null;
+        lock (_wbLock)
+        {
+            if (_dirtyFiles.Count > 0)
+            {
+                batch = new List<DirtyFileState>(_dirtyFiles.Values);
+                _flushingFiles = new Dictionary<InodeKey, DirtyFileState>(_dirtyFiles);
+                _dirtyFiles.Clear();
+                _totalDirtyBytes = 0;
+            }
+        }
+
+        if (batch is null && _stagedTx is null)
+        {
+            if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
+            {
+                Dev.Sync();
+                Volatile.Write(ref _needsDiskSync, 0);
+            }
+            return;
+        }
+
+        bool committed = false;
+        try
+        {
+            var tx = _stagedTx ?? new BtrfsTransaction(this, _committedSnap, GetOrCreateAllocatorLocked(_committedSnap));
+            if (batch is not null)
+                ApplyDirtyBatchTx(tx, batch);
+            var nextSnap = tx.Commit(syncToDisk);
+
+            _stagedTx = null;
+            _stagedClones = null;
+            _stagedOps = 0;
+            Volatile.Write(ref _hasStagedTx, 0);
+            _committedSnap = nextSnap;
+            Volatile.Write(ref _snapshot, nextSnap);
+            Volatile.Write(ref _needsDiskSync, syncToDisk ? 0 : 1);
+            committed = true;
+        }
+        catch
+        {
+            _stagedTx = null;
+            _stagedClones = null;
+            _stagedOps = 0;
+            Volatile.Write(ref _hasStagedTx, 0);
+            Volatile.Write(ref _snapshot, _committedSnap);
+            _persistentAllocator = null;
+
+            if (batch is not null)
+            {
                 lock (_wbLock)
                 {
                     foreach (var df in batch)
@@ -106,22 +222,63 @@ public sealed partial class BtrfsFileSystem
                     if (_dirtyFiles.Count > 0)
                         Volatile.Write(ref _hasDirtyData, 1);
                 }
-                throw;
             }
-            finally
+            throw;
+        }
+        finally
+        {
+            if (committed && batch is not null)
             {
-                if (committed)
+                lock (_wbLock)
                 {
-                    lock (_wbLock)
-                    {
-                        _flushingFiles = null;
-                        if (_dirtyFiles.Count == 0)
-                            Volatile.Write(ref _hasDirtyData, 0);
-                    }
-                    foreach (var df in batch)
-                        df.Dispose();
+                    _flushingFiles = null;
+                    if (_dirtyFiles.Count == 0)
+                        Volatile.Write(ref _hasDirtyData, 0);
                 }
+                foreach (var df in batch)
+                    df.Dispose();
             }
+        }
+    }
+
+    private void RunTxAlreadyLocked(Action<BtrfsTransaction> body, bool syncToDisk)
+    {
+        if (_stagedTx is not null)
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: false);
+
+        var baseSnap = _committedSnap;
+        var alloc = GetOrCreateAllocatorLocked(baseSnap);
+        var tx = new BtrfsTransaction(this, baseSnap, alloc);
+        try
+        {
+            body(tx);
+            var nextSnap = tx.Commit(syncToDisk);
+            _committedSnap = nextSnap;
+            Volatile.Write(ref _snapshot, nextSnap);
+            Volatile.Write(ref _needsDiskSync, syncToDisk ? 0 : 1);
+        }
+        catch
+        {
+            // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
+            _persistentAllocator = null;
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Atomically commits all staged metadata operations and buffered writeback dirty files in one COW transaction
+    /// and syncs the underlying device. Safe and fast no-op when nothing is dirty, staged, or unsynced.
+    /// </summary>
+    public void Flush()
+    {
+        if (ReadOnly)
+            return;
+        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
+            return;
+
+        lock (_commitLock)
+        {
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
         }
     }
 
@@ -153,7 +310,7 @@ public sealed partial class BtrfsFileSystem
     {
         uint effectiveMode = mode == 0 ? DefaultFileMode : (BtrfsConstants.ModeReg | (mode & 0x0FFF));
         BtrfsFileInfo created = default;
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, path);
             var fsTree = tx.Tree(parent.SubvolId);
@@ -166,13 +323,14 @@ public sealed partial class BtrfsFileSystem
         return created;
     }
 
-    public void WriteFile(string path, ReadOnlySpan<byte> data, uint mode = 0) =>
-        WriteFileInSubvol(DefaultSubvolId, path, data, mode);
+    public void WriteFile(string path, ReadOnlySpan<byte> data, uint mode = 0, byte? compression = null, bool noCow = false) =>
+        WriteFileInSubvol(DefaultSubvolId, path, data, mode, compression, noCow);
 
-    public void WriteFileInSubvol(ulong subvolId, string path, ReadOnlySpan<byte> data, uint mode = 0)
+    public void WriteFileInSubvol(ulong subvolId, string path, ReadOnlySpan<byte> data, uint mode = 0, byte? compression = null, bool noCow = false)
     {
         byte[] copy = data.ToArray();
         uint effectiveMode = mode == 0 ? DefaultFileMode : (BtrfsConstants.ModeReg | (mode & 0x0FFF));
+        byte effectiveComp = noCow ? BtrfsConstants.CompressNone : (compression ?? Options.Compression);
         RunTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, path);
@@ -186,13 +344,20 @@ public sealed partial class BtrfsFileSystem
                 ino = di.Location.ObjectId;
                 DiscardDirtyFileIfPresent(parent.SubvolId, ino);
                 TruncateInodeTx(tx, parent.SubvolId, fsTree, ino, 0, now);
+                if (noCow)
+                {
+                    var curInode = GetInodeTx(fsTree, ino);
+                    curInode.Flags |= BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum;
+                    fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), curInode.Marshal());
+                }
             }
             else
             {
-                (ino, _) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effectiveMode, BtrfsConstants.FtRegFile, now);
+                ulong extraFlags = noCow ? (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum) : 0;
+                (ino, _) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effectiveMode, BtrfsConstants.FtRegFile, now, extraFlags);
             }
             if (copy.Length > 0)
-                WriteInodeDataTx(tx, parent.SubvolId, fsTree, ino, copy, 0, now);
+                WriteInodeDataTx(tx, parent.SubvolId, fsTree, ino, copy, 0, now, effectiveComp);
         });
     }
 
@@ -372,7 +537,7 @@ public sealed partial class BtrfsFileSystem
     {
         uint effectiveMode = mode == 0 ? DefaultDirMode : (BtrfsConstants.ModeDir | (mode & 0x0FFF));
         BtrfsFileInfo created = default;
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, path);
             var fsTree = tx.Tree(parent.SubvolId);
@@ -393,7 +558,7 @@ public sealed partial class BtrfsFileSystem
         if ((ulong)targetBytes.Length >= CurrentSnapshot().Sb.SectorSize)
             throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: symlink target too long ({targetBytes.Length} bytes)");
 
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, linkPath);
             var fsTree = tx.Tree(parent.SubvolId);
@@ -424,7 +589,7 @@ public sealed partial class BtrfsFileSystem
 
     public void RemoveInSubvol(ulong subvolId, string path)
     {
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, path);
             var fsTree = tx.Tree(parent.SubvolId);
@@ -437,7 +602,7 @@ public sealed partial class BtrfsFileSystem
 
     public void RenameInSubvol(ulong subvolId, string oldPath, string newPath)
     {
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var (oldParent, oldName) = ResolveParentTx(tx, subvolId, oldPath);
             var (newParent, newName) = ResolveParentTx(tx, subvolId, newPath);
@@ -557,7 +722,7 @@ public sealed partial class BtrfsFileSystem
             }
         }
 
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var fsTree = tx.Tree(subvolId);
             var inode = GetInodeTx(fsTree, ino);
@@ -590,7 +755,7 @@ public sealed partial class BtrfsFileSystem
         if (ino == BtrfsConstants.EmptySubvolDirObjectId)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: cannot modify empty subvolume stub");
 
-        RunTx(tx =>
+        RunMetadataTx(tx =>
         {
             var fsTree = tx.Tree(subvolId);
             var inode = GetInodeTx(fsTree, ino);
@@ -637,7 +802,8 @@ public sealed partial class BtrfsFileSystem
             var exts = ListInodeExtentsTx(fsTree, ino);
 
             // Fast inline path for small files with any dirty segments staying within maxInline.
-            if (df.LogicalSize <= maxInline &&
+            if ((inode.Flags & BtrfsConstants.InodeNoDataCow) == 0 &&
+                df.LogicalSize <= maxInline &&
                 (exts.Count == 0 || (exts.Count == 1 && exts[0].Type == BtrfsConstants.FileExtentInline && exts[0].FileOffset == 0)))
             {
                 var buf = new byte[checked((int)df.LogicalSize)];
@@ -733,6 +899,13 @@ public sealed partial class BtrfsFileSystem
         inode.Sequence++;
     }
 
+    private byte EffectiveCompressionFor(InodeItem inode, byte? overrideAlgo = null)
+    {
+        if ((inode.Flags & (BtrfsConstants.InodeNoCompress | BtrfsConstants.InodeNoDataCow)) != 0)
+            return BtrfsConstants.CompressNone;
+        return overrideAlgo ?? Options.Compression;
+    }
+
     private void ApplySegmentGroupTx(
         BtrfsTransaction tx,
         ulong subvolId,
@@ -749,15 +922,19 @@ public sealed partial class BtrfsFileSystem
     {
         ulong winLen = winEnd - winStart;
         ulong maxExt = Math.Max(tx.BaseSnap.Sb.SectorSize, Options.MaxDataExtentBytes);
+        byte compAlgo = EffectiveCompressionFor(inode);
+        bool isNoCow = (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
+                       (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
 
         // Zero-copy aligned fast path: single or contiguous sector-aligned 1 MiB segments covering [winStart, winEnd) with zero gaps!
-        if (AreContiguousAlignedSegments(segments, groupStart, groupEnd, winStart, winEnd, tx.BaseSnap.Sb.SectorSize))
+        if (compAlgo == BtrfsConstants.CompressNone && !isNoCow &&
+            AreContiguousAlignedSegments(segments, groupStart, groupEnd, winStart, winEnd, tx.BaseSnap.Sb.SectorSize))
         {
             TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
             if (groupEnd - groupStart == 1)
             {
                 var seg = segments[groupStart];
-                EmitRegularExtentsTx(tx, subvolId, ct, ino, seg.Buffer.AsSpan(0, seg.Length), winStart, withCsum, maxExt);
+                EmitRegularExtentsTx(tx, subvolId, ct, ino, seg.Buffer.AsSpan(0, seg.Length), winStart, withCsum, maxExt, BtrfsConstants.CompressNone);
             }
             else
             {
@@ -813,13 +990,82 @@ public sealed partial class BtrfsFileSystem
                 seg.Buffer.AsSpan(0, seg.Length).CopyTo(winSpan.Slice((int)(seg.Offset - winStart), seg.Length));
             }
 
+            if (isNoCow && TryWriteNoCowInPlaceTx(tx, ct, ino, exts, winStart, winEnd, winSpan))
+                return;
+
             TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
-            EmitRegularExtentsTx(tx, subvolId, ct, ino, winSpan, winStart, withCsum, maxExt);
+            EmitRegularExtentsTx(tx, subvolId, ct, ino, winSpan, winStart, withCsum, maxExt, compAlgo);
         }
         finally
         {
             ArrayPool<byte>.Shared.Return(winBuf);
         }
+    }
+
+    /// <summary>
+    /// Attempts true in-place NOCOW overwrite when every byte of [winStart, winEnd) is covered by existing
+    /// uncompressed regular extents that are exclusively owned (EXTENT_TREE Refs == 1 AND not shared with a snapshot).
+    /// Returns false (triggering automatic COW fallback) whenever any covered extent is shared, compressed, or missing.
+    /// </summary>
+    private bool TryWriteNoCowInPlaceTx(
+        BtrfsTransaction tx,
+        CowTree ct,
+        ulong ino,
+        List<FileExtent> exts,
+        ulong winStart,
+        ulong winEnd,
+        ReadOnlySpan<byte> alignedData)
+    {
+        // Pass 1: Verify complete exclusive coverage over [winStart, winEnd).
+        ulong cursor = winStart;
+        var covered = new List<(FileExtent Fe, ulong OvStart, ulong OvEnd)>(4);
+        foreach (var fe in exts)
+        {
+            ulong extStart = fe.FileOffset;
+            ulong extEnd = fe.FileOffset + fe.NumBytes;
+            if (extEnd <= cursor) continue;
+            if (extStart > cursor) return false; // Gap/hole -> must allocate via COW.
+            if (fe.Type != BtrfsConstants.FileExtentReg || fe.DiskBytenr == 0 || fe.Compression != BtrfsConstants.CompressNone)
+                return false;
+
+            // Check snapshot sharing (generation <= RootLastSnapshot) and leaf ownership/refcount.
+            if (fe.Generation <= ct.RootLastSnapshot)
+                return false;
+            if (ct.TryGetLeafNode(new DiskKey(ino, BtrfsConstants.ExtentDataKey, fe.FileOffset), out var leaf))
+            {
+                if (leaf.Header.Owner != ct.Owner)
+                    return false;
+                if (leaf.Header.Generation <= ct.RootLastSnapshot)
+                {
+                    var (leafRefs, leafFull, _) = tx.InspectTreeExtent(leaf.Header.Bytenr);
+                    if (leafRefs > 1 || leafFull)
+                        return false;
+                }
+            }
+
+            // Check EXTENT_TREE data refcount (must be strictly 1; reflink/snapshot sharing forces COW!).
+            if (tx.InspectDataExtentRefs(fe.DiskBytenr, fe.DiskNumBytes) != 1)
+                return false;
+
+            ulong ovEnd = Math.Min(extEnd, winEnd);
+            covered.Add((fe, cursor, ovEnd));
+            cursor = ovEnd;
+            if (cursor >= winEnd)
+                break;
+        }
+        if (cursor < winEnd)
+            return false;
+
+        // Pass 2: Perform true in-place writes directly to existing physical extents!
+        foreach (var (fe, ovStart, ovEnd) in covered)
+        {
+            ulong inExtOff = ovStart - fe.FileOffset;
+            ulong physLogical = fe.DiskBytenr + fe.Offset + inExtOff;
+            int dataOff = checked((int)(ovStart - winStart));
+            int len = checked((int)(ovEnd - ovStart));
+            tx.ActiveChunks.WriteLogical(Dev, physLogical, alignedData.Slice(dataOff, len));
+        }
+        return true;
     }
 
     private static bool AreContiguousAlignedSegments(List<DirtySegment> segments, int start, int end, ulong winStart, ulong winEnd, uint sectorSize)
@@ -912,23 +1158,43 @@ public sealed partial class BtrfsFileSystem
         ReadOnlySpan<byte> alignedData,
         ulong winStart,
         bool withCsum,
-        ulong maxExt)
+        ulong maxExt,
+        byte compressionAlgo = BtrfsConstants.CompressNone)
     {
         ulong winLen = (ulong)alignedData.Length;
-        for (ulong pos = 0; pos < winLen; pos += maxExt)
+        ulong step = compressionAlgo != BtrfsConstants.CompressNone
+            ? (ulong)Compression.MaxCompressedExtentBytes
+            : maxExt;
+
+        for (ulong pos = 0; pos < winLen; pos += step)
         {
-            ulong chunkLen = Math.Min(maxExt, winLen - pos);
+            ulong chunkLen = Math.Min(step, winLen - pos);
             ulong fileOff = winStart + pos;
-            ulong addr = tx.AllocDataExtent(alignedData.Slice((int)pos, (int)chunkLen), subvolId, ino, fileOff, withCsum);
+            ReadOnlySpan<byte> slice = alignedData.Slice((int)pos, (int)chunkLen);
+
+            ulong addr;
+            ulong diskNumBytes;
+            byte actualAlgo;
+            if (compressionAlgo != BtrfsConstants.CompressNone)
+            {
+                addr = tx.AllocCompressedDataExtent(slice, compressionAlgo, subvolId, ino, fileOff, withCsum, out diskNumBytes, out actualAlgo);
+            }
+            else
+            {
+                addr = tx.AllocDataExtent(slice, subvolId, ino, fileOff, withCsum);
+                diskNumBytes = chunkLen;
+                actualAlgo = BtrfsConstants.CompressNone;
+            }
+
             var fe = new FileExtent
             {
                 FileOffset = fileOff,
                 Generation = tx.Gen,
                 RamBytes = chunkLen,
-                Compression = BtrfsConstants.CompressNone,
+                Compression = actualAlgo,
                 Type = BtrfsConstants.FileExtentReg,
                 DiskBytenr = addr,
-                DiskNumBytes = chunkLen,
+                DiskNumBytes = diskNumBytes,
                 Offset = 0,
                 NumBytes = chunkLen,
             };
@@ -1093,8 +1359,20 @@ public sealed partial class BtrfsFileSystem
         return 2;
     }
 
-    private static (ulong Ino, InodeItem Item) CreateInodeInDirTx(BtrfsTransaction tx, CowTree ct, ulong parentIno, string name, uint mode, byte ftype, Timespec now)
+    private static (ulong Ino, InodeItem Item) CreateInodeInDirTx(
+        BtrfsTransaction tx,
+        CowTree ct,
+        ulong parentIno,
+        string name,
+        uint mode,
+        byte ftype,
+        Timespec now,
+        ulong extraFlags = 0)
     {
+        const ulong inheritableMask = BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum | BtrfsConstants.InodeNoCompress;
+        var parentInode = GetInodeTx(ct, parentIno);
+        ulong inheritedFlags = (parentInode.Flags & inheritableMask) | extraFlags;
+
         ulong ino = AllocInodeNumberTx(ct);
         var newInode = new InodeItem
         {
@@ -1104,6 +1382,7 @@ public sealed partial class BtrfsFileSystem
             NBytes = 0,
             NLink = 1,
             Mode = mode,
+            Flags = inheritedFlags,
             Sequence = 1,
             ATime = now,
             CTime = now,
@@ -1141,11 +1420,26 @@ public sealed partial class BtrfsFileSystem
         // 2. DIR_INDEX
         ct.Put(new DiskKey(parentIno, BtrfsConstants.DirIndexKey, dirIdx), DirItem.MarshalAll([di]));
 
-        // 3. INODE_REF
+        // 3. INODE_REF (auto-overflow to INODE_EXTREF when item payload exceeds safe leaf limit!)
         var refKey = new DiskKey(childIno, BtrfsConstants.InodeRefKey, parentIno);
         List<InodeRef> refs = ct.TryGet(refKey, out var refItem) ? InodeRef.ParseAll(refItem.Span) : [];
         refs.Add(new InodeRef(dirIdx, name));
-        ct.Put(refKey, InodeRef.MarshalAll(refs));
+        byte[] refRaw = InodeRef.MarshalAll(refs);
+        int maxInodeRefBytes = Math.Min(3900, (int)tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize - BtrfsConstants.ItemSize - 256);
+
+        if (refRaw.Length <= maxInodeRefBytes)
+        {
+            ct.Put(refKey, refRaw);
+        }
+        else
+        {
+            tx.ExtraIncompatFlags |= BtrfsConstants.IncompatExtendedIref;
+            ulong extHash = Checksums.ExtRefHash(parentIno, nameBytes);
+            var extKey = new DiskKey(childIno, BtrfsConstants.InodeExtRefKey, extHash);
+            List<InodeExtRef> extRefs = ct.TryGet(extKey, out var extItem) ? InodeExtRef.ParseAll(extItem.Span) : [];
+            extRefs.Add(new InodeExtRef(parentIno, dirIdx, name));
+            ct.Put(extKey, InodeExtRef.MarshalAll(extRefs));
+        }
 
         // 4. Parent inode size += 2 * utf8_len(name)
         var parentInode = GetInodeTx(ct, parentIno);
@@ -1205,6 +1499,34 @@ public sealed partial class BtrfsFileSystem
             {
                 if (remRefs.Count == 0) ct.Delete(refKey);
                 else ct.Put(refKey, InodeRef.MarshalAll(remRefs));
+            }
+        }
+
+        if (!foundIdx)
+        {
+            ulong extHash = Checksums.ExtRefHash(parentIno, nameBytes);
+            var extKey = new DiskKey(childIno, BtrfsConstants.InodeExtRefKey, extHash);
+            if (ct.TryGet(extKey, out var extItem))
+            {
+                var extRefs = InodeExtRef.ParseAll(extItem.Span);
+                var remExt = new List<InodeExtRef>(extRefs.Count);
+                foreach (var er in extRefs)
+                {
+                    if (er.ParentObjectId == parentIno && er.Name == name && !foundIdx)
+                    {
+                        dirIdx = er.Index;
+                        foundIdx = true;
+                    }
+                    else
+                    {
+                        remExt.Add(er);
+                    }
+                }
+                if (foundIdx)
+                {
+                    if (remExt.Count == 0) ct.Delete(extKey);
+                    else ct.Put(extKey, InodeExtRef.MarshalAll(remExt));
+                }
             }
         }
 
@@ -1475,15 +1797,26 @@ public sealed partial class BtrfsFileSystem
         }
     }
 
-    private void WriteInodeDataTx(BtrfsTransaction tx, ulong subvolId, CowTree ct, ulong ino, ReadOnlySpan<byte> data, ulong off, Timespec now)
+    private void WriteInodeDataTx(
+        BtrfsTransaction tx,
+        ulong subvolId,
+        CowTree ct,
+        ulong ino,
+        ReadOnlySpan<byte> data,
+        ulong off,
+        Timespec now,
+        byte? compressionOverride = null)
     {
         var inode = GetInodeTx(ct, ino);
         ulong newSize = Math.Max(inode.Size, off + (ulong)data.Length);
         ulong maxInline = MaxInlineSizeFor(tx.BaseSnap);
         ulong sectorSize = tx.BaseSnap.Sb.SectorSize;
+        byte compAlgo = EffectiveCompressionFor(inode, compressionOverride);
+        bool isNoCow = (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
+                       (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
 
         var exts = ListInodeExtentsTx(ct, ino);
-        bool canInline = newSize <= maxInline &&
+        bool canInline = !isNoCow && newSize <= maxInline &&
             (exts.Count == 0 || (exts.Count == 1 && exts[0].Type == BtrfsConstants.FileExtentInline && exts[0].FileOffset == 0));
 
         if (canInline)
@@ -1531,9 +1864,11 @@ public sealed partial class BtrfsFileSystem
 
         if (winStart == off && winEnd == off + (ulong)data.Length)
         {
-            // Zero-copy aligned direct path!
-            TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
-            EmitRegularExtentsTx(tx, subvolId, ct, ino, data, winStart, withCsum, maxExt);
+            if (!(isNoCow && TryWriteNoCowInPlaceTx(tx, ct, ino, exts, winStart, winEnd, data)))
+            {
+                TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
+                EmitRegularExtentsTx(tx, subvolId, ct, ino, data, winStart, withCsum, maxExt, compAlgo);
+            }
         }
         else
         {
@@ -1552,8 +1887,11 @@ public sealed partial class BtrfsFileSystem
                 }
                 data.CopyTo(winSpan.Slice((int)(off - winStart), data.Length));
 
-                TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
-                EmitRegularExtentsTx(tx, subvolId, ct, ino, winSpan, winStart, withCsum, maxExt);
+                if (!(isNoCow && TryWriteNoCowInPlaceTx(tx, ct, ino, exts, winStart, winEnd, winSpan)))
+                {
+                    TrimOverlappingExtentsTx(tx, subvolId, ct, ino, exts, winStart, winEnd);
+                    EmitRegularExtentsTx(tx, subvolId, ct, ino, winSpan, winStart, withCsum, maxExt, compAlgo);
+                }
             }
             finally
             {

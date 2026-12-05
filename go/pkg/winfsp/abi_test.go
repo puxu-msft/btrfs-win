@@ -76,8 +76,18 @@ func TestWinFspABILayout(t *testing.T) {
 		if got := unsafe.Offsetof(FileSystemInterface{}.ReadDirectory); got != 18*8 {
 			t.Fatalf("offsetof(FileSystemInterface.ReadDirectory) = %d, want %d", got, 18*8)
 		}
+		if got := unsafe.Offsetof(FileSystemInterface{}.Control); got != 25*8 {
+			t.Fatalf("offsetof(FileSystemInterface.Control) = %d, want %d", got, 25*8)
+		}
 		if got := unsafe.Offsetof(FileSystemInterface{}.DispatcherStopped); got != 32*8 {
 			t.Fatalf("offsetof(FileSystemInterface.DispatcherStopped) = %d, want %d", got, 32*8)
+		}
+		if got := unsafe.Sizeof(DuplicateExtentsData{}); got != 32 {
+			t.Fatalf("sizeof(DuplicateExtentsData) = %d, want 32", got)
+		}
+		if got := unsafe.Sizeof(BtrfsCloneRangeHeader{}); got != 32 {
+			// 3*8 + 4 + 4 tail alignment padding = 32
+			t.Fatalf("sizeof(BtrfsCloneRangeHeader) = %d, want 32", got)
 		}
 	}
 }

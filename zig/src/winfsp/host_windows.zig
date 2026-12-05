@@ -27,6 +27,8 @@ const FILE_SHARE_DELETE: DWORD = 0x00000004;
 const OPEN_EXISTING: DWORD = 3;
 const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
 const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+const PROCESS_DUP_HANDLE: DWORD = 0x0040;
+const DUPLICATE_SAME_ACCESS: DWORD = 0x00000002;
 
 extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
@@ -46,6 +48,18 @@ extern "kernel32" fn CreateFileW(
     hTemplateFile: ?HANDLE,
 ) callconv(.winapi) HANDLE;
 extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) callconv(.winapi) BOOL;
+extern "kernel32" fn GetFinalPathNameByHandleW(hFile: HANDLE, lpszFilePath: [*]u16, cchFilePath: DWORD, dwFlags: DWORD) callconv(.winapi) DWORD;
+extern "kernel32" fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) callconv(.winapi) ?HANDLE;
+extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
+extern "kernel32" fn DuplicateHandle(
+    hSourceProcessHandle: HANDLE,
+    hSourceHandle: HANDLE,
+    hTargetProcessHandle: HANDLE,
+    lpTargetHandle: *HANDLE,
+    dwDesiredAccess: DWORD,
+    bInheritHandle: BOOL,
+    dwOptions: DWORD,
+) callconv(.winapi) BOOL;
 
 extern "advapi32" fn RegOpenKeyExW(hKey: HKEY, lpSubKey: [*:0]const u16, ulOptions: DWORD, samDesired: DWORD, phkResult: *HKEY) callconv(.winapi) LONG;
 extern "advapi32" fn RegQueryValueExW(hKey: HKEY, lpValueName: [*:0]const u16, lpReserved: ?*DWORD, lpType: ?*DWORD, lpData: ?[*]u8, lpcbData: ?*DWORD) callconv(.winapi) LONG;
@@ -63,6 +77,7 @@ pub const MountOptions = struct {
     read_only: bool = false,
     writeback: bool = true,
     sync_mode: bool = false,
+    compress: u8 = btrfs.constants.compress_none,
     flush_interval_ms: u64 = 1000,
     debug_log: bool = false,
 };
@@ -339,7 +354,8 @@ pub const Host = struct {
             abi.vol_flag_unicode_on_disk |
             abi.vol_flag_post_cleanup_when_modified_only |
             abi.vol_flag_post_disposition_when_necessary_only |
-            abi.vol_flag_allow_open_in_kernel_mode;
+            abi.vol_flag_allow_open_in_kernel_mode |
+            abi.vol_flag_device_control;
         if (read_only) flags |= abi.vol_flag_read_only_volume;
 
         // FileInfoTimeout = INFINITE (0xFFFFFFFF) enables full Windows Cache Manager (FO_CACHE_SUPPORTED)
@@ -373,6 +389,9 @@ pub const Host = struct {
         const sync_mode = opts.sync_mode or !opts.writeback;
         const writeback = !read_only and !sync_mode;
         fs.setWriteback(writeback);
+        if (opts.compress != btrfs.constants.compress_none) {
+            fs.setDefaultCompress(opts.compress);
+        }
 
         const raw_label = if (opts.volume_name.len > 0)
             opts.volume_name
@@ -426,6 +445,7 @@ pub const Host = struct {
                 .get_security = cbGetSecurity,
                 .set_security = cbSetSecurity,
                 .read_directory = cbReadDirectory,
+                .control = cbControl,
                 .dispatcher_stopped = cbDispatcherStopped,
             },
             .stopped_event = ev,
@@ -1287,6 +1307,175 @@ fn cbReadDirectory(
     return abi.status_success;
 }
 
+/// DeviceIoControl / FSCTL callback supporting zero-copy Reflink extent cloning:
+/// - `IOCTL_BTRFS_CLONE_RANGE` (`0x80422004`): [0..8] srcOff, [8..16] dstOff, [16..24] byteCount,
+///   [24..28] srcPathByteLen, [28..28+srcPathByteLen] UTF-16LE srcRelWinPath (e.g. `\win_zstd.bin`).
+/// - `IOCTL_BTRFS_DUPLICATE_EXTENTS` (`0x80098344`) & `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (`0x00098344`):
+///   32B Windows `DUPLICATE_EXTENTS_DATA` + optional `[32..36]` CallerPid (u32 LE) for cross-process handle resolution.
+fn cbControl(
+    fs_ptr: *abi.FileSystem,
+    file_ctx: ?*anyopaque,
+    control_code: u32,
+    in_buf: ?*const anyopaque,
+    in_len: u32,
+    _: ?*anyopaque,
+    _: u32,
+    p_bytes_transferred: *u32,
+) callconv(.winapi) abi.NTSTATUS {
+    p_bytes_transferred.* = 0;
+    const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const dst_node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+
+    if (control_code == abi.ioctl_btrfs_clone_range) {
+        if (h.read_only) return abi.status_media_write_protected;
+        if (dst_node.is_dir) return abi.status_file_is_a_directory;
+        const raw_ptr = in_buf orelse return abi.status_invalid_parameter;
+        if (in_len < 28) return abi.status_buffer_too_small;
+
+        const bytes: [*]const u8 = @ptrCast(raw_ptr);
+        const src_off = std.mem.readInt(u64, bytes[0..8], .little);
+        const dst_off = std.mem.readInt(u64, bytes[8..16], .little);
+        const byte_count = std.mem.readInt(u64, bytes[16..24], .little);
+        const path_byte_len = std.mem.readInt(u32, bytes[24..28], .little);
+        if (path_byte_len == 0 or (path_byte_len & 1) != 0 or 28 + @as(usize, path_byte_len) > in_len) {
+            return abi.status_invalid_parameter;
+        }
+        if (byte_count == 0) return abi.status_success;
+
+        const u16_count = path_byte_len / 2;
+        const u16_buf = h.allocator.alloc(u16, u16_count) catch return abi.status_internal_error;
+        defer h.allocator.free(u16_buf);
+        for (0..u16_count) |idx| {
+            u16_buf[idx] = std.mem.readInt(u16, bytes[28 + idx * 2 ..][0..2], .little);
+        }
+        var trimmed_len = u16_count;
+        while (trimmed_len > 0 and u16_buf[trimmed_len - 1] == 0) : (trimmed_len -= 1) {}
+        if (trimmed_len == 0) return abi.status_invalid_parameter;
+
+        const src_utf8 = std.unicode.wtf16LeToWtf8Alloc(h.allocator, u16_buf[0..trimmed_len]) catch return abi.status_invalid_parameter;
+        defer h.allocator.free(src_utf8);
+
+        var resolved = h.resolveCaseInsensitive(h.allocator, src_utf8) catch |err| return abi.mapErrorToNtStatus(err);
+        defer resolved.deinit(h.allocator);
+        if (resolved.stat.isDir()) return abi.status_file_is_a_directory;
+
+        h.fs.cloneRangeByIno(
+            resolved.stat.subvol_id,
+            resolved.stat.ino,
+            dst_node.subvol_id,
+            dst_node.ino,
+            src_off,
+            dst_off,
+            byte_count,
+        ) catch |err| return abi.mapErrorToNtStatus(err);
+        return abi.status_success;
+    }
+
+    if (control_code == abi.fsctl_duplicate_extents_to_file or control_code == abi.ioctl_btrfs_duplicate_extents) {
+        if (h.read_only) return abi.status_media_write_protected;
+        if (dst_node.is_dir) return abi.status_file_is_a_directory;
+        const raw_ptr = in_buf orelse return abi.status_invalid_parameter;
+        if (in_len < @sizeOf(abi.DuplicateExtentsData)) return abi.status_buffer_too_small;
+
+        var req: abi.DuplicateExtentsData = undefined;
+        const src_bytes: [*]const u8 = @ptrCast(raw_ptr);
+        @memcpy(std.mem.asBytes(&req), src_bytes[0..@sizeOf(abi.DuplicateExtentsData)]);
+
+        if (req.source_file_offset < 0 or req.target_file_offset < 0 or req.byte_count < 0) {
+            return abi.status_invalid_parameter;
+        }
+        if (req.byte_count == 0) return abi.status_success;
+
+        const caller_pid: u32 = if (in_len >= 36) std.mem.readInt(u32, src_bytes[32..36], .little) else 0;
+        const src_ids = resolveSourceForDuplicateExtents(h, dst_node.subvol_id, req.file_handle, caller_pid) orelse {
+            return abi.status_invalid_parameter;
+        };
+
+        h.fs.cloneRangeByIno(
+            src_ids.subvol_id,
+            src_ids.ino,
+            dst_node.subvol_id,
+            dst_node.ino,
+            @intCast(req.source_file_offset),
+            @intCast(req.target_file_offset),
+            @intCast(req.byte_count),
+        ) catch |err| return abi.mapErrorToNtStatus(err);
+        return abi.status_success;
+    }
+
+    return abi.status_invalid_device_request;
+}
+
+fn resolveWinHandleToNodeKey(h: *Host, win_h: HANDLE) ?NodeKey {
+    var wbuf: [1024]u16 = undefined;
+    const n = GetFinalPathNameByHandleW(win_h, &wbuf, wbuf.len, 0);
+    if (n == 0 or n >= wbuf.len) return null;
+
+    const full_utf8 = std.unicode.wtf16LeToWtf8Alloc(h.allocator, wbuf[0..n]) catch return null;
+    defer h.allocator.free(full_utf8);
+
+    // Strip \\?\ prefix and drive letter (X:) or mount point prefix to obtain volume-relative path.
+    var rel: []const u8 = full_utf8;
+    if (std.mem.startsWith(u8, rel, "\\\\?\\")) rel = rel[4..];
+    if (h.effectiveMountPoint(h.allocator)) |mp| {
+        defer h.allocator.free(mp);
+        const mp_trim = std.mem.trimEnd(u8, mp, "\\/");
+        if (mp_trim.len > 0 and rel.len >= mp_trim.len and std.ascii.eqlIgnoreCase(rel[0..mp_trim.len], mp_trim)) {
+            rel = rel[mp_trim.len..];
+        } else if (rel.len >= 2 and rel[1] == ':') {
+            rel = rel[2..];
+        }
+    } else |_| {
+        if (rel.len >= 2 and rel[1] == ':') rel = rel[2..];
+    }
+
+    if (rel.len == 0) rel = "\\";
+    var res = h.resolveCaseInsensitive(h.allocator, rel) catch return null;
+    defer res.deinit(h.allocator);
+    if (res.stat.isDir()) return null;
+    return .{ .subvol_id = res.stat.subvol_id, .ino = res.stat.ino };
+}
+
+fn resolveSourceForDuplicateExtents(h: *Host, fallback_subvol: u64, handle_val: u64, caller_pid: u32) ?NodeKey {
+    if (handle_val == 0) return null;
+
+    // 1. Cross-process Win32 HANDLE via OpenProcess + DuplicateHandle + GetFinalPathNameByHandleW.
+    if (caller_pid != 0) {
+        if (OpenProcess(PROCESS_DUP_HANDLE, 0, caller_pid)) |proc_h| {
+            defer _ = CloseHandle(proc_h);
+            var dup_h: HANDLE = INVALID_HANDLE_VALUE;
+            if (DuplicateHandle(proc_h, @ptrFromInt(handle_val), GetCurrentProcess(), &dup_h, 0, 0, DUPLICATE_SAME_ACCESS) != 0) {
+                defer _ = CloseHandle(dup_h);
+                if (resolveWinHandleToNodeKey(h, dup_h)) |nk| return nk;
+            }
+        }
+    }
+
+    // 2. Direct FileNode pointer (live FileContext) or open FileNode inode match.
+    {
+        h.handle_lock.lockShared();
+        defer h.handle_lock.unlockShared();
+        var it = h.handles.keyIterator();
+        while (it.next()) |node_ptr| {
+            const node = node_ptr.*;
+            if (@intFromPtr(node) == handle_val or node.ino == handle_val) {
+                if (node.is_dir) return null;
+                return .{ .subvol_id = node.subvol_id, .ino = node.ino };
+            }
+        }
+    }
+
+    // 3. In-process Win32 HANDLE fallback.
+    if (resolveWinHandleToNodeKey(h, @ptrFromInt(handle_val))) |nk| return nk;
+
+    // 4. Fallback: inode number within the same subvolume.
+    if (h.fs.statByIno(fallback_subvol, handle_val, false)) |st| {
+        if (!st.isDir()) return .{ .subvol_id = fallback_subvol, .ino = handle_val };
+    } else |_| {}
+
+    return null;
+}
+
 fn upperBoundDirRows(rows: []const DirRow, marker: []const u8) usize {
     var lo: usize = 0;
     var hi: usize = rows.len;
@@ -1406,6 +1595,7 @@ test "WinFsp FileNode sharing, Cache Manager V1 INFINITE params, O(1) pagination
         try std.testing.expectEqual(@as(u32, 0), th.host.params.flags & abi.vol_flag_flush_and_purge_on_cleanup);
         try std.testing.expect((th.host.params.flags & abi.vol_flag_allow_open_in_kernel_mode) != 0);
         try std.testing.expect((th.host.params.flags & abi.vol_flag_post_disposition_when_necessary_only) != 0);
+        try std.testing.expect((th.host.params.flags & abi.vol_flag_device_control) != 0);
         try std.testing.expectEqual(abi.vol_flag_v1_volume_info_timeout_valid, th.host.params.flags_v1);
         try std.testing.expectEqual(@as(u32, 1000), th.host.params.volume_info_timeout);
 
@@ -1573,5 +1763,69 @@ test "WinFsp FileNode sharing, Cache Manager V1 INFINITE params, O(1) pagination
         try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, ed_w, abi.file_directory_file, 0, &ed_ctx, null));
         defer cbClose(&th.fsp_fs, ed_ctx);
         try std.testing.expectEqual(abi.status_directory_not_empty, cbCanDelete(&th.fsp_fs, ed_ctx, ed_w));
+
+        // 3. Test WinFsp cbControl with FSCTL_DUPLICATE_EXTENTS_TO_FILE (0x00098344) zero-copy Reflink!
+        const src_w = std.unicode.utf8ToUtf16LeStringLiteral("\\ref_src.bin");
+        const dst_w = std.unicode.utf8ToUtf16LeStringLiteral("\\ref_dst.bin");
+        var src_ctx: ?*anyopaque = null;
+        var dst_ctx: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.status_success, cbCreate(&th.fsp_fs, src_w, 0, 0, abi.file_attribute_archive, null, 0, &src_ctx, null));
+        defer cbClose(&th.fsp_fs, src_ctx);
+        try std.testing.expectEqual(abi.status_success, cbCreate(&th.fsp_fs, dst_w, 0, 0, abi.file_attribute_archive, null, 0, &dst_ctx, null));
+        defer cbClose(&th.fsp_fs, dst_ctx);
+
+        const src_data = try alloc.alloc(u8, 16384);
+        defer alloc.free(src_data);
+        for (src_data, 0..) |*b, idx| b.* = @truncate((idx *% 29) +% 7);
+
+        var w_n: u32 = 0;
+        try std.testing.expectEqual(abi.status_success, cbWrite(&th.fsp_fs, src_ctx, src_data.ptr, 0, @intCast(src_data.len), 0, 0, &w_n, null));
+        try std.testing.expectEqual(abi.status_success, cbFlush(&th.fsp_fs, src_ctx, null));
+
+        var dup_req: abi.DuplicateExtentsData = .{
+            .file_handle = @intFromPtr(src_ctx.?),
+            .source_file_offset = 0,
+            .target_file_offset = 0,
+            .byte_count = @intCast(src_data.len),
+        };
+        var ctrl_bytes: u32 = 0;
+        try std.testing.expectEqual(
+            abi.status_success,
+            cbControl(&th.fsp_fs, dst_ctx, abi.fsctl_duplicate_extents_to_file, &dup_req, @sizeOf(abi.DuplicateExtentsData), null, 0, &ctrl_bytes),
+        );
+
+        const dst_read = try alloc.alloc(u8, src_data.len);
+        defer alloc.free(dst_read);
+        var r_n: u32 = 0;
+        try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, dst_ctx, dst_read.ptr, 0, @intCast(dst_read.len), &r_n));
+        try std.testing.expectEqual(@as(u32, @intCast(src_data.len)), r_n);
+        try std.testing.expectEqualSlices(u8, src_data, dst_read);
+
+        // 4. Test WinFsp IOCTL_BTRFS_CLONE_RANGE (0x80422004) with UTF-16LE srcRelWinPath!
+        const dst2_w = std.unicode.utf8ToUtf16LeStringLiteral("\\ref_dst2.bin");
+        var dst2_ctx: ?*anyopaque = null;
+        try std.testing.expectEqual(abi.status_success, cbCreate(&th.fsp_fs, dst2_w, 0, 0, abi.file_attribute_archive, null, 0, &dst2_ctx, null));
+        defer cbClose(&th.fsp_fs, dst2_ctx);
+
+        const src_rel_u16 = std.unicode.utf8ToUtf16LeStringLiteral("\\REF_SRC.BIN");
+        const path_bytes_len: u32 = @intCast(src_rel_u16.len * 2);
+        const ioctl_buf = try alloc.alloc(u8, 28 + path_bytes_len);
+        defer alloc.free(ioctl_buf);
+        std.mem.writeInt(u64, ioctl_buf[0..8], 4096, .little); // srcOff = 4096
+        std.mem.writeInt(u64, ioctl_buf[8..16], 0, .little); // dstOff = 0
+        std.mem.writeInt(u64, ioctl_buf[16..24], 8192, .little); // byteCount = 8192
+        std.mem.writeInt(u32, ioctl_buf[24..28], path_bytes_len, .little);
+        for (src_rel_u16, 0..) |ch, idx| {
+            std.mem.writeInt(u16, ioctl_buf[28 + idx * 2 ..][0..2], ch, .little);
+        }
+        try std.testing.expectEqual(
+            abi.status_success,
+            cbControl(&th.fsp_fs, dst2_ctx, abi.ioctl_btrfs_clone_range, ioctl_buf.ptr, @intCast(ioctl_buf.len), null, 0, &ctrl_bytes),
+        );
+        var dst2_read: [8192]u8 = undefined;
+        var r2_n: u32 = 0;
+        try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, dst2_ctx, &dst2_read, 0, dst2_read.len, &r2_n));
+        try std.testing.expectEqual(@as(u32, 8192), r2_n);
+        try std.testing.expectEqualSlices(u8, src_data[4096 .. 4096 + 8192], &dst2_read);
     }
 }

@@ -122,6 +122,7 @@ public sealed unsafe class WinFspHost : IDisposable
             tbl->GetSecurity = (nint)(delegate* unmanaged[Stdcall]<nint, nint, void*, nuint*, uint>)&CbGetSecurity;
             tbl->SetSecurity = (nint)(delegate* unmanaged[Stdcall]<nint, nint, uint, void*, uint>)&CbSetSecurity;
             tbl->ReadDirectory = (nint)(delegate* unmanaged[Stdcall]<nint, nint, char*, char*, void*, uint, uint*, uint>)&CbReadDirectory;
+            tbl->Control = (nint)(delegate* unmanaged[Stdcall]<nint, nint, uint, void*, uint, void*, uint, uint*, uint>)&CbControl;
             tbl->DispatcherStopped = (nint)(delegate* unmanaged[Stdcall]<nint, byte, void>)&CbDispatcherStopped;
             _sharedInterface = tbl;
             return _sharedInterface;
@@ -148,6 +149,7 @@ public sealed unsafe class WinFspHost : IDisposable
         uint flags = WinFspAbi.VolFlagCasePreservedNames |
                      WinFspAbi.VolFlagUnicodeOnDisk |
                      WinFspAbi.VolFlagPostCleanupWhenModifiedOnly |
+                     WinFspAbi.VolFlagDeviceControl |
                      WinFspAbi.VolFlagAllowOpenInKernelMode |
                      WinFspAbi.VolFlagPostDispositionWhenNecessaryOnly;
         if (readOnly)
@@ -1136,6 +1138,187 @@ public sealed unsafe class WinFspHost : IDisposable
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
     }
 
+    /// <summary>
+    /// Handles WinFsp DeviceControl / FSCTL requests:
+    /// - IOCTL_BTRFS_CLONE_RANGE (0x80422004): [u64 srcOff][u64 dstOff][u64 byteCount][u32 srcPathByteLen][UTF-16LE srcRelWinPath]
+    /// - IOCTL_BTRFS_DUPLICATE_EXTENTS (0x80098344) / FSCTL_DUPLICATE_EXTENTS_TO_FILE (0x00098344):
+    ///   32-byte DUPLICATE_EXTENTS_DATA + optional 4-byte CallerPid (u32 LE).
+    /// Also directly testable offline without winfsp-x64.dll.
+    /// </summary>
+    internal uint HandleControl(nint fileCtx, uint controlCode, ReadOnlySpan<byte> inputBuf, out uint bytesTransferred)
+    {
+        bytesTransferred = 0;
+        bool isCloneRange = controlCode == WinFspAbi.IoctlBtrfsCloneRange;
+        bool isDupExtents = controlCode == WinFspAbi.FsctlDuplicateExtentsToFile ||
+                            controlCode == WinFspAbi.IoctlBtrfsDuplicateExtents;
+        if (!isCloneRange && !isDupExtents)
+            return WinFspAbi.StatusInvalidDeviceRequest;
+        if (_opts.ReadOnly)
+            return WinFspAbi.StatusMediaWriteProtected;
+        if (!TryGetHandle(fileCtx, out var dstOh))
+            return WinFspAbi.StatusInvalidParameter;
+        if (dstOh.IsDir)
+            return WinFspAbi.StatusFileIsADirectory;
+
+        if (isCloneRange)
+        {
+            if (inputBuf.Length < 28)
+                return WinFspAbi.StatusInvalidParameter;
+            ulong srcOff = BinaryPrimitives.ReadUInt64LittleEndian(inputBuf.Slice(0, 8));
+            ulong dstOff = BinaryPrimitives.ReadUInt64LittleEndian(inputBuf.Slice(8, 8));
+            ulong byteCount = BinaryPrimitives.ReadUInt64LittleEndian(inputBuf.Slice(16, 8));
+            uint pathByteLen = BinaryPrimitives.ReadUInt32LittleEndian(inputBuf.Slice(24, 4));
+            if (pathByteLen == 0 || (pathByteLen & 1) != 0 || 28L + pathByteLen > inputBuf.Length)
+                return WinFspAbi.StatusInvalidParameter;
+
+            string srcRelWinPath = System.Text.Encoding.Unicode.GetString(inputBuf.Slice(28, checked((int)pathByteLen))).TrimEnd('\0');
+            var (_, srcFi, status) = ResolveCaseInsensitive(srcRelWinPath);
+            if (status != WinFspAbi.StatusSuccess)
+                return status;
+            if (srcFi.IsDir)
+                return WinFspAbi.StatusFileIsADirectory;
+
+            _fs.CloneRangeByIno(srcFi.SubvolId, srcFi.Ino, dstOh.SubvolId, dstOh.Ino, srcOff, dstOff, byteCount);
+            return WinFspAbi.StatusSuccess;
+        }
+
+        if (inputBuf.Length < sizeof(DuplicateExtentsData))
+            return WinFspAbi.StatusInvalidParameter;
+
+        var req = MemoryMarshal.Read<DuplicateExtentsData>(inputBuf);
+        if (req.SourceFileOffset < 0 || req.TargetFileOffset < 0 || req.ByteCount < 0)
+            return WinFspAbi.StatusInvalidParameter;
+
+        uint explicitPid = inputBuf.Length >= sizeof(DuplicateExtentsData) + 4
+            ? BinaryPrimitives.ReadUInt32LittleEndian(inputBuf.Slice(sizeof(DuplicateExtentsData), 4))
+            : 0u;
+
+        if (!TryResolveSourceForClone(req.FileHandle, explicitPid, out ulong srcSubvol, out ulong srcIno))
+            return WinFspAbi.StatusInvalidParameter;
+
+        _fs.CloneRangeByIno(
+            srcSubvol,
+            srcIno,
+            dstOh.SubvolId,
+            dstOh.Ino,
+            (ulong)req.SourceFileOffset,
+            (ulong)req.TargetFileOffset,
+            (ulong)req.ByteCount);
+        return WinFspAbi.StatusSuccess;
+    }
+
+    private bool TryResolveSourceForClone(nint fileHandle, uint explicitPid, out ulong srcSubvol, out ulong srcIno)
+    {
+        srcSubvol = 0;
+        srcIno = 0;
+        if (fileHandle == 0 || fileHandle == new nint(-1))
+            return false;
+
+        // 1. Direct OpenHandle context match (fast path for in-process callers and unit tests).
+        if (TryGetHandle(fileHandle, out var directOh) && !directOh.IsDir)
+        {
+            srcSubvol = directOh.SubvolId;
+            srcIno = directOh.Ino;
+            return true;
+        }
+
+        // 2. Win32 handle resolution from caller process (via CallerPid / FspFileSystemOperationProcessIdF + DuplicateHandle + GetFinalPathNameByHandleW).
+        nint dupHandle = 0;
+        try
+        {
+            uint callerPid = explicitPid != 0
+                ? explicitPid
+                : (_api is not null && _api.FsOperationProcessIdF != null ? _api.FsOperationProcessIdF() : 0u);
+            nint queryHandle = fileHandle;
+
+            if (callerPid != 0 && callerPid != (uint)Environment.ProcessId)
+            {
+                const uint processDupHandle = 0x0040u;
+                nint hProc = OpenProcess(processDupHandle, false, callerPid);
+                if (hProc == 0)
+                    return false;
+                try
+                {
+                    const uint duplicateSameAccess = 0x00000002u;
+                    if (!DuplicateHandle(hProc, fileHandle, GetCurrentProcess(), &dupHandle, 0, false, duplicateSameAccess) || dupHandle == 0)
+                        return false;
+                    queryHandle = dupHandle;
+                }
+                finally
+                {
+                    CloseHandle(hProc);
+                }
+            }
+
+            char* pathBuf = stackalloc char[1024];
+            const uint fileNameNormalized = 0x0u;
+            uint len = GetFinalPathNameByHandleW(queryHandle, pathBuf, 1024, fileNameNormalized);
+            if (len == 0 || len >= 1024)
+                return false;
+
+            string finalPath = new(pathBuf, 0, (int)len);
+            string relWinPath = ExtractVolumeRelativePath(finalPath);
+            var (_, fi, status) = ResolveCaseInsensitive(relWinPath);
+            if (status != WinFspAbi.StatusSuccess || fi.IsDir)
+                return false;
+
+            srcSubvol = fi.SubvolId;
+            srcIno = fi.Ino;
+            return true;
+        }
+        finally
+        {
+            if (dupHandle != 0)
+                CloseHandle(dupHandle);
+        }
+    }
+
+    private string ExtractVolumeRelativePath(string finalPath)
+    {
+        string p = finalPath;
+        if (p.StartsWith(@"\\?\", StringComparison.Ordinal))
+            p = p[4..];
+
+        string mp = _opts.MountPoint.TrimEnd('\\', '/');
+        if (!string.IsNullOrEmpty(mp) && p.StartsWith(mp, StringComparison.OrdinalIgnoreCase))
+        {
+            string rem = p[mp.Length..];
+            return string.IsNullOrEmpty(rem) ? @"\" : rem;
+        }
+        if (p.Length >= 2 && p[1] == ':')
+        {
+            string rem = p[2..];
+            return string.IsNullOrEmpty(rem) ? @"\" : rem;
+        }
+        return p;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint CbControl(
+        nint fsPtr,
+        nint fileCtx,
+        uint controlCode,
+        void* inputBuf,
+        uint inputLen,
+        void* outputBuf,
+        uint outputLen,
+        uint* pBytesTransferred)
+    {
+        try
+        {
+            var h = LookupHost(fsPtr);
+            if (h is null || pBytesTransferred == null) return WinFspAbi.StatusInvalidParameter;
+            *pBytesTransferred = 0;
+            ReadOnlySpan<byte> inputSpan = inputBuf != null && inputLen > 0
+                ? new ReadOnlySpan<byte>(inputBuf, checked((int)inputLen))
+                : ReadOnlySpan<byte>.Empty;
+            uint status = h.HandleControl(fileCtx, controlCode, inputSpan, out uint transferred);
+            *pBytesTransferred = transferred;
+            return status;
+        }
+        catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static void CbDispatcherStopped(nint fsPtr, byte normally)
     {
@@ -1151,6 +1334,26 @@ public sealed unsafe class WinFspHost : IDisposable
         }
         catch { }
     }
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern nint OpenProcess(uint dwDesiredAccess, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle, uint dwProcessId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern nint GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DuplicateHandle(
+        nint hSourceProcessHandle,
+        nint hSourceHandle,
+        nint hTargetProcessHandle,
+        nint* lpTargetHandle,
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwOptions);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern uint GetFinalPathNameByHandleW(nint hFile, char* lpszFilePath, uint cchFilePath, uint dwFlags);
 
     [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
     private static extern nint CreateFileW(

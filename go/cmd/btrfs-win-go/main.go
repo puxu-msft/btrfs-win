@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -46,6 +47,16 @@ func main() {
 		err = cmdTruncate(args)
 	case "symlink":
 		err = cmdSymlink(args)
+	case "subvol":
+		err = cmdSubvol(args)
+	case "reflink":
+		err = cmdReflink(args)
+	case "ln":
+		err = cmdLn(args)
+	case "xattr":
+		err = cmdXattr(args)
+	case "chattr":
+		err = cmdChattr(args)
 	case "mount":
 		err = cmdMount(args)
 	default:
@@ -62,17 +73,26 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: btrfs-win-go <command> [args...]")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  inspect <image>                       Show superblock, chunks, block groups, and subvolumes")
-	fmt.Fprintln(os.Stderr, "  ls [-subvol ID] <image> [path]        List directory entries")
-	fmt.Fprintln(os.Stderr, "  cat [-subvol ID] <image> <path>       Print file contents to stdout")
-	fmt.Fprintln(os.Stderr, "  verify <image>                        Verify all tree blocks, checksums, and compressed extents")
-	fmt.Fprintln(os.Stderr, "  write <image> <path> [srcfile]        Write stdin or srcfile into <path> on image")
-	fmt.Fprintln(os.Stderr, "  mkdir <image> <path>                  Create directory on image")
-	fmt.Fprintln(os.Stderr, "  rm <image> <path>                     Remove file, symlink, or empty directory")
-	fmt.Fprintln(os.Stderr, "  mv <image> <oldpath> <newpath>        Rename file or directory")
-	fmt.Fprintln(os.Stderr, "  truncate <image> <path> <size>        Truncate file to <size> bytes")
-	fmt.Fprintln(os.Stderr, "  symlink <image> <target> <linkpath>   Create symbolic link")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-volname NAME] [-debug] <image-or-dev> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "  inspect <image>                                    Show superblock, chunks, block groups, and subvolumes")
+	fmt.Fprintln(os.Stderr, "  ls [-subvol ID] <image> [path]                     List directory entries")
+	fmt.Fprintln(os.Stderr, "  cat [-subvol ID] <image> <path>                    Print file contents to stdout")
+	fmt.Fprintln(os.Stderr, "  verify <image>                                     Verify all tree blocks, checksums, and compressed extents")
+	fmt.Fprintln(os.Stderr, "  write [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
+	fmt.Fprintln(os.Stderr, "  mkdir <image> <path>                               Create directory on image")
+	fmt.Fprintln(os.Stderr, "  rm <image> <path>                                  Remove file, symlink, or empty directory")
+	fmt.Fprintln(os.Stderr, "  mv <image> <oldpath> <newpath>                     Rename file or directory")
+	fmt.Fprintln(os.Stderr, "  truncate <image> <path> <size>                     Truncate file to <size> bytes")
+	fmt.Fprintln(os.Stderr, "  symlink <image> <target> <linkpath>                Create symbolic link")
+	fmt.Fprintln(os.Stderr, "  subvol list <image>                                List subvolumes and snapshots")
+	fmt.Fprintln(os.Stderr, "  subvol create <image> <path>                       Create a new subvolume")
+	fmt.Fprintln(os.Stderr, "  subvol snapshot [-r] <image> <src_path> <dst_path> Create a subvolume snapshot")
+	fmt.Fprintln(os.Stderr, "  subvol delete <image> <path>                       Delete a subvolume or snapshot")
+	fmt.Fprintln(os.Stderr, "  subvol set-ro <image> <path> <true|false>          Toggle read-only flag on subvolume")
+	fmt.Fprintln(os.Stderr, "  reflink <image> <src> <dst> [src_off dst_off len]  Zero-copy COW clone file or range")
+	fmt.Fprintln(os.Stderr, "  ln <image> <existing_path> <new_link_path>         Create hard link")
+	fmt.Fprintln(os.Stderr, "  xattr ls|get|set|rm <image> <path> [name] [value]  Manage extended attributes")
+	fmt.Fprintln(os.Stderr, "  chattr <image> <path> <+C|-C|+m|-m>                Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file P] [-stop-file P] [-debug] <image-or-dev> <mountpoint>")
 }
 
 func openRW(imagePath string) (*btrfs.FS, blockdev.Device, error) {
@@ -273,102 +293,323 @@ func cmdVerify(args []string) error {
 	return nil
 }
 
+func withRW(imagePath string, fn func(*btrfs.FS) error) error {
+	fs, dev, err := openRW(imagePath)
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	if err := fn(fs); err != nil {
+		_ = fs.Close()
+		return err
+	}
+	return fs.Close()
+}
+
 func cmdWrite(args []string) error {
-	if len(args) < 2 || len(args) > 3 {
-		return fmt.Errorf("usage: write <image> <path> [srcfile]")
+	fl := flag.NewFlagSet("write", flag.ContinueOnError)
+	compressStr := fl.String("compress", "", "compression algorithm: none|zlib|zstd|lzo")
+	nocow := fl.Bool("nocow", false, "set INODE_NODATACOW|INODE_NODATASUM on file")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) < 2 || len(rest) > 3 {
+		return fmt.Errorf("usage: write [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
+	}
+	var opts btrfs.WriteOptions
+	opts.NoCOW = *nocow
+	if *compressStr != "" {
+		algo, err := btrfs.ParseCompression(*compressStr)
+		if err != nil {
+			return err
+		}
+		opts.HasCompress = true
+		opts.Compress = algo
 	}
 	var data []byte
 	var err error
-	if len(args) == 3 {
-		data, err = os.ReadFile(args[2])
+	if len(rest) == 3 {
+		data, err = os.ReadFile(rest[2])
 	} else {
 		data, err = io.ReadAll(os.Stdin)
 	}
 	if err != nil {
 		return err
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
-	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.WriteFile(args[1], data, 0o644)
+	return withRW(rest[0], func(fs *btrfs.FS) error {
+		return fs.WriteFileWithOptions(rest[1], data, 0o644, opts)
+	})
 }
 
 func cmdMkdir(args []string) error {
 	if len(args) != 2 {
 		return fmt.Errorf("usage: mkdir <image> <path>")
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
-	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.Mkdir(args[1], 0o755)
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Mkdir(args[1], 0o755)
+	})
 }
 
 func cmdRm(args []string) error {
 	if len(args) != 2 {
 		return fmt.Errorf("usage: rm <image> <path>")
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
-	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.Remove(args[1])
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Remove(args[1])
+	})
 }
 
 func cmdMv(args []string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("usage: mv <image> <oldpath> <newpath>")
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
-	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.Rename(args[1], args[2])
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Rename(args[1], args[2])
+	})
 }
 
 func cmdTruncate(args []string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("usage: truncate <image> <path> <size>")
 	}
-	var sz uint64
-	if _, err := fmt.Sscanf(args[2], "%d", &sz); err != nil {
+	sz, err := strconv.ParseUint(args[2], 10, 64)
+	if err != nil {
 		return fmt.Errorf("invalid size %q: %w", args[2], err)
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
-	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.Truncate(args[1], sz)
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Truncate(args[1], sz)
+	})
 }
 
 func cmdSymlink(args []string) error {
 	if len(args) != 3 {
 		return fmt.Errorf("usage: symlink <image> <target> <linkpath>")
 	}
-	fs, dev, err := openRW(args[0])
-	if err != nil {
-		return err
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Symlink(args[1], args[2])
+	})
+}
+
+func cmdSubvol(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: subvol <list|create|snapshot|delete|set-ro> ...")
 	}
-	defer dev.Close()
-	defer fs.Close()
-	return fs.Symlink(args[1], args[2])
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "list":
+		if len(rest) != 1 {
+			return fmt.Errorf("usage: subvol list <image>")
+		}
+		fs, dev, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		defer fs.Close()
+		svs, err := fs.ListSubvolumes()
+		if err != nil {
+			return err
+		}
+		for _, sv := range svs {
+			ro := "rw"
+			if sv.ReadOnly {
+				ro = "ro"
+			}
+			fmt.Printf("ID %d gen %d parent %d [%s] path %s\n", sv.ID, sv.Generation, sv.ParentID, ro, sv.Path)
+		}
+		return nil
+
+	case "create":
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: subvol create <image> <path>")
+		}
+		var newID uint64
+		if err := withRW(rest[0], func(fs *btrfs.FS) error {
+			var err error
+			newID, err = fs.SubvolCreate(rest[1])
+			return err
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Created subvolume id=%d path=%s\n", newID, rest[1])
+		return nil
+
+	case "snapshot":
+		fl := flag.NewFlagSet("subvol snapshot", flag.ContinueOnError)
+		ro := fl.Bool("r", false, "create read-only snapshot")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 3 {
+			return fmt.Errorf("usage: subvol snapshot [-r] <image> <src_path> <dst_path>")
+		}
+		var newID uint64
+		if err := withRW(pos[0], func(fs *btrfs.FS) error {
+			var err error
+			newID, err = fs.SubvolSnapshot(pos[1], pos[2], *ro)
+			return err
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Created snapshot id=%d path=%s ro=%v\n", newID, pos[2], *ro)
+		return nil
+
+	case "delete":
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: subvol delete <image> <path>")
+		}
+		return withRW(rest[0], func(fs *btrfs.FS) error {
+			return fs.SubvolDelete(rest[1])
+		})
+
+	case "set-ro":
+		if len(rest) != 3 {
+			return fmt.Errorf("usage: subvol set-ro <image> <path> <true|false>")
+		}
+		ro, err := strconv.ParseBool(rest[2])
+		if err != nil {
+			return fmt.Errorf("invalid boolean %q: %w", rest[2], err)
+		}
+		return withRW(rest[0], func(fs *btrfs.FS) error {
+			return fs.SubvolSetRO(rest[1], ro)
+		})
+
+	default:
+		return fmt.Errorf("unknown subvol subcommand %q (expected list|create|snapshot|delete|set-ro)", sub)
+	}
+}
+
+func cmdReflink(args []string) error {
+	if len(args) != 3 && len(args) != 6 {
+		return fmt.Errorf("usage: reflink <image> <src_path> <dst_path> [src_off dst_off length]")
+	}
+	if len(args) == 3 {
+		return withRW(args[0], func(fs *btrfs.FS) error {
+			return fs.CloneFile(args[1], args[2])
+		})
+	}
+	srcOff, err := strconv.ParseUint(args[3], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid src_off %q: %w", args[3], err)
+	}
+	dstOff, err := strconv.ParseUint(args[4], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid dst_off %q: %w", args[4], err)
+	}
+	length, err := strconv.ParseUint(args[5], 10, 64)
+	if err != nil {
+		return fmt.Errorf("invalid length %q: %w", args[5], err)
+	}
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.CloneRange(args[1], args[2], srcOff, dstOff, length)
+	})
+}
+
+func cmdLn(args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("usage: ln <image> <existing_path> <new_link_path>")
+	}
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.Link(args[1], args[2])
+	})
+}
+
+func cmdXattr(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: xattr <ls|get|set|rm> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "ls":
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: xattr ls <image> <path>")
+		}
+		fs, dev, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		defer fs.Close()
+		names, err := fs.ListXattrs(rest[1])
+		if err != nil {
+			return err
+		}
+		for _, n := range names {
+			fmt.Println(n)
+		}
+		return nil
+
+	case "get":
+		if len(rest) != 3 {
+			return fmt.Errorf("usage: xattr get <image> <path> <name>")
+		}
+		fs, dev, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		defer fs.Close()
+		val, err := fs.GetXattr(rest[1], rest[2])
+		if err != nil {
+			return err
+		}
+		_, err = os.Stdout.Write(val)
+		return err
+
+	case "set":
+		if len(rest) != 4 {
+			return fmt.Errorf("usage: xattr set <image> <path> <name> <value>")
+		}
+		return withRW(rest[0], func(fs *btrfs.FS) error {
+			return fs.SetXattr(rest[1], rest[2], []byte(rest[3]))
+		})
+
+	case "rm":
+		if len(rest) != 3 {
+			return fmt.Errorf("usage: xattr rm <image> <path> <name>")
+		}
+		return withRW(rest[0], func(fs *btrfs.FS) error {
+			return fs.RemoveXattr(rest[1], rest[2])
+		})
+
+	default:
+		return fmt.Errorf("unknown xattr subcommand %q (expected ls|get|set|rm)", sub)
+	}
+}
+
+func cmdChattr(args []string) error {
+	if len(args) < 3 {
+		return fmt.Errorf("usage: chattr <image> <path> <+C|-C|+m|-m>...")
+	}
+	var addFlags, clearFlags uint64
+	for _, tok := range args[2:] {
+		switch tok {
+		case "+C":
+			addFlags |= btrfs.InodeNoDataCow | btrfs.InodeNoDataSum
+		case "-C":
+			clearFlags |= btrfs.InodeNoDataCow | btrfs.InodeNoDataSum
+		case "+m":
+			addFlags |= btrfs.InodeNoCompress
+		case "-m":
+			clearFlags |= btrfs.InodeNoCompress
+		default:
+			return fmt.Errorf("unsupported chattr flag %q (expected +C|-C|+m|-m)", tok)
+		}
+	}
+	return withRW(args[0], func(fs *btrfs.FS) error {
+		return fs.SetInodeFlags(args[1], addFlags, clearFlags)
+	})
 }
 
 func cmdMount(args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
 	ro := fl.Bool("ro", false, "mount read-only")
 	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
+	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	volName := fl.String("volname", "", "override Windows volume label")
 	debugLog := fl.Bool("debug", false, "enable WinFsp debug log")
 	readyFile := fl.String("ready-file", "", "write effective mountpoint to this file once mounted")
@@ -378,7 +619,11 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-volname NAME] [-debug] [-ready-file PATH] [-stop-file PATH] <image-or-dev> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-compress none|zlib|zstd|lzo] [-volname NAME] [-debug] [-ready-file PATH] [-stop-file PATH] <image-or-dev> [mountpoint]")
+	}
+	compAlgo, err := btrfs.ParseCompression(*compressStr)
+	if err != nil {
+		return err
 	}
 	src := rest[0]
 	mountPoint := ""
@@ -398,9 +643,16 @@ func cmdMount(args []string) error {
 	}
 	defer fs.Close()
 
-	if !*ro && *syncMode {
-		if err := fs.SetSyncMode(true); err != nil {
-			return err
+	if !*ro {
+		if *syncMode {
+			if err := fs.SetSyncMode(true); err != nil {
+				return err
+			}
+		}
+		if compAlgo != btrfs.CompressNone {
+			if err := fs.SetCompression(compAlgo); err != nil {
+				return err
+			}
 		}
 	}
 

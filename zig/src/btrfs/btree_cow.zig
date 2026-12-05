@@ -100,7 +100,105 @@ pub const CowTree = struct {
         return .{ .immutable = blk };
     }
 
-    fn cowNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
+    fn isSubvolTree(owner: u64) bool {
+        return owner == c.fs_tree_objectid or (owner >= c.first_free_objectid and owner <= c.last_free_objectid);
+    }
+
+    /// Updates child tree-block or leaf data-extent backrefs when COWing a shared/foreign/full-backref node
+    /// (exact Linux `fs/btrfs/ctree.c:update_ref_for_cow` 4-subcase invariant).
+    fn updateRefsForSharedCow(self: *CowTree, blk: *const btree.BlockNode, ref_info: tx_mod.BlockRefInfo) !void {
+        const old_bytenr = blk.header.bytenr;
+        const old_owner = blk.header.owner;
+        const level = blk.header.level;
+        const refs = ref_info.refs;
+        const full_br = ref_info.full_backref;
+
+        if (refs <= 1 and !full_br and old_owner == self.owner) {
+            // Subcase A: exclusive unshared block already owned by self.owner -> no child/extent ref updates needed.
+            return;
+        }
+
+        if (refs > 1 and !full_br and old_owner == self.owner) {
+            // Subcase B: shared block originally owned by self.owner -> convert old block to FULL_BACKREF so
+            // `cloned` inherits existing TREE_BLOCK_REF/EXTENT_DATA_REF(self.owner) while old block holds SHARED refs.
+            try self.tx.queueTreeSetFullBackref(old_bytenr);
+            if (level > 0) {
+                for (0..blk.header.nritems) |i| {
+                    const kp = blk.keyPtr(i);
+                    try self.tx.queueSharedBlockRefAdd(kp.blockptr, old_bytenr, level - 1);
+                }
+            } else {
+                for (0..blk.header.nritems) |i| {
+                    const it = blk.leafItem(i);
+                    if (it.key.key_type != c.extent_data_key) continue;
+                    const fe = try ondisk.FileExtent.parse(it.key.offset, it.data);
+                    if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
+                        try self.tx.queueSharedDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, old_bytenr);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (refs > 1) {
+            // Subcase C: shared block with full_backref or foreign owner -> add self.owner refs to all children/extents;
+            // old block remains alive so its own refs stay intact.
+            if (level > 0) {
+                for (0..blk.header.nritems) |i| {
+                    const kp = blk.keyPtr(i);
+                    try self.tx.queueTreeRefAdd(kp.blockptr, self.owner, level - 1);
+                }
+            } else {
+                for (0..blk.header.nritems) |i| {
+                    const it = blk.leafItem(i);
+                    if (it.key.key_type != c.extent_data_key) continue;
+                    const fe = try ondisk.FileExtent.parse(it.key.offset, it.data);
+                    if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
+                        try self.tx.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, self.owner, it.key.objectid, fe.file_offset -% fe.offset);
+                    }
+                }
+            }
+            return;
+        }
+
+        // Subcase D: unshared block (refs == 1) with full_backref or foreign owner -> transfer child/extent refs
+        // from old block (SHARED or old_owner) to self.owner BEFORE old block is freed!
+        if (level > 0) {
+            for (0..blk.header.nritems) |i| {
+                const kp = blk.keyPtr(i);
+                try self.tx.queueTreeRefAdd(kp.blockptr, self.owner, level - 1);
+                if (full_br) {
+                    try self.tx.queueSharedBlockRefFree(kp.blockptr, old_bytenr, level - 1, kp.generation);
+                } else {
+                    try self.tx.queueTreeFree(kp.blockptr, old_owner, level - 1, kp.generation);
+                }
+            }
+        } else {
+            for (0..blk.header.nritems) |i| {
+                const it = blk.leafItem(i);
+                if (it.key.key_type != c.extent_data_key) continue;
+                const fe = try ondisk.FileExtent.parse(it.key.offset, it.data);
+                if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
+                    const orig_off = fe.file_offset -% fe.offset;
+                    try self.tx.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, self.owner, it.key.objectid, orig_off);
+                    if (full_br) {
+                        try self.tx.queueSharedDataRefFree(fe.disk_bytenr, fe.disk_num_bytes, old_bytenr);
+                    } else {
+                        try self.tx.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, old_owner, it.key.objectid, orig_off);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forces the root block of this tree to be COWed at `tx.gen` even if no leaf items changed.
+    pub fn touchRoot(self: *CowTree) !void {
+        const n = try self.cowNode(self.root);
+        self.root = n.header.bytenr;
+        self.level = n.header.level;
+    }
+
+    pub fn cowNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
         if (self.tx.dirty_nodes.get(bytenr)) |existing| {
             self.dirty = true;
             return existing;
@@ -108,6 +206,12 @@ pub const CowTree = struct {
 
         const blk = try self.tx.fs.readNode(bytenr);
         defer blk.release();
+
+        // Check snapshot sharing / full-backref status for subvolume trees before COWing.
+        if (isSubvolTree(self.owner)) {
+            const ref_info = try self.tx.queryBlockRefInfo(bytenr);
+            try self.updateRefsForSharedCow(blk, ref_info);
+        }
 
         const new_bytenr = try self.tx.allocTreeBlock(self.owner);
         const cloned = try blk.toMutable(self.tx.allocator);
@@ -562,8 +666,10 @@ pub const CowTree = struct {
                 defer right_sib.release();
                 if (child_b + right_sib.leafBytesTotal() <= (max_b * 3) / 4) {
                     const child_w = try self.cowNode(child.bytenr());
-                    try self.appendItemsFromView(child_w, right_sib);
-                    try self.freeNodeView(right_sib);
+                    // COW right_sib first if immutable so shared snapshot child/data refs transfer cleanly!
+                    const right_w = try self.cowNode(right_sib.bytenr());
+                    try self.appendItemsFromView(child_w, .{ .mutable = right_w });
+                    try self.freeNodeView(.{ .mutable = right_w });
                     parent.key_ptrs.items[idx] = .{
                         .key = child_w.firstKey(),
                         .blockptr = child_w.header.bytenr,

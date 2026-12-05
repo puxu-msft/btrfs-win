@@ -213,13 +213,27 @@ public static class Checksums
     public static ulong NameHash(ReadOnlySpan<byte> name) => Crc32cUpdateRaw(0xFFFFFFFEu, name);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong ExtRefHash(ulong parentObjectId, ReadOnlySpan<byte> name)
+    {
+        Span<byte> pBuf = stackalloc byte[8];
+        BinaryPrimitives.WriteUInt64LittleEndian(pBuf, parentObjectId);
+        uint crc = Crc32cUpdateRaw(0xFFFFFFFEu, pBuf);
+        return Crc32cUpdateRaw(crc, name);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong ExtentDataRefHash(ulong root, ulong objectId, ulong offset)
     {
+        // Linux fs/btrfs/extent-tree.c hash_extent_data_ref:
+        // high_crc = crc32c(~0, le64(root)), low_crc = crc32c(crc32c(~0, le64(owner)), le64(offset)),
+        // return ((u64)high_crc << 31) ^ (u64)low_crc.
         Span<byte> buf = stackalloc byte[24];
         BinaryPrimitives.WriteUInt64LittleEndian(buf[0..8], root);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[8..16], objectId);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[16..24], offset);
-        return Crc32cUpdateRaw(0xFFFFFFFEu, buf);
+        uint highCrc = Crc32cUpdateRaw(0xFFFFFFFFu, buf[0..8]);
+        uint lowCrc = Crc32cUpdateRaw(0xFFFFFFFFu, buf[8..24]);
+        return ((ulong)highCrc << 31) ^ (ulong)lowCrc;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

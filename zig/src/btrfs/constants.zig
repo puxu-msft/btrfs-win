@@ -26,6 +26,8 @@ pub const uuid_tree_objectid: u64 = 9;
 pub const free_space_tree_objectid: u64 = 10;
 pub const block_group_tree_objectid: u64 = 11;
 
+pub const tree_log_objectid: u64 = ~@as(u64, 5); // -6 (root of log trees)
+
 pub const dev_items_objectid: u64 = 1;
 pub const first_chunk_tree_objectid: u64 = 256;
 pub const first_free_objectid: u64 = 256;
@@ -64,7 +66,12 @@ pub const free_space_bitmap_key: u8 = 200;
 pub const dev_extent_key: u8 = 204;
 pub const dev_item_key: u8 = 216;
 pub const chunk_item_key: u8 = 228;
+pub const uuid_key_subvol: u8 = 251;
+pub const uuid_key_received_subvol: u8 = 252;
 pub const string_item_key: u8 = 253;
+
+// Maximum uncompressed window per Btrfs compressed regular extent (128 KiB).
+pub const max_compressed_extent: u64 = 128 * 1024;
 
 // Checksum algorithms.
 pub const csum_type_crc32c: u16 = 0;
@@ -177,6 +184,8 @@ pub const root_item_size_v1: usize = 239;
 pub const root_item_size_v2: usize = 439;
 pub const dir_item_hdr_size: usize = 30;
 pub const inode_ref_hdr_size: usize = 10;
+pub const inode_extref_hdr_size: usize = 18;
+pub const root_ref_hdr_size: usize = 18;
 pub const file_extent_inline_offset: usize = 21;
 pub const file_extent_reg_size: usize = 53;
 pub const chunk_fixed_size: usize = 48;

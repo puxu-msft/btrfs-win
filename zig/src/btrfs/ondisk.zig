@@ -938,6 +938,50 @@ pub const BlockGroupItem = struct {
     }
 };
 
+/// One INODE_EXTREF entry (18 bytes + name; borrows name slice from underlying item payload).
+pub const InodeExtRef = struct {
+    parent_objectid: u64 = 0,
+    index: u64 = 0,
+    name: []const u8 = &.{},
+
+    pub fn parseAll(allocator: std.mem.Allocator, b: []const u8) ParseError![]InodeExtRef {
+        var list: std.ArrayList(InodeExtRef) = .empty;
+        errdefer list.deinit(allocator);
+        var pos: usize = 0;
+        while (pos < b.len) {
+            if (pos + c.inode_extref_hdr_size > b.len) return ParseError.TooShort;
+            const parent = std.mem.readInt(u64, b[pos..][0..8], .little);
+            const idx = std.mem.readInt(u64, b[pos + 8 ..][0..8], .little);
+            const name_len = std.mem.readInt(u16, b[pos + 16 ..][0..2], .little);
+            pos += c.inode_extref_hdr_size;
+            if (pos + name_len > b.len) return ParseError.TooShort;
+            try list.append(allocator, .{
+                .parent_objectid = parent,
+                .index = idx,
+                .name = b[pos .. pos + name_len],
+            });
+            pos += name_len;
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    pub fn marshalAll(allocator: std.mem.Allocator, refs: []const InodeExtRef) std.mem.Allocator.Error![]u8 {
+        var total: usize = 0;
+        for (refs) |r| total += c.inode_extref_hdr_size + r.name.len;
+        const out = try allocator.alloc(u8, total);
+        var pos: usize = 0;
+        for (refs) |r| {
+            std.mem.writeInt(u64, out[pos..][0..8], r.parent_objectid, .little);
+            std.mem.writeInt(u64, out[pos + 8 ..][0..8], r.index, .little);
+            std.mem.writeInt(u16, out[pos + 16 ..][0..2], @intCast(r.name.len), .little);
+            pos += c.inode_extref_hdr_size;
+            @memcpy(out[pos .. pos + r.name.len], r.name);
+            pos += r.name.len;
+        }
+        return out;
+    }
+};
+
 /// btrfs_root_ref / btrfs_root_backref (18 bytes + name).
 pub const RootRef = struct {
     dirid: u64 = 0,
@@ -953,6 +997,15 @@ pub const RootRef = struct {
             .sequence = std.mem.readInt(u64, b[8..16], .little),
             .name = b[18 .. 18 + name_len],
         };
+    }
+
+    pub fn marshal(self: RootRef, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+        const out = try allocator.alloc(u8, c.root_ref_hdr_size + self.name.len);
+        std.mem.writeInt(u64, out[0..8], self.dirid, .little);
+        std.mem.writeInt(u64, out[8..16], self.sequence, .little);
+        std.mem.writeInt(u16, out[16..18], @intCast(self.name.len), .little);
+        @memcpy(out[18..], self.name);
+        return out;
     }
 };
 

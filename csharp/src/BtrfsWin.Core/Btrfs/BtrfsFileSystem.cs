@@ -85,9 +85,12 @@ internal sealed class FsSnapshot
     public required bool HasFreeSpace { get; init; }
     public required RootItem BlockGroupRoot { get; init; }
     public required bool HasBlockGroup { get; init; }
+    public required RootItem UuidRoot { get; init; }
+    public required bool HasUuidTree { get; init; }
     public required Dictionary<ulong, RootItem> Subvols { get; init; }
     public required Dictionary<BtrfsFileSystem.SubvolLinkKey, ulong> SubvolLinks { get; init; }
     public required ulong DefaultSubvol { get; init; }
+    public Dictionary<ulong, TreeNode>? StagedNodes { get; init; }
 }
 
 internal readonly record struct CompressedExtentKey(ulong DiskBytenr, ulong Generation, ulong DiskNumBytes, byte Algo);
@@ -105,7 +108,12 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private readonly Lock _wbLock = new();
 
     private FsSnapshot _snapshot = null!;
+    private FsSnapshot _committedSnap = null!;
     private SpaceAllocator? _persistentAllocator;
+    private BtrfsTransaction? _stagedTx;
+    private Dictionary<ulong, TreeNode>? _stagedClones;
+    private int _stagedOps;
+    private int _hasStagedTx;
 
     internal readonly ShardedLruCache<ulong, TreeNode> NodeCache;
     private readonly ShardedLruCache<CompressedExtentKey, byte[]> _compressedExtentCache;
@@ -186,6 +194,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasFreeSpace = false,
             BlockGroupRoot = new RootItem(),
             HasBlockGroup = false,
+            UuidRoot = new RootItem(),
+            HasUuidTree = false,
             Subvols = [],
             SubvolLinks = [],
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
@@ -205,7 +215,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
             });
 
         var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid);
+        fs._committedSnap = fullSnap;
         Volatile.Write(ref fs._snapshot, fullSnap);
+        if (!dev.ReadOnly && fullSnap.Sb.LogRoot != 0)
+            fs.RecoverDirtyLogTree();
         return fs;
     }
 
@@ -223,13 +236,15 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasFreeSpace = false,
             BlockGroupRoot = new RootItem(),
             HasBlockGroup = false,
+            UuidRoot = new RootItem(),
+            HasUuidTree = false,
             Subvols = [],
             SubvolLinks = [],
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
         };
 
-        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new();
-        bool hasFreeSpace = false, hasBlockGroup = false;
+        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new(), uuidRoot = new();
+        bool hasFreeSpace = false, hasBlockGroup = false, hasUuidTree = false;
         var subvols = new Dictionary<ulong, RootItem>();
         var subvolLinks = new Dictionary<SubvolLinkKey, ulong>();
 
@@ -255,6 +270,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     case BtrfsConstants.ExtentTreeObjectId: extentRoot = ri; break;
                     case BtrfsConstants.DevTreeObjectId: devRoot = ri; break;
                     case BtrfsConstants.CsumTreeObjectId: csumRoot = ri; break;
+                    case BtrfsConstants.UuidTreeObjectId: uuidRoot = ri; hasUuidTree = true; break;
                     case BtrfsConstants.FreeSpaceTreeObjectId: freeSpaceRoot = ri; hasFreeSpace = true; break;
                     case BtrfsConstants.BlockGroupTreeObjectId: blockGroupRoot = ri; hasBlockGroup = true; break;
                     default:
@@ -296,6 +312,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasFreeSpace = hasFreeSpace,
             BlockGroupRoot = blockGroupRoot,
             HasBlockGroup = hasBlockGroup,
+            UuidRoot = uuidRoot,
+            HasUuidTree = hasUuidTree,
             Subvols = subvols,
             SubvolLinks = subvolLinks,
             DefaultSubvol = defaultSubvol,
@@ -336,12 +354,13 @@ public sealed partial class BtrfsFileSystem : IDisposable
     public Superblock Superblock => CurrentSnapshot().Sb.Clone();
     public ChunkItem[] Chunks => CurrentSnapshot().ChunksMap.Chunks;
     public ulong DefaultSubvolId => CurrentSnapshot().DefaultSubvol;
+    public bool HasDirtyLogTree => CurrentSnapshot().Sb.LogRoot != 0;
 
     private void OnBackgroundFlushTimer(object? state)
     {
         if (Volatile.Read(ref _disposed) != 0)
             return;
-        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
+        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
             return;
         if (Interlocked.CompareExchange(ref _bgFlushRunning, 1, 0) != 0)
             return;
@@ -394,6 +413,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal TreeNode ReadNodeSnap(FsSnapshot snap, ulong logical)
     {
+        if (snap.StagedNodes is { } staged && staged.TryGetValue(logical, out var stagedNode))
+            return stagedNode;
         if (NodeCache.TryGet(logical, out var cached))
             return cached;
         return ReadNodeMissSnap(snap, logical);
@@ -1709,6 +1730,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (!ReadOnly)
             Flush();
 
+        if (!ReadOnly && (Volatile.Read(ref _hasDirtyData) != 0 || Volatile.Read(ref _hasStagedTx) != 0))
+            Flush();
         var snap = CurrentSnapshot();
         var report = new VerifyReport();
         var visited = new HashSet<ulong>();
@@ -1727,6 +1750,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         CheckRoot(snap.CsumRoot.Bytenr);
         if (snap.HasFreeSpace) CheckRoot(snap.FreeSpaceRoot.Bytenr);
         if (snap.HasBlockGroup) CheckRoot(snap.BlockGroupRoot.Bytenr);
+        if (snap.HasUuidTree) CheckRoot(snap.UuidRoot.Bytenr);
 
         ulong sectorSize = snap.Sb.SectorSize;
         foreach (var (_, ri) in snap.Subvols)

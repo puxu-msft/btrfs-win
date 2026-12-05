@@ -124,6 +124,8 @@ type FS struct {
 	extentRoot     RootItem
 	devRoot        RootItem
 	csumRoot       RootItem
+	uuidRoot       RootItem
+	hasUUIDTree    bool
 	freeSpaceRoot  RootItem
 	hasFreeSpace   bool
 	blockGroupRoot RootItem
@@ -134,6 +136,9 @@ type FS struct {
 	// Valid subvolume mount links from ROOT_BACKREF: (parentSubvol, dirID, name) -> childSubvolID
 	subvolLinks   map[subvolLinkKey]uint64
 	defaultSubvol uint64
+
+	// Default compression algorithm for new writes (CompressNone|CompressZlib|CompressLZO|CompressZstd)
+	defaultCompress uint8
 
 	// Concurrent sharded LRU caches (safe under RLock without taking mu.Lock)
 	nodeCache *shardedNodeCache
@@ -205,6 +210,11 @@ func Open(dev blockdev.Device) (*FS, error) {
 	}
 
 	if !fs.readOnly {
+		if fs.sb.LogRoot != 0 {
+			if err := fs.recoverLogRootLocked(); err != nil {
+				return nil, fmt.Errorf("btrfs: recover dirty log_root: %w", err)
+			}
+		}
 		fs.bgStop = make(chan struct{})
 		fs.bgDone = make(chan struct{})
 		go fs.bgFlusher()
@@ -228,6 +238,26 @@ func (fs *FS) bgFlusher() {
 			fs.mu.Unlock()
 		}
 	}
+}
+
+// SetCompression sets the default transparent compression algorithm for subsequent file writes.
+func (fs *FS) SetCompression(algo uint8) error {
+	switch algo {
+	case CompressNone, CompressZlib, CompressLZO, CompressZstd:
+		fs.mu.Lock()
+		fs.defaultCompress = algo
+		fs.mu.Unlock()
+		return nil
+	default:
+		return fmt.Errorf("btrfs: unsupported compression algorithm %d", algo)
+	}
+}
+
+// Compression returns the current default transparent compression algorithm.
+func (fs *FS) Compression() uint8 {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.defaultCompress
 }
 
 // SetSyncMode switches between writeback group-commit mode (false, default) and
@@ -344,6 +374,7 @@ func (fs *FS) loadRootTree() error {
 
 	fs.subvols = make(map[uint64]RootItem)
 	fs.subvolLinks = make(map[subvolLinkKey]uint64)
+	fs.hasUUIDTree = false
 	fs.hasFreeSpace = false
 	fs.hasBlockGroup = false
 
@@ -374,6 +405,9 @@ func (fs *FS) loadRootTree() error {
 			fs.devRoot = ri
 		case CsumTreeObjectID:
 			fs.csumRoot = ri
+		case UUIDTreeObjectID:
+			fs.uuidRoot = ri
+			fs.hasUUIDTree = true
 		case FreeSpaceTreeObjectID:
 			fs.freeSpaceRoot = ri
 			fs.hasFreeSpace = true
@@ -1448,6 +1482,37 @@ func (fs *FS) lookupDataCsumsInto(csumRoot, logical uint64, numSectors, csumSz i
 		}
 	}
 	return nil
+}
+
+// FileExtents returns the on-disk FileExtent items for regular file p (flushing dirty data first if writable).
+func (fs *FS) FileExtents(p string) ([]FileExtent, error) {
+	if !fs.readOnly {
+		if err := fs.Sync(); err != nil {
+			return nil, err
+		}
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	r, err := fs.resolvePath(fs.defaultSubvol, p)
+	if err != nil {
+		return nil, err
+	}
+	rootBytenr, ok := fs.liveSubvolRootLocked(r.subvolID)
+	if !ok {
+		return nil, fmt.Errorf("%w: subvolume %d", ErrNotFound, r.subvolID)
+	}
+	var exts []FileExtent
+	minKey := DiskKey{ObjectID: r.ino, Type: ExtentDataKey, Offset: 0}
+	maxKey := DiskKey{ObjectID: r.ino, Type: ExtentDataKey, Offset: math.MaxUint64}
+	err = fs.ScanRange(rootBytenr, minKey, maxKey, func(item LeafItem) error {
+		fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+		if err != nil {
+			return err
+		}
+		exts = append(exts, fe)
+		return nil
+	})
+	return exts, err
 }
 
 // BlockGroups returns all block groups (reading from BLOCK_GROUP_TREE or EXTENT_TREE as appropriate).

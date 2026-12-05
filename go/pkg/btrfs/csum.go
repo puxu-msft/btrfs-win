@@ -94,3 +94,8 @@ func NameHash(name []byte) uint64 {
 	// Passing crc=1 means ^crc = ^1 = 0xfffffffe, so inverting the return yields raw_crc32c(~1, name).
 	return uint64(^crc32.Update(1, crc32cTable, name))
 }
+
+// ExtRefHash computes the Btrfs INODE_EXTREF_KEY offset hash: raw crc32c((u32)parentObjectID, name) without final invert.
+func ExtRefHash(parentObjectID uint64, name []byte) uint64 {
+	return uint64(^crc32.Update(^uint32(parentObjectID), crc32cTable, name))
+}

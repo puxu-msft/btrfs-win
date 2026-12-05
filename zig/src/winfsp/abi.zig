@@ -8,9 +8,25 @@ pub const BOOLEAN = u8;
 // NTSTATUS constants used by WinFsp callbacks.
 pub const status_success: NTSTATUS = 0x00000000;
 pub const status_buffer_overflow: NTSTATUS = 0x80000005;
-pub const status_end_of_file: NTSTATUS = 0xC0000011;
 pub const status_invalid_parameter: NTSTATUS = 0xC000000D;
+pub const status_invalid_device_request: NTSTATUS = 0xC0000010;
+pub const status_end_of_file: NTSTATUS = 0xC0000011;
 pub const status_access_denied: NTSTATUS = 0xC0000022;
+pub const status_buffer_too_small: NTSTATUS = 0xC0000023;
+
+// Windows FSCTL / WinFsp IOCTL codes for zero-copy Reflink extent cloning.
+pub const fsctl_duplicate_extents_to_file: u32 = 0x00098344;
+// Custom METHOD_BUFFERED DeviceControl codes (DeviceType bit 0x8000 set so WinFsp FSD forwards them).
+pub const ioctl_btrfs_duplicate_extents: u32 = 0x80098344;
+pub const ioctl_btrfs_clone_range: u32 = 0x80422004;
+
+/// Windows DUPLICATE_EXTENTS_DATA (32 bytes on x64).
+pub const DuplicateExtentsData = extern struct {
+    file_handle: u64 = 0,
+    source_file_offset: i64 = 0,
+    target_file_offset: i64 = 0,
+    byte_count: i64 = 0,
+};
 pub const status_object_name_invalid: NTSTATUS = 0xC0000033;
 pub const status_object_name_not_found: NTSTATUS = 0xC0000034;
 pub const status_object_name_collision: NTSTATUS = 0xC0000035;
@@ -178,7 +194,7 @@ pub const FileSystemInterface = extern struct {
     delete_reparse_point: ?*const anyopaque = null, // 22
     get_stream_info: ?*const anyopaque = null, // 23
     get_dir_info_by_name: ?*const anyopaque = null, // 24
-    control: ?*const anyopaque = null, // 25
+    control: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32) callconv(.winapi) NTSTATUS = null, // 25
     set_delete: ?*const anyopaque = null, // 26
     create_ex: ?*const anyopaque = null, // 27
     overwrite_ex: ?*const anyopaque = null, // 28
@@ -242,7 +258,12 @@ comptime {
 
         std.debug.assert(@sizeOf(FileSystemInterface) == 512);
         std.debug.assert(@offsetOf(FileSystemInterface, "read_directory") == 18 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "control") == 25 * 8);
         std.debug.assert(@offsetOf(FileSystemInterface, "dispatcher_stopped") == 32 * 8);
+        std.debug.assert(@sizeOf(DuplicateExtentsData) == 32);
+        std.debug.assert(@offsetOf(DuplicateExtentsData, "source_file_offset") == 8);
+        std.debug.assert(@offsetOf(DuplicateExtentsData, "target_file_offset") == 16);
+        std.debug.assert(@offsetOf(DuplicateExtentsData, "byte_count") == 24);
 
         std.debug.assert(@sizeOf(FileSystem) == 792);
         std.debug.assert(@offsetOf(FileSystem, "user_context") == 8);

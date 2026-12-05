@@ -37,14 +37,19 @@ type ExtentItem struct {
 	InlineRefs []ExtentInlineRef
 }
 
-// ExtentDataRefHash computes the Btrfs keyed EXTENT_DATA_REF_KEY offset hash:
-// crc32c(~1, root || objectid || offset) without final invert.
+// ExtentDataRefHash computes the exact Linux 64-bit Btrfs hash_extent_data_ref(root, objectid, offset):
+//   high = raw_crc32c(~0, LE64(root))
+//   low  = raw_crc32c(raw_crc32c(~0, LE64(objectid)), LE64(offset))
+//   hash = (uint64(high) << 31) ^ uint64(low)
 func ExtentDataRefHash(root, objectid, offset uint64) uint64 {
-	var buf [24]byte
-	binary.LittleEndian.PutUint64(buf[0:8], root)
-	binary.LittleEndian.PutUint64(buf[8:16], objectid)
-	binary.LittleEndian.PutUint64(buf[16:24], offset)
-	return uint64(^crc32.Update(1, crc32cTable, buf[:]))
+	var b [8]byte
+	binary.LittleEndian.PutUint64(b[:], root)
+	high := ^crc32.Update(0, crc32cTable, b[:])
+	binary.LittleEndian.PutUint64(b[:], objectid)
+	low := ^crc32.Update(0, crc32cTable, b[:])
+	binary.LittleEndian.PutUint64(b[:], offset)
+	low = ^crc32.Update(^low, crc32cTable, b[:])
+	return (uint64(high) << 31) ^ uint64(low)
 }
 
 func inlineRefSortOffset(r ExtentInlineRef) uint64 {
@@ -59,7 +64,8 @@ func sortInlineRefs(refs []ExtentInlineRef) {
 		if refs[i].Type != refs[j].Type {
 			return refs[i].Type < refs[j].Type
 		}
-		return inlineRefSortOffset(refs[i]) < inlineRefSortOffset(refs[j])
+		// Btrfs on-disk convention: ascending by ref type, descending by ref offset/hash within same type.
+		return inlineRefSortOffset(refs[i]) > inlineRefSortOffset(refs[j])
 	})
 }
 
@@ -273,5 +279,18 @@ func MarshalKeyedExtentDataRef(r ExtentInlineRef) []byte {
 	binary.LittleEndian.PutUint64(b[8:16], r.DataObjectID)
 	binary.LittleEndian.PutUint64(b[16:24], r.DataOffset)
 	binary.LittleEndian.PutUint32(b[24:28], r.DataCount)
+	return b
+}
+
+func ParseKeyedSharedDataRef(b []byte) (uint32, error) {
+	if len(b) < 4 {
+		return 0, fmt.Errorf("btrfs: keyed shared_data_ref too short (%d)", len(b))
+	}
+	return binary.LittleEndian.Uint32(b[0:4]), nil
+}
+
+func MarshalKeyedSharedDataRef(count uint32) []byte {
+	b := make([]byte, 4)
+	binary.LittleEndian.PutUint32(b[0:4], count)
 	return b
 }

@@ -10,7 +10,13 @@ public static class WinFspAbi
     public const uint StatusBufferOverflow = 0x80000005u;
     public const uint StatusEndOfFile = 0xC0000011u;
     public const uint StatusInvalidParameter = 0xC000000Du;
+    public const uint StatusInvalidDeviceRequest = 0xC0000010u;
     public const uint StatusAccessDenied = 0xC0000022u;
+
+    // Windows FSCTL / IOCTL codes for reflink extent cloning
+    public const uint FsctlDuplicateExtentsToFile = 0x00098344u;
+    public const uint IoctlBtrfsDuplicateExtents = 0x80098344u;
+    public const uint IoctlBtrfsCloneRange = 0x80422004u;
     public const uint StatusObjectNameInvalid = 0xC0000033u;
     public const uint StatusObjectNameNotFound = 0xC0000034u;
     public const uint StatusObjectNameCollision = 0xC0000035u;
@@ -250,6 +256,16 @@ public struct FspFileInfo
     public ulong IndexNumber;
     public uint HardLinks;
     public uint EaSize;
+}
+
+/// <summary>Matches Windows DUPLICATE_EXTENTS_DATA (32 bytes on x64).</summary>
+[StructLayout(LayoutKind.Sequential)]
+public struct DuplicateExtentsData
+{
+    public nint FileHandle;
+    public long SourceFileOffset;
+    public long TargetFileOffset;
+    public long ByteCount;
 }
 
 /// <summary>Matches FSP_FSCTL_OPEN_FILE_INFO (88 bytes on x64).</summary>

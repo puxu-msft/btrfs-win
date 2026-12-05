@@ -32,6 +32,7 @@ pub const FsError = error{
 
 pub const OpenOptions = struct {
     writeback: bool = false,
+    compress: u8 = c.compress_none,
     dirty_threshold_bytes: usize = 16 * 1024 * 1024, // 16 MiB batch commit threshold
     node_cache_entries: usize = cache.ShardedNodeCache.default_max_entries,
     comp_cache_bytes: usize = cache.CompressedExtentCache.default_max_bytes,
@@ -315,6 +316,10 @@ pub const FS = struct {
     has_free_space: bool = false,
     block_group_root: ondisk.RootItem = .{},
     has_block_group: bool = false,
+    uuid_root: ondisk.RootItem = .{},
+    has_uuid_tree: bool = false,
+    default_compress: u8 = c.compress_none,
+    recovered_dirty_log: bool = false,
 
     subvols: std.AutoHashMapUnmanaged(u64, ondisk.RootItem) = .empty,
     subvol_links: std.HashMapUnmanaged(SubvolLinkKey, u64, SubvolLinkContext, 80) = .empty,
@@ -370,6 +375,7 @@ pub const FS = struct {
             .chunks = chunk.ChunkMap.init(allocator, sb.dev_item.devid),
             .node_cache = node_cache,
             .comp_cache = comp_cache,
+            .default_compress = opts.compress,
             .writeback_enabled = opts.writeback and !dev.readOnly(),
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
         };
@@ -379,6 +385,10 @@ pub const FS = struct {
         try self.chunks.loadSysChunkArray(sb.sys_chunk_array[0..sb.sys_chunk_array_size]);
         try self.loadChunkTreeLocked();
         try self.loadRootTreeLocked();
+        if (!self.read_only and self.sb.log_root != 0) {
+            try subvol_ops.recoverLogTreeLocked(self);
+            self.recovered_dirty_log = true;
+        }
         return self;
     }
 
@@ -386,6 +396,18 @@ pub const FS = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         self.writeback_enabled = enabled and !self.read_only;
+    }
+
+    pub fn setDefaultCompress(self: *FS, algo: u8) void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        self.default_compress = algo;
+    }
+
+    pub fn hasDirtyLog(self: *FS) bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return self.sb.log_root != 0;
     }
 
     pub fn close(self: *FS) void {
@@ -690,6 +712,22 @@ pub const FS = struct {
         self.subvol_links.clearRetainingCapacity();
     }
 
+    pub fn putSubvolLinkLocked(self: *FS, parent_subvol: u64, dir_id: u64, name: []const u8, child_subvol: u64) std.mem.Allocator.Error!void {
+        const dup = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(dup);
+        const lk: SubvolLinkKey = .{ .parent_subvol = parent_subvol, .dir_id = dir_id, .name = dup };
+        if (try self.subvol_links.fetchPut(self.allocator, lk, child_subvol)) |old| {
+            self.allocator.free(old.key.name);
+        }
+    }
+
+    pub fn removeSubvolLinkLocked(self: *FS, parent_subvol: u64, dir_id: u64, name: []const u8) void {
+        const lk: SubvolLinkKey = .{ .parent_subvol = parent_subvol, .dir_id = dir_id, .name = name };
+        if (self.subvol_links.fetchRemove(lk)) |old| {
+            self.allocator.free(old.key.name);
+        }
+    }
+
     pub fn superblock(self: *FS) ondisk.Superblock {
         self.lock.lockShared();
         defer self.lock.unlockShared();
@@ -742,6 +780,7 @@ pub const FS = struct {
         self.clearSubvolLinks();
         self.has_free_space = false;
         self.has_block_group = false;
+        self.has_uuid_tree = false;
 
         const min_key: ondisk.DiskKey = .{ .objectid = 0, .key_type = 0, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = std.math.maxInt(u64), .key_type = std.math.maxInt(u8), .offset = std.math.maxInt(u64) };
@@ -776,6 +815,10 @@ pub const FS = struct {
                     c.block_group_tree_objectid => {
                         ctx.fs.block_group_root = ri;
                         ctx.fs.has_block_group = true;
+                    },
+                    c.uuid_tree_objectid => {
+                        ctx.fs.uuid_root = ri;
+                        ctx.fs.has_uuid_tree = true;
                     },
                     else => {
                         if (item.key.objectid == c.fs_tree_objectid or
@@ -1797,6 +1840,7 @@ pub const FS = struct {
         try checkRoot(self, &visited, &report, self.csum_root.bytenr);
         if (self.has_free_space) try checkRoot(self, &visited, &report, self.free_space_root.bytenr);
         if (self.has_block_group) try checkRoot(self, &visited, &report, self.block_group_root.bytenr);
+        if (self.has_uuid_tree) try checkRoot(self, &visited, &report, self.uuid_root.bytenr);
 
         const sector_size: u64 = self.sb.sectorsize;
         var sv_it = self.subvols.iterator();
@@ -1967,9 +2011,80 @@ pub const FS = struct {
         return @min(m, 2048);
     }
 
-    // --- Single-Device COW Write & Writeback Operations ---
+    // --- Extended Attribute Read Operations ---
+
+    pub fn listXattrs(self: *FS, allocator: std.mem.Allocator, p: []const u8) ![][]u8 {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+
+        var r = try self.resolvePathLocked(allocator, self.default_subvol, p);
+        defer r.deinit(allocator);
+        if (r.is_empty_subvol_stub) return try allocator.alloc([]u8, 0);
+
+        const ri = self.subvols.get(r.subvol_id) orelse return FsError.NotFound;
+        var names: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (names.items) |n| allocator.free(n);
+            names.deinit(allocator);
+        }
+
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            list: *std.ArrayList([]u8),
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                const dis = try ondisk.DirItem.parseAll(ctx.alloc, item.data);
+                defer ctx.alloc.free(dis);
+                for (dis) |di| {
+                    try ctx.list.append(ctx.alloc, try ctx.alloc.dupe(u8, di.name));
+                }
+            }
+        };
+        var ctx: Ctx = .{ .alloc = allocator, .list = &names };
+        try self.scanRange(
+            ri.bytenr,
+            .{ .objectid = r.ino, .key_type = c.xattr_item_key, .offset = 0 },
+            .{ .objectid = r.ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
+            &ctx,
+            Ctx.onItem,
+        );
+        std.mem.sort([]u8, names.items, {}, struct {
+            fn lt(_: void, a: []u8, b: []u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lt);
+        return names.toOwnedSlice(allocator);
+    }
+
+    pub fn getXattr(self: *FS, allocator: std.mem.Allocator, p: []const u8, name: []const u8) ![]u8 {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+
+        var r = try self.resolvePathLocked(allocator, self.default_subvol, p);
+        defer r.deinit(allocator);
+        if (r.is_empty_subvol_stub) return FsError.NotFound;
+
+        const ri = self.subvols.get(r.subvol_id) orelse return FsError.NotFound;
+        const xkey: ondisk.DiskKey = .{
+            .objectid = r.ino,
+            .key_type = c.xattr_item_key,
+            .offset = csum.nameHash(name),
+        };
+        const hit = (try self.search(ri.bytenr, xkey)) orelse return FsError.NotFound;
+        defer hit.deinit();
+        const dis = try ondisk.DirItem.parseAll(allocator, hit.data);
+        defer allocator.free(dis);
+        for (dis) |di| {
+            if (std.mem.eql(u8, di.name, name)) {
+                return try allocator.dupe(u8, di.data);
+            }
+        }
+        return FsError.NotFound;
+    }
+
+    // --- Single-Device COW Write, Subvolume, Reflink & Writeback Operations ---
 
     const write_ops = @import("write.zig");
+    const subvol_ops = @import("subvol.zig");
 
     pub fn createFile(self: *FS, p: []const u8, mode: u32) !void {
         return write_ops.createFile(self, p, mode);
@@ -1979,6 +2094,42 @@ pub const FS = struct {
     }
     pub fn writeFile(self: *FS, p: []const u8, data: []const u8, mode: u32) !void {
         return write_ops.writeFile(self, p, data, mode);
+    }
+    pub fn writeFileWithOptions(self: *FS, p: []const u8, data: []const u8, mode: u32, opts: write_ops.WriteOpts) !void {
+        return write_ops.writeFileWithOptions(self, p, data, mode, opts);
+    }
+    pub fn link(self: *FS, existing_path: []const u8, new_link_path: []const u8) !void {
+        return write_ops.link(self, existing_path, new_link_path);
+    }
+    pub fn setXattr(self: *FS, p: []const u8, name: []const u8, value: []const u8) !void {
+        return write_ops.setXattr(self, p, name, value);
+    }
+    pub fn removeXattr(self: *FS, p: []const u8, name: []const u8) !void {
+        return write_ops.removeXattr(self, p, name);
+    }
+    pub fn chattr(self: *FS, p: []const u8, spec: []const u8) !void {
+        return write_ops.chattr(self, p, spec);
+    }
+    pub fn createSubvolume(self: *FS, p: []const u8) !u64 {
+        return subvol_ops.createSubvolume(self, p);
+    }
+    pub fn createSnapshot(self: *FS, src_path: []const u8, dst_path: []const u8, read_only: bool) !u64 {
+        return subvol_ops.createSnapshot(self, src_path, dst_path, read_only);
+    }
+    pub fn deleteSubvolume(self: *FS, p: []const u8) !void {
+        return subvol_ops.deleteSubvolume(self, p);
+    }
+    pub fn setSubvolumeReadOnly(self: *FS, p: []const u8, read_only: bool) !void {
+        return subvol_ops.setSubvolumeReadOnly(self, p, read_only);
+    }
+    pub fn cloneFile(self: *FS, src_path: []const u8, dst_path: []const u8) !void {
+        return subvol_ops.cloneFile(self, src_path, dst_path);
+    }
+    pub fn cloneRange(self: *FS, src_path: []const u8, dst_path: []const u8, src_off: u64, dst_off: u64, length: u64) !void {
+        return subvol_ops.cloneRange(self, src_path, dst_path, src_off, dst_off, length);
+    }
+    pub fn cloneRangeByIno(self: *FS, src_subvol: u64, src_ino: u64, dst_subvol: u64, dst_ino: u64, src_off: u64, dst_off: u64, length: u64) !void {
+        return subvol_ops.cloneRangeByIno(self, src_subvol, src_ino, dst_subvol, dst_ino, src_off, dst_off, length);
     }
     pub fn writeAt(self: *FS, p: []const u8, data: []const u8, off: u64) !usize {
         return write_ops.writeAt(self, p, data, off);

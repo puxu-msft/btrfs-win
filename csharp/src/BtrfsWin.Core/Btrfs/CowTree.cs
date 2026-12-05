@@ -11,16 +11,24 @@ internal sealed class CowTree
     public ulong Root { get; set; }
     public byte Level { get; set; }
     public ulong BytesUsed { get; set; }
+    public ulong RootLastSnapshot { get; set; }
     public bool Dirty { get; set; }
 
-    public CowTree(BtrfsTransaction tx, ulong owner, ulong root, byte level, ulong bytesUsed)
+    public CowTree(BtrfsTransaction tx, ulong owner, ulong root, byte level, ulong bytesUsed, ulong rootLastSnapshot = 0)
     {
         Tx = tx;
         Owner = owner;
         Root = root;
         Level = level;
         BytesUsed = bytesUsed;
+        RootLastSnapshot = rootLastSnapshot;
     }
+
+    private bool IsSubvolTree => Owner == BtrfsConstants.FsTreeObjectId || Owner >= BtrfsConstants.FirstFreeObjectId;
+
+    private bool MightNodeBeShared(TreeNode node) =>
+        IsSubvolTree && node.Header.Generation != Tx.Gen &&
+        (node.Header.Owner != Owner || node.Header.Generation <= RootLastSnapshot);
 
     private int MaxLeafPayload => (int)Tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize;
     private int MaxKeyPtrs => ((int)Tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize) / BtrfsConstants.KeyPtrSize;
@@ -36,7 +44,7 @@ internal sealed class CowTree
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private TreeNode ReadNode(ulong bytenr)
+    internal TreeNode ReadNode(ulong bytenr)
     {
         if (Tx.DirtyNodes.TryGetValue(bytenr, out var dirty))
             return dirty;
@@ -49,6 +57,7 @@ internal sealed class CowTree
         if (orig.Header.Generation == Tx.Gen)
         {
             Tx.DirtyNodes[bytenr] = orig;
+            Tx.LastOpTouchedNodes.Add(bytenr);
             Dirty = true;
             return orig;
         }
@@ -63,10 +72,127 @@ internal sealed class CowTree
         cloned.Header.ChunkTreeUuid = (byte[])Tx.BaseSnap.ChunkTreeUuid.Clone();
 
         Tx.DirtyNodes[newBytenr] = cloned;
+        Tx.LastOpTouchedNodes.Add(newBytenr);
         Tx.QueueTreeAlloc(newBytenr, Owner, cloned.Header.Level, cloned.FirstKey());
-        Tx.QueueTreeFree(bytenr, Owner, orig.Header.Level, orig.Header.Generation);
+
+        if (!MightNodeBeShared(orig))
+        {
+            // Fast path: 100% exclusive normal node owned by Owner (zero EXTENT_TREE overhead!).
+            Tx.QueueTreeFree(bytenr, Owner, orig.Header.Level, orig.Header.Generation);
+            Dirty = true;
+            return cloned;
+        }
+
+        var (origRefs, origFullBackref, _) = Tx.InspectTreeExtent(bytenr);
+        if (origRefs <= 1 && !origFullBackref && orig.Header.Owner == Owner)
+        {
+            Tx.QueueTreeFree(bytenr, Owner, orig.Header.Level, orig.Header.Generation);
+        }
+        else if (origRefs > 1 && !origFullBackref && orig.Header.Owner == Owner)
+        {
+            // Original owner leaves a shared block: cloned inherits Owner's normal child/data refs,
+            // while orig converts to FULL_BACKREF so remaining snapshots share via SHARED_*_REF(orig).
+            AddChildSharedRefs(orig, bytenr);
+            Tx.QueueTreeMarkFullBackref(bytenr);
+            Tx.QueueTreeFree(bytenr, Owner, orig.Header.Level, orig.Header.Generation);
+        }
+        else
+        {
+            // Foreign-owned or FULL_BACKREF node: cloned receives Owner's normal child/data refs.
+            AddChildNormalRefs(cloned, Owner);
+            Tx.QueueTreeFree(bytenr, Owner, orig.Header.Level, orig.Header.Generation);
+            if (origRefs <= 1)
+            {
+                // orig reached Refs == 0; release its own child/data refs.
+                if (origFullBackref)
+                    RemoveChildSharedRefs(orig, bytenr);
+                else
+                    RemoveChildNormalRefs(orig, orig.Header.Owner);
+            }
+        }
+
         Dirty = true;
         return cloned;
+    }
+
+    private void AddChildNormalRefs(TreeNode node, ulong owner)
+    {
+        if (node.Header.Level == 0)
+        {
+            foreach (var it in node.Items)
+            {
+                if (it.Key.Type != BtrfsConstants.ExtentDataKey) continue;
+                var fe = FileExtent.Parse(it.Key.Offset, it.Span);
+                if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
+                    Tx.QueueDataRefAdd(fe.DiskBytenr, fe.DiskNumBytes, owner, it.Key.ObjectId, unchecked(fe.FileOffset - fe.Offset));
+            }
+        }
+        else
+        {
+            byte childLvl = (byte)(node.Header.Level - 1);
+            foreach (var kp in node.KeyPtrs)
+                Tx.QueueTreeRefAdd(kp.BlockPtr, owner, childLvl);
+        }
+    }
+
+    private void RemoveChildNormalRefs(TreeNode node, ulong owner)
+    {
+        if (node.Header.Level == 0)
+        {
+            foreach (var it in node.Items)
+            {
+                if (it.Key.Type != BtrfsConstants.ExtentDataKey) continue;
+                var fe = FileExtent.Parse(it.Key.Offset, it.Span);
+                if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
+                    Tx.QueueDataFree(fe.DiskBytenr, fe.DiskNumBytes, owner, it.Key.ObjectId, unchecked(fe.FileOffset - fe.Offset));
+            }
+        }
+        else
+        {
+            byte childLvl = (byte)(node.Header.Level - 1);
+            foreach (var kp in node.KeyPtrs)
+                Tx.QueueTreeFree(kp.BlockPtr, owner, childLvl, kp.Generation);
+        }
+    }
+
+    private void AddChildSharedRefs(TreeNode node, ulong parentBytenr)
+    {
+        if (node.Header.Level == 0)
+        {
+            foreach (var it in node.Items)
+            {
+                if (it.Key.Type != BtrfsConstants.ExtentDataKey) continue;
+                var fe = FileExtent.Parse(it.Key.Offset, it.Span);
+                if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
+                    Tx.QueueSharedDataRefAdd(fe.DiskBytenr, fe.DiskNumBytes, parentBytenr);
+            }
+        }
+        else
+        {
+            byte childLvl = (byte)(node.Header.Level - 1);
+            foreach (var kp in node.KeyPtrs)
+                Tx.QueueSharedBlockRefAdd(kp.BlockPtr, parentBytenr, childLvl);
+        }
+    }
+
+    private void RemoveChildSharedRefs(TreeNode node, ulong parentBytenr)
+    {
+        if (node.Header.Level == 0)
+        {
+            foreach (var it in node.Items)
+            {
+                if (it.Key.Type != BtrfsConstants.ExtentDataKey) continue;
+                var fe = FileExtent.Parse(it.Key.Offset, it.Span);
+                if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
+                    Tx.QueueSharedDataRefFree(fe.DiskBytenr, fe.DiskNumBytes, parentBytenr);
+            }
+        }
+        else
+        {
+            byte childLvl = (byte)(node.Header.Level - 1);
+            foreach (var kp in node.KeyPtrs)
+                Tx.QueueSharedBlockRefFree(kp.BlockPtr, parentBytenr, childLvl, kp.Generation);
+        }
     }
 
     private TreeNode AllocNewNode(byte level)
@@ -86,6 +212,7 @@ internal sealed class CowTree
             },
         };
         Tx.DirtyNodes[bytenr] = node;
+        Tx.LastOpTouchedNodes.Add(bytenr);
         BytesUsed += Tx.BaseSnap.Sb.NodeSize;
         Dirty = true;
         return node;
@@ -95,6 +222,7 @@ internal sealed class CowTree
     {
         ulong bytenr = node.Header.Bytenr;
         Tx.DirtyNodes.Remove(bytenr);
+        Tx.LastOpTouchedNodes.Remove(bytenr);
         Tx.QueueTreeFree(bytenr, Owner, node.Header.Level, node.Header.Generation);
         ulong nodeSize = Tx.BaseSnap.Sb.NodeSize;
         if (BytesUsed >= nodeSize)
@@ -316,6 +444,10 @@ internal sealed class CowTree
 
     public bool Delete(DiskKey key)
     {
+        // Fast read-only existence check so DeleteRec always COWs parents top-down before children!
+        if (!TryGet(key, out _))
+            return false;
+
         var (rootNode, deleted) = DeleteRec(Root, key);
         if (!deleted)
             return false;
@@ -324,6 +456,9 @@ internal sealed class CowTree
         {
             ulong childBytenr = rootNode.KeyPtrs[0].BlockPtr;
             var childNode = ReadNode(childBytenr);
+            // Subvolume root blocks must ALWAYS be exclusive (Refs == 1, Owner == Owner, !FULL_BACKREF).
+            if (MightNodeBeShared(childNode))
+                childNode = CowNode(childBytenr);
             FreeNode(rootNode);
             rootNode = childNode;
         }
@@ -335,41 +470,40 @@ internal sealed class CowTree
 
     private (TreeNode Node, bool Deleted) DeleteRec(ulong bytenr, DiskKey key)
     {
-        var orig = ReadNode(bytenr);
-        if (orig.Header.Level == 0)
+        // Top-down COW ensures parent is always converted from FULL_BACKREF before descending to child.
+        var node = CowNode(bytenr);
+        if (node.Header.Level == 0)
         {
-            int idx = BtrfsFileSystem.LowerBoundItems(CollectionsMarshal.AsSpan(orig.Items), key);
-            if (idx >= orig.Items.Count || orig.Items[idx].Key != key)
-                return (orig, false);
-            var node = CowNode(bytenr);
+            int idx = BtrfsFileSystem.LowerBoundItems(CollectionsMarshal.AsSpan(node.Items), key);
+            if (idx >= node.Items.Count || node.Items[idx].Key != key)
+                return (node, false);
             node.Items.RemoveAt(idx);
             return (node, true);
         }
 
-        if (orig.KeyPtrs.Count == 0)
-            return (orig, false);
+        if (node.KeyPtrs.Count == 0)
+            return (node, false);
 
-        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(CollectionsMarshal.AsSpan(orig.KeyPtrs), key) - 1;
+        int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(CollectionsMarshal.AsSpan(node.KeyPtrs), key) - 1;
         if (childIdx < 0)
-            return (orig, false);
+            return (node, false);
 
-        var (child, deleted) = DeleteRec(orig.KeyPtrs[childIdx].BlockPtr, key);
+        var (child, deleted) = DeleteRec(node.KeyPtrs[childIdx].BlockPtr, key);
         if (!deleted)
-            return (orig, false);
+            return (node, false);
 
-        var parent = CowNode(bytenr);
         bool childEmpty = (child.Header.Level == 0 && child.Items.Count == 0) ||
                           (child.Header.Level > 0 && child.KeyPtrs.Count == 0);
         if (childEmpty)
         {
             FreeNode(child);
-            parent.KeyPtrs.RemoveAt(childIdx);
-            return (parent, true);
+            node.KeyPtrs.RemoveAt(childIdx);
+            return (node, true);
         }
 
-        parent.KeyPtrs[childIdx] = new KeyPtr(child.FirstKey(), child.Header.Bytenr, child.Header.Generation);
-        TryMergeSiblings(parent, childIdx);
-        return (parent, true);
+        node.KeyPtrs[childIdx] = new KeyPtr(child.FirstKey(), child.Header.Bytenr, child.Header.Generation);
+        TryMergeSiblings(node, childIdx);
+        return (node, true);
     }
 
     private void TryMergeSiblings(TreeNode parent, int idx)
@@ -388,7 +522,7 @@ internal sealed class CowTree
             if (idx > 0)
             {
                 var leftSib = ReadNode(parent.KeyPtrs[idx - 1].BlockPtr);
-                if (LeafBytes(leftSib.Items) + childB <= (maxB * 3) / 4)
+                if (!MightNodeBeShared(leftSib) && LeafBytes(leftSib.Items) + childB <= (maxB * 3) / 4)
                 {
                     var leftW = CowNode(leftSib.Header.Bytenr);
                     leftW.Items.AddRange(child.Items);
@@ -401,7 +535,7 @@ internal sealed class CowTree
             if (idx + 1 < parent.KeyPtrs.Count)
             {
                 var rightSib = ReadNode(parent.KeyPtrs[idx + 1].BlockPtr);
-                if (childB + LeafBytes(rightSib.Items) <= (maxB * 3) / 4)
+                if (!MightNodeBeShared(rightSib) && childB + LeafBytes(rightSib.Items) <= (maxB * 3) / 4)
                 {
                     var childW = CowNode(child.Header.Bytenr);
                     childW.Items.AddRange(rightSib.Items);
@@ -420,7 +554,7 @@ internal sealed class CowTree
         if (idx > 0)
         {
             var leftSib = ReadNode(parent.KeyPtrs[idx - 1].BlockPtr);
-            if (leftSib.KeyPtrs.Count + child.KeyPtrs.Count <= (maxP * 3) / 4)
+            if (!MightNodeBeShared(leftSib) && leftSib.KeyPtrs.Count + child.KeyPtrs.Count <= (maxP * 3) / 4)
             {
                 var leftW = CowNode(leftSib.Header.Bytenr);
                 leftW.KeyPtrs.AddRange(child.KeyPtrs);
@@ -428,6 +562,36 @@ internal sealed class CowTree
                 parent.KeyPtrs[idx - 1] = new KeyPtr(leftW.FirstKey(), leftW.Header.Bytenr, leftW.Header.Generation);
                 parent.KeyPtrs.RemoveAt(idx);
             }
+        }
+    }
+
+    /// <summary>
+    /// Returns the leaf node holding <paramref name="target"/> without mutating the tree (used by NOCOW exclusivity check).
+    /// </summary>
+    public bool TryGetLeafNode(DiskKey target, out TreeNode leaf)
+    {
+        ulong cur = Root;
+        while (true)
+        {
+            var node = ReadNode(cur);
+            if (node.Header.Level == 0)
+            {
+                leaf = node;
+                return true;
+            }
+            var ptrs = CollectionsMarshal.AsSpan(node.KeyPtrs);
+            if (ptrs.Length == 0)
+            {
+                leaf = default!;
+                return false;
+            }
+            int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(ptrs, target) - 1;
+            if (childIdx < 0)
+            {
+                leaf = default!;
+                return false;
+            }
+            cur = ptrs[childIdx].BlockPtr;
         }
     }
 }

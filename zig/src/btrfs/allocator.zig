@@ -404,4 +404,26 @@ pub const SpaceAllocator = struct {
             try insertInterval(self.allocator, &bg.pinned, .{ .start = addr, .end = addr + length });
         }
     }
+
+    /// Marks an existing logical range (e.g. replayed from a dirty log tree) as allocated in its block group.
+    pub fn reserveRange(self: *SpaceAllocator, addr: u64, length: u64) !void {
+        if (length == 0) return;
+        const bg = self.findBg(addr) orelse return fs_mod.FsError.CorruptFilesystem;
+        var before: u64 = 0;
+        for (bg.allocated.items) |iv| before += iv.end - iv.start;
+        try insertInterval(self.allocator, &bg.allocated, .{ .start = addr, .end = addr + length });
+        var after: u64 = 0;
+        for (bg.allocated.items) |iv| after += iv.end - iv.start;
+        if (after > before) {
+            bg.item.used += after - before;
+            bg.dirty = true;
+        }
+    }
+
+    /// Pins a range until the current transaction commits (prevents allocating over log tree blocks during replay).
+    pub fn pinRange(self: *SpaceAllocator, addr: u64, length: u64) !void {
+        if (length == 0) return;
+        const bg = self.findBg(addr) orelse return;
+        try insertInterval(self.allocator, &bg.pinned, .{ .start = addr, .end = addr + length });
+    }
 };

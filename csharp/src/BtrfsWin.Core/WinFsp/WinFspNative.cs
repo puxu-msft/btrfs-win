@@ -19,6 +19,7 @@ internal sealed unsafe class WinFspApi
     public delegate* unmanaged[Stdcall]<nint, char*> FsMountPointF { get; }
     public delegate* unmanaged[Stdcall]<nint, uint, void> FsSetGuardStrategyF { get; }
     public delegate* unmanaged[Stdcall]<nint, uint, void> FsSetDebugLogF { get; }
+    public delegate* unmanaged[Stdcall]<uint> FsOperationProcessIdF { get; }
 
     private WinFspApi(nint handle, string loadedPath)
     {
@@ -34,6 +35,7 @@ internal sealed unsafe class WinFspApi
         FsMountPointF = (delegate* unmanaged[Stdcall]<nint, char*>)TryExport(handle, "FspFileSystemMountPointF");
         FsSetGuardStrategyF = (delegate* unmanaged[Stdcall]<nint, uint, void>)TryExport(handle, "FspFileSystemSetOperationGuardStrategyF");
         FsSetDebugLogF = (delegate* unmanaged[Stdcall]<nint, uint, void>)TryExport(handle, "FspFileSystemSetDebugLogF");
+        FsOperationProcessIdF = (delegate* unmanaged[Stdcall]<uint>)TryExport(handle, "FspFileSystemOperationProcessIdF");
     }
 
     public static WinFspApi Load()

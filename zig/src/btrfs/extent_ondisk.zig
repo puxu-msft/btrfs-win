@@ -25,9 +25,10 @@ pub const ExtentInlineRef = struct {
         return self.offset;
     }
 
+    /// Btrfs inline extent refs MUST be sorted by ref_type ASCENDING, and within the same ref_type by sortOffset() DESCENDING!
     pub fn lessThan(_: void, a: ExtentInlineRef, b: ExtentInlineRef) bool {
         if (a.ref_type != b.ref_type) return a.ref_type < b.ref_type;
-        return a.sortOffset() < b.sortOffset();
+        return a.sortOffset() > b.sortOffset();
     }
 };
 

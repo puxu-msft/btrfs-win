@@ -11,23 +11,50 @@ import (
 
 // NTSTATUS constants used by WinFsp callbacks.
 const (
-	StatusSuccess             uint32 = 0x00000000
-	StatusBufferOverflow      uint32 = 0x80000005
-	StatusEndOfFile           uint32 = 0xC0000011
-	StatusInvalidParameter    uint32 = 0xC000000D
-	StatusAccessDenied        uint32 = 0xC0000022
-	StatusObjectNameInvalid   uint32 = 0xC0000033
-	StatusObjectNameNotFound  uint32 = 0xC0000034
-	StatusObjectNameCollision uint32 = 0xC0000035
-	StatusObjectPathNotFound  uint32 = 0xC000003A
-	StatusDiskFull            uint32 = 0xC000007F
-	StatusMediaWriteProtected uint32 = 0xC00000A2
-	StatusFileIsADirectory    uint32 = 0xC00000BA
-	StatusNotSupported        uint32 = 0xC00000BB
-	StatusDirectoryNotEmpty   uint32 = 0xC0000101
-	StatusNotADirectory       uint32 = 0xC0000103
-	StatusInternalError       uint32 = 0xC00000E5
+	StatusSuccess              uint32 = 0x00000000
+	StatusBufferOverflow       uint32 = 0x80000005
+	StatusInvalidParameter     uint32 = 0xC000000D
+	StatusInvalidDeviceRequest uint32 = 0xC0000010
+	StatusEndOfFile            uint32 = 0xC0000011
+	StatusAccessDenied         uint32 = 0xC0000022
+	StatusObjectNameInvalid    uint32 = 0xC0000033
+	StatusObjectNameNotFound   uint32 = 0xC0000034
+	StatusObjectNameCollision  uint32 = 0xC0000035
+	StatusObjectPathNotFound   uint32 = 0xC000003A
+	StatusDiskFull             uint32 = 0xC000007F
+	StatusMediaWriteProtected  uint32 = 0xC00000A2
+	StatusFileIsADirectory     uint32 = 0xC00000BA
+	StatusNotSupported         uint32 = 0xC00000BB
+	StatusDirectoryNotEmpty    uint32 = 0xC0000101
+	StatusNotADirectory        uint32 = 0xC0000103
+	StatusInternalError        uint32 = 0xC00000E5
 )
+
+// Reflink / DeviceControl IOCTL codes.
+const (
+	// Standard Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA)).
+	FsctlDuplicateExtentsToFile uint32 = 0x00098344
+	// WinFsp-forwardable variant with custom device bit 0x8000 set (winfsp-x64.sys requires DEVICE_TYPE & 0x8000 and METHOD_BUFFERED).
+	IoctlBtrfsDuplicateExtents uint32 = 0x80098344
+	// WinFsp-forwardable path-based Btrfs reflink IOCTL: CTL_CODE(0x8000|'B', 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS).
+	IoctlBtrfsCloneRange uint32 = 0x80422004
+)
+
+// DuplicateExtentsData matches Win32 DUPLICATE_EXTENTS_DATA (32 bytes on x64).
+type DuplicateExtentsData struct {
+	FileHandle       uint64
+	SourceFileOffset int64
+	TargetFileOffset int64
+	ByteCount        int64
+}
+
+// BtrfsCloneRangeHeader is the fixed 28-byte header for IoctlBtrfsCloneRange, followed by UTF-16LE source path.
+type BtrfsCloneRangeHeader struct {
+	SourceFileOffset  uint64
+	TargetFileOffset  uint64
+	ByteCount         uint64
+	SourcePathByteLen uint32
+}
 
 // Win32 file attributes.
 const (

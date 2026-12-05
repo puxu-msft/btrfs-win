@@ -10,8 +10,323 @@ namespace BtrfsWin.Core.Btrfs;
 [SkipLocalsInit]
 public static class Compression
 {
+    public const int MaxCompressedExtentBytes = 128 * 1024;
+
     [ThreadStatic]
     private static Decompressor? t_zstdDecompressor;
+
+    [ThreadStatic]
+    private static Compressor? t_zstdCompressor;
+
+    /// <summary>
+    /// Attempts to compress a sector-aligned uncompressed buffer (at most 128 KiB) into <paramref name="dest"/>.
+    /// Returns true only when the sector-aligned compressed output saves at least one full sector compared to
+    /// <paramref name="src"/>; the trailing bytes up to <paramref name="diskNumBytes"/> are zero-filled for CSUM hashing.
+    /// </summary>
+    public static bool TryCompressExtent(
+        byte algo,
+        ReadOnlySpan<byte> src,
+        int sectorSize,
+        Span<byte> dest,
+        out int diskNumBytes)
+    {
+        diskNumBytes = 0;
+        if (algo == BtrfsConstants.CompressNone || src.Length <= sectorSize || src.Length > MaxCompressedExtentBytes)
+            return false;
+
+        int uncompAligned = (int)SpaceAllocator.AlignUp((ulong)src.Length, (uint)sectorSize);
+        int maxAllowed = uncompAligned - sectorSize; // Must save at least 1 full sector.
+        if (maxAllowed <= 0 || dest.Length < maxAllowed)
+            return false;
+
+        int compLen = algo switch
+        {
+            BtrfsConstants.CompressZstd => TryCompressZstd(src, dest[..maxAllowed]),
+            BtrfsConstants.CompressZlib => TryCompressZlib(src, dest[..maxAllowed]),
+            BtrfsConstants.CompressLzo => TryCompressBtrfsLzo(src, dest[..maxAllowed], sectorSize),
+            _ => throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported compression algorithm {algo}"),
+        };
+
+        if (compLen <= 0 || compLen > maxAllowed)
+            return false;
+
+        int aligned = (int)SpaceAllocator.AlignUp((ulong)compLen, (uint)sectorSize);
+        if (aligned >= uncompAligned || aligned > dest.Length)
+            return false;
+
+        if (aligned > compLen)
+            dest.Slice(compLen, aligned - compLen).Clear();
+        diskNumBytes = aligned;
+        return true;
+    }
+
+    private static int TryCompressZstd(ReadOnlySpan<byte> src, Span<byte> dest)
+    {
+        var comp = t_zstdCompressor ??= new Compressor(3);
+        return comp.TryWrap(src, dest, out int written) ? written : -1;
+    }
+
+    private static int TryCompressZlib(ReadOnlySpan<byte> src, Span<byte> dest)
+    {
+        byte[] rented = ArrayPool<byte>.Shared.Rent(dest.Length + 64);
+        try
+        {
+            using var ms = new MemoryStream(rented, 0, dest.Length + 64, writable: true, publiclyVisible: true);
+            using (var zs = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
+            {
+                zs.Write(src);
+            }
+            int written = (int)ms.Position;
+            if (written <= 0 || written > dest.Length)
+                return -1;
+            rented.AsSpan(0, written).CopyTo(dest);
+            return written;
+        }
+        catch (NotSupportedException)
+        {
+            // MemoryStream fixed-capacity overflow -> incompressible
+            return -1;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
+    /// Encodes a buffer into Btrfs-framed LZO1X-1 format (4B totalLen + per-sector 4B segLen + LZO1X-1 stream).
+    /// Respects Btrfs's 4-byte page-boundary padding rule so Linux btrfs.ko decodes it identically.
+    /// </summary>
+    internal static int TryCompressBtrfsLzo(ReadOnlySpan<byte> src, Span<byte> dest, int sectorSize)
+    {
+        if (sectorSize <= 0) sectorSize = 4096;
+        if (dest.Length < 8) return -1;
+
+        int pos = 4;
+        int srcOff = 0;
+        int[] hashTable = ArrayPool<int>.Shared.Rent(4096);
+        try
+        {
+            while (srcOff < src.Length)
+            {
+                int remInPage = sectorSize - (pos % sectorSize);
+                if (remInPage < 4)
+                {
+                    if (pos + remInPage > dest.Length)
+                        return -1;
+                    dest.Slice(pos, remInPage).Clear();
+                    pos += remInPage;
+                }
+                if (pos + 4 >= dest.Length)
+                    return -1;
+
+                int pageLen = Math.Min(sectorSize, src.Length - srcOff);
+                int segStart = pos + 4;
+                int segLen = TryCompressLzo1xPage(src.Slice(srcOff, pageLen), dest[segStart..], hashTable.AsSpan(0, 4096));
+                if (segLen <= 0 || segStart + segLen > dest.Length)
+                    return -1;
+
+                BinaryPrimitives.WriteUInt32LittleEndian(dest.Slice(pos, 4), (uint)segLen);
+                pos = segStart + segLen;
+                srcOff += pageLen;
+            }
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(hashTable);
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(dest[..4], (uint)pos);
+        return pos;
+    }
+
+    private static int TryCompressLzo1xPage(ReadOnlySpan<byte> src, Span<byte> dst, Span<int> hashTable)
+    {
+        int inLen = src.Length;
+        int outCap = dst.Length;
+        if (inLen == 0)
+        {
+            if (outCap < 3) return -1;
+            dst[0] = 0x11;
+            dst[1] = 0x00;
+            dst[2] = 0x00;
+            return 3;
+        }
+
+        hashTable.Fill(-1);
+        ref byte s = ref MemoryMarshal.GetReference(src);
+        ref byte d = ref MemoryMarshal.GetReference(dst);
+
+        int ip = 0;
+        int litStart = 0;
+        int op = 0;
+        int prevTrailPos = -1;
+        int inLimit = inLen - 5; // Keep safe 4-byte lookahead + tail
+
+        static bool EmitExtLen(ref byte dRef, int cap, ref int curOp, int rem)
+        {
+            while (rem > 255)
+            {
+                if (curOp >= cap) return false;
+                Unsafe.Add(ref dRef, curOp++) = 0;
+                rem -= 255;
+            }
+            if (curOp >= cap) return false;
+            Unsafe.Add(ref dRef, curOp++) = (byte)rem;
+            return true;
+        }
+
+        static bool EmitLiterals(ref byte sRef, ref byte dRef, int cap, int prevTrail, ref int curOp, int start, int count)
+        {
+            if (count <= 0)
+                return true;
+
+            if (prevTrail < 0)
+            {
+                // Very first literal run at start of stream.
+                if (count <= 238)
+                {
+                    if (curOp + 1 + count > cap) return false;
+                    Unsafe.Add(ref dRef, curOp++) = (byte)(count + 17);
+                }
+                else
+                {
+                    if (curOp >= cap) return false;
+                    Unsafe.Add(ref dRef, curOp++) = 0;
+                    if (!EmitExtLen(ref dRef, cap, ref curOp, count - 18)) return false;
+                    if (curOp + count > cap) return false;
+                }
+            }
+            else if (count <= 3)
+            {
+                // Encode 1..3 trailing literals in previous match's low 2 bits.
+                if (curOp + count > cap) return false;
+                Unsafe.Add(ref dRef, prevTrail) |= (byte)count;
+            }
+            else
+            {
+                // Main-loop literal run (>= 4 bytes), previous match trail remains 0.
+                if (count <= 18)
+                {
+                    if (curOp + 1 + count > cap) return false;
+                    Unsafe.Add(ref dRef, curOp++) = (byte)(count - 3);
+                }
+                else
+                {
+                    if (curOp >= cap) return false;
+                    Unsafe.Add(ref dRef, curOp++) = 0;
+                    if (!EmitExtLen(ref dRef, cap, ref curOp, count - 18)) return false;
+                    if (curOp + count > cap) return false;
+                }
+            }
+
+            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dRef, curOp), ref Unsafe.Add(ref sRef, start), (uint)count);
+            curOp += count;
+            return true;
+        }
+
+        while (ip < inLimit)
+        {
+            uint v4 = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref s, ip));
+            int h = (int)(((v4 * 2654435761u) >> 20) & 0xFFF);
+            int refPos = hashTable[h];
+            hashTable[h] = ip;
+
+            int dist = ip - refPos;
+            if (refPos >= 0 && dist > 0 && dist <= 0xBFFF &&
+                Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref s, refPos)) == v4)
+            {
+                int matchLen = 4;
+                int maxLen = inLen - ip;
+                while (matchLen + 8 <= maxLen &&
+                       Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, refPos + matchLen)) ==
+                       Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref s, ip + matchLen)))
+                {
+                    matchLen += 8;
+                }
+                while (matchLen < maxLen &&
+                       Unsafe.Add(ref s, refPos + matchLen) == Unsafe.Add(ref s, ip + matchLen))
+                {
+                    matchLen++;
+                }
+
+                // Emit any pending literals before this match.
+                if (!EmitLiterals(ref s, ref d, outCap, prevTrailPos, ref op, litStart, ip - litStart))
+                    return -1;
+
+                // Emit M2, M3, or M4 match.
+                if (dist <= 0x0800 && matchLen <= 8)
+                {
+                    // M2: 2 bytes
+                    if (op + 2 > outCap) return -1;
+                    int dd = dist - 1;
+                    prevTrailPos = op;
+                    Unsafe.Add(ref d, op++) = (byte)(((matchLen - 1) << 5) | ((dd & 7) << 2));
+                    Unsafe.Add(ref d, op++) = (byte)(dd >> 3);
+                }
+                else if (dist <= 0x4000)
+                {
+                    // M3
+                    int mLen = matchLen - 2;
+                    if (mLen <= 31)
+                    {
+                        if (op + 3 > outCap) return -1;
+                        Unsafe.Add(ref d, op++) = (byte)(32 | mLen);
+                    }
+                    else
+                    {
+                        if (op >= outCap) return -1;
+                        Unsafe.Add(ref d, op++) = 32;
+                        if (!EmitExtLen(ref d, outCap, ref op, mLen - 31)) return -1;
+                        if (op + 2 > outCap) return -1;
+                    }
+                    int dd = dist - 1;
+                    prevTrailPos = op;
+                    Unsafe.Add(ref d, op++) = (byte)((dd & 0x3F) << 2);
+                    Unsafe.Add(ref d, op++) = (byte)(dd >> 6);
+                }
+                else
+                {
+                    // M4 (dist in 0x4001..0xBFFF)
+                    int dd = dist - 0x4000;
+                    int bit14 = (dd >> 11) & 8;
+                    int mLen = matchLen - 2;
+                    if (mLen <= 7)
+                    {
+                        if (op + 3 > outCap) return -1;
+                        Unsafe.Add(ref d, op++) = (byte)(16 | bit14 | mLen);
+                    }
+                    else
+                    {
+                        if (op >= outCap) return -1;
+                        Unsafe.Add(ref d, op++) = (byte)(16 | bit14);
+                        if (!EmitExtLen(ref d, outCap, ref op, mLen - 7)) return -1;
+                        if (op + 2 > outCap) return -1;
+                    }
+                    prevTrailPos = op;
+                    Unsafe.Add(ref d, op++) = (byte)((dd & 0x3F) << 2);
+                    Unsafe.Add(ref d, op++) = (byte)((dd >> 6) & 0xFF);
+                }
+
+                ip += matchLen;
+                litStart = ip;
+                continue;
+            }
+
+            ip++;
+        }
+
+        // Flush remaining trailing literals.
+        if (!EmitLiterals(ref s, ref d, outCap, prevTrailPos, ref op, litStart, inLen - litStart))
+            return -1;
+
+        // Emit LZO1X EOF marker (M4 with dist == 0).
+        if (op + 3 > outCap) return -1;
+        Unsafe.Add(ref d, op++) = 0x11;
+        Unsafe.Add(ref d, op++) = 0x00;
+        Unsafe.Add(ref d, op++) = 0x00;
+        return op;
+    }
 
     public static byte[] DecompressExtent(byte algo, ReadOnlySpan<byte> src, int expectedLen, int sectorSize)
     {

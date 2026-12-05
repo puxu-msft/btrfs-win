@@ -953,6 +953,53 @@ public readonly record struct InodeRef(ulong Index, string Name)
     }
 }
 
+public readonly record struct InodeExtRef(ulong ParentObjectId, ulong Index, string Name)
+{
+    public static List<InodeExtRef> ParseAll(ReadOnlySpan<byte> b)
+    {
+        var refs = new List<InodeExtRef>();
+        int pos = 0;
+        while (pos < b.Length)
+        {
+            if (pos + BtrfsConstants.InodeExtRefHdrSize > b.Length)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: truncated inode_extref at {pos}/{b.Length}");
+            ulong parent = BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(pos, 8));
+            ulong idx = BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(pos + 8, 8));
+            int nameLen = BinaryPrimitives.ReadUInt16LittleEndian(b.Slice(pos + 16, 2));
+            pos += BtrfsConstants.InodeExtRefHdrSize;
+            if (pos + nameLen > b.Length)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs: inode_extref name exceeds item size");
+            refs.Add(new InodeExtRef(parent, idx, Encoding.UTF8.GetString(b.Slice(pos, nameLen))));
+            pos += nameLen;
+        }
+        return refs;
+    }
+
+    public static byte[] MarshalAll(IReadOnlyList<InodeExtRef> refs)
+    {
+        int total = 0;
+        var names = new byte[refs.Count][];
+        for (int i = 0; i < refs.Count; i++)
+        {
+            names[i] = Encoding.UTF8.GetBytes(refs[i].Name);
+            total += BtrfsConstants.InodeExtRefHdrSize + names[i].Length;
+        }
+        var outBuf = new byte[total];
+        Span<byte> s = outBuf;
+        int pos = 0;
+        for (int i = 0; i < refs.Count; i++)
+        {
+            BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(pos, 8), refs[i].ParentObjectId);
+            BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(pos + 8, 8), refs[i].Index);
+            BinaryPrimitives.WriteUInt16LittleEndian(s.Slice(pos + 16, 2), (ushort)names[i].Length);
+            pos += BtrfsConstants.InodeExtRefHdrSize;
+            names[i].CopyTo(s.Slice(pos, names[i].Length));
+            pos += names[i].Length;
+        }
+        return outBuf;
+    }
+}
+
 public sealed class FileExtent
 {
     public ulong FileOffset { get; set; }
@@ -1101,6 +1148,17 @@ public readonly record struct RootRef(ulong DirId, ulong Sequence, string Name)
             BinaryPrimitives.ReadUInt64LittleEndian(b[8..16]),
             Encoding.UTF8.GetString(b.Slice(18, nameLen)));
     }
+
+    public byte[] Marshal()
+    {
+        byte[] nameBytes = Encoding.UTF8.GetBytes(Name);
+        var buf = new byte[18 + nameBytes.Length];
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(0, 8), DirId);
+        BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(8, 8), Sequence);
+        BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(16, 2), (ushort)nameBytes.Length);
+        nameBytes.CopyTo(buf.AsSpan(18));
+        return buf;
+    }
 }
 
 public sealed class ExtentInlineRef
@@ -1227,10 +1285,11 @@ public sealed class ExtentItem
 
     public (DiskKey Key, byte[] Data) Marshal()
     {
+        // Linux Btrfs inline extent refs: Type ASCENDING (176 < 178 < 182 < 184), SortOffset DESCENDING within same Type!
         InlineRefs.Sort((a, b) =>
         {
             int c = a.Type.CompareTo(b.Type);
-            return c != 0 ? c : a.SortOffset.CompareTo(b.SortOffset);
+            return c != 0 ? c : b.SortOffset.CompareTo(a.SortOffset);
         });
 
         int size = BtrfsConstants.ExtentItemSize;

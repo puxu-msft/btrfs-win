@@ -266,7 +266,19 @@ pub fn verifyCsum(csum_type: u16, data: []const u8, expected: []const u8) CsumEr
     }
 }
 
-/// Computes the Btrfs DIR_ITEM / XATTR / INODE_EXTREF name hash: raw crc32c(~1, name) without final invert.
+/// Computes raw reflected CRC-32C starting from arbitrary register `init_raw` with no final inversion (software fallback).
+fn crc32cRawSw(init_raw: u32, data: []const u8) u32 {
+    var crc: u32 = init_raw;
+    for (data) |b| {
+        crc ^= b;
+        inline for (0..8) |_| {
+            crc = if ((crc & 1) != 0) (crc >> 1) ^ crc32c_poly else (crc >> 1);
+        }
+    }
+    return crc;
+}
+
+/// Computes the Btrfs DIR_ITEM / XATTR name hash: raw crc32c(~1, name) without final invert.
 pub fn nameHash(name: []const u8) u64 {
     if (comptime builtin.cpu.arch == .x86_64) {
         if (hasHardwareCrc32c()) {
@@ -276,13 +288,38 @@ pub fn nameHash(name: []const u8) u64 {
     return SwBtrfsRawCrc32c.hash(name);
 }
 
-/// Computes the keyed EXTENT_DATA_REF_KEY offset hash: raw crc32c(~1, root || objectid || offset).
+/// Computes the Btrfs INODE_EXTREF offset hash: raw crc32c((u32)parent_ino, name) without final invert.
+/// Matches Linux kernel `btrfs_extref_hash(parent_objectid, name, len)`.
+pub fn extrefHash(parent_ino: u64, name: []const u8) u64 {
+    const seed: u32 = @truncate(parent_ino);
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (hasHardwareCrc32c()) {
+            return crc32cRawHw(seed, name);
+        }
+    }
+    return crc32cRawSw(seed, name);
+}
+
+/// Computes the Btrfs keyed/inline EXTENT_DATA_REF hash matching Linux `hash_extent_data_ref`:
+/// `((u64)crc32c(~0, le64(root)) << 31) ^ (u64)crc32c(~0, le64(objectid) || le64(offset))`.
 pub fn extentDataRefHash(root: u64, objectid: u64, offset: u64) u64 {
-    var buf: [24]u8 = undefined;
-    std.mem.writeInt(u64, buf[0..8], root, .little);
-    std.mem.writeInt(u64, buf[8..16], objectid, .little);
-    std.mem.writeInt(u64, buf[16..24], offset, .little);
-    return nameHash(&buf);
+    var root_buf: [8]u8 = undefined;
+    std.mem.writeInt(u64, &root_buf, root, .little);
+    var tail_buf: [16]u8 = undefined;
+    std.mem.writeInt(u64, tail_buf[0..8], objectid, .little);
+    std.mem.writeInt(u64, tail_buf[8..16], offset, .little);
+
+    const hi: u32 = if (comptime builtin.cpu.arch == .x86_64)
+        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &root_buf) else crc32cRawSw(0xffffffff, &root_buf))
+    else
+        crc32cRawSw(0xffffffff, &root_buf);
+
+    const lo: u32 = if (comptime builtin.cpu.arch == .x86_64)
+        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &tail_buf) else crc32cRawSw(0xffffffff, &tail_buf))
+    else
+        crc32cRawSw(0xffffffff, &tail_buf);
+
+    return (@as(u64, hi) << 31) ^ @as(u64, lo);
 }
 
 test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
@@ -301,6 +338,12 @@ test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
     try std.testing.expectEqual(@as(u8, 0x57), b2.bytes[1]);
 
     try std.testing.expectEqual(@as(u64, 0x8dbfc2d2), nameHash("default"));
+    // Verified against Linux kernel 6.x btrfs_extref_hash & hash_extent_data_ref
+    try std.testing.expectEqual(@as(u64, 55483543), extrefHash(256, "long_hardlink_name_0078_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    try std.testing.expectEqual(@as(u64, crc32cRawSw(256, "long_hardlink_name_0078_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")), extrefHash(256, "long_hardlink_name_0078_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"));
+    try std.testing.expectEqual(@as(u64, 0x0dfb591fbbf5f519), extentDataRefHash(5, 258, 0));
+    try std.testing.expectEqual(@as(u64, 0x0dfb591fa80d95ea), extentDataRefHash(5, 257, 0));
+    try std.testing.expectEqual(@as(u64, 0x0dea30debbf5f519), extentDataRefHash(256, 258, 0));
 
     // Exhaustive parity check between 3-way hardware SSE4.2 CRC32C and software table across lengths & unaligned offsets
     var buf: [16384]u8 = undefined;

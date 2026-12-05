@@ -35,4 +35,32 @@ public sealed class BtrfsOptions
     /// Maximum decompressed compressed-extent cache budget in bytes (default 64 MiB).
     /// </summary>
     public long CompressedExtentCacheBytes { get; init; } = 64L * 1024 * 1024;
+
+    /// <summary>
+    /// Transparent write compression algorithm (CompressNone / CompressZlib / CompressLzo / CompressZstd).
+    /// </summary>
+    public byte Compression { get; init; } = BtrfsConstants.CompressNone;
+
+    public static byte ParseCompression(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return BtrfsConstants.CompressNone;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "none" or "no" or "off" => BtrfsConstants.CompressNone,
+            "zlib" => BtrfsConstants.CompressZlib,
+            "lzo" => BtrfsConstants.CompressLzo,
+            "zstd" => BtrfsConstants.CompressZstd,
+            _ => throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: unsupported compression algorithm '{value}' (expected none|zlib|zstd|lzo)"),
+        };
+    }
+
+    public static string CompressionName(byte algo) => algo switch
+    {
+        BtrfsConstants.CompressNone => "none",
+        BtrfsConstants.CompressZlib => "zlib",
+        BtrfsConstants.CompressLzo => "lzo",
+        BtrfsConstants.CompressZstd => "zstd",
+        _ => $"unknown({algo})",
+    };
 }

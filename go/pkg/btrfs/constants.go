@@ -68,8 +68,12 @@ const (
 	DevExtentKey      uint8 = 204
 	DevItemKey        uint8 = 216
 	ChunkItemKey      uint8 = 228
+	UUIDKeySubvol     uint8 = 251
 	StringItemKey     uint8 = 253
 )
+
+// MaxCompressedExtentSize is the Btrfs maximum uncompressed size of one compressed extent (128 KiB).
+const MaxCompressedExtentSize uint64 = 128 * 1024
 
 // Checksum algorithms.
 const (

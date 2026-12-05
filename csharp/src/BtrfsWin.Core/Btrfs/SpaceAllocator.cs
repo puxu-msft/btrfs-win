@@ -251,6 +251,28 @@ internal sealed class SpaceAllocator
         }
     }
 
+    public bool TryReserveExactRange(ulong addr, ulong length)
+    {
+        var bg = FindBg(addr);
+        if (bg is null || addr + length > bg.Item.Start + bg.Item.Length)
+            return false;
+        ulong end = addr + length;
+        foreach (var iv in bg.Allocated)
+        {
+            if (iv.Start < end && iv.End > addr)
+                return false;
+        }
+        foreach (var iv in bg.Pinned)
+        {
+            if (iv.Start < end && iv.End > addr)
+                return false;
+        }
+        InsertIntervalInPlace(bg.Allocated, new ByteInterval(addr, end));
+        bg.Item.Used += length;
+        bg.Dirty = true;
+        return true;
+    }
+
     public static List<ByteInterval> FreeSpaceIntervals(BlockGroupState bg)
     {
         ulong bgStart = bg.Item.Start;

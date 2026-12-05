@@ -1,5 +1,7 @@
+const std = @import("std");
 pub const constants = @import("constants.zig");
 pub const csum = @import("csum.zig");
+pub const zstd_encode = @import("zstd_encode.zig");
 pub const compress = @import("compress.zig");
 pub const ondisk = @import("ondisk.zig");
 pub const extent_ondisk = @import("extent_ondisk.zig");
@@ -12,6 +14,12 @@ pub const allocator_mod = @import("allocator.zig");
 pub const btree_cow = @import("btree_cow.zig");
 pub const tx = @import("tx.zig");
 pub const write = @import("write.zig");
+pub const subvol = @import("subvol.zig");
+
+pub fn freeXattrNames(allocator: std.mem.Allocator, names: [][]u8) void {
+    for (names) |n| allocator.free(n);
+    allocator.free(names);
+}
 
 pub const FS = fs.FS;
 pub const OpenOptions = fs.OpenOptions;
@@ -29,10 +37,13 @@ pub const freeSubvolInfos = fs.freeSubvolInfos;
 
 test {
     _ = csum;
+    _ = zstd_encode;
+    _ = compress;
     _ = chunk;
     _ = cache;
     _ = writeback;
     _ = @import("readonly_test.zig");
     _ = @import("rw_test.zig");
     _ = @import("perf_test.zig");
+    _ = @import("modern_test.zig");
 }

@@ -2,6 +2,7 @@ package btrfs
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"fmt"
 	"strings"
@@ -286,6 +287,26 @@ func (sb *Superblock) LabelString() string {
 // FormatUUID formats a 16-byte UUID in canonical dashed lowercase form.
 func FormatUUID(u [16]byte) string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
+}
+
+// NewRandomUUID generates a random RFC 4122 version 4 UUID.
+func NewRandomUUID() ([16]byte, error) {
+	var u [16]byte
+	if _, err := rand.Read(u[:]); err != nil {
+		return u, err
+	}
+	u[6] = (u[6] & 0x0f) | 0x40
+	u[8] = (u[8] & 0x3f) | 0x80
+	return u, nil
+}
+
+// UUIDKey converts a 16-byte subvolume UUID to its UUID_TREE DiskKey.
+func UUIDKey(u [16]byte) DiskKey {
+	return DiskKey{
+		ObjectID: binary.LittleEndian.Uint64(u[0:8]),
+		Type:     UUIDKeySubvol,
+		Offset:   binary.LittleEndian.Uint64(u[8:16]),
+	}
 }
 
 // ParseSuperblock decodes and validates a 4096-byte superblock at physical offset expectedBytenr.
@@ -845,6 +866,55 @@ func MarshalInodeRefs(refs []InodeRef) []byte {
 	return out
 }
 
+// InodeExtRef represents one entry in an INODE_EXTREF_KEY (13) item.
+type InodeExtRef struct {
+	ParentObjectID uint64
+	Index          uint64
+	Name           string
+}
+
+func ParseInodeExtRefs(b []byte) ([]InodeExtRef, error) {
+	var refs []InodeExtRef
+	pos := 0
+	for pos < len(b) {
+		if pos+InodeExtRefHdrSize > len(b) {
+			return nil, fmt.Errorf("btrfs: truncated inode_extref at %d/%d", pos, len(b))
+		}
+		parent := binary.LittleEndian.Uint64(b[pos : pos+8])
+		idx := binary.LittleEndian.Uint64(b[pos+8 : pos+16])
+		nameLen := int(binary.LittleEndian.Uint16(b[pos+16 : pos+18]))
+		pos += InodeExtRefHdrSize
+		if pos+nameLen > len(b) {
+			return nil, fmt.Errorf("btrfs: inode_extref name exceeds item size")
+		}
+		refs = append(refs, InodeExtRef{
+			ParentObjectID: parent,
+			Index:          idx,
+			Name:           string(b[pos : pos+nameLen]),
+		})
+		pos += nameLen
+	}
+	return refs, nil
+}
+
+func MarshalInodeExtRefs(refs []InodeExtRef) []byte {
+	total := 0
+	for _, r := range refs {
+		total += InodeExtRefHdrSize + len(r.Name)
+	}
+	out := make([]byte, total)
+	pos := 0
+	for _, r := range refs {
+		binary.LittleEndian.PutUint64(out[pos:pos+8], r.ParentObjectID)
+		binary.LittleEndian.PutUint64(out[pos+8:pos+16], r.Index)
+		binary.LittleEndian.PutUint16(out[pos+16:pos+18], uint16(len(r.Name)))
+		pos += InodeExtRefHdrSize
+		copy(out[pos:], r.Name)
+		pos += len(r.Name)
+	}
+	return out
+}
+
 // FileExtent represents btrfs_file_extent_item.
 type FileExtent struct {
 	FileOffset    uint64 // from key.offset
@@ -972,6 +1042,15 @@ func ParseRootRef(b []byte) (RootRef, error) {
 		Sequence: binary.LittleEndian.Uint64(b[8:16]),
 		Name:     string(b[18 : 18+nameLen]),
 	}, nil
+}
+
+func MarshalRootRef(rr RootRef) []byte {
+	b := make([]byte, 18+len(rr.Name))
+	binary.LittleEndian.PutUint64(b[0:8], rr.DirID)
+	binary.LittleEndian.PutUint64(b[8:16], rr.Sequence)
+	binary.LittleEndian.PutUint16(b[16:18], uint16(len(rr.Name)))
+	copy(b[18:], rr.Name)
+	return b
 }
 
 // BlockGroupFlagsString formats block group type and profile flags cleanly.

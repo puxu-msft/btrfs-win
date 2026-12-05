@@ -57,10 +57,19 @@ public sealed unsafe class WinFspAbiTests
         Assert.Equal((nint)752, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.MountPoint)));
         Assert.Equal((nint)784, Marshal.OffsetOf<FspFileSystem>(nameof(FspFileSystem.UmFileContextIsUserContext2)));
 
+        // DUPLICATE_EXTENTS_DATA = 32 bytes
+        Assert.Equal(32, sizeof(DuplicateExtentsData));
+        Assert.Equal(32, Marshal.SizeOf<DuplicateExtentsData>());
+        Assert.Equal((nint)0, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.FileHandle)));
+        Assert.Equal((nint)8, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.SourceFileOffset)));
+        Assert.Equal((nint)16, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.TargetFileOffset)));
+        Assert.Equal((nint)24, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.ByteCount)));
+
         // FSP_FILE_SYSTEM_INTERFACE = 512 bytes (64 pointers)
         Assert.Equal(512, sizeof(FspFileSystemInterface));
         Assert.Equal(512, Marshal.SizeOf<FspFileSystemInterface>());
         Assert.Equal((nint)(18 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.ReadDirectory)));
+        Assert.Equal((nint)(25 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.Control)));
         Assert.Equal((nint)(32 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.DispatcherStopped)));
     }
 
@@ -101,6 +110,7 @@ public sealed unsafe class WinFspAbiTests
         Assert.NotEqual(0, tbl->Rename);
         Assert.NotEqual(0, tbl->CanDelete);
         Assert.NotEqual(0, tbl->Cleanup);
+        Assert.NotEqual(0, tbl->Control);
         Assert.NotEqual(0, tbl->DispatcherStopped);
     }
 

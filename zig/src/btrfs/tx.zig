@@ -15,9 +15,44 @@ const CowTree = cow_mod.CowTree;
 
 pub const DelayedRefKind = enum(u8) {
     tree_alloc,
+    tree_ref_add,
     tree_free,
+    tree_set_full_backref,
+    shared_block_ref_add,
+    shared_block_ref_free,
     data_alloc,
     data_free,
+    shared_data_ref_add,
+    shared_data_ref_free,
+};
+
+pub const BlockRefInfo = struct {
+    refs: u64 = 0,
+    full_backref: bool = false,
+};
+
+pub const SubvolCommitOp = union(enum) {
+    add: struct {
+        subvol_id: u64,
+        root_item: ondisk.RootItem,
+        parent_subvol: u64,
+        parent_dir_ino: u64,
+        name: []u8,
+    },
+    delete: struct {
+        subvol_id: u64,
+        parent_subvol: u64,
+        parent_dir_ino: u64,
+        name: []u8,
+    },
+    set_flags: struct {
+        subvol_id: u64,
+        flags: u64,
+    },
+    set_last_snapshot: struct {
+        subvol_id: u64,
+        last_snapshot: u64,
+    },
 };
 
 pub const DelayedRef = struct {
@@ -75,19 +110,27 @@ pub const Tx = struct {
     csum_removes: std.ArrayList(Interval) = .empty,
     pending_data_io: std.ArrayList(DataWrite) = .empty,
     dir_cache_ops: std.ArrayList(DirCacheOp) = .empty,
+    subvol_ops: std.ArrayList(SubvolCommitOp) = .empty,
 
+    incompat_flags_or: u64 = 0,
+    clear_log_root: bool = false,
     chunk_tree_dirty: bool = false,
     committed: bool = false,
 
     pub fn begin(fs: *FS) !*Tx {
+        return beginWithGen(fs, null);
+    }
+
+    pub fn beginWithGen(fs: *FS, gen_override: ?u64) !*Tx {
         if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
         const space = try fs.ensureSpaceAllocatorLocked();
 
+        const gen = if (gen_override) |g| @max(fs.sb.generation + 1, g) else fs.sb.generation + 1;
         const self = try fs.allocator.create(Tx);
         self.* = .{
             .arena = std.heap.ArenaAllocator.init(fs.allocator),
             .fs = fs,
-            .gen = fs.sb.generation + 1,
+            .gen = gen,
             .space = space,
             .orig_dev_bytes_used = fs.sb.dev_item.bytes_used,
         };
@@ -153,6 +196,12 @@ pub const Tx = struct {
                 root = self.fs.block_group_root.bytenr;
                 level = self.fs.block_group_root.level;
                 bytes_used = self.fs.block_group_root.bytes_used;
+            },
+            c.uuid_tree_objectid => {
+                if (!self.fs.has_uuid_tree) return fs_mod.FsError.Unsupported;
+                root = self.fs.uuid_root.bytenr;
+                level = self.fs.uuid_root.level;
+                bytes_used = self.fs.uuid_root.bytes_used;
             },
             else => {
                 const ri = self.fs.subvols.get(owner) orelse return fs_mod.FsError.NotFound;
@@ -260,6 +309,26 @@ pub const Tx = struct {
         });
     }
 
+    pub fn setIncompatFlag(self: *Tx, flag: u64) void {
+        self.incompat_flags_or |= flag;
+    }
+
+    pub fn queueRawDataWrite(self: *Tx, logical: u64, data: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, data);
+        try self.pending_data_io.append(self.allocator, .{ .logical = logical, .data = dup });
+    }
+
+    pub fn queueRawCsumWrite(self: *Tx, logical: u64, csums: []const u8) !void {
+        const dup = try self.allocator.dupe(u8, csums);
+        try self.csum_writes.append(self.allocator, .{ .logical = logical, .csums = dup });
+    }
+
+    pub fn queueCsumRemove(self: *Tx, start: u64, end: u64) !void {
+        if (end > start) {
+            try self.csum_removes.append(self.allocator, .{ .start = start, .end = end });
+        }
+    }
+
     pub fn queueTreeAlloc(self: *Tx, bytenr: u64, owner: u64, level: u8, first_key: ondisk.DiskKey) !void {
         try self.delayed_refs.append(self.allocator, .{
             .kind = .tree_alloc,
@@ -268,6 +337,64 @@ pub const Tx = struct {
             .owner = owner,
             .level = level,
             .first_key = first_key,
+        });
+    }
+
+    pub fn queueTreeRefAdd(self: *Tx, bytenr: u64, owner: u64, level: u8) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .tree_ref_add,
+            .bytenr = bytenr,
+            .length = self.fs.sb.nodesize,
+            .owner = owner,
+            .level = level,
+        });
+    }
+
+    pub fn queueTreeSetFullBackref(self: *Tx, bytenr: u64) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .tree_set_full_backref,
+            .bytenr = bytenr,
+            .length = self.fs.sb.nodesize,
+            .owner = 0,
+        });
+    }
+
+    pub fn queueSharedBlockRefAdd(self: *Tx, bytenr: u64, parent_bytenr: u64, level: u8) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .shared_block_ref_add,
+            .bytenr = bytenr,
+            .length = self.fs.sb.nodesize,
+            .owner = parent_bytenr,
+            .level = level,
+        });
+    }
+
+    pub fn queueSharedBlockRefFree(self: *Tx, bytenr: u64, parent_bytenr: u64, level: u8, orig_gen: u64) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .shared_block_ref_free,
+            .bytenr = bytenr,
+            .length = self.fs.sb.nodesize,
+            .owner = parent_bytenr,
+            .level = level,
+            .orig_gen = orig_gen,
+        });
+    }
+
+    pub fn queueSharedDataRefAdd(self: *Tx, bytenr: u64, length: u64, parent_bytenr: u64) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .shared_data_ref_add,
+            .bytenr = bytenr,
+            .length = length,
+            .owner = parent_bytenr,
+        });
+    }
+
+    pub fn queueSharedDataRefFree(self: *Tx, bytenr: u64, length: u64, parent_bytenr: u64) !void {
+        try self.delayed_refs.append(self.allocator, .{
+            .kind = .shared_data_ref_free,
+            .bytenr = bytenr,
+            .length = length,
+            .owner = parent_bytenr,
         });
     }
 
@@ -280,6 +407,118 @@ pub const Tx = struct {
             .level = level,
             .orig_gen = orig_gen,
         });
+    }
+
+    /// Queries the live reference count and BLOCK_FLAG_FULL_BACKREF status of tree block `bytenr`,
+    /// combining committed EXTENT_TREE state with all pending in-tx `delayed_refs`.
+    pub fn queryBlockRefInfo(self: *Tx, bytenr: u64) !BlockRefInfo {
+        var info: BlockRefInfo = .{};
+        const node_size: u64 = self.fs.sb.nodesize;
+        if (self.trees.get(c.extent_tree_objectid)) |ext_tree| {
+            if (try findExtentItem(self.allocator, ext_tree, bytenr, node_size)) |found| {
+                info.refs = found.ei.refs;
+                info.full_backref = (found.ei.flags & c.block_flag_full_backref) != 0;
+            }
+        } else {
+            const Ctx = struct {
+                alloc: std.mem.Allocator,
+                node_size: u64,
+                out: *BlockRefInfo,
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                    if (item.key.key_type != c.extent_item_key and item.key.key_type != c.metadata_item_key) return;
+                    const ei = try extent_ondisk.ExtentItem.parse(ctx.alloc, item.key, item.data, ctx.node_size);
+                    ctx.out.refs = ei.refs;
+                    ctx.out.full_backref = (ei.flags & c.block_flag_full_backref) != 0;
+                    return fs_mod.ScanError.StopScan;
+                }
+            };
+            var ctx: Ctx = .{ .alloc = self.allocator, .node_size = node_size, .out = &info };
+            try self.fs.scanRange(
+                self.fs.extent_root.bytenr,
+                .{ .objectid = bytenr, .key_type = c.extent_item_key, .offset = 0 },
+                .{ .objectid = bytenr, .key_type = c.metadata_item_key, .offset = std.math.maxInt(u64) },
+                &ctx,
+                Ctx.onItem,
+            );
+        }
+
+        for (self.delayed_refs.items) |dr| {
+            if (dr.bytenr != bytenr) continue;
+            switch (dr.kind) {
+                .tree_alloc => {
+                    info.refs = 1;
+                    info.full_backref = false;
+                },
+                .tree_ref_add, .shared_block_ref_add => info.refs += 1,
+                .tree_free, .shared_block_ref_free => info.refs -|= 1,
+                .tree_set_full_backref => info.full_backref = true,
+                else => {},
+            }
+        }
+        return info;
+    }
+
+    /// Queries the live reference count of a data extent `(bytenr, length)` across EXTENT_TREE + pending delayed_refs.
+    pub fn queryDataExtentRefs(self: *Tx, bytenr: u64, length: u64) !u64 {
+        var refs: u64 = 0;
+        const key: ondisk.DiskKey = .{ .objectid = bytenr, .key_type = c.extent_item_key, .offset = length };
+        const node_size: u64 = self.fs.sb.nodesize;
+        if (self.trees.get(c.extent_tree_objectid)) |ext_tree| {
+            if (try ext_tree.get(key)) |hit| {
+                defer hit.deinit();
+                const ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                refs = ei.refs;
+            }
+        } else {
+            if (try self.fs.search(self.fs.extent_root.bytenr, key)) |hit| {
+                defer hit.deinit();
+                const ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                refs = ei.refs;
+            }
+        }
+
+        for (self.delayed_refs.items) |dr| {
+            if (dr.bytenr != bytenr) continue;
+            switch (dr.kind) {
+                .data_alloc, .shared_data_ref_add => refs += 1,
+                .data_free, .shared_data_ref_free => refs -|= 1,
+                else => {},
+            }
+        }
+        return refs;
+    }
+
+    pub fn recordSubvolAdded(self: *Tx, subvol_id: u64, ri: ondisk.RootItem, parent_subvol: u64, parent_dir_ino: u64, name: []const u8) !void {
+        try self.subvol_ops.append(self.allocator, .{ .add = .{
+            .subvol_id = subvol_id,
+            .root_item = ri,
+            .parent_subvol = parent_subvol,
+            .parent_dir_ino = parent_dir_ino,
+            .name = try self.allocator.dupe(u8, name),
+        } });
+    }
+
+    pub fn recordSubvolDeleted(self: *Tx, subvol_id: u64, parent_subvol: u64, parent_dir_ino: u64, name: []const u8) !void {
+        try self.subvol_ops.append(self.allocator, .{ .delete = .{
+            .subvol_id = subvol_id,
+            .parent_subvol = parent_subvol,
+            .parent_dir_ino = parent_dir_ino,
+            .name = try self.allocator.dupe(u8, name),
+        } });
+    }
+
+    pub fn recordSubvolFlagsChanged(self: *Tx, subvol_id: u64, flags: u64) !void {
+        try self.subvol_ops.append(self.allocator, .{ .set_flags = .{
+            .subvol_id = subvol_id,
+            .flags = flags,
+        } });
+    }
+
+    pub fn recordSubvolLastSnapshot(self: *Tx, subvol_id: u64, last_snapshot: u64) !void {
+        try self.subvol_ops.append(self.allocator, .{ .set_last_snapshot = .{
+            .subvol_id = subvol_id,
+            .last_snapshot = last_snapshot,
+        } });
     }
 
     pub fn recordDirCacheOp(self: *Tx, subvol_id: u64, dir_ino: u64, name: []const u8, is_add: bool) !void {
@@ -609,6 +848,12 @@ pub const Tx = struct {
         var new_sb = self.fs.sb;
         new_sb.generation = self.gen;
         new_sb.bytes_used = self.space.totalUsedBytes();
+        new_sb.incompat_flags |= self.incompat_flags_or;
+        if (self.clear_log_root) {
+            new_sb.log_root = 0;
+            new_sb.log_root_transid = 0;
+            new_sb.log_root_level = 0;
+        }
         if (self.trees.get(c.root_tree_objectid)) |rt| {
             if (rt.dirty) {
                 new_sb.root = rt.root;
@@ -620,6 +865,11 @@ pub const Tx = struct {
                 new_sb.chunk_root = ct.root;
                 new_sb.chunk_root_level = ct.level;
                 new_sb.chunk_root_generation = self.gen;
+            }
+        }
+        if (self.trees.get(c.uuid_tree_objectid)) |ut| {
+            if (ut.dirty) {
+                new_sb.uuid_tree_generation = self.gen;
             }
         }
         if (!has_fst) {
@@ -646,6 +896,33 @@ pub const Tx = struct {
         }
         staged.clearRetainingCapacity();
 
+        // Replay subvolume additions/deletions/flags before applying root updates
+        for (self.subvol_ops.items) |op| {
+            switch (op) {
+                .add => |a| {
+                    try self.fs.subvols.put(self.fs.allocator, a.subvol_id, a.root_item);
+                    try self.fs.putSubvolLinkLocked(a.parent_subvol, a.parent_dir_ino, a.name, a.subvol_id);
+                },
+                .delete => |d| {
+                    _ = self.fs.subvols.remove(d.subvol_id);
+                    self.fs.removeSubvolLinkLocked(d.parent_subvol, d.parent_dir_ino, d.name);
+                },
+                .set_flags => |sf| {
+                    if (self.fs.subvols.getPtr(sf.subvol_id)) |sv| {
+                        sv.flags = sf.flags;
+                        if (sv.is_v2) {
+                            sv.ctransid = self.gen;
+                        }
+                    }
+                },
+                .set_last_snapshot => |ls| {
+                    if (self.fs.subvols.getPtr(ls.subvol_id)) |sv| {
+                        sv.last_snapshot = ls.last_snapshot;
+                    }
+                },
+            }
+        }
+
         var root_it = self.trees.iterator();
         while (root_it.next()) |e| {
             const owner = e.key_ptr.*;
@@ -658,6 +935,7 @@ pub const Tx = struct {
                 c.csum_tree_objectid => applyRootUpdate(&self.fs.csum_root, ct, self.gen, false),
                 c.free_space_tree_objectid => applyRootUpdate(&self.fs.free_space_root, ct, self.gen, false),
                 c.block_group_tree_objectid => applyRootUpdate(&self.fs.block_group_root, ct, self.gen, false),
+                c.uuid_tree_objectid => applyRootUpdate(&self.fs.uuid_root, ct, self.gen, false),
                 else => {
                     if (self.fs.subvols.getPtr(owner)) |sv| {
                         applyRootUpdate(sv, ct, self.gen, true);
@@ -812,6 +1090,7 @@ pub const Tx = struct {
     ) !void {
         const ext_tree = try self.tree(c.extent_tree_objectid);
         const node_size: u64 = self.fs.sb.nodesize;
+        const max_inline_extent_item: usize = @min(@as(usize, 4096), ext_tree.maxLeafPayload() - 64);
 
         for (refs) |ref| {
             switch (ref.kind) {
@@ -834,6 +1113,78 @@ pub const Tx = struct {
                     defer self.allocator.free(m.data);
                     try ext_tree.put(m.key, m.data);
                     if (!is_skinny) try written_fk.put(self.allocator, ref.bytenr, fk);
+                },
+                .tree_ref_add => {
+                    var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
+                    defer found.ei.deinit(self.allocator);
+                    found.ei.refs += 1;
+                    try found.ei.inline_refs.append(self.allocator, .{ .ref_type = c.tree_block_ref_key, .offset = ref.owner });
+                    const m = try found.ei.marshal(self.allocator);
+                    defer self.allocator.free(m.data);
+                    if (m.data.len <= max_inline_extent_item) {
+                        try ext_tree.put(m.key, m.data);
+                    } else {
+                        _ = found.ei.inline_refs.pop();
+                        const m2 = try found.ei.marshal(self.allocator);
+                        defer self.allocator.free(m2.data);
+                        try ext_tree.put(m2.key, m2.data);
+                        try ext_tree.put(.{ .objectid = ref.bytenr, .key_type = c.tree_block_ref_key, .offset = ref.owner }, &.{});
+                    }
+                },
+                .tree_set_full_backref => {
+                    var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
+                    defer found.ei.deinit(self.allocator);
+                    found.ei.flags |= c.block_flag_full_backref;
+                    const m = try found.ei.marshal(self.allocator);
+                    defer self.allocator.free(m.data);
+                    try ext_tree.put(m.key, m.data);
+                },
+                .shared_block_ref_add => {
+                    var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
+                    defer found.ei.deinit(self.allocator);
+                    found.ei.refs += 1;
+                    try found.ei.inline_refs.append(self.allocator, .{ .ref_type = c.shared_block_ref_key, .offset = ref.owner });
+                    const m = try found.ei.marshal(self.allocator);
+                    defer self.allocator.free(m.data);
+                    if (m.data.len <= max_inline_extent_item) {
+                        try ext_tree.put(m.key, m.data);
+                    } else {
+                        _ = found.ei.inline_refs.pop();
+                        const m2 = try found.ei.marshal(self.allocator);
+                        defer self.allocator.free(m2.data);
+                        try ext_tree.put(m2.key, m2.data);
+                        try ext_tree.put(.{ .objectid = ref.bytenr, .key_type = c.shared_block_ref_key, .offset = ref.owner }, &.{});
+                    }
+                },
+                .shared_block_ref_free => {
+                    var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
+                    defer found.ei.deinit(self.allocator);
+
+                    var removed_ref = false;
+                    for (found.ei.inline_refs.items, 0..) |r, i| {
+                        if (r.ref_type == c.shared_block_ref_key and r.offset == ref.owner) {
+                            _ = found.ei.inline_refs.orderedRemove(i);
+                            removed_ref = true;
+                            break;
+                        }
+                    }
+                    if (!removed_ref) {
+                        const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.shared_block_ref_key, .offset = ref.owner };
+                        if (try ext_tree.delete(k_ref)) removed_ref = true;
+                    }
+                    if (!removed_ref) return TxError.MissingExtentRef;
+
+                    if (found.ei.refs > 1) {
+                        found.ei.refs -= 1;
+                        const m = try found.ei.marshal(self.allocator);
+                        defer self.allocator.free(m.data);
+                        try ext_tree.put(m.key, m.data);
+                    } else {
+                        _ = try ext_tree.delete(found.key);
+                        _ = written_fk.remove(ref.bytenr);
+                        const pin = ref.orig_gen < self.gen;
+                        try self.space.freeRange(ref.bytenr, node_size, pin);
+                    }
                 },
                 .tree_free => {
                     var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
@@ -868,8 +1219,10 @@ pub const Tx = struct {
                 .data_alloc => {
                     const key: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_item_key, .offset = ref.length };
                     if (try ext_tree.get(key)) |hit| {
-                        defer hit.deinit();
-                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                        var ei = blk: {
+                            defer hit.deinit();
+                            break :blk try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                        };
                         ei.refs += 1;
                         var merged = false;
                         for (ei.inline_refs.items) |*r| {
@@ -884,13 +1237,38 @@ pub const Tx = struct {
                             }
                         }
                         if (!merged) {
-                            try ei.inline_refs.append(self.allocator, .{
+                            const h = csum.extentDataRefHash(ref.owner, ref.data_objid, ref.data_offset);
+                            const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_data_ref_key, .offset = h };
+                            if (try ext_tree.get(k_ref)) |kr_hit| {
+                                var kr = blk: {
+                                    defer kr_hit.deinit();
+                                    break :blk try extent_ondisk.parseKeyedExtentDataRef(kr_hit.data);
+                                };
+                                kr.data_count += 1;
+                                const kb = extent_ondisk.marshalKeyedExtentDataRef(kr);
+                                try ext_tree.put(k_ref, &kb);
+                                merged = true;
+                            }
+                        }
+                        if (!merged) {
+                            const new_ref: extent_ondisk.ExtentInlineRef = .{
                                 .ref_type = c.extent_data_ref_key,
                                 .data_root = ref.owner,
                                 .data_objectid = ref.data_objid,
                                 .data_offset = ref.data_offset,
                                 .data_count = 1,
-                            });
+                            };
+                            try ei.inline_refs.append(self.allocator, new_ref);
+                            const m_try = try ei.marshal(self.allocator);
+                            if (m_try.data.len <= max_inline_extent_item) {
+                                try ext_tree.put(m_try.key, m_try.data);
+                                continue;
+                            }
+                            _ = ei.inline_refs.pop();
+                            const h = csum.extentDataRefHash(ref.owner, ref.data_objid, ref.data_offset);
+                            const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_data_ref_key, .offset = h };
+                            const kb = extent_ondisk.marshalKeyedExtentDataRef(new_ref);
+                            try ext_tree.put(k_ref, &kb);
                         }
                         const m = try ei.marshal(self.allocator);
                         try ext_tree.put(m.key, m.data);
@@ -950,6 +1328,105 @@ pub const Tx = struct {
                                 kr.data_count -= 1;
                                 const kb = extent_ondisk.marshalKeyedExtentDataRef(kr);
                                 try ext_tree.put(k_ref, &kb);
+                            } else {
+                                _ = try ext_tree.delete(k_ref);
+                            }
+                            removed_ref = true;
+                        }
+                    }
+                    if (!removed_ref) return TxError.MissingExtentRef;
+
+                    if (ei.refs > 1) {
+                        ei.refs -= 1;
+                        const m = try ei.marshal(self.allocator);
+                        try ext_tree.put(m.key, m.data);
+                    } else {
+                        _ = try ext_tree.delete(key);
+                        const pin = ei.generation < self.gen;
+                        try self.space.freeRange(ref.bytenr, ref.length, pin);
+                        try self.csum_removes.append(self.allocator, .{ .start = ref.bytenr, .end = ref.bytenr + ref.length });
+                    }
+                },
+                .shared_data_ref_add => {
+                    const key: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_item_key, .offset = ref.length };
+                    const hit = (try ext_tree.get(key)) orelse return TxError.MissingExtentItem;
+                    var ei = blk: {
+                        defer hit.deinit();
+                        break :blk try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                    };
+                    ei.refs += 1;
+                    var merged = false;
+                    for (ei.inline_refs.items) |*r| {
+                        if (r.ref_type == c.shared_data_ref_key and r.offset == ref.owner) {
+                            r.shared_count += 1;
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if (!merged) {
+                        const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.shared_data_ref_key, .offset = ref.owner };
+                        if (try ext_tree.get(k_ref)) |kr_hit| {
+                            const cur_cnt = blk: {
+                                defer kr_hit.deinit();
+                                break :blk if (kr_hit.data.len >= 4) std.mem.readInt(u32, kr_hit.data[0..4], .little) else 0;
+                            };
+                            var cnt_buf: [4]u8 = undefined;
+                            std.mem.writeInt(u32, &cnt_buf, cur_cnt + 1, .little);
+                            try ext_tree.put(k_ref, &cnt_buf);
+                            merged = true;
+                        }
+                    }
+                    if (!merged) {
+                        try ei.inline_refs.append(self.allocator, .{
+                            .ref_type = c.shared_data_ref_key,
+                            .offset = ref.owner,
+                            .shared_count = 1,
+                        });
+                        const m_try = try ei.marshal(self.allocator);
+                        if (m_try.data.len <= max_inline_extent_item) {
+                            try ext_tree.put(m_try.key, m_try.data);
+                            continue;
+                        }
+                        _ = ei.inline_refs.pop();
+                        const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.shared_data_ref_key, .offset = ref.owner };
+                        var cnt_buf: [4]u8 = undefined;
+                        std.mem.writeInt(u32, &cnt_buf, 1, .little);
+                        try ext_tree.put(k_ref, &cnt_buf);
+                    }
+                    const m = try ei.marshal(self.allocator);
+                    try ext_tree.put(m.key, m.data);
+                },
+                .shared_data_ref_free => {
+                    const key: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.extent_item_key, .offset = ref.length };
+                    const hit = (try ext_tree.get(key)) orelse return TxError.MissingExtentItem;
+                    var ei = blk: {
+                        defer hit.deinit();
+                        break :blk try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                    };
+
+                    var removed_ref = false;
+                    for (ei.inline_refs.items, 0..) |*r, i| {
+                        if (r.ref_type == c.shared_data_ref_key and r.offset == ref.owner) {
+                            if (r.shared_count > 1) {
+                                r.shared_count -= 1;
+                            } else {
+                                _ = ei.inline_refs.orderedRemove(i);
+                            }
+                            removed_ref = true;
+                            break;
+                        }
+                    }
+                    if (!removed_ref) {
+                        const k_ref: ondisk.DiskKey = .{ .objectid = ref.bytenr, .key_type = c.shared_data_ref_key, .offset = ref.owner };
+                        if (try ext_tree.get(k_ref)) |kr_hit| {
+                            const cur_cnt = blk: {
+                                defer kr_hit.deinit();
+                                break :blk if (kr_hit.data.len >= 4) std.mem.readInt(u32, kr_hit.data[0..4], .little) else 1;
+                            };
+                            if (cur_cnt > 1) {
+                                var cnt_buf: [4]u8 = undefined;
+                                std.mem.writeInt(u32, &cnt_buf, cur_cnt - 1, .little);
+                                try ext_tree.put(k_ref, &cnt_buf);
                             } else {
                                 _ = try ext_tree.delete(k_ref);
                             }

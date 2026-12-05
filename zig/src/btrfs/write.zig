@@ -20,7 +20,12 @@ const default_dir_mode: u32 = c.mode_dir | 0o755;
 const max_data_extent: u64 = 8 * 1024 * 1024; // 8 MiB per allocated data extent (16x fewer extent items!)
 const max_dirty_files: usize = 64;
 
-fn runTxLocked(fs: *FS, do_sync: bool, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
+pub const WriteOpts = struct {
+    compress: ?u8 = null, // null => use fs.default_compress
+    nocow: bool = false,
+};
+
+pub fn runTxLocked(fs: *FS, do_sync: bool, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
     const t = try Tx.begin(fs);
     defer t.deinit();
 
@@ -28,7 +33,7 @@ fn runTxLocked(fs: *FS, do_sync: bool, ctx: anytype, comptime fn_body: fn (*Tx, 
     try t.commit(do_sync);
 }
 
-fn runTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
+pub fn runTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     const do_sync = !fs.writeback_enabled;
@@ -142,6 +147,76 @@ pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.Sta
 
 pub fn writeFile(fs: *FS, p: []const u8, data: []const u8, mode: u32) !void {
     return writeFileInSubvol(fs, fs.defaultSubvolId(), p, data, mode);
+}
+
+/// Writes `data` to `p` with explicit per-write compression algorithm and/or NOCOW flags.
+pub fn writeFileWithOptions(fs: *FS, p: []const u8, data: []const u8, mode_in: u32, opts: WriteOpts) !void {
+    const mode = if (mode_in == 0) default_file_mode else (c.mode_reg | (mode_in & 0o7777));
+    const subvol_id = fs.defaultSubvolId();
+
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    // Flush any pending writeback state first so explicit CLI/API writes are immediately durable and consistent.
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+
+    const Ctx = struct { subvol_id: u64, p: []const u8, data: []const u8, mode: u32, opts: WriteOpts };
+    try runTxLocked(fs, true, Ctx{ .subvol_id = subvol_id, .p = p, .data = data, .mode = mode, .opts = opts }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
+            const fs_tree = try t.tree(parent.parent.subvol_id);
+            const now = ondisk.Timespec.nowUtc();
+
+            var ino: u64 = 0;
+            var existed = false;
+            if (try lookupInDirTx(t, fs_tree, parent.parent.ino, parent.name)) |di| {
+                if (di.location.key_type == c.root_item_key or di.file_type == c.ft_dir) {
+                    return fs_mod.FsError.IsDir;
+                }
+                ino = di.location.objectid;
+                existed = true;
+            } else {
+                const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now);
+                ino = created.ino;
+            }
+
+            if (ctx.opts.nocow) {
+                var in = try getInodeTx(fs_tree, ino);
+                if (!existed or in.size == 0) {
+                    in.flags |= c.inode_nodatacow | c.inode_nodatasum;
+                    in.transid = t.gen;
+                    in.sequence += 1;
+                    const in_b = in.toBytes();
+                    try fs_tree.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_b);
+                } else if ((in.flags & c.inode_nodatacow) == 0) {
+                    // Existing file was not NOCOW: truncate to 0 first so new extents are NOCOW/NODATASUM cleanly.
+                    try truncateInodeTx(t, parent.parent.subvol_id, fs_tree, ino, 0, now);
+                    in = try getInodeTx(fs_tree, ino);
+                    in.flags |= c.inode_nodatacow | c.inode_nodatasum;
+                    in.transid = t.gen;
+                    in.sequence += 1;
+                    const in_b = in.toBytes();
+                    try fs_tree.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_b);
+                }
+                // Existing NOCOW file: write over [0..data.len) in-place (falling back to COW if shared) then trim tail!
+                if (ctx.data.len > 0) {
+                    try writeInodeDataTxWithOpts(t, parent.parent.subvol_id, fs_tree, ino, ctx.data, 0, now, .{ .compress = c.compress_none, .nocow = true });
+                }
+                const after_in = try getInodeTx(fs_tree, ino);
+                if (after_in.size != ctx.data.len) {
+                    try truncateInodeTx(t, parent.parent.subvol_id, fs_tree, ino, ctx.data.len, now);
+                }
+                return;
+            }
+
+            if (existed) {
+                try truncateInodeTx(t, parent.parent.subvol_id, fs_tree, ino, 0, now);
+            }
+            if (ctx.data.len > 0) {
+                try writeInodeDataTxWithOpts(t, parent.parent.subvol_id, fs_tree, ino, ctx.data, 0, now, ctx.opts);
+            }
+        }
+    }.exec);
 }
 
 pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u8, mode_in: u32) !void {
@@ -457,13 +532,294 @@ pub fn remove(fs: *FS, p: []const u8) !void {
 }
 
 pub fn removeInSubvol(fs: *FS, subvol_id: u64, p: []const u8) !void {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    const do_sync = !fs.writeback_enabled;
     const Ctx = struct { subvol_id: u64, p: []const u8 };
-    try runTx(fs, Ctx{ .subvol_id = subvol_id, .p = p }, struct {
+    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .p = p }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
             const now = ondisk.Timespec.nowUtc();
             try unlinkInDirTx(t, parent.parent.subvol_id, fs_tree, parent.parent.ino, parent.name, now);
+        }
+    }.exec);
+}
+
+/// Creates a hard link `new_link_path` pointing to existing non-directory `existing_path` within the same subvolume.
+pub fn link(fs: *FS, existing_path: []const u8, new_link_path: []const u8) !void {
+    return linkInSubvol(fs, fs.defaultSubvolId(), existing_path, new_link_path);
+}
+
+pub fn linkInSubvol(fs: *FS, subvol_id: u64, existing_path: []const u8, new_link_path: []const u8) !void {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    const do_sync = !fs.writeback_enabled;
+    const Ctx = struct { subvol_id: u64, existing_path: []const u8, new_link_path: []const u8 };
+    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .existing_path = existing_path, .new_link_path = new_link_path }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const src = try resolvePathTx(t, ctx.subvol_id, ctx.existing_path);
+            if (src.is_empty_subvol_stub) return fs_mod.FsError.Unsupported;
+            if (src.item.isDir()) return fs_mod.FsError.IsDir;
+
+            const dst_parent = try resolveParent(t, ctx.subvol_id, ctx.new_link_path);
+            if (dst_parent.parent.subvol_id != src.subvol_id) return fs_mod.FsError.Unsupported;
+
+            const fs_tree = try t.tree(src.subvol_id);
+            if (try lookupInDirTx(t, fs_tree, dst_parent.parent.ino, dst_parent.name) != null) {
+                return fs_mod.FsError.AlreadyExists;
+            }
+
+            const now = ondisk.Timespec.nowUtc();
+            var inode = try getInodeTx(fs_tree, src.ino);
+            const ftype: u8 = if (inode.isSymlink()) c.ft_symlink else c.ft_reg_file;
+
+            try attachDirEntryTx(t, fs_tree, dst_parent.parent.ino, dst_parent.name, src.ino, ftype, now);
+
+            inode.nlink += 1;
+            inode.ctime = now;
+            inode.transid = t.gen;
+            inode.sequence += 1;
+            const in_bytes = inode.toBytes();
+            try fs_tree.put(.{ .objectid = src.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+        }
+    }.exec);
+}
+
+/// Sets or updates extended attribute `name` = `value` on `p` (stored in XATTR_ITEM with hash-collision chaining).
+pub fn setXattr(fs: *FS, p: []const u8, name: []const u8, value: []const u8) !void {
+    if (name.len == 0) return fs_mod.FsError.InvalidPath;
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    const do_sync = !fs.writeback_enabled;
+
+    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8, value: []const u8 };
+    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name, .value = value }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
+            if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
+            const fs_tree = try t.tree(target.subvol_id);
+            const now = ondisk.Timespec.nowUtc();
+
+            const xkey: ondisk.DiskKey = .{
+                .objectid = target.ino,
+                .key_type = c.xattr_item_key,
+                .offset = csum.nameHash(ctx.name),
+            };
+            var list: std.ArrayList(ondisk.DirItem) = .empty;
+            var replaced = false;
+            if (try fs_tree.get(xkey)) |hit| {
+                const raw = blk: {
+                    defer hit.deinit();
+                    break :blk try t.allocator.dupe(u8, hit.data);
+                };
+                const existing = try ondisk.DirItem.parseAll(t.allocator, raw);
+                for (existing) |e| {
+                    if (std.mem.eql(u8, e.name, ctx.name)) {
+                        try list.append(t.allocator, .{
+                            .location = .{},
+                            .transid = t.gen,
+                            .data_len = @intCast(ctx.value.len),
+                            .name_len = @intCast(ctx.name.len),
+                            .file_type = c.ft_xattr,
+                            .name = ctx.name,
+                            .data = ctx.value,
+                        });
+                        replaced = true;
+                    } else {
+                        try list.append(t.allocator, e);
+                    }
+                }
+            }
+            if (!replaced) {
+                try list.append(t.allocator, .{
+                    .location = .{},
+                    .transid = t.gen,
+                    .data_len = @intCast(ctx.value.len),
+                    .name_len = @intCast(ctx.name.len),
+                    .file_type = c.ft_xattr,
+                    .name = ctx.name,
+                    .data = ctx.value,
+                });
+            }
+
+            const marshaled = try ondisk.DirItem.marshalAll(t.allocator, list.items);
+            if (c.item_size + marshaled.len > fs_tree.maxLeafPayload()) return fs_mod.FsError.NoSpace;
+            try fs_tree.put(xkey, marshaled);
+
+            var in = try getInodeTx(fs_tree, target.ino);
+            in.ctime = now;
+            in.transid = t.gen;
+            in.sequence += 1;
+            const in_bytes = in.toBytes();
+            try fs_tree.put(.{ .objectid = target.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+        }
+    }.exec);
+}
+
+/// Removes extended attribute `name` from `p` (returns FsError.NotFound if absent).
+pub fn removeXattr(fs: *FS, p: []const u8, name: []const u8) !void {
+    if (name.len == 0) return fs_mod.FsError.InvalidPath;
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    const do_sync = !fs.writeback_enabled;
+
+    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8 };
+    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
+            if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
+            const fs_tree = try t.tree(target.subvol_id);
+            const now = ondisk.Timespec.nowUtc();
+
+            const xkey: ondisk.DiskKey = .{
+                .objectid = target.ino,
+                .key_type = c.xattr_item_key,
+                .offset = csum.nameHash(ctx.name),
+            };
+            const hit = (try fs_tree.get(xkey)) orelse return fs_mod.FsError.NotFound;
+            const raw = blk: {
+                defer hit.deinit();
+                break :blk try t.allocator.dupe(u8, hit.data);
+            };
+            const existing = try ondisk.DirItem.parseAll(t.allocator, raw);
+
+            var remaining: std.ArrayList(ondisk.DirItem) = .empty;
+            var found = false;
+            for (existing) |e| {
+                if (!found and std.mem.eql(u8, e.name, ctx.name)) {
+                    found = true;
+                } else {
+                    try remaining.append(t.allocator, e);
+                }
+            }
+            if (!found) return fs_mod.FsError.NotFound;
+
+            if (remaining.items.len == 0) {
+                _ = try fs_tree.delete(xkey);
+            } else {
+                const marshaled = try ondisk.DirItem.marshalAll(t.allocator, remaining.items);
+                try fs_tree.put(xkey, marshaled);
+            }
+
+            var in = try getInodeTx(fs_tree, target.ino);
+            in.ctime = now;
+            in.transid = t.gen;
+            in.sequence += 1;
+            const in_bytes = in.toBytes();
+            try fs_tree.put(.{ .objectid = target.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+        }
+    }.exec);
+}
+
+/// Applies Btrfs chattr flags (`+C`, `-C`, `+m`, `-m`) to `p`.
+/// `+C`/`-C` toggle INODE_NODATACOW|INODE_NODATASUM; `+m`/`-m` toggle INODE_NOCOMPRESS.
+pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
+    var set_mask: u64 = 0;
+    var clear_mask: u64 = 0;
+    var i: usize = 0;
+    while (i < spec.len) {
+        const op = spec[i];
+        if (op != '+' and op != '-') return fs_mod.FsError.InvalidPath;
+        i += 1;
+        if (i >= spec.len) return fs_mod.FsError.InvalidPath;
+        while (i < spec.len and spec[i] != '+' and spec[i] != '-') : (i += 1) {
+            const flag_bit: u64 = switch (spec[i]) {
+                'C' => c.inode_nodatacow | c.inode_nodatasum,
+                'm' => c.inode_nocompress,
+                else => return fs_mod.FsError.InvalidPath,
+            };
+            if (op == '+') {
+                set_mask |= flag_bit;
+                clear_mask &= ~flag_bit;
+            } else {
+                clear_mask |= flag_bit;
+                set_mask &= ~flag_bit;
+            }
+        }
+    }
+    if (set_mask == 0 and clear_mask == 0) return fs_mod.FsError.InvalidPath;
+
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    const do_sync = !fs.writeback_enabled;
+
+    const Ctx = struct { subvol_id: u64, p: []const u8, set_mask: u64, clear_mask: u64 };
+    try runTxLocked(fs, do_sync, Ctx{
+        .subvol_id = fs.default_subvol,
+        .p = p,
+        .set_mask = set_mask,
+        .clear_mask = clear_mask,
+    }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
+            if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
+            const fs_tree = try t.tree(target.subvol_id);
+            const now = ondisk.Timespec.nowUtc();
+
+            var in = try getInodeTx(fs_tree, target.ino);
+            const old_nodatasum = (in.flags & c.inode_nodatasum) != 0;
+            const new_flags = (in.flags | ctx.set_mask) & ~ctx.clear_mask;
+            const new_nodatasum = (new_flags & c.inode_nodatasum) != 0;
+
+            // Keep CSUM_TREE strictly consistent with INODE_NODATASUM if toggled on a non-empty regular file!
+            // If an extent is shared (via reflink or snapshot), COW it to a private extent with the new csum state
+            // so the other sharer's DATASUM/NODATASUM invariant is never broken!
+            if (in.isRegular() and old_nodatasum != new_nodatasum) {
+                const exts = try listInodeExtentsTx(t, fs_tree, target.ino);
+                const sector_size: u64 = t.fs.sb.sectorsize;
+                const csum_sz = try csum.csumSize(t.fs.sb.csum_type);
+                const subvol_ri = t.fs.subvols.get(target.subvol_id);
+                const last_snap: u64 = if (subvol_ri) |ri| ri.last_snapshot else 0;
+
+                for (exts.items) |fe| {
+                    if (fe.extent_type != c.file_extent_reg or fe.disk_bytenr == 0) continue;
+                    const refs = try t.queryDataExtentRefs(fe.disk_bytenr, fe.disk_num_bytes);
+                    const is_shared = (refs > 1) or (fe.generation <= last_snap);
+                    if (is_shared) {
+                        const raw = try t.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
+                        try t.fs.chunks.readLogical(t.fs.dev, fe.disk_bytenr, raw, {}, null);
+                        const orig_off = fe.file_offset -% fe.offset;
+                        const new_addr = try t.allocDataExtent(raw, target.subvol_id, target.ino, orig_off, !new_nodatasum);
+                        try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, target.subvol_id, target.ino, orig_off);
+                        var updated_fe = fe;
+                        updated_fe.disk_bytenr = new_addr;
+                        updated_fe.generation = t.gen;
+                        const feb = try updated_fe.marshal(t.allocator);
+                        try fs_tree.put(.{ .objectid = target.ino, .key_type = c.extent_data_key, .offset = fe.file_offset }, feb);
+                    } else if (new_nodatasum) {
+                        try t.queueCsumRemove(fe.disk_bytenr, fe.disk_bytenr + fe.disk_num_bytes);
+                    } else {
+                        const raw = try t.allocator.alloc(u8, @intCast(fe.disk_num_bytes));
+                        try t.fs.chunks.readLogical(t.fs.dev, fe.disk_bytenr, raw, {}, null);
+                        const num_sectors: usize = @intCast(fe.disk_num_bytes / sector_size);
+                        const csums = try t.allocator.alloc(u8, num_sectors * csum_sz);
+                        const ss: usize = @intCast(sector_size);
+                        for (0..num_sectors) |s| {
+                            const sum = try csum.computeCsum(t.fs.sb.csum_type, raw[s * ss .. (s + 1) * ss]);
+                            @memcpy(csums[s * csum_sz .. (s + 1) * csum_sz], sum.slice());
+                        }
+                        try t.queueRawCsumWrite(fe.disk_bytenr, csums);
+                    }
+                }
+            }
+
+            in.flags = new_flags;
+            in.ctime = now;
+            in.transid = t.gen;
+            in.sequence += 1;
+            const in_bytes = in.toBytes();
+            try fs_tree.put(.{ .objectid = target.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
         }
     }.exec);
 }
@@ -657,12 +1013,12 @@ fn setBasicByInoLocked(
 
 // --- Internal Tx Helpers (all temporary allocations live inside Tx Arena) ---
 
-const ParentLookup = struct {
+pub const ParentLookup = struct {
     parent: fs_mod.ResolvedInode,
     name: []u8,
 };
 
-fn resolveParent(t: *Tx, start_subvol: u64, p: []const u8) !ParentLookup {
+pub fn resolveParent(t: *Tx, start_subvol: u64, p: []const u8) !ParentLookup {
     const parts = try fs_mod.splitPath(t.allocator, p);
     if (parts.items.len == 0) return fs_mod.FsError.InvalidPath;
 
@@ -684,7 +1040,7 @@ fn resolveParent(t: *Tx, start_subvol: u64, p: []const u8) !ParentLookup {
     return .{ .parent = parent, .name = name };
 }
 
-fn readOnlyOrActiveTree(t: *Tx, subvol_id: u64) !CowTree {
+pub fn readOnlyOrActiveTree(t: *Tx, subvol_id: u64) !CowTree {
     if (t.trees.get(subvol_id)) |ct| return ct.*;
     const ri = t.fs.subvols.get(subvol_id) orelse return fs_mod.FsError.NotFound;
     return .{
@@ -696,7 +1052,7 @@ fn readOnlyOrActiveTree(t: *Tx, subvol_id: u64) !CowTree {
     };
 }
 
-fn resolvePathTx(t: *Tx, start_subvol: u64, p: []const u8) !fs_mod.ResolvedInode {
+pub fn resolvePathTx(t: *Tx, start_subvol: u64, p: []const u8) !fs_mod.ResolvedInode {
     const parts = try fs_mod.splitPath(t.allocator, p);
 
     var cur_subvol = start_subvol;
@@ -761,13 +1117,13 @@ fn resolvePathTx(t: *Tx, start_subvol: u64, p: []const u8) !fs_mod.ResolvedInode
     };
 }
 
-fn getInodeTx(ct: *CowTree, ino: u64) !ondisk.InodeItem {
+pub fn getInodeTx(ct: *CowTree, ino: u64) !ondisk.InodeItem {
     const hit = (try ct.get(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 })) orelse return fs_mod.FsError.NotFound;
     defer hit.deinit();
     return ondisk.InodeItem.parse(hit.data);
 }
 
-fn lookupInDirTx(t: *Tx, ct: *CowTree, dir_ino: u64, name: []const u8) !?ondisk.DirItem {
+pub fn lookupInDirTx(t: *Tx, ct: *CowTree, dir_ino: u64, name: []const u8) !?ondisk.DirItem {
     const hit = (try ct.get(.{
         .objectid = dir_ino,
         .key_type = c.dir_item_key,
@@ -823,7 +1179,7 @@ fn allocInodeNumberTx(ct: *CowTree) !u64 {
     return c.first_free_objectid;
 }
 
-fn nextDirIndexTx(ct: *CowTree, dir_ino: u64) !u64 {
+pub fn nextDirIndexTx(ct: *CowTree, dir_ino: u64) !u64 {
     const prev = try ct.searchLower(.{
         .objectid = dir_ino,
         .key_type = c.dir_index_key,
@@ -838,13 +1194,15 @@ fn nextDirIndexTx(ct: *CowTree, dir_ino: u64) !u64 {
     return 2;
 }
 
-const CreatedInode = struct {
+pub const CreatedInode = struct {
     ino: u64,
     inode: ondisk.InodeItem,
 };
 
-fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mode: u32, ftype: u8, now: ondisk.Timespec) !CreatedInode {
+pub fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mode: u32, ftype: u8, now: ondisk.Timespec) !CreatedInode {
     const ino = try allocInodeNumberTx(ct);
+    const parent_in = try getInodeTx(ct, parent_ino);
+    const inherited_flags = parent_in.flags & (c.inode_nodatacow | c.inode_nodatasum | c.inode_nocompress);
     const new_inode: ondisk.InodeItem = .{
         .generation = t.gen,
         .transid = t.gen,
@@ -852,6 +1210,7 @@ fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mod
         .nbytes = 0,
         .nlink = 1,
         .mode = mode,
+        .flags = inherited_flags,
         .sequence = 1,
         .atime = now,
         .ctime = now,
@@ -864,7 +1223,7 @@ fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mod
     return .{ .ino = ino, .inode = new_inode };
 }
 
-fn attachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, child_ino: u64, ftype: u8, now: ondisk.Timespec) !void {
+pub fn attachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, child_ino: u64, ftype: u8, now: ondisk.Timespec) !void {
     const dir_idx = try nextDirIndexTx(ct, parent_ino);
     const di: ondisk.DirItem = .{
         .location = .{ .objectid = child_ino, .key_type = c.inode_item_key, .offset = 0 },
@@ -895,7 +1254,8 @@ fn attachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, chi
     const idx_bytes = try ondisk.DirItem.marshalAll(t.allocator, &.{di});
     try ct.put(.{ .objectid = parent_ino, .key_type = c.dir_index_key, .offset = dir_idx }, idx_bytes);
 
-    // 3. INODE_REF
+    // 3. INODE_REF (spills to INODE_EXTREF + IncompatExtendedIref when item size exceeds threshold)
+    const max_iref_bytes: usize = @min(@as(usize, 2048), ct.maxLeafPayload() - 64);
     const ref_key: ondisk.DiskKey = .{ .objectid = child_ino, .key_type = c.inode_ref_key, .offset = parent_ino };
     var refs_list: std.ArrayList(ondisk.InodeRef) = .empty;
     if (try ct.get(ref_key)) |hit| {
@@ -908,7 +1268,33 @@ fn attachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, chi
     }
     try refs_list.append(t.allocator, .{ .index = dir_idx, .name = name });
     const ref_bytes = try ondisk.InodeRef.marshalAll(t.allocator, refs_list.items);
-    try ct.put(ref_key, ref_bytes);
+    if (ref_bytes.len <= max_iref_bytes) {
+        try ct.put(ref_key, ref_bytes);
+    } else {
+        // Spill into INODE_EXTREF (key: {child_ino, 13, btrfs_extref_hash(parent_ino, name)})
+        const ext_key: ondisk.DiskKey = .{
+            .objectid = child_ino,
+            .key_type = c.inode_extref_key,
+            .offset = csum.extrefHash(parent_ino, name),
+        };
+        var ext_list: std.ArrayList(ondisk.InodeExtRef) = .empty;
+        if (try ct.get(ext_key)) |ehit| {
+            const raw_ext = blk: {
+                defer ehit.deinit();
+                break :blk try t.allocator.dupe(u8, ehit.data);
+            };
+            const existing_ext = try ondisk.InodeExtRef.parseAll(t.allocator, raw_ext);
+            try ext_list.appendSlice(t.allocator, existing_ext);
+        }
+        try ext_list.append(t.allocator, .{
+            .parent_objectid = parent_ino,
+            .index = dir_idx,
+            .name = name,
+        });
+        const ext_bytes = try ondisk.InodeExtRef.marshalAll(t.allocator, ext_list.items);
+        try ct.put(ext_key, ext_bytes);
+        t.setIncompatFlag(c.incompat_extended_iref);
+    }
 
     // 4. Update parent directory inode size += 2*name.len
     var parent_inode = try getInodeTx(ct, parent_ino);
@@ -984,6 +1370,39 @@ fn detachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, now
             } else {
                 const rr_bytes = try ondisk.InodeRef.marshalAll(t.allocator, rem_refs.items);
                 try ct.put(ref_key, rr_bytes);
+            }
+        }
+    }
+
+    if (!found_idx) {
+        // Check INODE_EXTREF (key: {child_ino, 13, extrefHash(parent_ino, name)})
+        const ext_key: ondisk.DiskKey = .{
+            .objectid = child_ino,
+            .key_type = c.inode_extref_key,
+            .offset = csum.extrefHash(parent_ino, name),
+        };
+        if (try ct.get(ext_key)) |ehit| {
+            const raw_ext = blk: {
+                defer ehit.deinit();
+                break :blk try t.allocator.dupe(u8, ehit.data);
+            };
+            const ext_refs = try ondisk.InodeExtRef.parseAll(t.allocator, raw_ext);
+            var rem_ext: std.ArrayList(ondisk.InodeExtRef) = .empty;
+            for (ext_refs) |r| {
+                if (!found_idx and r.parent_objectid == parent_ino and std.mem.eql(u8, r.name, name)) {
+                    dir_idx = r.index;
+                    found_idx = true;
+                } else {
+                    try rem_ext.append(t.allocator, r);
+                }
+            }
+            if (found_idx) {
+                if (rem_ext.items.len == 0) {
+                    _ = try ct.delete(ext_key);
+                } else {
+                    const eb = try ondisk.InodeExtRef.marshalAll(t.allocator, rem_ext.items);
+                    try ct.put(ext_key, eb);
+                }
             }
         }
     }
@@ -1088,7 +1507,7 @@ fn unlinkInDirTx(t: *Tx, subvol_id: u64, ct: *CowTree, parent_ino: u64, name: []
             if (item.key.key_type == c.extent_data_key) {
                 const fe = try ondisk.FileExtent.parse(item.key.offset, item.data);
                 if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
-                    try ctx.tx.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, ctx.subvol_id, ctx.child_ino, fe.file_offset - fe.offset);
+                    try ctx.tx.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, ctx.subvol_id, ctx.child_ino, fe.file_offset -% fe.offset);
                 }
             }
         }
@@ -1105,7 +1524,7 @@ fn unlinkInDirTx(t: *Tx, subvol_id: u64, ct: *CowTree, parent_ino: u64, name: []
     }
 }
 
-fn listInodeExtentsTx(t: *Tx, ct: *CowTree, ino: u64) !std.ArrayList(ondisk.FileExtent) {
+pub fn listInodeExtentsTx(t: *Tx, ct: *CowTree, ino: u64) !std.ArrayList(ondisk.FileExtent) {
     var list: std.ArrayList(ondisk.FileExtent) = .empty;
     const ScanCtx = struct {
         alloc: std.mem.Allocator,
@@ -1241,7 +1660,7 @@ fn readInodeRangeTx(t: *Tx, ct: *CowTree, ino: u64, inode: ondisk.InodeItem, off
     return out;
 }
 
-fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, inode: ondisk.InodeItem) !void {
+pub fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, inode: ondisk.InodeItem) !void {
     const hit = (try ct.get(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 })) orelse return;
     defer hit.deinit();
     const fe = try ondisk.FileExtent.parse(0, hit.data);
@@ -1278,14 +1697,26 @@ fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, inod
 }
 
 pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec) !void {
+    return writeInodeDataTxWithOpts(t, subvol_id, ct, ino, data, off, now, .{});
+}
+
+pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec, opts: WriteOpts) !void {
     var inode = try getInodeTx(ct, ino);
     const new_size = @max(inode.size, off + data.len);
     const max_inline = t.fs.maxInlineSize();
     const sector_size: u64 = t.fs.sb.sectorsize;
+    const is_nocow = (inode.flags & c.inode_nodatacow) != 0;
+    const is_nodatasum = (inode.flags & c.inode_nodatasum) != 0;
+
+    // Effective compression algorithm (respects INODE_NOCOMPRESS and INODE_NODATACOW).
+    var comp_algo: u8 = opts.compress orelse t.fs.default_compress;
+    if ((inode.flags & (c.inode_nocompress | c.inode_nodatacow)) != 0) {
+        comp_algo = c.compress_none;
+    }
 
     var exts = try listInodeExtentsTx(t, ct, ino);
 
-    const can_inline = new_size <= max_inline and
+    const can_inline = !is_nocow and new_size <= max_inline and
         (exts.items.len == 0 or (exts.items.len == 1 and exts.items[0].extent_type == c.file_extent_inline and exts.items[0].file_offset == 0));
     if (can_inline) {
         const buf = try t.allocator.alloc(u8, @intCast(new_size));
@@ -1352,6 +1783,61 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
         break :blk win_buf;
     };
 
+    // True NOCOW in-place overwrite fast path:
+    // Allowed ONLY when inode has INODE_NODATACOW|INODE_NODATASUM AND every overlapping extent covering
+    // [win_start, win_end) is regular, uncompressed, created AFTER the subvol's last_snapshot, AND unshared (refs == 1).
+    // Automatically falls back to COW whenever snapshotted or reflinked!
+    if (is_nocow and is_nodatasum and exts.items.len > 0) {
+        const subvol_ri = t.fs.subvols.get(subvol_id);
+        const last_snap: u64 = if (subvol_ri) |ri| ri.last_snapshot else 0;
+        var covered = win_start;
+        var can_inplace = true;
+        for (exts.items) |fe| {
+            const ext_start = fe.file_offset;
+            const ext_end = fe.file_offset + fe.num_bytes;
+            if (ext_end <= covered) continue;
+            if (ext_start > covered) {
+                can_inplace = false;
+                break;
+            }
+            if (fe.extent_type != c.file_extent_reg or fe.disk_bytenr == 0 or fe.compression != c.compress_none) {
+                can_inplace = false;
+                break;
+            }
+            if (fe.generation <= last_snap) {
+                can_inplace = false;
+                break;
+            }
+            const refs = try t.queryDataExtentRefs(fe.disk_bytenr, fe.disk_num_bytes);
+            if (refs != 1) {
+                can_inplace = false;
+                break;
+            }
+            covered = @min(ext_end, win_end);
+            if (covered >= win_end) break;
+        }
+        if (can_inplace and covered >= win_end) {
+            for (exts.items) |fe| {
+                const ext_start = fe.file_offset;
+                const ext_end = fe.file_offset + fe.num_bytes;
+                if (ext_end <= win_start or ext_start >= win_end) continue;
+                const ov_start = @max(ext_start, win_start);
+                const ov_end = @min(ext_end, win_end);
+                const logical = fe.disk_bytenr + fe.offset + (ov_start - ext_start);
+                const src_slice = win_slice[@intCast(ov_start - win_start) .. @intCast(ov_end - win_start)];
+                try t.queueRawDataWrite(logical, src_slice);
+            }
+            inode.size = new_size;
+            inode.transid = t.gen;
+            inode.sequence += 1;
+            inode.mtime = now;
+            inode.ctime = now;
+            const in_bytes = inode.toBytes();
+            try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            return;
+        }
+    }
+
     // Split / trim / drop existing extents overlapping [win_start, win_end).
     for (exts.items) |fe| {
         const ext_start = fe.file_offset;
@@ -1363,7 +1849,7 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
         if (ext_start >= win_start and ext_end <= win_end) {
             _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
             if (is_real) {
-                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start - fe.offset);
+                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
             }
         } else if (ext_start < win_start and ext_end <= win_end) {
             var trimmed = fe;
@@ -1400,7 +1886,7 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
             right_fe.num_bytes = ext_end - win_end;
             if (is_real) {
                 right_fe.offset += win_end - ext_start;
-                try t.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start - fe.offset);
+                try t.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
             } else {
                 right_fe.ram_bytes = right_fe.num_bytes;
             }
@@ -1409,36 +1895,73 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
         }
     }
 
-    // Allocate new large data extents (up to 8 MiB each, gracefully subdividing on fragmented free space).
-    const with_csum = (inode.flags & c.inode_nodatasum) == 0;
+    // Allocate new data extents:
+    // - Compressed path: split into <= 128 KiB uncompressed windows; write compressed extent + compressed CSUM
+    //   only if compressed size saves >= 1 sector, else fall back to uncompressed!
+    // - Uncompressed path: up to 8 MiB extents, subdividing gracefully on fragmented free space.
+    const with_csum = !is_nodatasum;
+    const max_chunk = if (comp_algo != c.compress_none) c.max_compressed_extent else max_data_extent;
     var pos: u64 = 0;
     while (pos < win_len) {
-        var chunk_len: u64 = @min(max_data_extent, win_len - pos);
+        var chunk_len: u64 = @min(max_chunk, win_len - pos);
         const file_off = win_start + pos;
-        var addr: u64 = 0;
-        while (true) {
-            addr = t.allocDataExtent(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum) catch |err| {
-                if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
-                    chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
-                    continue;
+        const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
+
+        var wrote_compressed = false;
+        if (comp_algo != c.compress_none and chunk_len >= 2 * sector_size) {
+            if (compress.compressExtent(t.allocator, comp_algo, plain_slice, @intCast(sector_size))) |comp_bytes| {
+                const disk_len = alloc_mod.alignUp(comp_bytes.len, sector_size);
+                if (disk_len + sector_size <= chunk_len) {
+                    const addr = try t.allocDataExtent(comp_bytes, subvol_id, ino, file_off, with_csum);
+                    if (comp_algo == c.compress_zstd) {
+                        t.setIncompatFlag(c.incompat_compress_zstd);
+                    } else if (comp_algo == c.compress_lzo) {
+                        t.setIncompatFlag(c.incompat_compress_lzo);
+                    }
+                    const fe: ondisk.FileExtent = .{
+                        .file_offset = file_off,
+                        .generation = t.gen,
+                        .ram_bytes = chunk_len,
+                        .compression = comp_algo,
+                        .extent_type = c.file_extent_reg,
+                        .disk_bytenr = addr,
+                        .disk_num_bytes = disk_len,
+                        .offset = 0,
+                        .num_bytes = chunk_len,
+                    };
+                    const feb = try fe.marshal(t.allocator);
+                    try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
+                    wrote_compressed = true;
                 }
-                return err;
-            };
-            break;
+            } else |_| {}
         }
-        const fe: ondisk.FileExtent = .{
-            .file_offset = file_off,
-            .generation = t.gen,
-            .ram_bytes = chunk_len,
-            .compression = c.compress_none,
-            .extent_type = c.file_extent_reg,
-            .disk_bytenr = addr,
-            .disk_num_bytes = chunk_len,
-            .offset = 0,
-            .num_bytes = chunk_len,
-        };
-        const feb = try fe.marshal(t.allocator);
-        try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
+
+        if (!wrote_compressed) {
+            var addr: u64 = 0;
+            while (true) {
+                addr = t.allocDataExtent(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum) catch |err| {
+                    if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
+                        chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
+                        continue;
+                    }
+                    return err;
+                };
+                break;
+            }
+            const fe: ondisk.FileExtent = .{
+                .file_offset = file_off,
+                .generation = t.gen,
+                .ram_bytes = chunk_len,
+                .compression = c.compress_none,
+                .extent_type = c.file_extent_reg,
+                .disk_bytenr = addr,
+                .disk_num_bytes = chunk_len,
+                .offset = 0,
+                .num_bytes = chunk_len,
+            };
+            const feb = try fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
+        }
         pos += chunk_len;
     }
 
@@ -1465,7 +1988,7 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
         for (exts.items) |fe| {
             _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = fe.file_offset });
             if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
-                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, fe.file_offset - fe.offset);
+                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, fe.file_offset -% fe.offset);
             }
         }
         inode.size = 0;
@@ -1534,7 +2057,7 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
             if (ext_start >= keep_end) {
                 _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
                 if (is_real) {
-                    try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start - fe.offset);
+                    try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
                 }
             } else if (ext_end > keep_end) {
                 var trimmed = fe;
@@ -1558,7 +2081,7 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
     try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
 }
 
-fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: u64) !void {
+pub fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: u64) !void {
     if ((t.fs.sb.incompat_flags & c.incompat_no_holes) != 0 or file_size == 0) return;
     const sector_size: u64 = t.fs.sb.sectorsize;
     const target_end = alloc_mod.alignUp(file_size, sector_size);
@@ -1600,7 +2123,7 @@ fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: u64)
     }
 }
 
-fn computeInodeNBytesTx(t: *Tx, ct: *CowTree, ino: u64) !u64 {
+pub fn computeInodeNBytesTx(t: *Tx, ct: *CowTree, ino: u64) !u64 {
     const exts = try listInodeExtentsTx(t, ct, ino);
     var total: u64 = 0;
     for (exts.items) |fe| {

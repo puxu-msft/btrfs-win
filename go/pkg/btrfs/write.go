@@ -117,7 +117,11 @@ func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
 	}
 
 	for _, seg := range df.segs {
-		if err := t.writeInodeDataTx(k.subvolID, fsTree, k.ino, seg.data, seg.off, now); err != nil {
+		algo := fs.defaultCompress
+		if df.hasCompressOverride {
+			algo = df.compressOverride
+		}
+		if err := t.writeInodeDataTx(k.subvolID, fsTree, k.ino, seg.data, seg.off, now, algo); err != nil {
 			return err
 		}
 	}
@@ -246,12 +250,28 @@ func (fs *FS) CreateFileInSubvolReturnInfo(subvolID uint64, p string, mode uint3
 	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
 }
 
+// WriteOptions controls per-file compression and NOCOW attributes on WriteFileWithOptions.
+type WriteOptions struct {
+	HasCompress bool
+	Compress    uint8
+	NoCOW       bool
+}
+
 // WriteFile creates or truncates file p and writes data (buffered under writeback, immediate under -sync).
 func (fs *FS) WriteFile(p string, data []byte, mode uint32) error {
 	return fs.WriteFileInSubvol(fs.defaultSubvol, p, data, mode)
 }
 
 func (fs *FS) WriteFileInSubvol(subvolID uint64, p string, data []byte, mode uint32) error {
+	return fs.WriteFileWithOptionsInSubvol(subvolID, p, data, mode, WriteOptions{})
+}
+
+// WriteFileWithOptions creates or overwrites file p with optional per-write compression or NOCOW flags.
+func (fs *FS) WriteFileWithOptions(p string, data []byte, mode uint32, opts WriteOptions) error {
+	return fs.WriteFileWithOptionsInSubvol(fs.defaultSubvol, p, data, mode, opts)
+}
+
+func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byte, mode uint32, opts WriteOptions) error {
 	if mode == 0 {
 		mode = defaultFileMode
 	} else {
@@ -290,17 +310,38 @@ func (fs *FS) WriteFileInSubvol(subvolID uint64, p string, data []byte, mode uin
 		if err != nil {
 			return err
 		}
+		if opts.NoCOW {
+			baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
+			baseInode.TransID = t.gen
+			baseInode.Sequence++
+			if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
+				return err
+			}
+		}
 		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		if opts.NoCOW {
+			df.baseInode.Flags = baseInode.Flags
+		}
 		fs.addDirtyBytesLocked(df.truncate(0, now))
 	} else {
 		ino, baseInode, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
 		if err != nil {
 			return err
 		}
+		if opts.NoCOW {
+			baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
+			if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
+				return err
+			}
+		}
 		fs.dirtyMetaOps++
 	}
 	if len(data) > 0 {
 		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		if opts.HasCompress {
+			df.hasCompressOverride = true
+			df.compressOverride = opts.Compress
+		}
 		fs.addDirtyBytesLocked(df.write(0, data, now))
 	}
 	return fs.maybeAutoCommitLocked()
@@ -1072,6 +1113,10 @@ func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode u
 	if err != nil {
 		return 0, InodeItem{}, err
 	}
+	var inheritedFlags uint64
+	if parentInode, perr := t.getInodeTx(ct, parentIno); perr == nil {
+		inheritedFlags = parentInode.Flags & (InodeNoDataCow | InodeNoDataSum | InodeNoCompress)
+	}
 	// In Btrfs, both regular files and directories start with nlink = 1.
 	newInode := InodeItem{
 		Generation: t.gen,
@@ -1080,6 +1125,7 @@ func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode u
 		NBytes:     0,
 		NLink:      1,
 		Mode:       mode,
+		Flags:      inheritedFlags,
 		Sequence:   1,
 		ATime:      now,
 		CTime:      now,
@@ -1134,20 +1180,40 @@ func (t *tx) attachDirEntryTx(ct *cowTree, parentIno uint64, name string, childI
 		return err
 	}
 
-	// 3. INODE_REF
+	// 3. INODE_REF (spill to INODE_EXTREF when INODE_REF payload would exceed 2048 bytes)
 	refKey := DiskKey{ObjectID: childIno, Type: InodeRefKey, Offset: parentIno}
 	var refs []InodeRef
+	existingLen := 0
 	if item, found, err := ct.Get(refKey); err != nil {
 		return err
 	} else if found {
+		existingLen = len(item.Data)
 		refs, err = ParseInodeRefs(item.Data)
 		if err != nil {
 			return err
 		}
 	}
-	refs = append(refs, InodeRef{Index: dirIdx, Name: name})
-	if err := ct.Put(refKey, MarshalInodeRefs(refs)); err != nil {
-		return err
+	if existingLen+InodeRefHdrSize+len(name) <= 2048 {
+		refs = append(refs, InodeRef{Index: dirIdx, Name: name})
+		if err := ct.Put(refKey, MarshalInodeRefs(refs)); err != nil {
+			return err
+		}
+	} else {
+		extKey := DiskKey{ObjectID: childIno, Type: InodeExtRefKey, Offset: ExtRefHash(parentIno, []byte(name))}
+		var extRefs []InodeExtRef
+		if item, found, err := ct.Get(extKey); err != nil {
+			return err
+		} else if found {
+			extRefs, err = ParseInodeExtRefs(item.Data)
+			if err != nil {
+				return err
+			}
+		}
+		extRefs = append(extRefs, InodeExtRef{ParentObjectID: parentIno, Index: dirIdx, Name: name})
+		if err := ct.Put(extKey, MarshalInodeExtRefs(extRefs)); err != nil {
+			return err
+		}
+		t.usedExtRef = true
 	}
 
 	// 4. Update parent directory inode size += 2*len(name) and timestamps
@@ -1243,7 +1309,39 @@ func (t *tx) detachDirEntryTx(ct *cowTree, parentIno uint64, name string, now Ti
 		}
 	}
 
-	// Fallback: locate DIR_INDEX by scanning parent if INODE_REF didn't have it (e.g. INODE_EXTREF).
+	if !foundIdx {
+		// Check INODE_EXTREF_KEY before falling back to scanning DIR_INDEX.
+		extKey := DiskKey{ObjectID: childIno, Type: InodeExtRefKey, Offset: ExtRefHash(parentIno, []byte(name))}
+		if extItem, ok, err := ct.Get(extKey); err != nil {
+			return 0, 0, err
+		} else if ok {
+			extRefs, err := ParseInodeExtRefs(extItem.Data)
+			if err != nil {
+				return 0, 0, err
+			}
+			var remExt []InodeExtRef
+			for _, er := range extRefs {
+				if er.ParentObjectID == parentIno && er.Name == name && !foundIdx {
+					dirIdx = er.Index
+					foundIdx = true
+				} else {
+					remExt = append(remExt, er)
+				}
+			}
+			if foundIdx {
+				if len(remExt) == 0 {
+					if _, err := ct.Delete(extKey); err != nil {
+						return 0, 0, err
+					}
+				} else {
+					if err := ct.Put(extKey, MarshalInodeExtRefs(remExt)); err != nil {
+						return 0, 0, err
+					}
+				}
+			}
+		}
+	}
+
 	if !foundIdx {
 		minKey := DiskKey{ObjectID: parentIno, Type: DirIndexKey, Offset: 0}
 		maxKey := DiskKey{ObjectID: parentIno, Type: DirIndexKey, Offset: math.MaxUint64}
@@ -1550,7 +1648,7 @@ func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, 
 	return nil
 }
 
-func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec) error {
+func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec, compressAlgo uint8) error {
 	inode, err := t.getInodeTx(ct, ino)
 	if err != nil {
 		return err
@@ -1558,6 +1656,12 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	newSize := max(inode.Size, off+uint64(len(data)))
 	maxInline := t.fs.maxInlineSize()
 	sectorSize := uint64(t.fs.sb.SectorSize)
+
+	// Respect INODE_NOCOMPRESS and INODE_NODATACOW (neither uses compression).
+	if inode.Flags&(InodeNoCompress|InodeNoDataCow) != 0 {
+		compressAlgo = CompressNone
+	}
+	noCOW := (inode.Flags & InodeNoDataCow) != 0
 
 	var firstExt *FileExtent
 	if item0, found0, err := ct.Get(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}); err != nil {
@@ -1570,8 +1674,8 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 		firstExt = &fe0
 	}
 
-	// Inline fast path: fits in maxInline AND file has no regular/sparse extents.
-	if newSize <= maxInline {
+	// Inline fast path: fits in maxInline AND file has no regular/sparse extents (skip inline for NOCOW files).
+	if !noCOW && newSize <= maxInline {
 		hasAnyExtent := firstExt != nil
 		if !hasAnyExtent {
 			if last, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: math.MaxUint64}); err != nil {
@@ -1651,6 +1755,50 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 			copy(winBuf[tailStart-winStart:], tail)
 		}
 		copy(winBuf[off-winStart:], data)
+	}
+
+	// NOCOW in-place overwrite fast path: only allowed when overwriting inside a single exclusive
+	// (refcount == 1) uncompressed regular extent; shared extents (snapshot/reflink) automatically
+	// fall back to full COW below!
+	if noCOW && len(exts) == 1 {
+		fe := exts[0]
+		extStart := fe.FileOffset
+		extEnd := fe.FileOffset + fe.NumBytes
+		if fe.Type == FileExtentReg && fe.DiskBytenr != 0 && fe.Compression == CompressNone &&
+			extStart <= winStart && extEnd >= winEnd {
+			refs, rerr := t.inspectDataExtentRefs(fe.DiskBytenr, fe.DiskNumBytes)
+			if rerr != nil {
+				return rerr
+			}
+			if refs == 1 {
+				logicalAddr := fe.DiskBytenr + fe.Offset + (winStart - extStart)
+				cp := make([]byte, len(winBuf))
+				copy(cp, winBuf)
+				t.pendingDataIO = append(t.pendingDataIO, dataWrite{logical: logicalAddr, data: cp})
+				if (inode.Flags & InodeNoDataSum) == 0 {
+					csumSz, err := CsumSize(t.fs.sb.CsumType)
+					if err != nil {
+						return err
+					}
+					numSectors := int(winLen / sectorSize)
+					csums := make([]byte, numSectors*csumSz)
+					for i := 0; i < numSectors; i++ {
+						sum, _, err := ComputeCsum(t.fs.sb.CsumType, cp[uint64(i)*sectorSize:uint64(i+1)*sectorSize])
+						if err != nil {
+							return err
+						}
+						copy(csums[i*csumSz:(i+1)*csumSz], sum[:csumSz])
+					}
+					t.csumWrites = append(t.csumWrites, csumWrite{logical: logicalAddr, csums: csums})
+				}
+				inode.Size = newSize
+				inode.TransID = t.gen
+				inode.Sequence++
+				inode.MTime = now
+				inode.CTime = now
+				return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+			}
+		}
 	}
 
 	nbytes := inode.NBytes
@@ -1735,12 +1883,49 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 		}
 	}
 
-	// Allocate new data extents for winBuf (chunked to maxDataExtent = 4 MiB).
+	// Allocate new data extents: 128 KiB compressed chunks when compressAlgo != CompressNone,
+	// or up to 4 MiB uncompressed extents otherwise.
 	withCsum := (inode.Flags & InodeNoDataSum) == 0
-	for pos := uint64(0); pos < winLen; pos += maxDataExtent {
-		chunkLen := min(maxDataExtent, winLen-pos)
+	step := maxDataExtent
+	if compressAlgo != CompressNone {
+		step = MaxCompressedExtentSize
+	}
+	for pos := uint64(0); pos < winLen; pos += step {
+		chunkLen := min(step, winLen-pos)
 		fileOff := winStart + pos
-		addr, err := t.allocDataExtent(winBuf[pos:pos+chunkLen], subvolID, ino, fileOff, withCsum)
+		chunk := winBuf[pos : pos+chunkLen]
+
+		if compressAlgo != CompressNone {
+			compBytes, compressed, err := CompressExtent(compressAlgo, chunk, int(sectorSize))
+			if err != nil {
+				return err
+			}
+			if compressed {
+				diskLen := alignUp(uint64(len(compBytes)), sectorSize)
+				addr, err := t.allocDataExtent(compBytes, subvolID, ino, fileOff, withCsum)
+				if err != nil {
+					return err
+				}
+				t.usedCompressMask |= 1 << compressAlgo
+				fe := FileExtent{
+					FileOffset:   fileOff,
+					Generation:   t.gen,
+					RamBytes:     chunkLen,
+					Compression:  compressAlgo,
+					Type:         FileExtentReg,
+					DiskBytenr:   addr,
+					DiskNumBytes: diskLen,
+					Offset:       0,
+					NumBytes:     chunkLen,
+				}
+				if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: fileOff}, MarshalFileExtent(fe)); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+
+		addr, err := t.allocDataExtent(chunk, subvolID, ino, fileOff, withCsum)
 		if err != nil {
 			return err
 		}
@@ -1853,7 +2038,7 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 		// so a subsequent grow never exposes stale pre-truncate data.
 		if newSize%sectorSize != 0 {
 			zeros := make([]byte, keepEnd-newSize)
-			if err := t.writeInodeDataTx(subvolID, ct, ino, zeros, newSize, now); err != nil {
+			if err := t.writeInodeDataTx(subvolID, ct, ino, zeros, newSize, now, CompressNone); err != nil {
 				return err
 			}
 			exts, err = t.listInodeExtentsTx(ct, ino)

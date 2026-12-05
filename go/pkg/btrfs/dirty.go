@@ -19,16 +19,18 @@ func (s dirtySeg) end() uint64 {
 // dirtyFile coalesces sequential and random writes for a single inode in memory
 // before flushing them as large contiguous COW extents during transaction commit.
 type dirtyFile struct {
-	segs        []dirtySeg // sorted by off, non-overlapping
-	size        uint64     // latest logical EOF
-	hasTruncate bool       // whether file was truncated below its on-disk committed size
-	truncatedTo uint64     // lowest size truncated to since last commit
-	dirtyBytes  uint64     // sum of len(seg.data) across segs
-	baseInode   InodeItem  // cached inode snapshot for O(1) StatByIno without B-tree lookup
-	hasBase     bool
-	mtime       Timespec
-	ctime       Timespec
-	hasTimes    bool
+	segs                []dirtySeg // sorted by off, non-overlapping
+	size                uint64     // latest logical EOF
+	hasTruncate         bool       // whether file was truncated below its on-disk committed size
+	truncatedTo         uint64     // lowest size truncated to since last commit
+	dirtyBytes          uint64     // sum of len(seg.data) across segs
+	baseInode           InodeItem  // cached inode snapshot for O(1) StatByIno without B-tree lookup
+	hasBase             bool
+	mtime               Timespec
+	ctime               Timespec
+	hasTimes            bool
+	hasCompressOverride bool
+	compressOverride    uint8
 }
 
 func newDirtyFile(in InodeItem) *dirtyFile {

@@ -252,6 +252,7 @@ func initCallbacks() *FileSystemInterface {
 			GetSecurity:       syscall.NewCallback(cbGetSecurity),
 			SetSecurity:       syscall.NewCallback(cbSetSecurity),
 			ReadDirectory:     syscall.NewCallback(cbReadDirectory),
+			Control:           syscall.NewCallback(cbControl),
 			DispatcherStopped: syscall.NewCallback(cbDispatcherStopped),
 		}
 	})
@@ -298,7 +299,8 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		VolFlagUnicodeOnDisk |
 		VolFlagPostCleanupWhenModifiedOnly |
 		VolFlagPostDispositionWhenNecessaryOnly |
-		VolFlagAllowOpenInKernelMode
+		VolFlagAllowOpenInKernelMode |
+		VolFlagDeviceControl
 	if readOnly {
 		flags |= VolFlagReadOnlyVolume
 	}
@@ -1229,6 +1231,139 @@ func cbReadDirectory(fsPtr, fileCtx, patternPtr, markerPtr, bufPtr, length, pByt
 	oh.dirSnap = nil
 	_, _, _ = h.api.fsAddDirInfo.Call(0, bufPtr, uintptr(uint32(length)), pBytesTransferredPtr)
 	return uintptr(StatusSuccess)
+}
+
+func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBufLen, pBytesTransferredPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if pBytesTransferredPtr != 0 {
+		*cPtr[uint32](pBytesTransferredPtr) = 0
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+
+	code := uint32(controlCode)
+	inLen := uint32(inBufLen)
+
+	switch code {
+	case IoctlBtrfsCloneRange:
+		if h.opts.ReadOnly {
+			return uintptr(StatusMediaWriteProtected)
+		}
+		if oh.isDir {
+			return uintptr(StatusFileIsADirectory)
+		}
+		const hdrLen = 28 // SourceFileOffset(8) + TargetFileOffset(8) + ByteCount(8) + SourcePathByteLen(4)
+		if inBufPtr == 0 || inLen < hdrLen {
+			return uintptr(StatusInvalidParameter)
+		}
+		inBytes := unsafe.Slice(cPtr[byte](inBufPtr), inLen)
+		srcOff := binary.LittleEndian.Uint64(inBytes[0:8])
+		dstOff := binary.LittleEndian.Uint64(inBytes[8:16])
+		byteCount := binary.LittleEndian.Uint64(inBytes[16:24])
+		pathByteLen := binary.LittleEndian.Uint32(inBytes[24:28])
+		if pathByteLen == 0 || pathByteLen%2 != 0 || uint64(hdrLen)+uint64(pathByteLen) > uint64(inLen) {
+			return uintptr(StatusInvalidParameter)
+		}
+		u16 := make([]uint16, pathByteLen/2)
+		for i := range u16 {
+			u16[i] = binary.LittleEndian.Uint16(inBytes[hdrLen+i*2 : hdrLen+i*2+2])
+		}
+		srcWinPath := strings.TrimRight(string(utf16.Decode(u16)), "\x00")
+		_, srcFI, err := h.resolveCaseInsensitive(srcWinPath)
+		if err != nil {
+			return uintptr(mapWinFspErr(err))
+		}
+		if srcFI.IsDir() {
+			return uintptr(StatusFileIsADirectory)
+		}
+		if err := h.fs.CloneRangeByIno(srcFI.SubvolID, srcFI.Ino, oh.subvolID, oh.ino, srcOff, dstOff, byteCount); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		return uintptr(StatusSuccess)
+
+	case FsctlDuplicateExtentsToFile, IoctlBtrfsDuplicateExtents:
+		if h.opts.ReadOnly {
+			return uintptr(StatusMediaWriteProtected)
+		}
+		if oh.isDir {
+			return uintptr(StatusFileIsADirectory)
+		}
+		if inBufPtr == 0 || inLen < uint32(unsafe.Sizeof(DuplicateExtentsData{})) {
+			return uintptr(StatusInvalidParameter)
+		}
+		inBytes := unsafe.Slice(cPtr[byte](inBufPtr), inLen)
+		fileHandle := binary.LittleEndian.Uint64(inBytes[0:8])
+		srcOff := int64(binary.LittleEndian.Uint64(inBytes[8:16]))
+		dstOff := int64(binary.LittleEndian.Uint64(inBytes[16:24]))
+		byteCount := int64(binary.LittleEndian.Uint64(inBytes[24:32]))
+		if srcOff < 0 || dstOff < 0 || byteCount < 0 {
+			return uintptr(StatusInvalidParameter)
+		}
+
+		// Resolve source file either via optional appended CallerPID (at bytes [32:36]) + DuplicateHandle,
+		// or via local handle / WinFsp FileContext lookup.
+		var srcSubvol, srcIno uint64
+		resolved := false
+		if inLen >= 36 {
+			callerPID := binary.LittleEndian.Uint32(inBytes[32:36])
+			if callerPID != 0 {
+				if relPath, err := resolveRemoteFileHandlePath(callerPID, windows.Handle(fileHandle), h.MountPoint()); err == nil {
+					if _, srcFI, serr := h.resolveCaseInsensitive(relPath); serr == nil && !srcFI.IsDir() {
+						srcSubvol, srcIno, resolved = srcFI.SubvolID, srcFI.Ino, true
+					}
+				}
+			}
+		}
+		if !resolved {
+			if srcOH, ok := h.getHandle(uintptr(fileHandle)); ok && !srcOH.isDir {
+				srcSubvol, srcIno, resolved = srcOH.subvolID, srcOH.ino, true
+			}
+		}
+		if !resolved {
+			return uintptr(StatusInvalidParameter)
+		}
+		if err := h.fs.CloneRangeByIno(srcSubvol, srcIno, oh.subvolID, oh.ino, uint64(srcOff), uint64(dstOff), uint64(byteCount)); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		return uintptr(StatusSuccess)
+
+	default:
+		return uintptr(StatusInvalidDeviceRequest)
+	}
+}
+
+func resolveRemoteFileHandlePath(callerPID uint32, remoteHandle windows.Handle, mountPoint string) (string, error) {
+	procH, err := windows.OpenProcess(windows.PROCESS_DUP_HANDLE, false, callerPID)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(procH)
+
+	var localH windows.Handle
+	curProc := windows.CurrentProcess()
+	if err := windows.DuplicateHandle(procH, remoteHandle, curProc, &localH, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(localH)
+
+	// VOLUME_NAME_NONE (0x4) returns the volume-relative path directly (e.g. "\win_zstd.bin"),
+	// avoiding drive-letter or WinFsp device-name prefix ambiguity.
+	const volumeNameNone uint32 = 0x4
+	var buf [1024]uint16
+	n, err := windows.GetFinalPathNameByHandle(localH, &buf[0], uint32(len(buf)), volumeNameNone)
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return "", fmt.Errorf("GetFinalPathNameByHandle failed: %v", err)
+	}
+	rel := windows.UTF16ToString(buf[:n])
+	if rel == "" {
+		return `\`, nil
+	}
+	return rel, nil
 }
 
 func cbDispatcherStopped(fsPtr, normally uintptr) uintptr {
