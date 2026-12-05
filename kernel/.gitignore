@@ -1,0 +1,11 @@
+build/
+*.sys
+*.obj
+*.pdb
+*.cer
+*.pfx
+*.cat
+*.exe
+*.log
+*.exp
+*.lib
