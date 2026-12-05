@@ -63,6 +63,14 @@ func main() {
 		err = cmdBalance(args)
 	case "discard":
 		err = cmdDiscard(args)
+	case "send":
+		err = cmdSend(args)
+	case "receive":
+		err = cmdReceive(args)
+	case "quota":
+		err = cmdQuota(args)
+	case "verity":
+		err = cmdVerity(args)
 	case "mount":
 		err = cmdMount(args)
 	default:
@@ -79,7 +87,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: btrfs-win-go <command> [args...]")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  inspect <image>                                    Show superblock, chunks, block groups, and subvolumes")
+	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-scan-dir DIR] [devices]      Show backend/SIMD info, superblock, chunks, block groups, subvols")
 	fmt.Fprintln(os.Stderr, "  ls [-subvol ID] <image> [path]                     List directory entries")
 	fmt.Fprintln(os.Stderr, "  cat [-subvol ID] <image> <path>                    Print file contents to stdout")
 	fmt.Fprintln(os.Stderr, "  verify <image>                                     Verify all tree blocks, checksums, and compressed extents")
@@ -89,11 +97,13 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  mv <image> <oldpath> <newpath>                     Rename file or directory")
 	fmt.Fprintln(os.Stderr, "  truncate <image> <path> <size>                     Truncate file to <size> bytes")
 	fmt.Fprintln(os.Stderr, "  symlink <image> <target> <linkpath>                Create symbolic link")
-	fmt.Fprintln(os.Stderr, "  subvol list <image>                                List subvolumes and snapshots")
-	fmt.Fprintln(os.Stderr, "  subvol create <image> <path>                       Create a new subvolume")
-	fmt.Fprintln(os.Stderr, "  subvol snapshot [-r] <image> <src_path> <dst_path> Create a subvolume snapshot")
-	fmt.Fprintln(os.Stderr, "  subvol delete <image> <path>                       Delete a subvolume or snapshot")
-	fmt.Fprintln(os.Stderr, "  subvol set-ro <image> <path> <true|false>          Toggle read-only flag on subvolume")
+	fmt.Fprintln(os.Stderr, "  subvol list <devices>                              List subvolumes and snapshots")
+	fmt.Fprintln(os.Stderr, "  subvol create <devices> <path>                     Create a new subvolume")
+	fmt.Fprintln(os.Stderr, "  subvol snapshot [-r] <devices> <src_path> <dst_path>")
+	fmt.Fprintln(os.Stderr, "  subvol delete <devices> <path>                     Delete a subvolume or snapshot")
+	fmt.Fprintln(os.Stderr, "  subvol set-ro <devices> <path> <true|false>        Toggle read-only flag on subvolume")
+	fmt.Fprintln(os.Stderr, "  subvol get-default <devices>                       Show default subvolume ID")
+	fmt.Fprintln(os.Stderr, "  subvol set-default <devices> <subvol_id_or_path>   Set default subvolume")
 	fmt.Fprintln(os.Stderr, "  reflink <image> <src> <dst> [src_off dst_off len]  Zero-copy COW clone file or range")
 	fmt.Fprintln(os.Stderr, "  ln <image> <existing_path> <new_link_path>         Create hard link")
 	fmt.Fprintln(os.Stderr, "  xattr ls|get|set|rm <image> <path> [name] [value]  Manage extended attributes")
@@ -101,6 +111,10 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-scan-dir DIR] <devices>          Verify all metadata/data replicas and optionally repair")
 	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
 	fmt.Fprintln(os.Stderr, "  discard [-scan-dir DIR] <devices>                  Discard/TRIM unused device and block-group free space")
+	fmt.Fprintln(os.Stderr, "  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->")
+	fmt.Fprintln(os.Stderr, "  receive <devices> <target_dir_path> <infile|->")
+	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
+	fmt.Fprintln(os.Stderr, "  verity enable <devices> <path> | verity measure <devices> <path>")
 	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> <mountpoint>")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
@@ -150,12 +164,32 @@ func openROWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, e
 func cmdInspect(args []string) error {
 	fl := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	showBackends := fl.Bool("backends", false, "print build codec/hash backends and detected CPU SIMD instructions")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if *showBackends {
+		bi := btrfs.ActiveBackendInfo()
+		fmt.Printf("BuildProfile:    %s\n", bi.BuildProfile)
+		fmt.Printf("CodecBackend:    %s\n", bi.CodecBackend)
+		fmt.Printf("HashBackend:     %s\n", bi.HashBackend)
+		fmt.Printf("CPUFeatures:     %s\n", bi.CPU.String())
+		fmt.Printf("CRC32C:          %s\n", bi.CRC32CImpl)
+		fmt.Printf("XXHash64:        %s\n", bi.XXHash64Impl)
+		fmt.Printf("SHA256:          %s\n", bi.SHA256Impl)
+		fmt.Printf("Blake2b:         %s\n", bi.Blake2bImpl)
+		fmt.Printf("Zlib:            %s\n", bi.ZlibImpl)
+		fmt.Printf("Zstd:            %s\n", bi.ZstdImpl)
+		fmt.Printf("LZO:             %s\n", bi.LZOImpl)
+		fmt.Printf("ZeroScan:        %s\n", bi.ZeroScanImpl)
+		if len(fl.Args()) == 0 {
+			return nil
+		}
+		fmt.Println()
+	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: inspect [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: inspect [-backends] [-scan-dir DIR] [devices]")
 	}
 	fs, devs, err := openROWithScan(rest[0], *scanDir)
 	if err != nil {
@@ -516,7 +550,7 @@ func cmdSubvol(args []string) error {
 
 	case "set-ro":
 		if len(rest) != 3 {
-			return fmt.Errorf("usage: subvol set-ro <image> <path> <true|false>")
+			return fmt.Errorf("usage: subvol set-ro <devices> <path> <true|false>")
 		}
 		ro, err := strconv.ParseBool(rest[2])
 		if err != nil {
@@ -526,8 +560,48 @@ func cmdSubvol(args []string) error {
 			return fs.SubvolSetRO(rest[1], ro)
 		})
 
+	case "get-default":
+		if len(rest) != 1 {
+			return fmt.Errorf("usage: subvol get-default <devices>")
+		}
+		fs, devs, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer closeDevices(devs)
+		defer fs.Close()
+		defID := fs.DefaultSubvolID()
+		defPath := "<toplevel>"
+		if defID != btrfs.FSTreeObjectID {
+			if svs, err := fs.ListSubvolumes(); err == nil {
+				for _, sv := range svs {
+					if sv.ID == defID {
+						defPath = sv.Path
+						break
+					}
+				}
+			}
+		}
+		fmt.Printf("ID %d path %s\n", defID, defPath)
+		return nil
+
+	case "set-default":
+		if len(rest) != 2 {
+			return fmt.Errorf("usage: subvol set-default <devices> <subvol_id_or_path>")
+		}
+		var newDef uint64
+		if err := withRW(rest[0], func(fs *btrfs.FS) error {
+			var err error
+			newDef, err = fs.SetDefaultSubvol(rest[1])
+			return err
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Default subvolume set to ID %d\n", newDef)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown subvol subcommand %q (expected list|create|snapshot|delete|set-ro)", sub)
+		return fmt.Errorf("unknown subvol subcommand %q (expected list|create|snapshot|delete|set-ro|get-default|set-default)", sub)
 	}
 }
 
@@ -766,6 +840,207 @@ func cmdDiscard(args []string) error {
 	}
 	fmt.Printf("discard: devices=%d ranges=%d bytes=%d\n", rep.DevicesProcessed, rep.RangesDiscarded, rep.BytesDiscarded)
 	return nil
+}
+
+func cmdSend(args []string) error {
+	fl := flag.NewFlagSet("send", flag.ContinueOnError)
+	parent := fl.String("p", "", "parent subvolume path for incremental send")
+	proto := fl.Uint("proto", 0, "btrfs-stream protocol version (1 or 2)")
+	compressed := fl.Bool("compressed", false, "emit protocol v2 ENCODED_WRITE for compressed extents")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 3 {
+		return fmt.Errorf("usage: send [-p <parent_subvol>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->")
+	}
+	fs, devs, err := openRO(rest[0])
+	if err != nil {
+		return err
+	}
+	defer closeDevices(devs)
+	defer fs.Close()
+
+	var out io.Writer = os.Stdout
+	var f *os.File
+	if rest[2] != "-" {
+		f, err = os.Create(rest[2])
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		out = f
+	}
+	err = fs.Send(rest[1], out, btrfs.SendOptions{
+		ParentPath: *parent,
+		Proto:      uint32(*proto),
+		Compressed: *compressed,
+	})
+	if err != nil {
+		return err
+	}
+	if f != nil {
+		return f.Close()
+	}
+	return nil
+}
+
+func cmdReceive(args []string) error {
+	if len(args) != 3 {
+		return fmt.Errorf("usage: receive <devices> <target_dir_path> <infile|->")
+	}
+	var in io.Reader = os.Stdin
+	if args[2] != "-" {
+		f, err := os.Open(args[2])
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		in = f
+	}
+	var rep btrfs.ReceiveReport
+	if err := withRW(args[0], func(fs *btrfs.FS) error {
+		var err error
+		rep, err = fs.Receive(args[1], in)
+		return err
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("Received subvolume id=%d path=%s proto=%d cmds=%d\n",
+		rep.SubvolID, rep.SubvolPath, rep.Proto, rep.CommandsCount)
+	return nil
+}
+
+func cmdQuota(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: quota <show|enable|limit> ...")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "show":
+		if len(rest) != 1 {
+			return fmt.Errorf("usage: quota show <devices>")
+		}
+		fs, devs, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer closeDevices(devs)
+		defer fs.Close()
+		rep, err := fs.QuotaShow()
+		if err != nil {
+			return err
+		}
+		mode := "disabled"
+		if rep.Enabled {
+			if rep.SimpleMode {
+				mode = "simple"
+			} else {
+				mode = "full"
+			}
+		}
+		fmt.Printf("mode=%s enable_gen=%d generation=%d\n", mode, rep.Status.EnableGen, rep.Status.Generation)
+		for _, g := range rep.Groups {
+			fmt.Printf("qgroupid=%s referenced=%d exclusive=%d referenced_compressed=%d exclusive_compressed=%d max_referenced=%d max_exclusive=%d\n",
+				btrfs.FormatQgroupID(g.QgroupID),
+				g.Info.Referenced, g.Info.Exclusive,
+				g.Info.ReferencedCompressed, g.Info.ExclusiveCompressed,
+				g.Limit.MaxReferenced, g.Limit.MaxExclusive)
+		}
+		return nil
+
+	case "enable":
+		fl := flag.NewFlagSet("quota enable", flag.ContinueOnError)
+		simple := fl.Bool("simple", true, "enable simple quota (squota)")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: quota enable [-simple] <devices>")
+		}
+		if err := withRW(pos[0], func(fs *btrfs.FS) error {
+			return fs.QuotaEnable(*simple)
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Quota enabled (simple=%v)\n", *simple)
+		return nil
+
+	case "limit":
+		if len(rest) != 3 && len(rest) != 4 {
+			return fmt.Errorf("usage: quota limit <devices> <subvol_path> <max_ref_bytes> [max_excl_bytes]")
+		}
+		maxRef, err := strconv.ParseUint(rest[2], 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid max_ref_bytes %q: %w", rest[2], err)
+		}
+		hasExcl := false
+		var maxExcl uint64
+		if len(rest) == 4 {
+			hasExcl = true
+			maxExcl, err = strconv.ParseUint(rest[3], 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid max_excl_bytes %q: %w", rest[3], err)
+			}
+		}
+		var qid uint64
+		if err := withRW(rest[0], func(fs *btrfs.FS) error {
+			var err error
+			qid, err = fs.QuotaSetLimit(rest[1], maxRef, hasExcl, maxExcl)
+			return err
+		}); err != nil {
+			return err
+		}
+		fmt.Printf("Quota limit set on qgroup %s max_referenced=%d max_exclusive=%d\n",
+			btrfs.FormatQgroupID(qid), maxRef, maxExcl)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown quota subcommand %q (expected show|enable|limit)", sub)
+	}
+}
+
+func cmdVerity(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: verity <enable|measure> <devices> <path>")
+	}
+	sub := args[0]
+	rest := args[1:]
+	if len(rest) != 2 {
+		return fmt.Errorf("usage: verity %s <devices> <path>", sub)
+	}
+	switch sub {
+	case "enable":
+		var digest string
+		if err := withRW(rest[0], func(fs *btrfs.FS) error {
+			var err error
+			digest, err = fs.EnableVerity(rest[1])
+			return err
+		}); err != nil {
+			return err
+		}
+		fmt.Println(digest)
+		return nil
+
+	case "measure":
+		fs, devs, err := openRO(rest[0])
+		if err != nil {
+			return err
+		}
+		defer closeDevices(devs)
+		defer fs.Close()
+		digest, err := fs.MeasureVerity(rest[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println(digest)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown verity subcommand %q (expected enable|measure)", sub)
+	}
 }
 
 func cmdMount(args []string) error {

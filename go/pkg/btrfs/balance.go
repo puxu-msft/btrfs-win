@@ -59,8 +59,32 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 	// Snapshot pre-existing block groups so chunks newly allocated during balance are not re-relocated.
 	var dataTargets []BlockGroupItem
 	var metaTargets []BlockGroupItem
+	var mixedTargets []BlockGroupItem
 	for _, bg := range alloc.groups {
 		item := bg.item
+		isMixed := (item.Flags&BlockGroupData != 0) && (item.Flags&BlockGroupMetadata != 0)
+		if isMixed {
+			if doData || doMeta {
+				pct := 0
+				if item.Length > 0 {
+					pct = int((item.Used * 100) / item.Length)
+				}
+				if doData && !doMeta && pct > usageMax {
+					continue
+				}
+				targetProf := item.Flags & BlockGroupProfileMask
+				if opts.HasDataConvert {
+					targetProf = opts.DataProfile
+				} else if opts.HasMetaConvert {
+					targetProf = opts.MetaProfile
+				}
+				if (opts.HasDataConvert || opts.HasMetaConvert) && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == targetProf {
+					continue
+				}
+				mixedTargets = append(mixedTargets, item)
+			}
+			continue
+		}
 		if item.Flags&BlockGroupData != 0 && doData {
 			pct := 0
 			if item.Length > 0 {
@@ -83,6 +107,26 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 	}
 
 	var rep BalanceReport
+
+	// 0. Relocate MIXED (DATA|METADATA) block groups if present.
+	for _, bg := range mixedTargets {
+		targetProfile := bg.Flags & BlockGroupProfileMask
+		if opts.HasDataConvert {
+			targetProfile = opts.DataProfile
+		} else if opts.HasMetaConvert {
+			targetProfile = opts.MetaProfile
+		}
+		moved, removed, err := fs.relocateMixedBGLocked(bg, targetProfile)
+		if err != nil {
+			return rep, err
+		}
+		rep.DataChunksRelocated++
+		rep.MetaChunksRelocated++
+		rep.ExtentsMoved += moved
+		if removed {
+			rep.ChunksRemoved++
+		}
+	}
 
 	// 1. Relocate DATA block groups one by one (frees old device space between chunks!).
 	for _, bg := range dataTargets {
@@ -399,7 +443,7 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 		seenOwners[oid] = true
 		switch oid {
 		case ExtentTreeObjectID, DevTreeObjectID, CsumTreeObjectID,
-			UUIDTreeObjectID, FreeSpaceTreeObjectID, BlockGroupTreeObjectID, RaidStripeTreeObjectID:
+			UUIDTreeObjectID, FreeSpaceTreeObjectID, BlockGroupTreeObjectID, RaidStripeTreeObjectID, QuotaTreeObjectID:
 			return nil
 		default:
 			if _, isSV := fs.subvols[oid]; !isSV {
@@ -430,6 +474,9 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 	}
 	if fs.hasRaidStripe {
 		otherTrees = append(otherTrees, RaidStripeTreeObjectID)
+	}
+	if fs.hasQuotaTree {
+		otherTrees = append(otherTrees, QuotaTreeObjectID)
 	}
 	if fs.hasBlockGroup {
 		otherTrees = append(otherTrees, BlockGroupTreeObjectID)
@@ -465,6 +512,270 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 		return false, err
 	}
 	return true, nil
+}
+
+// relocateMixedBGLocked evacuates BOTH data extents and metadata tree blocks from a mixed DATA|METADATA BG.
+func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) (int, bool, error) {
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return 0, false, err
+	}
+	bgState := alloc.findBG(oldBG.Start)
+	if bgState == nil {
+		return 0, false, nil
+	}
+
+	bgStart := oldBG.Start
+	bgEnd := oldBG.Start + oldBG.Length
+	nodeSize := uint64(fs.sb.NodeSize)
+	sectorSize := uint64(fs.sb.SectorSize)
+	csumSz, err := CsumSize(fs.sb.CsumType)
+	if err != nil {
+		return 0, false, err
+	}
+
+	type relocExtent struct {
+		oldBytenr uint64
+		length    uint64
+		newBytenr uint64
+		rawBytes  []byte
+		hasCsum   bool
+	}
+	relocMap := make(map[uint64]*relocExtent)
+	var ordered []*relocExtent
+
+	minKey := DiskKey{ObjectID: bgStart, Type: ExtentItemKey, Offset: 0}
+	maxKey := DiskKey{ObjectID: bgEnd - 1, Type: ExtentItemKey, Offset: math.MaxUint64}
+	if err := fs.ScanRange(fs.extentRoot.Bytenr, minKey, maxKey, func(item LeafItem) error {
+		if item.Key.Type != ExtentItemKey {
+			return nil
+		}
+		ei, err := ParseExtentItem(item.Key, item.Data, nodeSize)
+		if err != nil {
+			return err
+		}
+		if ei.Flags&ExtentFlagData == 0 {
+			return nil
+		}
+		re := &relocExtent{oldBytenr: ei.Bytenr, length: ei.Length}
+		relocMap[ei.Bytenr] = re
+		ordered = append(ordered, re)
+		return nil
+	}); err != nil {
+		return 0, false, err
+	}
+
+	csumRoot := fs.liveCsumRootLocked()
+	for _, re := range ordered {
+		numSectors := int((re.length + sectorSize - 1) / sectorSize)
+		var anyCsum bool
+		if csumRoot != 0 && numSectors > 0 {
+			_, mask, err := fs.lookupDataCsumsPartial(csumRoot, re.oldBytenr, numSectors, csumSz)
+			if err != nil {
+				return 0, false, err
+			}
+			for _, ok := range mask {
+				if ok {
+					anyCsum = true
+					break
+				}
+			}
+		}
+		re.hasCsum = anyCsum
+		buf := make([]byte, re.length)
+		if err := fs.readExtentVerified(re.oldBytenr, buf, anyCsum); err != nil {
+			return 0, false, err
+		}
+		re.rawBytes = buf
+	}
+
+	bgState.noAlloc = true
+	defer func() {
+		if st := fs.alloc; st != nil {
+			if g := st.findBG(oldBG.Start); g != nil {
+				g.noAlloc = false
+			}
+		}
+	}()
+
+	t, err := fs.beginTxLocked()
+	if err != nil {
+		return 0, false, err
+	}
+	t.hasOverrideDataProfile = true
+	t.overrideDataProfile = targetProfile
+	t.hasOverrideMetaProfile = true
+	t.overrideMetaProfile = targetProfile
+	t.evacuateMetaRange = &interval{start: bgStart, end: bgEnd}
+	fs.activeTx = t
+
+	hasOtherTarget := false
+	for _, g := range alloc.groups {
+		if g.item.Start != oldBG.Start && (g.item.Flags&(BlockGroupData|BlockGroupMetadata) == (BlockGroupData | BlockGroupMetadata)) &&
+			(g.item.Flags&BlockGroupProfileMask) == targetProfile {
+			hasOtherTarget = true
+			break
+		}
+	}
+	if !hasOtherTarget {
+		if _, err := t.allocateNewChunkWithProfile(BlockGroupData|BlockGroupMetadata, targetProfile); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+	}
+
+	for _, re := range ordered {
+		newAddr, _, err := t.allocRawDataExtent(re.rawBytes, re.hasCsum)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		re.newBytenr = newAddr
+	}
+
+	subvolIDs := make([]uint64, 0, len(fs.subvols))
+	for id := range fs.subvols {
+		subvolIDs = append(subvolIDs, id)
+	}
+	sort.Slice(subvolIDs, func(i, j int) bool { return subvolIDs[i] < subvolIDs[j] })
+
+	for _, svID := range subvolIDs {
+		rootBytenr, ok := fs.liveSubvolRootLocked(svID)
+		if !ok {
+			continue
+		}
+		type pendingFix struct {
+			key DiskKey
+			fe  FileExtent
+		}
+		var fixes []pendingFix
+		svMin := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
+		svMax := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
+		if err := fs.ScanRange(rootBytenr, svMin, svMax, func(item LeafItem) error {
+			if item.Key.Type != ExtentDataKey {
+				return nil
+			}
+			fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+			if err != nil {
+				return err
+			}
+			if (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0 {
+				if _, match := relocMap[fe.DiskBytenr]; match {
+					fixes = append(fixes, pendingFix{key: item.Key, fe: fe})
+				}
+			}
+			return nil
+		}); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		ct, err := t.treeForReloc(svID)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		for _, fx := range fixes {
+			re := relocMap[fx.fe.DiskBytenr]
+			origOffset := fx.fe.FileOffset - fx.fe.Offset
+			oldAddr := fx.fe.DiskBytenr
+			newFE := fx.fe
+			newFE.DiskBytenr = re.newBytenr
+			newFE.Generation = t.gen
+			if err := ct.Put(fx.key, MarshalFileExtent(newFE)); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return 0, false, err
+			}
+			t.queueDataRefAdd(re.newBytenr, re.length, svID, fx.key.ObjectID, origOffset)
+			t.queueDataFree(oldAddr, re.length, svID, fx.key.ObjectID, origOffset)
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+	}
+
+	seenOwners := make(map[uint64]bool)
+	var auxOwners []uint64
+	rtMin := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
+	rtMax := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
+	if err := fs.ScanRange(fs.sb.Root, rtMin, rtMax, func(item LeafItem) error {
+		if item.Key.Type != RootItemKey {
+			return nil
+		}
+		oid := item.Key.ObjectID
+		if seenOwners[oid] {
+			return nil
+		}
+		seenOwners[oid] = true
+		switch oid {
+		case ExtentTreeObjectID, DevTreeObjectID, CsumTreeObjectID,
+			UUIDTreeObjectID, FreeSpaceTreeObjectID, BlockGroupTreeObjectID, RaidStripeTreeObjectID, QuotaTreeObjectID:
+			return nil
+		default:
+			if _, isSV := fs.subvols[oid]; !isSV {
+				auxOwners = append(auxOwners, oid)
+			}
+		}
+		return nil
+	}); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return 0, false, err
+	}
+	for _, oid := range auxOwners {
+		ct, err := t.treeForReloc(oid)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+	}
+
+	otherTrees := []uint64{DevTreeObjectID, CsumTreeObjectID}
+	if fs.hasUUIDTree {
+		otherTrees = append(otherTrees, UUIDTreeObjectID)
+	}
+	if fs.hasRaidStripe {
+		otherTrees = append(otherTrees, RaidStripeTreeObjectID)
+	}
+	if fs.hasQuotaTree {
+		otherTrees = append(otherTrees, QuotaTreeObjectID)
+	}
+	if fs.hasBlockGroup {
+		otherTrees = append(otherTrees, BlockGroupTreeObjectID)
+	}
+	if fs.hasFreeSpace {
+		otherTrees = append(otherTrees, FreeSpaceTreeObjectID)
+	}
+	otherTrees = append(otherTrees, ExtentTreeObjectID, RootTreeObjectID)
+	for _, owner := range otherTrees {
+		ct, err := t.tree(owner)
+		if err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+		if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return 0, false, err
+		}
+	}
+
+	if err := t.commit(); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return 0, false, err
+	}
+	fs.activeTx = nil
+
+	curBG := fs.alloc.findBG(oldBG.Start)
+	if curBG == nil || curBG.item.Used != 0 {
+		return len(ordered), false, fmt.Errorf("btrfs: balance MIXED BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
+	}
+	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+		return len(ordered), false, err
+	}
+	return len(ordered), true, nil
 }
 
 // removeEmptyBlockGroupLocked deletes an empty, unpinned block group and its backing chunk,

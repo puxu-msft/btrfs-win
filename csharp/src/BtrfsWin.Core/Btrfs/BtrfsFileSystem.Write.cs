@@ -136,6 +136,9 @@ public sealed partial class BtrfsFileSystem
                 HasBlockGroup = _committedSnap.HasBlockGroup,
                 UuidRoot = _committedSnap.UuidRoot,
                 HasUuidTree = _committedSnap.HasUuidTree,
+                QuotaRoot = _committedSnap.QuotaRoot,
+                HasQuotaTree = _committedSnap.HasQuotaTree,
+                HasSimpleQuota = _committedSnap.HasSimpleQuota,
                 RaidStripeRoot = _committedSnap.RaidStripeRoot,
                 HasRaidStripeTree = _committedSnap.HasRaidStripeTree,
                 ExtraRoots = _committedSnap.ExtraRoots,
@@ -346,6 +349,9 @@ public sealed partial class BtrfsFileSystem
                 if (di.Location.Type == BtrfsConstants.RootItemKey || di.Type == BtrfsConstants.FtDir)
                     throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: is a directory: {path}");
                 ino = di.Location.ObjectId;
+                var existingInode = GetInodeTx(fsTree, ino);
+                if ((existingInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                    throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: file is protected by fs-verity (read-only): {path}");
                 DiscardDirtyFileIfPresent(parent.SubvolId, ino);
                 TruncateInodeTx(tx, parent.SubvolId, fsTree, ino, 0, now);
                 if (noCow)
@@ -406,6 +412,8 @@ public sealed partial class BtrfsFileSystem
                 var inode = GetInodeTx(fsTree, ino);
                 if (inode.IsDir)
                     throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
+                if ((inode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                    throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
                 var now = Timespec.FromDateTime(DateTime.UtcNow);
                 WriteInodeDataTx(tx, subvolId, fsTree, ino, copy, (ulong)offset, now);
             }, forceSync: true);
@@ -433,6 +441,8 @@ public sealed partial class BtrfsFileSystem
                         var committedInode = GetInodeSnap(snap, subvolId, ino);
                         if (committedInode.IsDir)
                             throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
+                        if ((committedInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                            throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
                         if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
                             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
                         state = new DirtyFileState(key, committedInode.Size);
@@ -485,6 +495,8 @@ public sealed partial class BtrfsFileSystem
                 var inode = GetInodeTx(fsTree, ino);
                 if (inode.IsDir)
                     throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
+                if ((inode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                    throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
                 var now = Timespec.FromDateTime(DateTime.UtcNow);
                 TruncateInodeTx(tx, subvolId, fsTree, ino, size, now);
             }, forceSync: true);
@@ -508,6 +520,8 @@ public sealed partial class BtrfsFileSystem
                     var committedInode = GetInodeSnap(snap, subvolId, ino);
                     if (committedInode.IsDir)
                         throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
+                    if ((committedInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                        throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
                     if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
                         throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
 

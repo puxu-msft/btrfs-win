@@ -396,6 +396,19 @@ test "COW all 4 checksum types and zlib/zstd/lzo compressed partial overwrite" {
             defer fs.close();
 
             try fs.writeFile("/zig_written.bin", payload, 0o644);
+            if (std.mem.eql(u8, csum_img, "csum_sha256.img")) {
+                const readback = try fs.readFile(alloc, "/zig_written.bin");
+                defer alloc.free(readback);
+                try std.testing.expectEqualSlices(u8, payload, readback);
+
+                const last_sector = payload[payload.len - 4096 ..];
+                @memset(last_sector, 0);
+                _ = try fs.writeAt("/zig_written.bin", last_sector, payload.len - 4096);
+                var info = try fs.stat(alloc, "/zig_written.bin");
+                defer info.deinit(alloc);
+                try std.testing.expectEqual(@as(u64, payload.len), info.size);
+                try std.testing.expectEqual(@as(u64, payload.len - 4096), info.nbytes);
+            }
             try fs.remove("/hard_b.txt");
             _ = try fs.verify();
         }

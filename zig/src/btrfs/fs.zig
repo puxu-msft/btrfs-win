@@ -21,6 +21,7 @@ pub const FsError = error{
     ReadOnlyFs,
     InvalidPath,
     NoSpace,
+    QuotaExceeded,
     Unsupported,
     NotSymlink,
     NoValidSuperblock,
@@ -333,6 +334,12 @@ pub const FS = struct {
     has_uuid_tree: bool = false,
     raid_stripe_root: ondisk.RootItem = .{},
     has_raid_stripe: bool = false,
+    quota_root: ondisk.RootItem = .{},
+    has_quota_tree: bool = false,
+    simple_quota_enabled: bool = false,
+    quota_status: quota_ops.QgroupStatus = .{},
+    qgroup_infos: std.AutoHashMapUnmanaged(u64, quota_ops.QgroupInfo) = .empty,
+    qgroup_limits: std.AutoHashMapUnmanaged(u64, quota_ops.QgroupLimit) = .empty,
     default_compress: u8 = c.compress_none,
     discard_enabled: bool = false,
     recovered_dirty_log: bool = false,
@@ -530,6 +537,8 @@ pub const FS = struct {
         self.clearSubvolLinks();
         self.subvol_links.deinit(self.allocator);
         self.subvols.deinit(self.allocator);
+        self.qgroup_infos.deinit(self.allocator);
+        self.qgroup_limits.deinit(self.allocator);
         self.comp_cache.deinit();
         self.node_cache.deinit();
         self.chunks.deinit();
@@ -539,13 +548,13 @@ pub const FS = struct {
 
     fn lowerAsciiBuf(src: []const u8, dst: []u8) []const u8 {
         const n = @min(src.len, dst.len);
-        for (0..n) |i| dst[i] = std.ascii.toLower(src[i]);
+        @import("simd_bytes.zig").lowerAscii(src[0..n], dst[0..n]);
         return dst[0..n];
     }
 
     fn lowerAsciiAlloc(allocator: std.mem.Allocator, src: []const u8) std.mem.Allocator.Error![]u8 {
         const out = try allocator.alloc(u8, src.len);
-        for (src, 0..) |ch, i| out[i] = std.ascii.toLower(ch);
+        @import("simd_bytes.zig").lowerAscii(src, out);
         return out;
     }
 
@@ -899,6 +908,7 @@ pub const FS = struct {
         self.has_block_group = false;
         self.has_uuid_tree = false;
         self.has_raid_stripe = false;
+        self.has_quota_tree = false;
 
         const min_key: ondisk.DiskKey = .{ .objectid = 0, .key_type = 0, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = std.math.maxInt(u64), .key_type = std.math.maxInt(u8), .offset = std.math.maxInt(u64) };
@@ -926,6 +936,10 @@ pub const FS = struct {
                     c.extent_tree_objectid => ctx.fs.extent_root = ri,
                     c.dev_tree_objectid => ctx.fs.dev_root = ri,
                     c.csum_tree_objectid => ctx.fs.csum_root = ri,
+                    c.quota_tree_objectid => {
+                        ctx.fs.quota_root = ri;
+                        ctx.fs.has_quota_tree = true;
+                    },
                     c.free_space_tree_objectid => {
                         ctx.fs.free_space_root = ri;
                         ctx.fs.has_free_space = true;
@@ -974,6 +988,7 @@ pub const FS = struct {
             } else |_| {}
         }
         if (!self.subvols.contains(self.default_subvol)) return FsError.CorruptFilesystem;
+        try quota_ops.loadQuotaTreeLocked(self);
     }
 
     /// Loads an immutable zero-copy BlockNode by logical address (caller MUST call `node.release()`).
@@ -1217,7 +1232,7 @@ pub const FS = struct {
         return self.readDirByInoLocked(allocator, r.subvol_id, r.ino);
     }
 
-    fn readDirByInoLocked(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, dir_ino: u64) ![]DirEntry {
+    pub fn readDirByInoLocked(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, dir_ino: u64) ![]DirEntry {
         const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
         const min_key: ondisk.DiskKey = .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = std.math.maxInt(u64) };
@@ -1331,7 +1346,7 @@ pub const FS = struct {
         return self.readInodeDataLocked(r.subvol_id, r.ino, r.item, dst, off);
     }
 
-    fn readInodeDataLocked(
+    pub fn readInodeDataLocked(
         self: *FS,
         subvol_id: u64,
         ino: u64,
@@ -1353,6 +1368,31 @@ pub const FS = struct {
             eof = true;
         }
         const out = dst[0..@intCast(to_read)];
+
+        // fs-verity protected read path: verify every touched 4 KiB page against the SHA-256 Merkle tree.
+        // Zero overhead / zero allocations for non-verity files!
+        if ((inode.flags & c.inode_ro_verity) != 0) {
+            const bs: u64 = verity_ops.fs_verity_block_size;
+            const start_block = off / bs;
+            const end_block = (off + to_read + bs - 1) / bs;
+            const num_blocks: usize = @intCast(end_block - start_block);
+            const aligned_start = start_block * bs;
+            const aligned_len = @as(u64, num_blocks) * bs;
+
+            const pages = try self.allocator.alloc([verity_ops.fs_verity_block_size]u8, num_blocks);
+            defer self.allocator.free(pages);
+            @memset(std.mem.sliceAsBytes(pages), 0);
+
+            const read_len: usize = @intCast(@min(aligned_len, inode.size - aligned_start));
+            if (read_len > 0) {
+                try self.readDiskExtentsLocked(subvol_id, ino, inode, std.mem.sliceAsBytes(pages)[0..read_len], aligned_start);
+            }
+            try verity_ops.verifyVerityBlocksLocked(self, subvol_id, ino, inode, start_block, pages);
+
+            const lead: usize = @intCast(off - aligned_start);
+            @memcpy(out, std.mem.sliceAsBytes(pages)[lead .. lead + out.len]);
+            return .{ .bytes_read = out.len, .eof = eof };
+        }
 
         // Fast path: read fully satisfied by a single buffered DirtyRun (zero disk I/O, zero B-tree lookup!).
         if (df_opt) |df| {
@@ -1378,7 +1418,7 @@ pub const FS = struct {
         return .{ .bytes_read = out.len, .eof = eof };
     }
 
-    fn readDiskExtentsLocked(
+    pub fn readDiskExtentsLocked(
         self: *FS,
         subvol_id: u64,
         ino: u64,
@@ -1668,6 +1708,18 @@ pub const FS = struct {
 
             fn validate(ctx: @This(), rel_off: usize, candidate: []const u8) anyerror!void {
                 var off: usize = 0;
+                if (ctx.csum_type == c.csum_type_sha256 and ctx.sector_size == 4096 and
+                    rel_off % 4096 == 0 and candidate.len >= 8 * 4096 and @import("cpu_features.zig").get().avx2)
+                {
+                    const pages: [*]const [4096]u8 = @ptrCast(candidate.ptr);
+                    var hashes: [8][32]u8 = undefined;
+                    while (candidate.len - off >= 8 * 4096) : (off += 8 * 4096) {
+                        const start = (rel_off + off) / 4096 * 32;
+                        csum.sha256Pages(pages[off / 4096 ..][0..8], &hashes);
+                        if (!std.mem.eql(u8, std.mem.asBytes(&hashes), ctx.expected[start..][0 .. 8 * 32]))
+                            return csum.CsumError.ChecksumMismatch;
+                    }
+                }
                 while (off < candidate.len) : (off += ctx.sector_size) {
                     const sec_idx = (rel_off + off) / ctx.sector_size;
                     const exp = ctx.expected[sec_idx * ctx.csum_sz .. (sec_idx + 1) * ctx.csum_sz];
@@ -2018,6 +2070,7 @@ pub const FS = struct {
         try checkRoot(self, &visited, &report, self.extent_root.bytenr);
         try checkRoot(self, &visited, &report, self.dev_root.bytenr);
         try checkRoot(self, &visited, &report, self.csum_root.bytenr);
+        if (self.has_quota_tree) try checkRoot(self, &visited, &report, self.quota_root.bytenr);
         if (self.has_free_space) try checkRoot(self, &visited, &report, self.free_space_root.bytenr);
         if (self.has_block_group) try checkRoot(self, &visited, &report, self.block_group_root.bytenr);
         if (self.has_uuid_tree) try checkRoot(self, &visited, &report, self.uuid_root.bytenr);
@@ -2189,7 +2242,8 @@ pub const FS = struct {
 
     pub fn maxInlineSize(self: *const FS) u64 {
         const m = @as(u64, self.sb.sectorsize) - 1;
-        return @min(m, 2048);
+        const half_leaf: u64 = (@as(u64, self.sb.nodesize) - c.header_size) / 2 - c.file_extent_inline_offset - c.item_size - 64;
+        return @min(@min(m, 2048), half_leaf);
     }
 
     // --- Extended Attribute Read Operations ---
@@ -2267,6 +2321,34 @@ pub const FS = struct {
     const write_ops = @import("write.zig");
     const subvol_ops = @import("subvol.zig");
     const maint_ops = @import("ops.zig");
+    const quota_ops = @import("quota.zig");
+    const verity_ops = @import("verity.zig");
+    const sendrecv_ops = @import("sendrecv.zig");
+
+    pub fn setDefaultSubvol(self: *FS, id_or_path: []const u8) !u64 {
+        return subvol_ops.setDefaultSubvol(self, id_or_path);
+    }
+    pub fn quotaShow(self: *FS, allocator: std.mem.Allocator) !quota_ops.QuotaReport {
+        return quota_ops.quotaShow(self, allocator);
+    }
+    pub fn quotaEnable(self: *FS, simple: bool) !void {
+        return quota_ops.quotaEnable(self, simple);
+    }
+    pub fn quotaSetLimit(self: *FS, subvol_path_or_id: []const u8, max_ref: u64, max_excl: ?u64) !u64 {
+        return quota_ops.quotaSetLimit(self, subvol_path_or_id, max_ref, max_excl);
+    }
+    pub fn enableVerity(self: *FS, p: []const u8) !verity_ops.DigestString {
+        return verity_ops.enableVerity(self, p);
+    }
+    pub fn measureVerity(self: *FS, p: []const u8) !verity_ops.DigestString {
+        return verity_ops.measureVerity(self, p);
+    }
+    pub fn send(self: *FS, subvol_path: []const u8, writer: anytype, opts: sendrecv_ops.SendOptions) !void {
+        return sendrecv_ops.send(self, subvol_path, writer, opts);
+    }
+    pub fn receive(self: *FS, target_dir_path: []const u8, reader: anytype) !sendrecv_ops.ReceiveReport {
+        return sendrecv_ops.receive(self, target_dir_path, reader);
+    }
 
     pub fn scrub(self: *FS, repair: bool) !maint_ops.ScrubReport {
         return maint_ops.scrub(self, repair);

@@ -9,6 +9,7 @@
     <PublishAot>true</PublishAot>
     <InvariantGlobalization>false</InvariantGlobalization>
     <OptimizationPreference>Speed</OptimizationPreference>
+    <IlcInstructionSet Condition="'$(IlcInstructionSet)' == ''">avx</IlcInstructionSet>
     <StripSymbols>true</StripSymbols>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>

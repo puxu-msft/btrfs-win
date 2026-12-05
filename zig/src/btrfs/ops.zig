@@ -357,7 +357,16 @@ pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
 
     for (bgs) |bg| {
         const cur_prof = bg.flags & c.block_group_profile_mask;
-        if ((bg.flags & c.block_group_data) != 0) {
+        const is_mixed = (bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0;
+        if (is_mixed) {
+            const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
+            const target_p = opts.data_profile orelse opts.meta_profile;
+            const need_convert = if (target_p) |tp| (cur_prof != (tp & c.block_group_profile_mask)) else false;
+            const usage_filter_active = (opts.data_usage_max_pct < 100);
+            if ((need_convert and usage_ok) or (target_p == null and usage_filter_active and usage_ok)) {
+                try data_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
+            }
+        } else if ((bg.flags & c.block_group_data) != 0) {
             const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
             const need_convert = if (opts.data_profile) |dp| (cur_prof != (dp & c.block_group_profile_mask)) else false;
             const usage_filter_active = (opts.data_usage_max_pct < 100);
@@ -373,11 +382,18 @@ pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
         }
     }
 
-    // 2. Relocate each candidate DATA block group in its own atomic COW transaction.
+    // 2. Relocate each candidate DATA (or mixed DATA|METADATA) block group in its own atomic COW transaction.
     for (data_targets.items) |cand| {
-        const target_prof = if (opts.data_profile) |dp| (dp & c.block_group_profile_mask) else (cand.flags & c.block_group_profile_mask);
-        const moved = try relocateDataBgLocked(fs, cand.start, cand.length, target_prof);
+        const is_mixed = (cand.flags & c.block_group_metadata) != 0;
+        const target_prof = if (opts.data_profile) |dp|
+            (dp & c.block_group_profile_mask)
+        else if (is_mixed and opts.meta_profile != null)
+            (opts.meta_profile.? & c.block_group_profile_mask)
+        else
+            (cand.flags & c.block_group_profile_mask);
+        const moved = try relocateDataBgLocked(fs, cand.start, cand.length, target_prof, is_mixed);
         report.data_chunks_relocated += 1;
+        if (is_mixed) report.meta_chunks_relocated += 1;
         report.data_extents_moved += moved;
     }
 
@@ -394,7 +410,7 @@ pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
     return report;
 }
 
-fn relocateDataBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64) !usize {
+fn relocateDataBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64, is_mixed: bool) !usize {
     const bg_end = bg_start + bg_len;
     const t = try Tx.begin(fs);
     defer t.deinit();
@@ -404,6 +420,10 @@ fn relocateDataBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64
     t.allow_ro_subvol_write = true;
     t.force_data_profile = target_profile;
     t.relocating_data_bg = .{ .start = bg_start, .end = bg_end };
+    if (is_mixed) {
+        t.force_meta_profile = target_profile;
+        t.relocating_meta_bg = .{ .start = bg_start, .end = bg_end };
+    }
 
     // Collect all DATA extents currently inside [bg_start, bg_end).
     const OldExt = struct { bytenr: u64, length: u64 };

@@ -1,13 +1,9 @@
 package btrfs
 
 import (
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
-
-	"github.com/cespare/xxhash/v2"
-	"golang.org/x/crypto/blake2b"
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -51,24 +47,55 @@ func ComputeCsum(csumType uint16, data []byte) ([32]byte, int, error) {
 	switch csumType {
 	case CsumTypeCRC32C:
 		// Btrfs CRC32C starts from ~0 and final-inverts (~crc), matching IEEE/iSCSI CRC32C.
-		sum := crc32.Checksum(data, crc32cTable)
+		sum := fastCRC32C(data)
 		binary.LittleEndian.PutUint32(out[:4], sum)
 		return out, 4, nil
 	case CsumTypeXXHash:
-		sum := xxhash.Sum64(data)
+		sum := fastXXHash64(data)
 		binary.LittleEndian.PutUint64(out[:8], sum)
 		return out, 8, nil
 	case CsumTypeSHA256:
-		sum := sha256.Sum256(data)
+		sum := fastSHA256(data)
 		copy(out[:], sum[:])
 		return out, 32, nil
 	case CsumTypeBlake2:
-		sum := blake2b.Sum256(data)
+		sum := fastBlake2b256(data)
 		copy(out[:], sum[:])
 		return out, 32, nil
 	default:
 		return out, 0, fmt.Errorf("btrfs: unsupported csum type %d", csumType)
 	}
+}
+
+// ComputeSectorCsums computes checksums for all sectorSize sectors in padded into a packed slice.
+// Uses multi-buffer AVX-512 batch hashing when csumType == CsumTypeSHA256 and >= 16 sectors.
+func ComputeSectorCsums(csumType uint16, padded []byte, sectorSize uint64) ([]byte, error) {
+	csumSz, err := CsumSize(csumType)
+	if err != nil {
+		return nil, err
+	}
+	numSectors := int(uint64(len(padded)) / sectorSize)
+	csums := make([]byte, numSectors*csumSz)
+	if csumType == CsumTypeSHA256 && numSectors >= 16 {
+		blocks := make([][]byte, numSectors)
+		for i := 0; i < numSectors; i++ {
+			blocks[i] = padded[uint64(i)*sectorSize : uint64(i+1)*sectorSize]
+		}
+		digests := make([][32]byte, numSectors)
+		fastBatchSHA256(blocks, digests)
+		for i := 0; i < numSectors; i++ {
+			copy(csums[i*32:(i+1)*32], digests[i][:])
+		}
+		return csums, nil
+	}
+	for i := 0; i < numSectors; i++ {
+		sum, _, err := ComputeCsum(csumType, padded[uint64(i)*sectorSize:uint64(i+1)*sectorSize])
+		if err != nil {
+			return nil, err
+		}
+		copy(csums[i*csumSz:(i+1)*csumSz], sum[:csumSz])
+	}
+	return csums, nil
 }
 
 // VerifyCsum checks whether expected matches the computed checksum of data.

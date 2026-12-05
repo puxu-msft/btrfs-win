@@ -1,11 +1,8 @@
 package btrfs
 
 import (
-	"bytes"
-	"compress/zlib"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 
@@ -31,8 +28,6 @@ var zstdEncoderPool = sync.Pool{
 		return enc
 	},
 }
-
-var zlibReaderPool sync.Pool
 
 // ParseCompression parses a compression algorithm name ("none", "zlib", "zstd", "lzo").
 func ParseCompression(name string) (uint8, error) {
@@ -88,9 +83,9 @@ func CompressExtent(algo uint8, plain []byte, sectorSize int) ([]byte, bool, err
 	var err error
 	switch algo {
 	case CompressZlib:
-		comp, err = compressZlib(plain)
+		comp, err = fastCompressZlib(plain)
 	case CompressZstd:
-		comp, err = compressZstd(plain)
+		comp, err = fastCompressZstd(plain)
 	case CompressLZO:
 		comp, err = compressBtrfsLZO(plain, sectorSize)
 	default:
@@ -109,36 +104,6 @@ func CompressExtent(algo uint8, plain []byte, sectorSize int) ([]byte, bool, err
 	return comp, true, nil
 }
 
-func compressZlib(plain []byte) ([]byte, error) {
-	var buf bytes.Buffer
-	buf.Grow(len(plain) / 2)
-	w, err := zlib.NewWriterLevel(&buf, 3)
-	if err != nil {
-		return nil, fmt.Errorf("btrfs: zlib writer: %w", err)
-	}
-	if _, err := w.Write(plain); err != nil {
-		_ = w.Close()
-		return nil, fmt.Errorf("btrfs: zlib write: %w", err)
-	}
-	if err := w.Close(); err != nil {
-		return nil, fmt.Errorf("btrfs: zlib close: %w", err)
-	}
-	return buf.Bytes(), nil
-}
-
-func compressZstd(plain []byte) ([]byte, error) {
-	enc, _ := zstdEncoderPool.Get().(*zstd.Encoder)
-	if enc == nil {
-		var err error
-		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-		if err != nil {
-			return nil, fmt.Errorf("btrfs: zstd writer: %w", err)
-		}
-	}
-	defer zstdEncoderPool.Put(enc)
-	return enc.EncodeAll(plain, make([]byte, 0, len(plain)/2+64)), nil
-}
-
 // compressBtrfsLZO encodes plain into Btrfs-framed LZO1X-1 matching Linux fs/btrfs/lzo.c.
 func compressBtrfsLZO(plain []byte, sectorSize int) ([]byte, error) {
 	if sectorSize <= 0 {
@@ -150,7 +115,7 @@ func compressBtrfsLZO(plain []byte, sectorSize int) ([]byte, error) {
 		if end > len(plain) {
 			end = len(plain)
 		}
-		seg := compressLZO1X(plain[off:end])
+		seg := fastCompressLZOBlock(plain[off:end])
 
 		// If fewer than 4 bytes remain before the next page boundary, pad to the boundary
 		// so the 4-byte segment length header never straddles a page boundary.
@@ -307,64 +272,14 @@ func DecompressExtent(algo uint8, src []byte, expectedLen int, sectorSize int) (
 		copy(out, src)
 		return out, nil
 	case CompressZlib:
-		return decompressZlib(src, expectedLen)
+		return fastDecompressZlib(src, expectedLen)
 	case CompressZstd:
-		return decompressZstd(src, expectedLen)
+		return fastDecompressZstd(src, expectedLen)
 	case CompressLZO:
 		return decompressBtrfsLZO(src, expectedLen, sectorSize)
 	default:
 		return nil, fmt.Errorf("btrfs: unsupported compression algorithm %d", algo)
 	}
-}
-
-func decompressZlib(src []byte, expectedLen int) ([]byte, error) {
-	br := bytes.NewReader(src)
-	var r io.ReadCloser
-	var err error
-	if pooled := zlibReaderPool.Get(); pooled != nil {
-		rc := pooled.(io.ReadCloser)
-		if resetter, ok := rc.(zlib.Resetter); ok && resetter.Reset(br, nil) == nil {
-			r = rc
-		}
-	}
-	if r == nil {
-		r, err = zlib.NewReader(br)
-		if err != nil {
-			return nil, fmt.Errorf("btrfs: zlib init: %w", err)
-		}
-	}
-
-	out := make([]byte, expectedLen)
-	n, err := io.ReadFull(r, out)
-	_ = r.Close()
-	zlibReaderPool.Put(r)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, fmt.Errorf("btrfs: zlib read: %w", err)
-	}
-	return out[:n], nil
-}
-
-func decompressZstd(src []byte, expectedLen int) ([]byte, error) {
-	dec, _ := zstdDecoderPool.Get().(*zstd.Decoder)
-	if dec == nil {
-		var err error
-		dec, err = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
-		if err != nil {
-			return nil, fmt.Errorf("btrfs: zstd init: %w", err)
-		}
-	}
-	if err := dec.Reset(bytes.NewReader(src)); err != nil {
-		zstdDecoderPool.Put(dec)
-		return nil, fmt.Errorf("btrfs: zstd reset: %w", err)
-	}
-	out := make([]byte, expectedLen)
-	n, err := io.ReadFull(dec, out)
-	_ = dec.Reset(nil)
-	zstdDecoderPool.Put(dec)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return nil, fmt.Errorf("btrfs: zstd read: %w", err)
-	}
-	return out[:n], nil
 }
 
 // decompressBtrfsLZO decodes Btrfs-framed LZO1X-1 streams.
@@ -402,7 +317,7 @@ func decompressBtrfsLZO(src []byte, expectedLen int, sectorSize int) ([]byte, er
 		if segLen <= 0 || pos+segLen > totalLen {
 			return nil, fmt.Errorf("btrfs: invalid lzo segment length %d at %d (total=%d)", segLen, pos, totalLen)
 		}
-		segOut, err := decompressLZO1X(src[pos:pos+segLen], sectorSize)
+		segOut, err := fastDecompressLZOBlock(src[pos:pos+segLen], sectorSize)
 		if err != nil {
 			return nil, fmt.Errorf("btrfs: lzo segment at %d: %w", pos, err)
 		}
@@ -456,14 +371,25 @@ func decompressLZO1X(src []byte, maxOut int) ([]byte, error) {
 	}
 
 	copyMatch := func(dist, length int) error {
-		if dist <= 0 || dist > len(out) {
-			return fmt.Errorf("lzo1x: invalid match distance %d (outLen=%d)", dist, len(out))
+		curLen := len(out)
+		if dist <= 0 || dist > curLen {
+			return fmt.Errorf("lzo1x: invalid match distance %d (outLen=%d)", dist, curLen)
 		}
-		if len(out)+length > maxOut {
-			return fmt.Errorf("lzo1x: output overflow on match (%d+%d > %d)", len(out), length, maxOut)
+		if curLen+length > maxOut {
+			return fmt.Errorf("lzo1x: output overflow on match (%d+%d > %d)", curLen, length, maxOut)
 		}
-		for i := 0; i < length; i++ {
-			out = append(out, out[len(out)-dist])
+		out = out[:curLen+length]
+		srcOff := curLen - dist
+		if dist >= length {
+			// Non-overlapping: Go runtime memmove uses AVX2/ERMS.
+			copy(out[curLen:curLen+length], out[srcOff:srcOff+length])
+			return nil
+		}
+		// Overlapping RLE/short-distance match: doubling copy uses AVX2/ERMS after first step.
+		copied := copy(out[curLen:curLen+dist], out[srcOff:curLen])
+		for copied < length {
+			n := copy(out[curLen+copied:curLen+length], out[curLen:curLen+copied])
+			copied += n
 		}
 		return nil
 	}

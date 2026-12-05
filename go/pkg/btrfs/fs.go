@@ -124,6 +124,8 @@ type FS struct {
 	extentRoot     RootItem
 	devRoot        RootItem
 	csumRoot       RootItem
+	quotaRoot      RootItem
+	hasQuotaTree   bool
 	uuidRoot       RootItem
 	hasUUIDTree    bool
 	freeSpaceRoot  RootItem
@@ -132,6 +134,12 @@ type FS struct {
 	hasBlockGroup  bool
 	raidStripeRoot RootItem
 	hasRaidStripe  bool
+
+	// Simple quota (squota) cached state (zero overhead when simpleQuotaEnabled == false)
+	simpleQuotaEnabled bool
+	quotaStatus        QgroupStatus
+	qgroupInfos        map[uint64]QgroupInfo
+	qgroupLimits       map[uint64]QgroupLimit
 
 	// Subvolume roots keyed by subvolume objectid (5, 256, ...)
 	subvols map[uint64]RootItem
@@ -229,6 +237,9 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 		return nil, err
 	}
 	if err := fs.loadRootTree(); err != nil {
+		return nil, err
+	}
+	if err := fs.loadQuotaTreeLocked(); err != nil {
 		return nil, err
 	}
 
@@ -438,6 +449,7 @@ func (fs *FS) loadRootTree() error {
 
 	fs.subvols = make(map[uint64]RootItem)
 	fs.subvolLinks = make(map[subvolLinkKey]uint64)
+	fs.hasQuotaTree = false
 	fs.hasUUIDTree = false
 	fs.hasFreeSpace = false
 	fs.hasBlockGroup = false
@@ -470,6 +482,9 @@ func (fs *FS) loadRootTree() error {
 			fs.devRoot = ri
 		case CsumTreeObjectID:
 			fs.csumRoot = ri
+		case QuotaTreeObjectID:
+			fs.quotaRoot = ri
+			fs.hasQuotaTree = true
 		case UUIDTreeObjectID:
 			fs.uuidRoot = ri
 			fs.hasUUIDTree = true
@@ -1267,6 +1282,49 @@ func (fs *FS) ReadAtByIno(subvolID, ino uint64, dst []byte, off int64) (int, err
 }
 
 func (fs *FS) readInodeData(subvolID, ino uint64, inode InodeItem, dst []byte, off uint64) (int, error) {
+	if inode.Flags&InodeROVerity == 0 {
+		return fs.readInodeDataRaw(subvolID, ino, inode, dst, off)
+	}
+	// Verity-protected read path: verify every touched 4 KiB page against the SHA-256 Merkle tree.
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if off >= inode.Size {
+		return 0, io.EOF
+	}
+	toRead := uint64(len(dst))
+	eof := false
+	if off+toRead > inode.Size {
+		toRead = inode.Size - off
+		eof = true
+	}
+	startBlock := off / fsVerityBlockSize
+	endBlock := (off + toRead + fsVerityBlockSize - 1) / fsVerityBlockSize
+	alignedStart := startBlock * fsVerityBlockSize
+	alignedLen := (endBlock - startBlock) * fsVerityBlockSize
+
+	alignedBuf := make([]byte, alignedLen)
+	readLimit := alignedLen
+	if alignedStart+readLimit > inode.Size {
+		readLimit = inode.Size - alignedStart
+	}
+	if readLimit > 0 {
+		if _, err := fs.readInodeDataRaw(subvolID, ino, inode, alignedBuf[:readLimit], alignedStart); err != nil && !errors.Is(err, io.EOF) {
+			return 0, err
+		}
+	}
+	if err := fs.verifyVerityBlocksLocked(subvolID, ino, inode, startBlock, endBlock, alignedBuf); err != nil {
+		return 0, err
+	}
+	lead := off - alignedStart
+	copy(dst[:toRead], alignedBuf[lead:lead+toRead])
+	if eof {
+		return int(toRead), io.EOF
+	}
+	return int(toRead), nil
+}
+
+func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte, off uint64) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
 	}
@@ -1808,6 +1866,11 @@ func (fs *FS) Verify() (VerifyReport, error) {
 	}
 	if fs.hasBlockGroup {
 		if err := checkRoot("BLOCK_GROUP_TREE", fs.blockGroupRoot.Bytenr); err != nil {
+			return report, err
+		}
+	}
+	if fs.hasQuotaTree {
+		if err := checkRoot("QUOTA_TREE", fs.quotaRoot.Bytenr); err != nil {
 			return report, err
 		}
 	}

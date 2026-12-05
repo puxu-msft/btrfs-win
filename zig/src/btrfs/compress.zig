@@ -1,6 +1,24 @@
 const std = @import("std");
 const c = @import("constants.zig");
 const zstd_encode = @import("zstd_encode.zig");
+pub const codec_backend = @import("backend_options").codec_backend;
+
+const BuiltinCodec = struct {
+    const compressZlib = builtinCompressZlib;
+    const decompressZlib = builtinDecompressZlib;
+    const decompressZstd = builtinDecompressZstd;
+    const compressLzoPage = compressLzo1xInto;
+    const decompressLzoPage = decompressLzo1x;
+
+    fn compressZstd(allocator: std.mem.Allocator, src: []const u8) CompressError![]u8 {
+        return zstd_encode.compress(allocator, src);
+    }
+};
+
+const CodecBackend = switch (codec_backend) {
+    .oss => @import("oss_codec.zig"),
+    .builtin => BuiltinCodec,
+};
 
 pub const DecompressError = error{
     UnsupportedCompression,
@@ -32,23 +50,27 @@ pub fn compressAlgoName(algo: u8) []const u8 {
     };
 }
 
-/// Compresses a Btrfs extent payload (up to 128 KiB) using pure-Zig zlib, Btrfs-paged LZO1X-1, or RFC 8878 Zstd.
+/// Compresses a Btrfs extent payload (up to 128 KiB) using the selected backend.
 pub fn compressExtent(
     allocator: std.mem.Allocator,
     algo: u8,
     src: []const u8,
     sector_size: usize,
 ) CompressError![]u8 {
+    return compressExtentWith(CodecBackend, allocator, algo, src, sector_size);
+}
+
+fn compressExtentWith(comptime Backend: type, allocator: std.mem.Allocator, algo: u8, src: []const u8, sector_size: usize) CompressError![]u8 {
     return switch (algo) {
         c.compress_none => allocator.dupe(u8, src) catch return CompressError.OutOfMemory,
-        c.compress_zlib => compressZlib(allocator, src),
-        c.compress_lzo => compressBtrfsLzo(allocator, src, sector_size),
-        c.compress_zstd => zstd_encode.compress(allocator, src) catch return CompressError.OutOfMemory,
+        c.compress_zlib => Backend.compressZlib(allocator, src),
+        c.compress_lzo => compressBtrfsLzo(Backend, allocator, src, sector_size),
+        c.compress_zstd => Backend.compressZstd(allocator, src),
         else => CompressError.UnsupportedCompression,
     };
 }
 
-fn compressZlib(allocator: std.mem.Allocator, src: []const u8) CompressError![]u8 {
+fn builtinCompressZlib(allocator: std.mem.Allocator, src: []const u8) CompressError![]u8 {
     var out = std.Io.Writer.Allocating.initCapacity(allocator, @max(@as(usize, 64), src.len / 2 + 64)) catch return CompressError.OutOfMemory;
     errdefer out.deinit();
 
@@ -71,7 +93,7 @@ fn compressZlib(allocator: std.mem.Allocator, src: []const u8) CompressError![]u
 ///     If remaining bytes before the next `sector_size` boundary in the output stream are < 4,
 ///     pad zeroes up to that boundary (Linux fs/btrfs/lzo.c rule).
 ///     Write [seg_len u32 LE][LZO1X-1 compressed bytes].
-fn compressBtrfsLzo(allocator: std.mem.Allocator, src: []const u8, sector_size_in: usize) CompressError![]u8 {
+fn compressBtrfsLzo(comptime Backend: type, allocator: std.mem.Allocator, src: []const u8, sector_size_in: usize) CompressError![]u8 {
     const sector_size = if (sector_size_in == 0) 4096 else sector_size_in;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -92,7 +114,7 @@ fn compressBtrfsLzo(allocator: std.mem.Allocator, src: []const u8, sector_size_i
 
         const page_end = @min(off + sector_size, src.len);
         seg_buf.clearRetainingCapacity();
-        try compressLzo1xInto(allocator, src[off..page_end], &seg_buf);
+        try Backend.compressLzoPage(allocator, src[off..page_end], &seg_buf);
 
         var len_le: [4]u8 = undefined;
         std.mem.writeInt(u32, &len_le, @intCast(seg_buf.items.len), .little);
@@ -267,6 +289,10 @@ pub fn decompressExtent(
     expected_len: usize,
     sector_size: usize,
 ) DecompressError![]u8 {
+    return decompressExtentWith(CodecBackend, allocator, algo, src, expected_len, sector_size);
+}
+
+fn decompressExtentWith(comptime Backend: type, allocator: std.mem.Allocator, algo: u8, src: []const u8, expected_len: usize, sector_size: usize) DecompressError![]u8 {
     return switch (algo) {
         c.compress_none => {
             const out = try allocator.alloc(u8, expected_len);
@@ -275,14 +301,14 @@ pub fn decompressExtent(
             @memcpy(out[0..copy_len], src[0..copy_len]);
             return out;
         },
-        c.compress_zlib => decompressZlib(allocator, src, expected_len),
-        c.compress_zstd => decompressZstd(allocator, src, expected_len),
-        c.compress_lzo => decompressBtrfsLzo(allocator, src, expected_len, sector_size),
+        c.compress_zlib => Backend.decompressZlib(allocator, src, expected_len),
+        c.compress_zstd => Backend.decompressZstd(allocator, src, expected_len),
+        c.compress_lzo => decompressBtrfsLzo(Backend, allocator, src, expected_len, sector_size),
         else => DecompressError.UnsupportedCompression,
     };
 }
 
-fn decompressZlib(allocator: std.mem.Allocator, src: []const u8, expected_len: usize) DecompressError![]u8 {
+fn builtinDecompressZlib(allocator: std.mem.Allocator, src: []const u8, expected_len: usize) DecompressError![]u8 {
     var out = std.Io.Writer.Allocating.initCapacity(allocator, @max(expected_len, 4096)) catch return DecompressError.OutOfMemory;
     errdefer out.deinit();
 
@@ -303,7 +329,7 @@ fn decompressZlib(allocator: std.mem.Allocator, src: []const u8, expected_len: u
     return full;
 }
 
-fn decompressZstd(allocator: std.mem.Allocator, src: []const u8, expected_len: usize) DecompressError![]u8 {
+fn builtinDecompressZstd(allocator: std.mem.Allocator, src: []const u8, expected_len: usize) DecompressError![]u8 {
     // Btrfs zstd extents use max window 128 KiB (ZSTD_BTRFS_MAX_WINDOWLOG=17); fall back to 8 MiB if needed.
     return decompressZstdWithWindow(allocator, src, expected_len, 128 * 1024) catch |err| {
         if (err == DecompressError.CorruptCompressedData) {
@@ -354,6 +380,7 @@ fn decompressZstdWithWindow(allocator: std.mem.Allocator, src: []const u8, expec
 ///   Followed by segments: [seg_len u32 LE][LZO1X-1 payload of seg_len bytes].
 ///   If remaining bytes before the next sector/page boundary are < 4, padding skips to the next boundary.
 fn decompressBtrfsLzo(
+    comptime Backend: type,
     allocator: std.mem.Allocator,
     src: []const u8,
     expected_len: usize,
@@ -380,7 +407,7 @@ fn decompressBtrfsLzo(
         pos += 4;
         if (seg_len == 0 or pos + seg_len > total_len) return DecompressError.CorruptCompressedData;
 
-        const seg_out = try decompressLzo1x(allocator, src[pos .. pos + seg_len], sector_size);
+        const seg_out = try Backend.decompressLzoPage(allocator, src[pos .. pos + seg_len], sector_size);
         defer allocator.free(seg_out);
         try out.appendSlice(allocator, seg_out);
         pos += seg_len;
@@ -548,6 +575,46 @@ pub fn decompressLzo1x(allocator: std.mem.Allocator, src: []const u8, max_out: u
     }
 }
 
+test "OSS and builtin codecs read each other's sector-padded extents" {
+    if (codec_backend != .oss) return;
+    const allocator = std.testing.allocator;
+    var input: [8193]u8 = undefined;
+    for (&input, 0..) |*byte, i| byte.* = @truncate(i % 251);
+    for ([_]u8{ c.compress_zlib, c.compress_lzo, c.compress_zstd }) |algo| {
+        for ([_]bool{ false, true }) |encode_oss| {
+            const encoded = if (encode_oss)
+                try compressExtent(allocator, algo, &input, 4096)
+            else
+                try compressExtentWith(BuiltinCodec, allocator, algo, &input, 4096);
+            defer allocator.free(encoded);
+            const padded = try allocator.alloc(u8, std.mem.alignForward(usize, encoded.len, 4096));
+            defer allocator.free(padded);
+            @memcpy(padded[0..encoded.len], encoded);
+            @memset(padded[encoded.len..], 0);
+            const decoded = if (encode_oss)
+                try decompressExtentWith(BuiltinCodec, allocator, algo, padded, input.len, 4096)
+            else
+                try decompressExtent(allocator, algo, padded, input.len, 4096);
+            defer allocator.free(decoded);
+            try std.testing.expectEqualSlices(u8, &input, decoded);
+        }
+    }
+}
+
+test "OSS decoders reject truncated or undersized extent buffers" {
+    if (codec_backend != .oss) return;
+    const allocator = std.testing.allocator;
+    const plain = "payload payload payload payload";
+    for ([_]u8{ c.compress_zlib, c.compress_lzo, c.compress_zstd }) |algo| {
+        const encoded = try compressExtent(allocator, algo, plain, 4096);
+        defer allocator.free(encoded);
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, encoded[0 .. encoded.len - 1], plain.len, 4096));
+        if (algo != c.compress_lzo) {
+            try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, encoded, plain.len - 1, 4096));
+        }
+    }
+}
+
 test "compressExtent round-trip for zlib, lzo, and zstd across edge sizes and patterns" {
     const alloc = std.testing.allocator;
     const algos = [_]u8{ c.compress_zlib, c.compress_lzo, c.compress_zstd };
@@ -604,4 +671,3 @@ test "compressExtent round-trip for zlib, lzo, and zstd across edge sizes and pa
         try std.testing.expectEqualSlices(u8, zeros, dec);
     }
 }
-

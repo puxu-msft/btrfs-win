@@ -51,8 +51,33 @@ internal sealed class BtrfsTransaction
     public List<(ulong Logical, ulong Length)> FreedDataForDiscard { get; } = [];
     public bool ChunkTreeDirty { get; set; }
     public ulong ExtraIncompatFlags { get; set; }
+    public ulong ExtraCompatRoFlags { get; set; }
+    public ulong? UpdatedDefaultSubvol { get; set; }
     public bool ClearLogRoot { get; set; }
     public bool UuidTreeDirty { get; set; }
+    public bool SkipQuotaEnforcement { get; set; }
+    public Dictionary<ulong, long>? QuotaDeltas { get; private set; }
+
+    public void RecordQuotaDelta(ulong subvolId, long deltaBytes)
+    {
+        if (deltaBytes == 0)
+            return;
+        if (!IsSubvolId(subvolId))
+            return;
+        QuotaDeltas ??= [];
+        QuotaDeltas[subvolId] = QuotaDeltas.TryGetValue(subvolId, out long cur) ? cur + deltaBytes : deltaBytes;
+    }
+
+    internal static bool IsSubvolId(ulong id) =>
+        id == BtrfsConstants.FsTreeObjectId || (id >= BtrfsConstants.FirstFreeObjectId && id <= BtrfsConstants.LastFreeObjectId);
+
+    public bool HasActiveSimpleQuota =>
+        BaseSnap.HasSimpleQuota || ((ExtraIncompatFlags & BtrfsConstants.IncompatSimpleQuota) != 0);
+
+    public void RegisterNewQuotaTree(RootItem quotaRi)
+    {
+        _updatedRoots[BtrfsConstants.QuotaTreeObjectId] = quotaRi;
+    }
 
     // Balance policy knobs (null during normal operations).
     public HashSet<ulong>? ExcludedBgs { get; set; }
@@ -156,6 +181,24 @@ internal sealed class BtrfsTransaction
                 root = BaseSnap.UuidRoot.Bytenr;
                 level = BaseSnap.UuidRoot.Level;
                 bytesUsed = BaseSnap.UuidRoot.BytesUsed;
+                break;
+            case BtrfsConstants.QuotaTreeObjectId:
+                if (_updatedRoots.TryGetValue(BtrfsConstants.QuotaTreeObjectId, out var qNew))
+                {
+                    root = qNew.Bytenr;
+                    level = qNew.Level;
+                    bytesUsed = qNew.BytesUsed;
+                }
+                else if (BaseSnap.HasQuotaTree)
+                {
+                    root = BaseSnap.QuotaRoot.Bytenr;
+                    level = BaseSnap.QuotaRoot.Level;
+                    bytesUsed = BaseSnap.QuotaRoot.BytesUsed;
+                }
+                else
+                {
+                    throw new BtrfsException(BtrfsErrorKind.Internal, "btrfs: filesystem has no QUOTA_TREE");
+                }
                 break;
             case BtrfsConstants.RaidStripeTreeObjectId:
                 if (!BaseSnap.HasRaidStripeTree)
@@ -520,6 +563,10 @@ internal sealed class BtrfsTransaction
     {
         var devTree = Tree(BtrfsConstants.DevTreeObjectId);
         var chunkTree = Tree(BtrfsConstants.ChunkTreeObjectId);
+
+        bool isMixedBg = (BaseSnap.Sb.IncompatFlags & BtrfsConstants.IncompatMixedGroups) != 0;
+        if (isMixedBg && (kind == BtrfsConstants.BlockGroupData || kind == BtrfsConstants.BlockGroupMetadata))
+            kind = BtrfsConstants.BlockGroupData | BtrfsConstants.BlockGroupMetadata;
 
         // Determine target RAID profile: explicit request (e.g. balance), else inherit from existing chunks of same kind.
         ulong profile;
@@ -940,6 +987,7 @@ internal sealed class BtrfsTransaction
                 if (Tree(BtrfsConstants.CsumTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
                 if (Tree(BtrfsConstants.DevTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
                 if (BaseSnap.HasUuidTree && Tree(BtrfsConstants.UuidTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
+                if (BaseSnap.HasQuotaTree && Tree(BtrfsConstants.QuotaTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
                 if (BaseSnap.HasRaidStripeTree && Tree(BtrfsConstants.RaidStripeTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
                 if (hasFst && Tree(BtrfsConstants.FreeSpaceTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
                 if (hasBgt && Tree(BtrfsConstants.BlockGroupTreeObjectId).ForceRelocateNodesInExcludedBgs(relExcl) > 0) changed = true;
@@ -998,6 +1046,14 @@ internal sealed class BtrfsTransaction
                 }
             }
 
+            if (HasActiveSimpleQuota && QuotaDeltas is { Count: > 0 })
+            {
+                var deltas = new Dictionary<ulong, long>(QuotaDeltas);
+                QuotaDeltas.Clear();
+                ApplySimpleQuotaDeltas(deltas);
+                changed = true;
+            }
+
             var dirtyOwners = Trees
                 .Where(kv => kv.Value.Dirty && kv.Key != BtrfsConstants.RootTreeObjectId && kv.Key != BtrfsConstants.ChunkTreeObjectId)
                 .Select(kv => kv.Key)
@@ -1040,6 +1096,7 @@ internal sealed class BtrfsTransaction
         newSb.Generation = Gen;
         newSb.BytesUsed = Alloc.TotalUsedBytes();
         newSb.IncompatFlags |= ExtraIncompatFlags;
+        newSb.CompatRoFlags |= ExtraCompatRoFlags;
         if (ClearLogRoot)
         {
             newSb.LogRoot = 0;
@@ -1108,6 +1165,8 @@ internal sealed class BtrfsTransaction
         RootItem nextBgt = BaseSnap.BlockGroupRoot;
         RootItem nextUuid = BaseSnap.UuidRoot;
         bool nextHasUuid = BaseSnap.HasUuidTree;
+        RootItem nextQuota = BaseSnap.QuotaRoot;
+        bool nextHasQuota = BaseSnap.HasQuotaTree;
         RootItem nextRst = BaseSnap.RaidStripeRoot;
         bool nextHasRst = BaseSnap.HasRaidStripeTree;
 
@@ -1121,6 +1180,7 @@ internal sealed class BtrfsTransaction
                 case BtrfsConstants.FreeSpaceTreeObjectId: nextFst = ri; break;
                 case BtrfsConstants.BlockGroupTreeObjectId: nextBgt = ri; break;
                 case BtrfsConstants.UuidTreeObjectId: nextUuid = ri; nextHasUuid = true; break;
+                case BtrfsConstants.QuotaTreeObjectId: nextQuota = ri; nextHasQuota = true; break;
                 case BtrfsConstants.RaidStripeTreeObjectId: nextRst = ri; nextHasRst = true; break;
                 default:
                     if (BaseSnap.ExtraRoots.ContainsKey(owner))
@@ -1186,13 +1246,16 @@ internal sealed class BtrfsTransaction
             HasBlockGroup = BaseSnap.HasBlockGroup,
             UuidRoot = nextUuid,
             HasUuidTree = nextHasUuid,
+            QuotaRoot = nextQuota,
+            HasQuotaTree = nextHasQuota,
+            HasSimpleQuota = nextHasQuota && (newSb.IncompatFlags & BtrfsConstants.IncompatSimpleQuota) != 0,
             RaidStripeRoot = nextRst,
             HasRaidStripeTree = nextHasRst,
             ExtraRoots = nextExtraRoots,
             DevItems = nextDevItems,
             Subvols = nextSubvols,
             SubvolLinks = nextSubvolLinks,
-            DefaultSubvol = BaseSnap.DefaultSubvol,
+            DefaultSubvol = UpdatedDefaultSubvol ?? BaseSnap.DefaultSubvol,
         };
     }
 
@@ -1288,6 +1351,8 @@ internal sealed class BtrfsTransaction
         var extTree = Tree(BtrfsConstants.ExtentTreeObjectId);
         ulong nodeSize = BaseSnap.Sb.NodeSize;
         int maxInlineExtentItemBytes = Math.Min(3900, (int)nodeSize - BtrfsConstants.HeaderSize - BtrfsConstants.ItemSize - 256);
+        bool squota = HasActiveSimpleQuota;
+        ulong squotaEnableGen = squota ? GetSimpleQuotaEnableGen() : 0;
 
         foreach (var r in refs)
         {
@@ -1313,6 +1378,8 @@ internal sealed class BtrfsTransaction
                     extTree.Put(k, b);
                     if (!isSkinny)
                         writtenFirstKey[r.Bytenr] = fk;
+                    if (squota && IsSubvolId(r.Owner))
+                        RecordQuotaDelta(r.Owner, (long)nodeSize);
                     break;
                 }
 
@@ -1401,6 +1468,18 @@ internal sealed class BtrfsTransaction
                         extTree.Delete(key);
                         writtenFirstKey.Remove(r.Bytenr);
                         Alloc.FreeRange(r.Bytenr, nodeSize, pin: r.OrigGen < Gen);
+                        if (squota && ei.Generation >= squotaEnableGen)
+                        {
+                            ulong treeOwner = DirtyNodes.TryGetValue(r.Bytenr, out var dn)
+                                ? dn.Header.Owner
+                                : (r.Kind == DelayedRefKind.TreeFree ? r.Owner : 0UL);
+                            if (treeOwner == 0)
+                            {
+                                try { treeOwner = Fs.ReadNodeSnap(BaseSnap, r.Bytenr).Header.Owner; } catch { }
+                            }
+                            if (IsSubvolId(treeOwner))
+                                RecordQuotaDelta(treeOwner, -(long)nodeSize);
+                        }
                     }
                     break;
                 }
@@ -1410,6 +1489,24 @@ internal sealed class BtrfsTransaction
                     var key = new DiskKey(r.Bytenr, BtrfsConstants.ExtentItemKey, r.Length);
                     if (!extTree.TryGet(key, out var item))
                     {
+                        var inlineRefs = new List<ExtentInlineRef>(2);
+                        if (squota && IsSubvolId(r.Owner))
+                        {
+                            inlineRefs.Add(new ExtentInlineRef
+                            {
+                                Type = BtrfsConstants.ExtentOwnerRefKey,
+                                Offset = r.Owner,
+                            });
+                            RecordQuotaDelta(r.Owner, (long)r.Length);
+                        }
+                        inlineRefs.Add(new ExtentInlineRef
+                        {
+                            Type = BtrfsConstants.ExtentDataRefKey,
+                            DataRoot = r.Owner,
+                            DataObjectId = r.DataObjId,
+                            DataOffset = r.DataOffset,
+                            DataCount = 1,
+                        });
                         var ei = new ExtentItem
                         {
                             Bytenr = r.Bytenr,
@@ -1418,17 +1515,7 @@ internal sealed class BtrfsTransaction
                             Refs = 1,
                             Generation = Gen,
                             Flags = BtrfsConstants.ExtentFlagData,
-                            InlineRefs =
-                            [
-                                new ExtentInlineRef
-                                {
-                                    Type = BtrfsConstants.ExtentDataRefKey,
-                                    DataRoot = r.Owner,
-                                    DataObjectId = r.DataObjId,
-                                    DataOffset = r.DataOffset,
-                                    DataCount = 1,
-                                }
-                            ],
+                            InlineRefs = inlineRefs,
                         };
                         var (k2, b2) = ei.Marshal();
                         extTree.Put(k2, b2);
@@ -1612,6 +1699,12 @@ internal sealed class BtrfsTransaction
                             RstRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));
                         if (Fs.Options.DiscardOnFree)
                             FreedDataForDiscard.Add((r.Bytenr, r.Length));
+                        if (squota && ei.Generation >= squotaEnableGen)
+                        {
+                            ulong ownerRoot = FindExtentOwnerRef(ei);
+                            if (ownerRoot != 0)
+                                RecordQuotaDelta(ownerRoot, -(long)r.Length);
+                        }
                     }
                     break;
                 }
@@ -1677,10 +1770,80 @@ internal sealed class BtrfsTransaction
                             RstRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));
                         if (Fs.Options.DiscardOnFree)
                             FreedDataForDiscard.Add((r.Bytenr, r.Length));
+                        if (squota && ei.Generation >= squotaEnableGen)
+                        {
+                            ulong ownerRoot = FindExtentOwnerRef(ei);
+                            if (ownerRoot != 0)
+                                RecordQuotaDelta(ownerRoot, -(long)r.Length);
+                        }
                     }
                     break;
                 }
             }
+        }
+    }
+
+    private static ulong FindExtentOwnerRef(ExtentItem ei)
+    {
+        foreach (var ir in ei.InlineRefs)
+        {
+            if (ir.Type == BtrfsConstants.ExtentOwnerRefKey)
+                return ir.Offset;
+        }
+        return 0;
+    }
+
+    private ulong GetSimpleQuotaEnableGen()
+    {
+        if (!BaseSnap.HasQuotaTree && !_updatedRoots.ContainsKey(BtrfsConstants.QuotaTreeObjectId))
+            return 0;
+        var qt = Tree(BtrfsConstants.QuotaTreeObjectId);
+        if (qt.TryGet(new DiskKey(0, BtrfsConstants.QgroupStatusKey, 0), out var item))
+            return QgroupStatusItem.Parse(item.Span).EnableGen;
+        return 0;
+    }
+
+    private void ApplySimpleQuotaDeltas(Dictionary<ulong, long> deltas)
+    {
+        var qt = Tree(BtrfsConstants.QuotaTreeObjectId);
+        var statusKey = new DiskKey(0, BtrfsConstants.QgroupStatusKey, 0);
+        if (qt.TryGet(statusKey, out var stItem))
+        {
+            var st = QgroupStatusItem.Parse(stItem.Span);
+            st.Generation = Gen;
+            qt.Put(statusKey, st.Marshal());
+        }
+
+        foreach (var (subvolId, delta) in deltas)
+        {
+            if (delta == 0) continue;
+            var infoKey = new DiskKey(0, BtrfsConstants.QgroupInfoKey, subvolId);
+            var info = qt.TryGet(infoKey, out var infoItem)
+                ? QgroupInfoItem.Parse(infoItem.Span)
+                : new QgroupInfoItem();
+
+            long nextRfer = (long)info.Referenced + delta;
+            long nextExcl = (long)info.Exclusive + delta;
+            if (nextRfer < 0) nextRfer = 0;
+            if (nextExcl < 0) nextExcl = 0;
+
+            if (!SkipQuotaEnforcement && delta > 0)
+            {
+                var limitKey = new DiskKey(0, BtrfsConstants.QgroupLimitKey, subvolId);
+                if (qt.TryGet(limitKey, out var limItem))
+                {
+                    var lim = QgroupLimitItem.Parse(limItem.Span);
+                    if ((lim.Flags & BtrfsConstants.QgroupLimitMaxRfer) != 0 && lim.MaxReferenced > 0 && (ulong)nextRfer > lim.MaxReferenced)
+                        throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: quota exceeded for qgroup 0/{subvolId} (referenced {nextRfer} > max_rfer {lim.MaxReferenced})");
+                    if ((lim.Flags & BtrfsConstants.QgroupLimitMaxExcl) != 0 && lim.MaxExclusive > 0 && (ulong)nextExcl > lim.MaxExclusive)
+                        throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: quota exceeded for qgroup 0/{subvolId} (exclusive {nextExcl} > max_excl {lim.MaxExclusive})");
+                }
+            }
+
+            info.Generation = Gen;
+            info.Referenced = (ulong)nextRfer;
+            info.Exclusive = (ulong)nextExcl;
+            qt.Put(infoKey, info.Marshal());
         }
     }
 
@@ -1760,7 +1923,9 @@ internal sealed class BtrfsTransaction
         var csumTree = Tree(BtrfsConstants.CsumTreeObjectId);
         ulong sectorSize = BaseSnap.Sb.SectorSize;
         int csumSz = Checksums.CsumSize(BaseSnap.Sb.CsumType);
-        int maxSectorsPerItem = Math.Max(1, 4096 / csumSz);
+        // Clamp to nodeSize - header - item - margin so 4 KiB mixed-bg nodes never overflow MaxLeafPayload!
+        int maxItemBytes = Math.Min(4096, Math.Max(csumSz, (int)BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize - BtrfsConstants.ItemSize - 128));
+        int maxSectorsPerItem = Math.Max(1, maxItemBytes / csumSz);
 
         foreach (var cw in CsumWrites)
         {

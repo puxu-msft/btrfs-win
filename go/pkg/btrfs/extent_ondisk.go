@@ -104,9 +104,9 @@ func ParseExtentItem(key DiskKey, b []byte, nodeSize uint64) (ExtentItem, error)
 		var ref ExtentInlineRef
 		ref.Type = refType
 		switch refType {
-		case TreeBlockRefKey, SharedBlockRefKey:
+		case ExtentOwnerRefKey, TreeBlockRefKey, SharedBlockRefKey:
 			if pos+8 > len(b) {
-				return ExtentItem{}, fmt.Errorf("btrfs: truncated tree/shared block inline ref")
+				return ExtentItem{}, fmt.Errorf("btrfs: truncated owner/tree/shared block inline ref")
 			}
 			ref.Offset = binary.LittleEndian.Uint64(b[pos : pos+8])
 			pos += 8
@@ -145,7 +145,7 @@ func MarshalExtentItem(ei ExtentItem) (DiskKey, []byte) {
 	for _, r := range ei.InlineRefs {
 		size++ // type byte
 		switch r.Type {
-		case TreeBlockRefKey, SharedBlockRefKey:
+		case ExtentOwnerRefKey, TreeBlockRefKey, SharedBlockRefKey:
 			size += 8
 		case ExtentDataRefKey:
 			size += ExtentDataRefSize
@@ -168,7 +168,7 @@ func MarshalExtentItem(ei ExtentItem) (DiskKey, []byte) {
 		b[pos] = r.Type
 		pos++
 		switch r.Type {
-		case TreeBlockRefKey, SharedBlockRefKey:
+		case ExtentOwnerRefKey, TreeBlockRefKey, SharedBlockRefKey:
 			binary.LittleEndian.PutUint64(b[pos:pos+8], r.Offset)
 			pos += 8
 		case ExtentDataRefKey:

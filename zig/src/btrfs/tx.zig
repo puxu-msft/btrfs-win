@@ -12,6 +12,7 @@ const Interval = alloc_mod.Interval;
 const BgState = alloc_mod.BgState;
 const cow_mod = @import("btree_cow.zig");
 const CowTree = cow_mod.CowTree;
+const quota = @import("quota.zig");
 
 pub const DelayedRefKind = enum(u8) {
     tree_alloc,
@@ -121,9 +122,20 @@ pub const Tx = struct {
     relocating_data_bg: ?Interval = null,
 
     incompat_flags_or: u64 = 0,
+    compat_ro_flags_or: u64 = 0,
     clear_log_root: bool = false,
     chunk_tree_dirty: bool = false,
     committed: bool = false,
+
+    // Simple quota (squota) transaction state (zero allocations when simple_quota_enabled == false).
+    quota_deltas: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+    pending_quota_alloc: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    quota_info_updates: std.AutoHashMapUnmanaged(u64, quota.QgroupInfo) = .empty,
+    quota_limit_updates: std.AutoHashMapUnmanaged(u64, quota.QgroupLimit) = .empty,
+    quota_root_created: ?ondisk.RootItem = null,
+    quota_status_override: ?quota.QgroupStatus = null,
+    enable_simple_quota: bool = false,
+    quota_status_synced: bool = false,
 
     pub fn begin(fs: *FS) !*Tx {
         return beginWithGen(fs, null);
@@ -203,6 +215,18 @@ pub const Tx = struct {
                 root = self.fs.csum_root.bytenr;
                 level = self.fs.csum_root.level;
                 bytes_used = self.fs.csum_root.bytes_used;
+            },
+            c.quota_tree_objectid => {
+                if (self.quota_root_created) |qr| {
+                    root = qr.bytenr;
+                    level = qr.level;
+                    bytes_used = qr.bytes_used;
+                } else {
+                    if (!self.fs.has_quota_tree) return fs_mod.FsError.Unsupported;
+                    root = self.fs.quota_root.bytenr;
+                    level = self.fs.quota_root.level;
+                    bytes_used = self.fs.quota_root.bytes_used;
+                }
             },
             c.free_space_tree_objectid => {
                 if (!self.fs.has_free_space) return fs_mod.FsError.Unsupported;
@@ -299,6 +323,10 @@ pub const Tx = struct {
                     const sum = csum.crc32c(write_slice[i * ss_usize .. (i + 1) * ss_usize]);
                     std.mem.writeInt(u32, csums[i * 4 ..][0..4], sum, .little);
                 }
+            } else if (self.fs.sb.csum_type == c.csum_type_sha256 and ss_usize == 4096) {
+                const pages: [*]const [4096]u8 = @ptrCast(write_slice.ptr);
+                const hashes: [*][32]u8 = @ptrCast(csums.ptr);
+                csum.sha256Pages(pages[0..num_sectors], hashes[0..num_sectors]);
             } else {
                 for (0..num_sectors) |i| {
                     const sum = try csum.computeCsum(self.fs.sb.csum_type, write_slice[i * ss_usize .. (i + 1) * ss_usize]);
@@ -313,7 +341,13 @@ pub const Tx = struct {
     pub fn allocDataExtent(self: *Tx, data: []const u8, owner: u64, ino: u64, orig_offset: u64, with_csum: bool) !u64 {
         const sector_size: u64 = self.fs.sb.sectorsize;
         const length = alloc_mod.alignUp(data.len, sector_size);
+        try quota.checkQuotaLimitLocked(self.fs, self, owner, length);
         const addr = try self.allocDataExtentNoRef(data, with_csum);
+        if (self.fs.simple_quota_enabled and quota.isSubvolOwner(owner)) {
+            const gop = try self.pending_quota_alloc.getOrPut(self.allocator, owner);
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += length;
+        }
         try self.delayed_refs.append(self.allocator, .{
             .kind = .data_alloc,
             .bytenr = addr,
@@ -349,6 +383,17 @@ pub const Tx = struct {
 
     pub fn setIncompatFlag(self: *Tx, flag: u64) void {
         self.incompat_flags_or |= flag;
+    }
+
+    pub fn setCompatRoFlag(self: *Tx, flag: u64) void {
+        self.compat_ro_flags_or |= flag;
+    }
+
+    pub fn addQuotaDelta(self: *Tx, subvol_id: u64, delta: i64) !void {
+        if (!self.fs.simple_quota_enabled or delta == 0 or !quota.isSubvolOwner(subvol_id)) return;
+        const gop = try self.quota_deltas.getOrPut(self.allocator, subvol_id);
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += delta;
     }
 
     pub fn queueRawDataWrite(self: *Tx, logical: u64, data: []const u8) !void {
@@ -591,10 +636,13 @@ pub const Tx = struct {
                 }
             }
         }
-        const chunk_type: u64 = kind | profile;
+        const is_mixed = (self.fs.sb.incompat_flags & c.incompat_mixed_groups) != 0 and
+            (kind == c.block_group_data or kind == c.block_group_metadata);
+        const eff_kind: u64 = if (is_mixed) (c.block_group_data | c.block_group_metadata) else kind;
+        const chunk_type: u64 = eff_kind | profile;
 
         const one_mib: u64 = 1024 * 1024;
-        const desired_stripe: u64 = 32 * one_mib;
+        const desired_stripe: u64 = if (is_mixed) 8 * one_mib else 32 * one_mib;
         const min_stripe: u64 = 4 * one_mib;
 
         const findBestGap = struct {
@@ -981,6 +1029,8 @@ pub const Tx = struct {
         var written_bg_used: std.AutoHashMapUnmanaged(u64, u64) = .empty;
         var written_non_skinny_fk: std.AutoHashMapUnmanaged(u64, ondisk.DiskKey) = .empty;
         var written_fst: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+        var applied_quota_deltas: std.AutoHashMapUnmanaged(u64, i64) = .empty;
+        self.pending_quota_alloc.clearRetainingCapacity();
 
         for (0..max_iters) |iter| {
             var changed = false;
@@ -1066,6 +1116,12 @@ pub const Tx = struct {
                 }
             }
 
+            if (self.fs.simple_quota_enabled and self.fs.has_quota_tree) {
+                if (try self.syncQuotaTreeTx(&applied_quota_deltas)) {
+                    changed = true;
+                }
+            }
+
             var dirty_owners: std.ArrayList(u64) = .empty;
             var tit = self.trees.iterator();
             while (tit.next()) |e| {
@@ -1138,6 +1194,7 @@ pub const Tx = struct {
         new_sb.generation = self.gen;
         new_sb.bytes_used = self.space.totalUsedBytes();
         new_sb.incompat_flags |= self.incompat_flags_or;
+        new_sb.compat_ro_flags |= self.compat_ro_flags_or;
         var total_bytes_sum: u64 = 0;
         for (self.fs.devices.items) |slot| total_bytes_sum += slot.dev_item.total_bytes;
         if (total_bytes_sum > 0 and self.fs.devices.items.len == new_sb.num_devices) {
@@ -1233,6 +1290,13 @@ pub const Tx = struct {
                 c.extent_tree_objectid => applyRootUpdate(&self.fs.extent_root, ct, self.gen, false),
                 c.dev_tree_objectid => applyRootUpdate(&self.fs.dev_root, ct, self.gen, false),
                 c.csum_tree_objectid => applyRootUpdate(&self.fs.csum_root, ct, self.gen, false),
+                c.quota_tree_objectid => {
+                    if (self.quota_root_created) |qri| {
+                        self.fs.quota_root = qri;
+                        self.fs.has_quota_tree = true;
+                    }
+                    applyRootUpdate(&self.fs.quota_root, ct, self.gen, false);
+                },
                 c.free_space_tree_objectid => applyRootUpdate(&self.fs.free_space_root, ct, self.gen, false),
                 c.block_group_tree_objectid => applyRootUpdate(&self.fs.block_group_root, ct, self.gen, false),
                 c.uuid_tree_objectid => applyRootUpdate(&self.fs.uuid_root, ct, self.gen, false),
@@ -1242,6 +1306,46 @@ pub const Tx = struct {
                         applyRootUpdate(sv, ct, self.gen, true);
                     }
                 },
+            }
+        }
+
+        // Sync committed simple-quota state into FS memory (only after superblock commit succeeded!).
+        if (self.quota_root_created) |qri| {
+            if (!self.fs.has_quota_tree) {
+                self.fs.quota_root = qri;
+                self.fs.has_quota_tree = true;
+            }
+        }
+        if (self.enable_simple_quota) {
+            self.fs.simple_quota_enabled = true;
+        }
+        if (self.quota_status_override) |st| {
+            self.fs.quota_status = st;
+        } else if (self.quota_status_synced) {
+            self.fs.quota_status.version = 1;
+            self.fs.quota_status.generation = self.gen;
+            self.fs.quota_status.flags = c.qgroup_status_flag_on | c.qgroup_status_flag_simple_mode;
+        }
+        var qi_it = self.quota_info_updates.iterator();
+        while (qi_it.next()) |e| {
+            try self.fs.qgroup_infos.put(self.fs.allocator, e.key_ptr.*, e.value_ptr.*);
+        }
+        var ql_it = self.quota_limit_updates.iterator();
+        while (ql_it.next()) |e| {
+            try self.fs.qgroup_limits.put(self.fs.allocator, e.key_ptr.*, e.value_ptr.*);
+        }
+        var qa_it = applied_quota_deltas.iterator();
+        while (qa_it.next()) |e| {
+            const id = e.key_ptr.*;
+            const delta = e.value_ptr.*;
+            const base = self.fs.qgroup_infos.get(id) orelse quota.QgroupInfo{};
+            var updated = base;
+            updated.generation = self.gen;
+            updated.referenced = quota.applySignedDelta(base.referenced, delta);
+            updated.exclusive = quota.applySignedDelta(base.exclusive, delta);
+            try self.fs.qgroup_infos.put(self.fs.allocator, id, updated);
+            if (!self.fs.qgroup_limits.contains(id)) {
+                try self.fs.qgroup_limits.put(self.fs.allocator, id, .{});
             }
         }
 
@@ -1383,6 +1487,61 @@ pub const Tx = struct {
         try root_tree.put(sctx.target_key, marshaled);
     }
 
+    fn syncQuotaTreeTx(self: *Tx, applied_deltas: *std.AutoHashMapUnmanaged(u64, i64)) !bool {
+        if (!self.fs.simple_quota_enabled or !self.fs.has_quota_tree) return false;
+        var changed = false;
+        const qt = try self.tree(c.quota_tree_objectid);
+
+        if (self.quota_deltas.count() > 0) {
+            var ids: std.ArrayList(u64) = .empty;
+            var it = self.quota_deltas.keyIterator();
+            while (it.next()) |k| try ids.append(self.allocator, k.*);
+            std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+
+            for (ids.items) |id| {
+                const cur_delta = self.quota_deltas.get(id) orelse 0;
+                if (applied_deltas.get(id)) |prev| {
+                    if (prev == cur_delta) continue;
+                }
+                const base = self.fs.qgroup_infos.get(id) orelse quota.QgroupInfo{};
+                var updated = base;
+                updated.generation = self.gen;
+                updated.referenced = quota.applySignedDelta(base.referenced, cur_delta);
+                updated.exclusive = quota.applySignedDelta(base.exclusive, cur_delta);
+                const info_b = updated.toBytes();
+                try qt.put(.{ .objectid = 0, .key_type = c.qgroup_info_key, .offset = id }, &info_b);
+
+                if (!self.fs.qgroup_limits.contains(id) and !self.quota_limit_updates.contains(id)) {
+                    const lim_b = (quota.QgroupLimit{}).toBytes();
+                    try qt.put(.{ .objectid = 0, .key_type = c.qgroup_limit_key, .offset = id }, &lim_b);
+                }
+                try applied_deltas.put(self.allocator, id, cur_delta);
+                changed = true;
+            }
+        }
+
+        if (!self.quota_status_synced and self.quota_status_override == null) {
+            var st = self.fs.quota_status;
+            st.version = 1;
+            st.generation = self.gen;
+            st.flags = c.qgroup_status_flag_on | c.qgroup_status_flag_simple_mode;
+            const st_b = st.toBytes();
+            try qt.put(.{ .objectid = 0, .key_type = c.qgroup_status_key, .offset = 0 }, &st_b);
+            self.quota_status_synced = true;
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn resolveFreedTreeBlockOwner(self: *Tx, bytenr: u64, fallback_owner: u64, is_shared: bool) u64 {
+        if (self.dirty_nodes.get(bytenr)) |dn| return dn.header.owner;
+        if (self.fs.readNode(bytenr)) |blk| {
+            defer blk.release();
+            return blk.header.owner;
+        } else |_| {}
+        return if (!is_shared) fallback_owner else 0;
+    }
+
     fn applyDelayedRefs(
         self: *Tx,
         refs: []const DelayedRef,
@@ -1391,7 +1550,7 @@ pub const Tx = struct {
     ) !void {
         const ext_tree = try self.tree(c.extent_tree_objectid);
         const node_size: u64 = self.fs.sb.nodesize;
-        const max_inline_extent_item: usize = @min(@as(usize, 4096), ext_tree.maxLeafPayload() - 64);
+        const max_inline_extent_item: usize = @min(@as(usize, 4096), ext_tree.maxLeafPayload() / 2 - c.item_size - 64);
 
         for (refs) |ref| {
             switch (ref.kind) {
@@ -1414,6 +1573,9 @@ pub const Tx = struct {
                     defer self.allocator.free(m.data);
                     try ext_tree.put(m.key, m.data);
                     if (!is_skinny) try written_fk.put(self.allocator, ref.bytenr, fk);
+                    if (self.fs.simple_quota_enabled and quota.isSubvolOwner(ref.owner)) {
+                        try self.addQuotaDelta(ref.owner, @intCast(node_size));
+                    }
                 },
                 .tree_ref_add => {
                     var found = (try findExtentItem(self.allocator, ext_tree, ref.bytenr, node_size)) orelse return TxError.MissingExtentItem;
@@ -1481,6 +1643,12 @@ pub const Tx = struct {
                         defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                     } else {
+                        if (self.fs.simple_quota_enabled and found.ei.generation >= self.fs.quota_status.enable_gen) {
+                            const orig_owner = self.resolveFreedTreeBlockOwner(ref.bytenr, ref.owner, true);
+                            if (quota.isSubvolOwner(orig_owner)) {
+                                try self.addQuotaDelta(orig_owner, -@as(i64, @intCast(node_size)));
+                            }
+                        }
                         _ = try ext_tree.delete(found.key);
                         _ = written_fk.remove(ref.bytenr);
                         const pin = ref.orig_gen < self.gen;
@@ -1511,6 +1679,12 @@ pub const Tx = struct {
                         defer self.allocator.free(m.data);
                         try ext_tree.put(m.key, m.data);
                     } else {
+                        if (self.fs.simple_quota_enabled and found.ei.generation >= self.fs.quota_status.enable_gen) {
+                            const orig_owner = self.resolveFreedTreeBlockOwner(ref.bytenr, ref.owner, false);
+                            if (quota.isSubvolOwner(orig_owner)) {
+                                try self.addQuotaDelta(orig_owner, -@as(i64, @intCast(node_size)));
+                            }
+                        }
                         _ = try ext_tree.delete(found.key);
                         _ = written_fk.remove(ref.bytenr);
                         const pin = ref.orig_gen < self.gen;
@@ -1582,6 +1756,13 @@ pub const Tx = struct {
                             .generation = self.gen,
                             .flags = c.extent_flag_data,
                         };
+                        if (self.fs.simple_quota_enabled and quota.isSubvolOwner(ref.owner)) {
+                            try ei.inline_refs.append(self.allocator, .{
+                                .ref_type = c.extent_owner_ref_key,
+                                .offset = ref.owner,
+                            });
+                            try self.addQuotaDelta(ref.owner, @intCast(ref.length));
+                        }
                         try ei.inline_refs.append(self.allocator, .{
                             .ref_type = c.extent_data_ref_key,
                             .data_root = ref.owner,
@@ -1642,6 +1823,14 @@ pub const Tx = struct {
                         const m = try ei.marshal(self.allocator);
                         try ext_tree.put(m.key, m.data);
                     } else {
+                        if (self.fs.simple_quota_enabled and ei.generation >= self.fs.quota_status.enable_gen) {
+                            for (ei.inline_refs.items) |r| {
+                                if (r.ref_type == c.extent_owner_ref_key and quota.isSubvolOwner(r.offset)) {
+                                    try self.addQuotaDelta(r.offset, -@as(i64, @intCast(ei.length)));
+                                    break;
+                                }
+                            }
+                        }
                         _ = try ext_tree.delete(key);
                         const pin = ei.generation < self.gen;
                         try self.space.freeRange(ref.bytenr, ref.length, pin);
@@ -1744,6 +1933,14 @@ pub const Tx = struct {
                         const m = try ei.marshal(self.allocator);
                         try ext_tree.put(m.key, m.data);
                     } else {
+                        if (self.fs.simple_quota_enabled and ei.generation >= self.fs.quota_status.enable_gen) {
+                            for (ei.inline_refs.items) |r| {
+                                if (r.ref_type == c.extent_owner_ref_key and quota.isSubvolOwner(r.offset)) {
+                                    try self.addQuotaDelta(r.offset, -@as(i64, @intCast(ei.length)));
+                                    break;
+                                }
+                            }
+                        }
                         _ = try ext_tree.delete(key);
                         const pin = ei.generation < self.gen;
                         try self.space.freeRange(ref.bytenr, ref.length, pin);
@@ -1789,7 +1986,9 @@ pub const Tx = struct {
         const csum_tree = try self.tree(c.csum_tree_objectid);
         const sector_size: u64 = self.fs.sb.sectorsize;
         const csum_sz = try csum.csumSize(self.fs.sb.csum_type);
-        const max_sectors_per_item = @max(@as(usize, 1), 4096 / csum_sz);
+        // Cap each EXTENT_CSUM item below half a leaf so 4 KiB mixed-bg nodes always split cleanly.
+        const max_item_bytes = @max(csum_sz, @min(@as(usize, 4096), (@as(usize, self.fs.sb.nodesize) - c.header_size) / 2 - c.item_size - 64));
+        const max_sectors_per_item = @max(@as(usize, 1), max_item_bytes / csum_sz);
 
         for (self.csum_writes.items) |cw| {
             const total_sectors = cw.csums.len / csum_sz;
@@ -1935,9 +2134,10 @@ pub const Tx = struct {
                 if (item.key.key_type != c.root_item_key) return;
                 const oid = item.key.objectid;
                 if (oid == c.extent_tree_objectid or oid == c.dev_tree_objectid or
-                    oid == c.csum_tree_objectid or oid == c.free_space_tree_objectid or
-                    oid == c.block_group_tree_objectid or oid == c.uuid_tree_objectid or
-                    oid == c.raid_stripe_tree_objectid or ctx.fs.subvols.contains(oid)) return;
+                    oid == c.csum_tree_objectid or oid == c.quota_tree_objectid or
+                    oid == c.free_space_tree_objectid or oid == c.block_group_tree_objectid or
+                    oid == c.uuid_tree_objectid or oid == c.raid_stripe_tree_objectid or
+                    ctx.fs.subvols.contains(oid)) return;
                 const ri = try ondisk.RootItem.parse(item.data);
                 if (ri.bytenr != 0) {
                     try ctx.list.append(ctx.alloc, .{ .key = item.key, .ri = ri });
@@ -1973,12 +2173,15 @@ pub const Tx = struct {
             }
         }
 
-        // 3. Relocate core metadata trees (UUID, RST, FST, BGT, CSUM, DEV, EXTENT, ROOT).
+        // 3. Relocate core metadata trees (UUID, RST, QUOTA, FST, BGT, CSUM, DEV, EXTENT, ROOT).
         if (self.fs.has_uuid_tree) {
             total_moved += try (try self.tree(c.uuid_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
         }
         if (self.fs.has_raid_stripe) {
             total_moved += try (try self.tree(c.raid_stripe_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
+        }
+        if (self.fs.has_quota_tree) {
+            total_moved += try (try self.tree(c.quota_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);
         }
         if (self.fs.has_free_space) {
             total_moved += try (try self.tree(c.free_space_tree_objectid)).relocateBlocksInRange(bg_start, bg_end);

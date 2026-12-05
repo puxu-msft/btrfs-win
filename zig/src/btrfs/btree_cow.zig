@@ -504,12 +504,20 @@ pub const CowTree = struct {
         if (c.item_size + data.len > self.maxLeafPayload()) return btree.TreeError.NodeOverflow;
 
         const res = try self.putRec(self.root, key, data);
-        if (res.right) |right_sib| {
+        if (res.right_count > 0) {
             const new_root = try self.allocNewNode(res.left.header.level + 1);
-            try new_root.key_ptrs.appendSlice(self.tx.allocator, &.{
-                .{ .key = res.left.firstKey(), .blockptr = res.left.header.bytenr, .generation = res.left.header.generation },
-                .{ .key = right_sib.firstKey(), .blockptr = right_sib.header.bytenr, .generation = right_sib.header.generation },
+            try new_root.key_ptrs.append(self.tx.allocator, .{
+                .key = res.left.firstKey(),
+                .blockptr = res.left.header.bytenr,
+                .generation = res.left.header.generation,
             });
+            for (res.rights[0..res.right_count]) |right_sib| {
+                try new_root.key_ptrs.append(self.tx.allocator, .{
+                    .key = right_sib.firstKey(),
+                    .blockptr = right_sib.header.bytenr,
+                    .generation = right_sib.header.generation,
+                });
+            }
             try self.tx.queueTreeAlloc(new_root.header.bytenr, self.owner, new_root.header.level, new_root.firstKey());
             self.root = new_root.header.bytenr;
             self.level = new_root.header.level;
@@ -521,7 +529,8 @@ pub const CowTree = struct {
 
     const PutResult = struct {
         left: *btree.TreeNode,
-        right: ?*btree.TreeNode,
+        rights: [2]*btree.TreeNode = undefined,
+        right_count: usize = 0,
     };
 
     fn putRec(self: *CowTree, bytenr: u64, key: ondisk.DiskKey, data: []const u8) anyerror!PutResult {
@@ -535,16 +544,50 @@ pub const CowTree = struct {
                 try node.items.insert(self.tx.allocator, idx, .{ .key = key, .data = owned_data });
             }
 
-            if (leafBytes(node.items.items) <= self.maxLeafPayload()) {
-                return .{ .left = node, .right = null };
+            const max_b = self.maxLeafPayload();
+            if (leafBytes(node.items.items) <= max_b) {
+                return .{ .left = node };
             }
 
-            const split_idx = chooseLeafSplit(node.items.items, self.maxLeafPayload());
-            const sib = try self.allocNewNode(0);
-            try sib.items.appendSlice(self.tx.allocator, node.items.items[split_idx..]);
-            node.items.shrinkRetainingCapacity(split_idx);
-            try self.tx.queueTreeAlloc(sib.header.bytenr, self.owner, 0, sib.firstKey());
-            return .{ .left = node, .right = sib };
+            if (chooseLeafSplit(node.items.items, max_b)) |split_idx| {
+                const sib = try self.allocNewNode(0);
+                try sib.items.appendSlice(self.tx.allocator, node.items.items[split_idx..]);
+                node.items.shrinkRetainingCapacity(split_idx);
+                try self.tx.queueTreeAlloc(sib.header.bytenr, self.owner, 0, sib.firstKey());
+                var out: PutResult = .{ .left = node, .right_count = 1 };
+                out.rights[0] = sib;
+                return out;
+            }
+
+            // 3-way split fallback when a large (> half-leaf) item is inserted into the middle of a 4 KiB leaf.
+            var split1: usize = 0;
+            var acc: usize = 0;
+            while (split1 < node.items.items.len) : (split1 += 1) {
+                const sz = c.item_size + node.items.items[split1].data.len;
+                if (split1 > 0 and acc + sz > max_b) break;
+                acc += sz;
+            }
+            var split2: usize = split1;
+            acc = 0;
+            while (split2 < node.items.items.len) : (split2 += 1) {
+                const sz = c.item_size + node.items.items[split2].data.len;
+                if (split2 > split1 and acc + sz > max_b) break;
+                acc += sz;
+            }
+            const sib1 = try self.allocNewNode(0);
+            try sib1.items.appendSlice(self.tx.allocator, node.items.items[split1..split2]);
+            var out: PutResult = .{ .left = node, .right_count = 1 };
+            out.rights[0] = sib1;
+            if (split2 < node.items.items.len) {
+                const sib2 = try self.allocNewNode(0);
+                try sib2.items.appendSlice(self.tx.allocator, node.items.items[split2..]);
+                try self.tx.queueTreeAlloc(sib2.header.bytenr, self.owner, 0, sib2.firstKey());
+                out.rights[1] = sib2;
+                out.right_count = 2;
+            }
+            node.items.shrinkRetainingCapacity(split1);
+            try self.tx.queueTreeAlloc(sib1.header.bytenr, self.owner, 0, sib1.firstKey());
+            return out;
         }
 
         const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, key);
@@ -557,30 +600,34 @@ pub const CowTree = struct {
             .generation = child_res.left.header.generation,
         };
 
-        if (child_res.right) |child_right| {
-            const kp: ondisk.KeyPtr = .{
-                .key = child_right.firstKey(),
-                .blockptr = child_right.header.bytenr,
-                .generation = child_right.header.generation,
-            };
-            try node.key_ptrs.insert(self.tx.allocator, idx + 1, kp);
+        if (child_res.right_count > 0) {
+            for (child_res.rights[0..child_res.right_count], 0..) |child_right, r_i| {
+                const kp: ondisk.KeyPtr = .{
+                    .key = child_right.firstKey(),
+                    .blockptr = child_right.header.bytenr,
+                    .generation = child_right.header.generation,
+                };
+                try node.key_ptrs.insert(self.tx.allocator, idx + 1 + r_i, kp);
+            }
             if (node.key_ptrs.items.len > self.maxKeyPtrs()) {
                 const mid = node.key_ptrs.items.len / 2;
                 const sib = try self.allocNewNode(node.header.level);
                 try sib.key_ptrs.appendSlice(self.tx.allocator, node.key_ptrs.items[mid..]);
                 node.key_ptrs.shrinkRetainingCapacity(mid);
                 try self.tx.queueTreeAlloc(sib.header.bytenr, self.owner, sib.header.level, sib.firstKey());
-                return .{ .left = node, .right = sib };
+                var out: PutResult = .{ .left = node, .right_count = 1 };
+                out.rights[0] = sib;
+                return out;
             }
         }
-        return .{ .left = node, .right = null };
+        return .{ .left = node };
     }
 
-    fn chooseLeafSplit(items: []const btree.LeafItem, max_bytes: usize) usize {
+    fn chooseLeafSplit(items: []const btree.LeafItem, max_bytes: usize) ?usize {
         const total = leafBytes(items);
         const target = total / 2;
         var left_bytes: usize = 0;
-        var best: usize = 1;
+        var best: ?usize = null;
         var best_dist: usize = total + 1;
         for (1..items.len) |i| {
             left_bytes += c.item_size + items[i - 1].data.len;

@@ -502,7 +502,7 @@ public sealed unsafe class WinFspHost : IDisposable
             string? matched = null;
             foreach (var e in entries)
             {
-                if (string.Equals(e.Name, part, StringComparison.OrdinalIgnoreCase))
+                if (CpuCapabilities.EqualsDirectoryNameIgnoreCase(e.Name, part))
                 {
                     matched = e.Name;
                     break;

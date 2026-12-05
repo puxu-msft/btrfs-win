@@ -51,6 +51,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+exec 9>/tmp/btrfs-win-wsl-loop.lock
+flock -x 9
+
 modprobe btrfs 2>/dev/null || true
 mkdir -p "$MNT_DIR"
 # Copy to local Linux tmpfs/ext4 so loop mount never suffers drvfs locking issues

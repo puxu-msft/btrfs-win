@@ -1,6 +1,8 @@
 const std = @import("std");
 pub const constants = @import("constants.zig");
 pub const csum = @import("csum.zig");
+pub const cpu_features = @import("cpu_features.zig");
+pub const simd_bytes = @import("simd_bytes.zig");
 pub const zstd_encode = @import("zstd_encode.zig");
 pub const compress = @import("compress.zig");
 pub const ondisk = @import("ondisk.zig");
@@ -16,11 +18,21 @@ pub const tx = @import("tx.zig");
 pub const write = @import("write.zig");
 pub const subvol = @import("subvol.zig");
 pub const ops = @import("ops.zig");
+pub const quota = @import("quota.zig");
+pub const verity = @import("verity.zig");
+pub const sendrecv = @import("sendrecv.zig");
 
 pub const ScrubReport = ops.ScrubReport;
 pub const BalanceOptions = ops.BalanceOptions;
 pub const BalanceReport = ops.BalanceReport;
 pub const DiscardReport = ops.DiscardReport;
+pub const QgroupStatus = quota.QgroupStatus;
+pub const QgroupInfo = quota.QgroupInfo;
+pub const QgroupLimit = quota.QgroupLimit;
+pub const QgroupEntry = quota.QgroupEntry;
+pub const QuotaReport = quota.QuotaReport;
+pub const SendOptions = sendrecv.SendOptions;
+pub const ReceiveReport = sendrecv.ReceiveReport;
 
 pub fn freeXattrNames(allocator: std.mem.Allocator, names: [][]u8) void {
     for (names) |n| allocator.free(n);
@@ -43,6 +55,7 @@ pub const freeSubvolInfos = fs.freeSubvolInfos;
 
 test {
     _ = csum;
+    _ = simd_bytes;
     _ = zstd_encode;
     _ = compress;
     _ = chunk;
@@ -53,4 +66,5 @@ test {
     _ = @import("perf_test.zig");
     _ = @import("modern_test.zig");
     _ = @import("raid_test.zig");
+    _ = @import("phase6_test.zig");
 }

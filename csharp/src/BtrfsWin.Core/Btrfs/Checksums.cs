@@ -6,11 +6,19 @@ using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 using System.Security.Cryptography;
 
+#if HASH_BACKEND_BUILTIN
+using ActiveHashBackend = BtrfsWin.Core.Btrfs.BuiltinHashBackend;
+#else
+using ActiveHashBackend = BtrfsWin.Core.Btrfs.OssHashBackend;
+#endif
+
 namespace BtrfsWin.Core.Btrfs;
 
 [SkipLocalsInit]
 public static class Checksums
 {
+    public static string ActiveBackendName => ActiveHashBackend.Name;
+    public static string ActiveBackendDetails => ActiveHashBackend.DescribeAlgorithms();
     private static readonly uint[] Crc32cTable = BuildCrc32cTable();
 
     // Precomputed GF(2) CRC32C zero-shift polynomials: K(len) = x^(8*len - 32) mod P_crc32c(x) in reflected form.
@@ -88,10 +96,17 @@ public static class Checksums
     }
 
     /// <summary>
-    /// Hardware-accelerated Castagnoli CRC32C update using 3-way parallel SSE4.2 + PCLMULQDQ lanes
-    /// to saturate 1 CRC32Q per cycle on x86-64 CPUs.
+    /// Dispatches Castagnoli CRC32C update through the compile-time selected zero-overhead IBtrfsHashBackend.
     /// </summary>
-    public static uint Crc32cUpdateRaw(uint crc, ReadOnlySpan<byte> data)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static uint Crc32cUpdateRaw(uint crc, ReadOnlySpan<byte> data) =>
+        ActiveHashBackend.Crc32cUpdateRaw(crc, data);
+
+    /// <summary>
+    /// Built-in hardware-accelerated Castagnoli CRC32C update using 3-way parallel SSE4.2 + PCLMULQDQ lanes
+    /// to saturate 1 CRC32Q per cycle on x86-64 CPUs (~6.7 GB/s).
+    /// </summary>
+    internal static uint Crc32cUpdateRawBuiltin(uint crc, ReadOnlySpan<byte> data)
     {
         int len = data.Length;
         if (len == 0)
@@ -252,7 +267,7 @@ public static class Checksums
                 BinaryPrimitives.WriteUInt64LittleEndian(dest32[..8], XxHash64(data));
                 return 8;
             case BtrfsConstants.CsumTypeSha256:
-                SHA256.HashData(data, dest32[..32]);
+                ActiveHashBackend.Sha256(data, dest32[..32]);
                 return 32;
             case BtrfsConstants.CsumTypeBlake2:
                 Blake2b256(data, dest32[..32]);
@@ -261,6 +276,14 @@ public static class Checksums
                 throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported csum type {csumType}");
         }
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Sha256(ReadOnlySpan<byte> data, Span<byte> dest32) =>
+        ActiveHashBackend.Sha256(data, dest32);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Sha256Batch4K(ReadOnlySpan<byte> blocks, int blockCount, Span<byte> dest32xN) =>
+        ActiveHashBackend.Sha256Batch4K(blocks, blockCount, dest32xN);
 
     /// <summary>
     /// Fast sector-by-sector checksum calculation directly into a packed csum buffer.
@@ -285,8 +308,15 @@ public static class Checksums
                 }
                 break;
             case BtrfsConstants.CsumTypeSha256:
-                for (int i = 0; i < numSectors; i++)
-                    SHA256.HashData(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                if (sectorSize == 4096 && numSectors >= 8)
+                {
+                    ActiveHashBackend.Sha256Batch4K(data, numSectors, dest);
+                }
+                else
+                {
+                    for (int i = 0; i < numSectors; i++)
+                        ActiveHashBackend.Sha256(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                }
                 break;
             case BtrfsConstants.CsumTypeBlake2:
                 for (int i = 0; i < numSectors; i++)
@@ -392,9 +422,16 @@ public static class Checksums
     }
 
     /// <summary>
-    /// Zero-bounds-check XXHash64 (seed = 0).
+    /// Dispatches XXHash64 through the compile-time selected zero-overhead IBtrfsHashBackend.
     /// </summary>
-    public static ulong XxHash64(ReadOnlySpan<byte> data, ulong seed = 0)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong XxHash64(ReadOnlySpan<byte> data, ulong seed = 0) =>
+        ActiveHashBackend.XxHash64(data, seed);
+
+    /// <summary>
+    /// Scalar zero-bounds-check XXHash64 (seed = 0).
+    /// </summary>
+    internal static ulong XxHash64Scalar(ReadOnlySpan<byte> data, ulong seed = 0)
     {
         const ulong p1 = 11400714785074694791UL;
         const ulong p2 = 14029467366897019727UL;
@@ -509,9 +546,16 @@ public static class Checksums
     ];
 
     /// <summary>
-    /// RFC 7693 BLAKE2b-256 (unkeyed, 32-byte digest).
+    /// Dispatches RFC 7693 BLAKE2b-256 through the compile-time selected zero-overhead IBtrfsHashBackend.
     /// </summary>
-    public static void Blake2b256(ReadOnlySpan<byte> data, Span<byte> dest32)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Blake2b256(ReadOnlySpan<byte> data, Span<byte> dest32) =>
+        ActiveHashBackend.Blake2b256(data, dest32);
+
+    /// <summary>
+    /// Scalar RFC 7693 BLAKE2b-256 (unkeyed, 32-byte digest).
+    /// </summary>
+    internal static void Blake2b256Scalar(ReadOnlySpan<byte> data, Span<byte> dest32)
     {
         if (dest32.Length < 32)
             throw new ArgumentException("Destination buffer must be at least 32 bytes.", nameof(dest32));

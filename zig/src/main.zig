@@ -80,6 +80,14 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdBalance(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "discard")) {
             break :blk cmdDiscard(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "send")) {
+            break :blk cmdSend(allocator, io, rest);
+        } else if (std.mem.eql(u8, cmd, "receive")) {
+            break :blk cmdReceive(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "quota")) {
+            break :blk cmdQuota(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "verity")) {
+            break :blk cmdVerity(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "mount")) {
             break :blk cmdMount(allocator, io, stdout, rest);
         } else {
@@ -103,6 +111,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  (<devices> accepts a single path or comma-separated multi-device list d1.img,d2.img,...)
         \\Commands:
         \\  inspect [-scan-dir DIR] <devices>                    Show superblock, devices, chunks, block groups, and subvolumes
+        \\  inspect -backends [<devices>]                       Show build backends and runtime CPU features
         \\  ls [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
         \\  cat [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
         \\  verify [-scan-dir DIR] <devices>                     Verify all tree blocks, checksums, and compressed extents
@@ -112,7 +121,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  mv [-scan-dir DIR] <devices> <oldpath> <newpath>     Rename file or directory
         \\  truncate [-scan-dir DIR] <devices> <path> <size>     Truncate file to <size> bytes
         \\  symlink [-scan-dir DIR] <devices> <target> <link>    Create symbolic link
-        \\  subvol list|create|snapshot [-r]|delete|set-ro ...   Manage subvolumes and COW snapshots
+        \\  subvol list|create|snapshot [-r]|delete|set-ro|get-default|set-default ...
         \\  reflink <devices> <src> <dst> [src_off dst_off len]  Zero-copy clone file or byte range
         \\  ln <devices> <existing_path> <new_link_path>         Create hard link
         \\  xattr ls|get|set|rm <devices> <path> [name] [value]  Manage extended attributes
@@ -120,6 +129,10 @@ fn printUsage(w: *Io.Writer) !void {
         \\  scrub [-repair] [-scan-dir DIR] <devices>            Verify (and optionally repair) all mirrors
         \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-scan-dir DIR] <devices>
         \\  discard [-scan-dir DIR] <devices>                    Discard/TRIM unallocated and free disk regions
+        \\  send [-p PARENT] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->
+        \\  receive <devices> <target_dir> <infile|->            Receive Linux btrfs-stream v1/v2
+        \\  quota show|enable [-simple]|limit <devices> ...      Manage simple quota (squota) and qgroup limits
+        \\  verity enable|measure <devices> <path>               Enable or measure fs-verity SHA-256 Merkle tree
         \\  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\
     );
@@ -219,6 +232,16 @@ fn readFilePathAlloc(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]
 }
 
 fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len != 0 and isFlag(args[0], "backends")) {
+        if (args.len > 2) return error.InvalidArguments;
+        var features: [256]u8 = undefined;
+        try out.print("codec_backend: {s}\nhash_backend: {s}\ncpu_features: {s}\n", .{
+            @tagName(btrfs.compress.codec_backend),
+            @tagName(btrfs.csum.hash_backend),
+            btrfs.cpu_features.get().formatActive(&features),
+        });
+        return;
+    }
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
     const scan_dir = try extractScanDir(allocator, args, &pos);
@@ -619,6 +642,44 @@ fn cmdSubvol(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []cons
         return;
     }
 
+    if (std.mem.eql(u8, sub, "get-default")) {
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 1) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+        const def_id = vol.fs.defaultSubvolId();
+        var def_path: []const u8 = "<toplevel>";
+        var owned_svs: ?[]btrfs.SubvolInfo = null;
+        defer if (owned_svs) |svs| btrfs.freeSubvolInfos(allocator, svs);
+        if (def_id != btrfs.constants.fs_tree_objectid) {
+            if (vol.fs.listSubvolumes(allocator)) |svs| {
+                owned_svs = svs;
+                for (svs) |sv| {
+                    if (sv.id == def_id) {
+                        def_path = sv.path;
+                        break;
+                    }
+                }
+            } else |_| {}
+        }
+        try out.print("ID {d} path {s}\n", .{ def_id, def_path });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "set-default")) {
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 2) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        const new_def = try vol.fs.setDefaultSubvol(pos.items[1]);
+        try out.print("Default subvolume set to ID {d}\n", .{new_def});
+        return;
+    }
+
     return error.InvalidArguments;
 }
 
@@ -821,6 +882,228 @@ fn cmdDiscard(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
         rep.extents_discarded,
         rep.bytes_discarded,
     });
+}
+
+fn cmdSend(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
+    var parent: ?[]const u8 = null;
+    var proto: u32 = 0;
+    var compressed = false;
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "p")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            parent = args[i];
+        } else if (flagValueEq(a, "p")) |v| {
+            parent = v;
+        } else if (isFlag(a, "proto")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            proto = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "proto")) |v| {
+            proto = try std.fmt.parseInt(u32, v, 10);
+        } else if (isFlag(a, "compressed")) {
+            compressed = true;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (pos.items.len != 3) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
+
+    const opts: btrfs.SendOptions = .{
+        .parent_path = parent,
+        .proto = proto,
+        .compressed = compressed,
+    };
+
+    const out_path = pos.items[2];
+    if (std.mem.eql(u8, out_path, "-")) {
+        var out_buf: [65536]u8 = undefined;
+        var fw: Io.File.Writer = .init(.stdout(), io, &out_buf);
+        try vol.fs.send(pos.items[1], &fw.interface, opts);
+        try fw.interface.flush();
+    } else {
+        const file = if (std.fs.path.isAbsolute(out_path))
+            try Io.Dir.createFileAbsolute(io, out_path, .{})
+        else
+            try Io.Dir.cwd().createFile(io, out_path, .{});
+        defer file.close(io);
+        var out_buf: [65536]u8 = undefined;
+        var fw = file.writer(io, &out_buf);
+        try vol.fs.send(pos.items[1], &fw.interface, opts);
+        try fw.interface.flush();
+    }
+}
+
+fn cmdReceive(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 3) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+
+    const in_path = pos.items[2];
+    var rep = if (std.mem.eql(u8, in_path, "-")) blk: {
+        var in_buf: [65536]u8 = undefined;
+        var fr = Io.File.stdin().readerStreaming(io, &in_buf);
+        break :blk try vol.fs.receive(pos.items[1], &fr.interface);
+    } else blk: {
+        const file = if (std.fs.path.isAbsolute(in_path))
+            try Io.Dir.openFileAbsolute(io, in_path, .{})
+        else
+            try Io.Dir.cwd().openFile(io, in_path, .{});
+        defer file.close(io);
+        var in_buf: [65536]u8 = undefined;
+        var fr = file.reader(io, &in_buf);
+        break :blk try vol.fs.receive(pos.items[1], &fr.interface);
+    };
+    defer rep.deinit(allocator);
+
+    try out.print("Received subvolume id={d} path={s} proto={d} cmds={d}\n", .{
+        rep.subvol_id,
+        rep.subvol_path,
+        rep.proto,
+        rep.commands_count,
+    });
+}
+
+fn cmdQuota(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 2) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+
+    if (std.mem.eql(u8, sub, "show")) {
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 1) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+
+        var rep = try vol.fs.quotaShow(allocator);
+        defer rep.deinit(allocator);
+        const mode: []const u8 = if (!rep.enabled)
+            "disabled"
+        else if (rep.simple_mode)
+            "simple"
+        else
+            "full";
+        try out.print("mode={s} enable_gen={d} generation={d}\n", .{
+            mode,
+            rep.status.enable_gen,
+            rep.status.generation,
+        });
+        var qbuf: [32]u8 = undefined;
+        for (rep.groups) |g| {
+            try out.print("qgroupid={s} referenced={d} exclusive={d} referenced_compressed={d} exclusive_compressed={d} max_referenced={d} max_exclusive={d}\n", .{
+                btrfs.quota.formatQgroupId(g.qgroupid, &qbuf),
+                g.info.referenced,
+                g.info.exclusive,
+                g.info.referenced_compressed,
+                g.info.exclusive_compressed,
+                g.limit.max_referenced,
+                g.limit.max_exclusive,
+            });
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "enable")) {
+        var simple = true;
+        var scan_dir: []const u8 = "";
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (isFlag(a, "simple")) {
+                simple = true;
+            } else if (flagValueEq(a, "simple")) |v| {
+                simple = std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1");
+            } else if (isFlag(a, "scan-dir")) {
+                if (i + 1 >= rest.len) return error.InvalidArguments;
+                i += 1;
+                scan_dir = rest[i];
+            } else if (flagValueEq(a, "scan-dir")) |v| {
+                scan_dir = v;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 1) return error.InvalidArguments;
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        try vol.fs.quotaEnable(simple);
+        try out.print("Quota enabled (simple={})\n", .{simple});
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "limit")) {
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        const scan_dir = try extractScanDir(allocator, rest, &pos);
+        if (pos.items.len != 3 and pos.items.len != 4) return error.InvalidArguments;
+        const max_ref = try std.fmt.parseInt(u64, pos.items[2], 10);
+        const max_excl: ?u64 = if (pos.items.len == 4) try std.fmt.parseInt(u64, pos.items[3], 10) else null;
+
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        const qid = try vol.fs.quotaSetLimit(pos.items[1], max_ref, max_excl);
+        var qbuf: [32]u8 = undefined;
+        try out.print("Quota limit set on qgroup {s} max_referenced={d} max_exclusive={d}\n", .{
+            btrfs.quota.formatQgroupId(qid, &qbuf),
+            max_ref,
+            max_excl orelse 0,
+        });
+        return;
+    }
+
+    return error.InvalidArguments;
+}
+
+fn cmdVerity(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 3) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, rest, &pos);
+    if (pos.items.len != 2) return error.InvalidArguments;
+
+    if (std.mem.eql(u8, sub, "enable")) {
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+        const digest = try vol.fs.enableVerity(pos.items[1]);
+        try out.print("{s}\n", .{&digest});
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "measure")) {
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+        defer vol.close();
+        const digest = try vol.fs.measureVerity(pos.items[1]);
+        try out.print("{s}\n", .{&digest});
+        return;
+    }
+
+    return error.InvalidArguments;
 }
 
 fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {

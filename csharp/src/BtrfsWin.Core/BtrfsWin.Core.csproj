@@ -7,11 +7,28 @@
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
     <LangVersion>latest</LangVersion>
+    <CodecBackend Condition="'$(CodecBackend)' == ''">oss</CodecBackend>
+    <HashBackend Condition="'$(HashBackend)' == ''">oss</HashBackend>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(HashBackend)' == 'oss'">
+    <DefineConstants>$(DefineConstants);HASH_BACKEND_OSS</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(HashBackend)' == 'builtin'">
+    <DefineConstants>$(DefineConstants);HASH_BACKEND_BUILTIN</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(CodecBackend)' == 'oss'">
+    <DefineConstants>$(DefineConstants);CODEC_BACKEND_OSS</DefineConstants>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(CodecBackend)' == 'builtin'">
+    <DefineConstants>$(DefineConstants);CODEC_BACKEND_BUILTIN</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="BtrfsWin.Tests" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="ZstdSharp.Port" Version="0.9.1" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(HashBackend)' == 'oss'">
+    <PackageReference Include="SauceControl.Blake2Fast" Version="2.0.0" />
   </ItemGroup>
 </Project>

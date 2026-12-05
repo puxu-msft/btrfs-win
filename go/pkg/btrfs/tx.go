@@ -29,6 +29,7 @@ type delayedRef struct {
 	origGen               uint64 // for tree free (to decide pinning)
 	dataObjID             uint64 // inode number for direct data ref
 	dataOffset            uint64 // orig_offset (file_offset - extent.offset) for direct data ref
+	quotaOwner            uint64 // explicit squota owner root override (0 => use owner)
 	isShared              bool   // true => SHARED_BLOCK_REF / SHARED_DATA_REF using parent
 	parent                uint64 // parent tree block logical bytenr when isShared == true
 	releaseChildrenOnZero bool   // for refTreeFree: recursively drop children refs if block reaches 0 refs
@@ -75,11 +76,15 @@ type tx struct {
 	evacuateMetaRange *interval
 
 	// Feature flag / metadata updates accumulated in this tx
-	usedCompressMask uint8 // bitmask of (1 << CompressAlgo)
-	usedExtRef       bool
-	usedRAID1C34     bool
-	clearLogRoot     bool
-	uuidTreeDirty    bool
+	usedCompressMask  uint8 // bitmask of (1 << CompressAlgo)
+	usedExtRef        bool
+	usedRAID1C34      bool
+	usedVerity        bool
+	usedSimpleQuota   bool
+	clearLogRoot      bool
+	uuidTreeDirty     bool
+	quotaDeltas       map[uint64]int64
+	quotaStatusSynced bool
 }
 
 type dataWrite struct {
@@ -141,6 +146,13 @@ func (t *tx) openTree(owner uint64, allowROSubvol bool) (*cowTree, error) {
 		root = t.fs.csumRoot.Bytenr
 		level = t.fs.csumRoot.Level
 		bytesUsed = t.fs.csumRoot.BytesUsed
+	case QuotaTreeObjectID:
+		if !t.fs.hasQuotaTree {
+			return nil, fmt.Errorf("btrfs: filesystem has no QUOTA_TREE")
+		}
+		root = t.fs.quotaRoot.Bytenr
+		level = t.fs.quotaRoot.Level
+		bytesUsed = t.fs.quotaRoot.BytesUsed
 	case UUIDTreeObjectID:
 		if !t.fs.hasUUIDTree {
 			return nil, fmt.Errorf("btrfs: filesystem has no UUID_TREE")
@@ -253,6 +265,12 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 }
 
 func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsum bool) (uint64, error) {
+	if t.fs.simpleQuotaEnabled {
+		sectorSize := uint64(t.fs.sb.SectorSize)
+		if err := t.fs.checkQuotaLimitLocked(owner, alignUp(uint64(len(data)), sectorSize)); err != nil {
+			return 0, err
+		}
+	}
 	addr, length, err := t.allocRawDataExtent(data, withCsum)
 	if err != nil {
 		return 0, err
@@ -306,18 +324,9 @@ func (t *tx) allocRawDataExtent(data []byte, withCsum bool) (uint64, uint64, err
 	}
 
 	if withCsum {
-		csumSz, err := CsumSize(t.fs.sb.CsumType)
+		csums, err := ComputeSectorCsums(t.fs.sb.CsumType, padded, sectorSize)
 		if err != nil {
 			return 0, 0, err
-		}
-		numSectors := int(length / sectorSize)
-		csums := make([]byte, numSectors*csumSz)
-		for i := 0; i < numSectors; i++ {
-			sum, _, err := ComputeCsum(t.fs.sb.CsumType, padded[uint64(i)*sectorSize:uint64(i+1)*sectorSize])
-			if err != nil {
-				return 0, 0, err
-			}
-			copy(csums[i*csumSz:(i+1)*csumSz], sum[:csumSz])
 		}
 		t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: csums})
 	}
@@ -789,6 +798,10 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 		}
 	}
 
+	// Mixed block group filesystems store DATA and METADATA in combined DATA|METADATA chunks.
+	if t.fs.sb.IncompatFlags&IncompatMixedGroups != 0 && (kind == BlockGroupData || kind == BlockGroupMetadata) {
+		kind = BlockGroupData | BlockGroupMetadata
+	}
 	chunkType := kind | profile
 	newChunk := ChunkItem{
 		Logical:    newLogical,
@@ -873,6 +886,20 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 //   6. Update & write Superblock (with rotated backup roots) to all valid superblock offsets.
 //   7. Sync device and update in-memory FS state.
 func (t *tx) commit() error {
+	// Skip no-op transactions so an empty activeTx never bumps sb.Generation without COWing ROOT_TREE.
+	anyDirtyTree := false
+	for _, ct := range t.trees {
+		if ct.dirty {
+			anyDirtyTree = true
+			break
+		}
+	}
+	if !anyDirtyTree && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 && len(t.csumWrites) == 0 &&
+		len(t.csumRemoves) == 0 && len(t.rstInserts) == 0 && len(t.rstRemoves) == 0 &&
+		!t.clearLogRoot && !t.usedVerity && !t.usedSimpleQuota && !t.chunkTreeDirty {
+		return nil
+	}
+
 	// 1. Write all new file data blocks to disk (unreferenced by committed superblock -> safe COW).
 	for _, dw := range t.pendingDataIO {
 		if err := t.fs.chunks.WriteLogical(t.fs.devices, dw.logical, dw.data); err != nil {
@@ -921,6 +948,7 @@ func (t *tx) commit() error {
 	writtenBGUsed := make(map[uint64]uint64)
 	writtenNonSkinnyFirstKey := make(map[uint64]DiskKey)
 	writtenFST := make(map[uint64]string) // bg.Start -> fingerprint of free intervals
+	appliedQuotaDeltas := make(map[uint64]int64)
 
 	for iter := 0; iter < maxIters; iter++ {
 		changed := false
@@ -1023,6 +1051,17 @@ func (t *tx) commit() error {
 					return err
 				}
 				writtenFST[bg.item.Start] = fp
+				changed = true
+			}
+		}
+
+		// 3e2. Update QUOTA_TREE when simple quota (squota) is active.
+		if t.fs.simpleQuotaEnabled && t.fs.hasQuotaTree {
+			qChanged, err := t.syncQuotaTreeTx(appliedQuotaDeltas)
+			if err != nil {
+				return err
+			}
+			if qChanged {
 				changed = true
 			}
 		}
@@ -1135,6 +1174,12 @@ func (t *tx) commit() error {
 	if t.usedRAID1C34 {
 		newSB.IncompatFlags |= IncompatRAID1C34
 	}
+	if t.usedSimpleQuota {
+		newSB.IncompatFlags |= IncompatSimpleQuota
+	}
+	if t.usedVerity {
+		newSB.CompatROFlags |= CompatROVerity
+	}
 	if t.uuidTreeDirty {
 		newSB.UUIDTreeGeneration = t.gen
 	}
@@ -1210,6 +1255,11 @@ func (t *tx) commit() error {
 			t.fs.csumRoot.Level = ct.level
 			t.fs.csumRoot.BytesUsed = ct.bytesUsed
 			t.fs.csumRoot.Generation = t.gen
+		case QuotaTreeObjectID:
+			t.fs.quotaRoot.Bytenr = ct.root
+			t.fs.quotaRoot.Level = ct.level
+			t.fs.quotaRoot.BytesUsed = ct.bytesUsed
+			t.fs.quotaRoot.Generation = t.gen
 		case UUIDTreeObjectID:
 			t.fs.uuidRoot.Bytenr = ct.root
 			t.fs.uuidRoot.Level = ct.level
@@ -1241,6 +1291,19 @@ func (t *tx) commit() error {
 					ri.CTransID = t.gen
 				}
 				t.fs.subvols[owner] = ri
+			}
+		}
+	}
+	if t.fs.simpleQuotaEnabled && t.fs.hasQuotaTree {
+		t.fs.quotaStatus.Generation = t.gen
+		for id, delta := range t.quotaDeltas {
+			info := t.fs.qgroupInfos[id]
+			info.Generation = t.gen
+			info.Referenced = applySignedDelta(info.Referenced, delta)
+			info.Exclusive = applySignedDelta(info.Exclusive, delta)
+			t.fs.qgroupInfos[id] = info
+			if _, hasLim := t.fs.qgroupLimits[id]; !hasLim {
+				t.fs.qgroupLimits[id] = QgroupLimit{}
 			}
 		}
 	}
@@ -1391,6 +1454,9 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 			}
 			if !isSkinny && writtenFirstKey != nil {
 				writtenFirstKey[ref.bytenr] = fk
+			}
+			if t.fs.simpleQuotaEnabled && isSubvolOwner(ref.owner) {
+				t.addQuotaDelta(ref.owner, int64(nodeSize))
 			}
 
 		case refTreeSetFullBackref:
@@ -1546,6 +1612,17 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 				if writtenFirstKey != nil {
 					delete(writtenFirstKey, ref.bytenr)
 				}
+				if t.fs.simpleQuotaEnabled && ei.Generation >= t.fs.quotaStatus.EnableGen {
+					var origOwner uint64
+					if node, nerr := t.readNodeAny(ref.bytenr); nerr == nil {
+						origOwner = node.Header.Owner
+					} else if !ref.isShared {
+						origOwner = ref.owner
+					}
+					if isSubvolOwner(origOwner) {
+						t.addQuotaDelta(origOwner, -int64(nodeSize))
+					}
+				}
 				if ref.releaseChildrenOnZero {
 					node, nerr := t.readNodeAny(ref.bytenr)
 					if nerr != nil {
@@ -1635,6 +1712,20 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 						DataCount:    1,
 					}
 				}
+				inlineRefs := []ExtentInlineRef{newRef}
+				if t.fs.simpleQuotaEnabled {
+					qOwner := ref.quotaOwner
+					if qOwner == 0 {
+						qOwner = ref.owner
+					}
+					if isSubvolOwner(qOwner) {
+						inlineRefs = append(inlineRefs, ExtentInlineRef{
+							Type:   ExtentOwnerRefKey,
+							Offset: qOwner,
+						})
+						t.addQuotaDelta(qOwner, int64(ref.length))
+					}
+				}
 				ei := ExtentItem{
 					Bytenr:     ref.bytenr,
 					Length:     ref.length,
@@ -1642,7 +1733,7 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 					Refs:       1,
 					Generation: t.gen,
 					Flags:      ExtentFlagData,
-					InlineRefs: []ExtentInlineRef{newRef},
+					InlineRefs: inlineRefs,
 				}
 				k2, b2 := MarshalExtentItem(ei)
 				if err := extTree.Put(k2, b2); err != nil {
@@ -1799,6 +1890,14 @@ func (t *tx) applyDelayedRefs(refs []delayedRef, isSkinny bool, writtenFirstKey 
 					return err
 				}
 			} else {
+				if t.fs.simpleQuotaEnabled && ei.Generation >= t.fs.quotaStatus.EnableGen {
+					for _, r := range ei.InlineRefs {
+						if r.Type == ExtentOwnerRefKey && isSubvolOwner(r.Offset) {
+							t.addQuotaDelta(r.Offset, -int64(ei.Length))
+							break
+						}
+					}
+				}
 				if _, err := extTree.Delete(key); err != nil {
 					return err
 				}
@@ -1859,8 +1958,12 @@ func (t *tx) flushCsumWrites() error {
 	if err != nil {
 		return err
 	}
-	// Cap each EXTENT_CSUM item to <= 4096 bytes (multiple of csumSz) so it always fits cleanly in a leaf.
-	maxSectorsPerItem := 4096 / csumSz
+	// Cap each EXTENT_CSUM item to fit comfortably inside a leaf (even on 4 KiB mixed-bg nodes!).
+	maxItemBytes := min(4096, int(t.fs.sb.NodeSize)-HeaderSize-ItemSize-256)
+	if maxItemBytes < csumSz {
+		maxItemBytes = csumSz
+	}
+	maxSectorsPerItem := maxItemBytes / csumSz
 	if maxSectorsPerItem < 1 {
 		maxSectorsPerItem = 1
 	}

@@ -41,7 +41,7 @@ fn generateUuidV4(fsid: [16]u8, subvol_id: u64, gen: u64) [16]u8 {
     return out;
 }
 
-fn uuidToKey(uuid: [16]u8) ondisk.DiskKey {
+pub fn uuidToKey(uuid: [16]u8) ondisk.DiskKey {
     return .{
         .objectid = std.mem.readInt(u64, uuid[0..8], .little),
         .key_type = c.uuid_key_subvol,
@@ -49,11 +49,12 @@ fn uuidToKey(uuid: [16]u8) ondisk.DiskKey {
     };
 }
 
-fn uuidTreeAddSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
+pub fn uuidTreeAddWithType(t: *Tx, uuid: [16]u8, key_type: u8, subvol_id: u64) !void {
     if (!t.fs.has_uuid_tree) return;
     if (std.mem.allEqual(u8, &uuid, 0)) return;
     const ut = try t.tree(c.uuid_tree_objectid);
-    const key = uuidToKey(uuid);
+    var key = uuidToKey(uuid);
+    key.key_type = key_type;
 
     var ids: std.ArrayList(u64) = .empty;
     if (try ut.get(key)) |hit| {
@@ -73,11 +74,16 @@ fn uuidTreeAddSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
     try ut.put(key, payload);
 }
 
-fn uuidTreeRemoveSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
+fn uuidTreeAddSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
+    return uuidTreeAddWithType(t, uuid, c.uuid_key_subvol, subvol_id);
+}
+
+fn uuidTreeRemoveWithType(t: *Tx, uuid: [16]u8, key_type: u8, subvol_id: u64) !void {
     if (!t.fs.has_uuid_tree) return;
     if (std.mem.allEqual(u8, &uuid, 0)) return;
     const ut = try t.tree(c.uuid_tree_objectid);
-    const key = uuidToKey(uuid);
+    var key = uuidToKey(uuid);
+    key.key_type = key_type;
 
     const hit = (try ut.get(key)) orelse return;
     const raw = blk: {
@@ -108,6 +114,10 @@ fn uuidTreeRemoveSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
     }
 }
 
+fn uuidTreeRemoveSubvol(t: *Tx, uuid: [16]u8, subvol_id: u64) !void {
+    return uuidTreeRemoveWithType(t, uuid, c.uuid_key_subvol, subvol_id);
+}
+
 fn allocSubvolIdTx(root_tree: *CowTree) !u64 {
     const prev = try root_tree.searchLower(.{
         .objectid = c.last_free_objectid,
@@ -124,12 +134,12 @@ fn allocSubvolIdTx(root_tree: *CowTree) !u64 {
     return c.first_free_objectid;
 }
 
-const FoundRootItem = struct {
+pub const FoundRootItem = struct {
     key: ondisk.DiskKey,
     item: ondisk.RootItem,
 };
 
-fn findRootItemTx(t: *Tx, root_tree: *CowTree, subvol_id: u64) !?FoundRootItem {
+pub fn findRootItemTx(t: *Tx, root_tree: *CowTree, subvol_id: u64) !?FoundRootItem {
     const Ctx = struct {
         alloc: std.mem.Allocator,
         found: ?FoundRootItem = null,
@@ -672,6 +682,7 @@ pub fn deleteSubvolume(fs: *FS, p: []const u8) !void {
             _ = try root_tree.delete(ref_key);
             _ = try root_tree.delete(backref_key);
             try uuidTreeRemoveSubvol(t, found_ri.item.uuid, target_sv_id);
+            try uuidTreeRemoveWithType(t, found_ri.item.received_uuid, c.uuid_key_received_subvol, target_sv_id);
 
             try t.recordSubvolDeleted(target_sv_id, parent.parent.subvol_id, parent.parent.ino, parent.name);
         }
@@ -715,6 +726,53 @@ pub fn setSubvolumeReadOnly(fs: *FS, p: []const u8, read_only: bool) !void {
     }.exec);
 }
 
+/// Sets the filesystem's default subvolume (accepting numeric ID like "5"/"256" or path like "/sv1").
+pub fn setDefaultSubvol(fs: *FS, id_or_path: []const u8) !u64 {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+
+    const trimmed = std.mem.trim(u8, id_or_path, " \t\r\n");
+    if (trimmed.len == 0) return fs_mod.FsError.InvalidPath;
+
+    var target_id: u64 = 0;
+    if (std.fmt.parseInt(u64, trimmed, 10)) |id| {
+        if (!fs.subvols.contains(id)) return fs_mod.FsError.NotFound;
+        target_id = id;
+    } else |_| {
+        var r = try fs.resolvePathLocked(fs.allocator, c.fs_tree_objectid, trimmed);
+        defer r.deinit(fs.allocator);
+        if (r.is_empty_subvol_stub) return fs_mod.FsError.InvalidPath;
+        const ri = fs.subvols.get(r.subvol_id) orelse return fs_mod.FsError.NotFound;
+        if (r.ino != ri.root_dirid) return fs_mod.FsError.InvalidPath;
+        target_id = r.subvol_id;
+    }
+
+    const Ctx = struct { target_id: u64 };
+    try write.runTxLocked(fs, true, Ctx{ .target_id = target_id }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const root_tree = try t.tree(c.root_tree_objectid);
+            const def_key: ondisk.DiskKey = .{
+                .objectid = t.fs.sb.root_dir_objectid,
+                .key_type = c.dir_item_key,
+                .offset = csum.nameHash("default"),
+            };
+            const di: ondisk.DirItem = .{
+                .location = .{ .objectid = ctx.target_id, .key_type = c.root_item_key, .offset = 0 },
+                .transid = 0,
+                .file_type = c.ft_dir,
+                .name = "default",
+            };
+            const di_bytes = try ondisk.DirItem.marshalAll(t.allocator, &.{di});
+            try root_tree.put(def_key, di_bytes);
+        }
+    }.exec);
+
+    fs.default_subvol = target_id;
+    return target_id;
+}
+
 // --- Zero-Copy Reflink Cloning (cloneFile / cloneRange / cloneRangeByIno) ---
 
 /// Zero-copy clones the entire file `src_path` to `dst_path` (creating or replacing `dst_path`).
@@ -740,6 +798,8 @@ pub fn cloneFile(fs: *FS, src_path: []const u8, dst_path: []const u8) !void {
                 if (di.location.key_type == c.root_item_key or di.file_type == c.ft_dir) return fs_mod.FsError.IsDir;
                 dst_ino = di.location.objectid;
                 if (dst_parent.parent.subvol_id == src.subvol_id and dst_ino == src.ino) return; // cloning file onto itself
+                const cur_din = try write.getInodeTx(dst_tree, dst_ino);
+                if ((cur_din.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
                 try write.truncateInodeTx(t, dst_parent.parent.subvol_id, dst_tree, dst_ino, 0, now);
                 // Sync NODATASUM/NODATACOW flags so shared extents have matching CSUM_TREE semantics.
                 var din = try write.getInodeTx(dst_tree, dst_ino);
@@ -852,6 +912,7 @@ fn cloneRangeTx(
     const dst_tree = try t.tree(dst_subvol);
     var dst_inode = try write.getInodeTx(dst_tree, dst_ino);
     if (!dst_inode.isRegular()) return fs_mod.FsError.IsDir;
+    if ((dst_inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
 
     // DATASUM vs NODATASUM files cannot share physical extents because CSUM_TREE applies per physical extent.
     if ((src_inode.flags & c.inode_nodatasum) != (dst_inode.flags & c.inode_nodatasum)) {

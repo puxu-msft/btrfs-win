@@ -87,6 +87,9 @@ internal sealed class FsSnapshot
     public required bool HasBlockGroup { get; init; }
     public required RootItem UuidRoot { get; init; }
     public required bool HasUuidTree { get; init; }
+    public required RootItem QuotaRoot { get; init; }
+    public required bool HasQuotaTree { get; init; }
+    public required bool HasSimpleQuota { get; init; }
     public required RootItem RaidStripeRoot { get; init; }
     public required bool HasRaidStripeTree { get; init; }
     public required Dictionary<ulong, RootItem> ExtraRoots { get; init; }
@@ -199,6 +202,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = false,
             UuidRoot = new RootItem(),
             HasUuidTree = false,
+            QuotaRoot = new RootItem(),
+            HasQuotaTree = false,
+            HasSimpleQuota = false,
             RaidStripeRoot = new RootItem(),
             HasRaidStripeTree = false,
             ExtraRoots = [],
@@ -267,6 +273,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = false,
             UuidRoot = new RootItem(),
             HasUuidTree = false,
+            QuotaRoot = new RootItem(),
+            HasQuotaTree = false,
+            HasSimpleQuota = false,
             RaidStripeRoot = new RootItem(),
             HasRaidStripeTree = false,
             ExtraRoots = [],
@@ -276,8 +285,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
         };
 
-        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new(), uuidRoot = new(), raidStripeRoot = new();
-        bool hasFreeSpace = false, hasBlockGroup = false, hasUuidTree = false, hasRaidStripeTree = false;
+        RootItem extentRoot = new(), devRoot = new(), csumRoot = new(), freeSpaceRoot = new(), blockGroupRoot = new(), uuidRoot = new(), quotaRoot = new(), raidStripeRoot = new();
+        bool hasFreeSpace = false, hasBlockGroup = false, hasUuidTree = false, hasQuotaTree = false, hasRaidStripeTree = false;
         var extraRoots = new Dictionary<ulong, RootItem>();
         var subvols = new Dictionary<ulong, RootItem>();
         var subvolLinks = new Dictionary<SubvolLinkKey, ulong>();
@@ -304,6 +313,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     case BtrfsConstants.ExtentTreeObjectId: extentRoot = ri; break;
                     case BtrfsConstants.DevTreeObjectId: devRoot = ri; break;
                     case BtrfsConstants.CsumTreeObjectId: csumRoot = ri; break;
+                    case BtrfsConstants.QuotaTreeObjectId: quotaRoot = ri; hasQuotaTree = true; break;
                     case BtrfsConstants.UuidTreeObjectId: uuidRoot = ri; hasUuidTree = true; break;
                     case BtrfsConstants.FreeSpaceTreeObjectId: freeSpaceRoot = ri; hasFreeSpace = true; break;
                     case BtrfsConstants.BlockGroupTreeObjectId: blockGroupRoot = ri; hasBlockGroup = true; break;
@@ -339,6 +349,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (!subvols.ContainsKey(defaultSubvol))
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: default subvolume {defaultSubvol} not found in root tree");
 
+        bool hasSimpleQuota = hasQuotaTree && (sb.IncompatFlags & BtrfsConstants.IncompatSimpleQuota) != 0;
+
         return new FsSnapshot
         {
             Sb = sb,
@@ -353,6 +365,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
             HasBlockGroup = hasBlockGroup,
             UuidRoot = uuidRoot,
             HasUuidTree = hasUuidTree,
+            QuotaRoot = quotaRoot,
+            HasQuotaTree = hasQuotaTree,
+            HasSimpleQuota = hasSimpleQuota,
             RaidStripeRoot = raidStripeRoot,
             HasRaidStripeTree = hasRaidStripeTree,
             ExtraRoots = extraRoots,
@@ -1295,6 +1310,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
     /// </summary>
     private int ReadInodeDataFastSnap(FsSnapshot snap, ulong subvolId, ulong ino, ulong inodeSize, ulong inodeFlags, Span<byte> dst, ulong off, out bool eof)
     {
+        // Zero-cost fast check: 99.99% of non-verity files incur zero extra work or allocations.
+        if ((inodeFlags & BtrfsConstants.InodeRoVerity) != 0)
+            return ReadVerityVerifiedSnap(snap, subvolId, ino, inodeSize, inodeFlags, dst, off, out eof);
+
         eof = false;
         if (dst.Length == 0)
             return 0;
@@ -2020,6 +2039,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (snap.HasFreeSpace) CheckRoot(snap.FreeSpaceRoot.Bytenr);
         if (snap.HasBlockGroup) CheckRoot(snap.BlockGroupRoot.Bytenr);
         if (snap.HasUuidTree) CheckRoot(snap.UuidRoot.Bytenr);
+        if (snap.HasQuotaTree) CheckRoot(snap.QuotaRoot.Bytenr);
         if (snap.HasRaidStripeTree) CheckRoot(snap.RaidStripeRoot.Bytenr);
         foreach (var (_, extraRi) in snap.ExtraRoots)
             CheckRoot(extraRi.Bytenr);

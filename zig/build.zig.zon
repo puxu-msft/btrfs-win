@@ -1,0 +1,29 @@
+.{
+    .name = .btrfs_win_zig,
+    .version = "0.6.0",
+    .fingerprint = 0xf4dfbd1f4bad5180,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zstd = .{
+            .url = "https://github.com/facebook/zstd/archive/refs/tags/v1.6.0.tar.gz",
+            .hash = "N-V-__8AAP_3hwAsMAZNjvhm2_nBqi7XVt0yTHe31DHf_cvO",
+            .lazy = true,
+        },
+        .zlib_ng = .{
+            .url = "https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.3.3.tar.gz",
+            .hash = "N-V-__8AAPaJcABkB6U-96R7h2xuXX5TlDMvwPbE4PucPI59",
+            .lazy = true,
+        },
+        .minilzo = .{
+            .url = "https://www.oberhumer.com/opensource/lzo/download/minilzo-2.10.tar.gz",
+            .hash = "N-V-__8AAAbvBQCoqzbiPEtmBcA_99Yltt-dSE2GHAJ2i3Rh",
+            .lazy = true,
+        },
+        .xxhash = .{
+            .url = "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz",
+            .hash = "N-V-__8AAK4YVADcy-k_G170NQWV8jxfMS6TlhrxRuhfjBHy",
+            .lazy = true,
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}

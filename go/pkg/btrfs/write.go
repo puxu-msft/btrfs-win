@@ -17,7 +17,11 @@ const (
 func (fs *FS) maxInlineSize() uint64 {
 	m := uint64(fs.sb.SectorSize) - 1
 	if m > 2048 {
-		return 2048
+		m = 2048
+	}
+	maxLeaf := uint64(fs.sb.NodeSize) - HeaderSize
+	if half := maxLeaf/2 - 128; m > half {
+		m = half
 	}
 	return m
 }
@@ -46,6 +50,8 @@ func (fs *FS) rollbackFailedCommitLocked() {
 	fs.chunks = NewChunkMap(0)
 	_ = fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize])
 	_ = fs.loadChunkTree()
+	_ = fs.loadRootTree()
+	_ = fs.loadQuotaTreeLocked()
 }
 
 // commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
@@ -310,6 +316,12 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 		if err != nil {
 			return err
 		}
+		if baseInode.Flags&InodeROVerity != 0 {
+			if len(t.dirtyNodes) == 0 && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 {
+				fs.activeTx = nil
+			}
+			return fmt.Errorf("%w: file %s is protected by fs-verity", ErrReadOnlyFS, p)
+		}
 		if opts.NoCOW {
 			baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
 			baseInode.TransID = t.gen
@@ -337,6 +349,12 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 		fs.dirtyMetaOps++
 	}
 	if len(data) > 0 {
+		if fs.simpleQuotaEnabled {
+			if err := fs.checkQuotaLimitLocked(parent.subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
+				fs.rollbackFailedCommitLocked()
+				return err
+			}
+		}
 		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
 		if opts.HasCompress {
 			df.hasCompressOverride = true
@@ -428,10 +446,18 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 }
 
 func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, data []byte, off uint64) (InodeItem, error) {
+	if curInode.Flags&InodeROVerity != 0 {
+		return InodeItem{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+	}
 	if ri, ok := fs.subvols[subvolID]; !ok {
 		return InodeItem{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	} else if ri.Flags&RootSubvolReadOnly != 0 {
 		return InodeItem{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+	}
+	if fs.simpleQuotaEnabled && len(data) > 0 {
+		if err := fs.checkQuotaLimitLocked(subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
+			return InodeItem{}, err
+		}
 	}
 	now := TimespecFromTime(time.Now().UTC())
 	df := fs.getOrCreateDirtyFileLocked(subvolID, ino, curInode)
@@ -482,6 +508,9 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 }
 
 func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, newSize uint64) error {
+	if curInode.Flags&InodeROVerity != 0 {
+		return fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+	}
 	if ri, ok := fs.subvols[subvolID]; !ok {
 		return fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	} else if ri.Flags&RootSubvolReadOnly != 0 {

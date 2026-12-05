@@ -38,6 +38,8 @@ public static class BtrfsConstants
     public const byte InodeRefKey = 12;
     public const byte InodeExtRefKey = 13;
     public const byte XattrItemKey = 24;
+    public const byte VerityDescItemKey = 36;
+    public const byte VerityMerkleItemKey = 37;
     public const byte OrphanItemKey = 48;
     public const byte DirLogItemKey = 60;
     public const byte DirLogIndexKey = 72;
@@ -50,6 +52,7 @@ public static class BtrfsConstants
     public const byte RootRefKey = 156;
     public const byte ExtentItemKey = 168;
     public const byte MetadataItemKey = 169;
+    public const byte ExtentOwnerRefKey = 172;
     public const byte TreeBlockRefKey = 176;
     public const byte ExtentDataRefKey = 178;
     public const byte SharedBlockRefKey = 182;
@@ -62,7 +65,12 @@ public static class BtrfsConstants
     public const byte DevItemKey = 216;
     public const byte ChunkItemKey = 228;
     public const byte RaidStripeKey = 230;
+    public const byte QgroupStatusKey = 240;
+    public const byte QgroupInfoKey = 242;
+    public const byte QgroupLimitKey = 244;
+    public const byte QgroupRelationKey = 246;
     public const byte UuidKeySubvol = 251;
+    public const byte UuidKeyReceivedSubvol = 252;
     public const byte StringItemKey = 253;
 
     // RAID_STRIPE_TREE encoding values (linux/btrfs_tree.h)
@@ -152,18 +160,34 @@ public static class BtrfsConstants
     public const ulong IncompatZoned = 1UL << 12;
     public const ulong IncompatExtentTreeV2 = 1UL << 13;
     public const ulong IncompatRaidStripeTree = 1UL << 14;
+    public const ulong IncompatSimpleQuota = 1UL << 16;
 
     // Header / superblock flags
     public const ulong HeaderFlagWritten = 1UL << 0;
     public const ulong HeaderFlagReloc = 1UL << 1;
     public const ulong HeaderBackrefRev1 = 1UL << 56;
 
-    // Inode flags
+    // Inode flags (low 32 bits = flags, high 32 bits = ro_flags)
     public const ulong InodeNoDataSum = 1UL << 0;
     public const ulong InodeNoDataCow = 1UL << 1;
     public const ulong InodeReadOnly = 1UL << 2;
     public const ulong InodeNoCompress = 1UL << 3;
     public const ulong InodePrealloc = 1UL << 4;
+    public const ulong InodeRoVerity = 1UL << 32;
+
+    // Qgroup status & limit flags
+    public const ulong QgroupStatusVersion = 1UL;
+    public const ulong QgroupStatusFlagOn = 1UL << 0;
+    public const ulong QgroupStatusFlagRescan = 1UL << 1;
+    public const ulong QgroupStatusFlagInconsistent = 1UL << 2;
+    public const ulong QgroupStatusFlagSimpleMode = 1UL << 3;
+    public const ulong QgroupLimitMaxRfer = 1UL << 0;
+    public const ulong QgroupLimitMaxExcl = 1UL << 1;
+
+    // fs-verity constants
+    public const byte FsVerityHashAlgSha256 = 1;
+    public const int FsVerityDescriptorSize = 256;
+    public const int BtrfsVerityDescItemSize = 25;
 
     // Root flags
     public const ulong RootSubvolReadOnly = 1UL << 0;

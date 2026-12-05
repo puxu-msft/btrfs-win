@@ -72,6 +72,7 @@ public sealed partial class BtrfsFileSystem
         if (snap.HasFreeSpace) ScrubRoot(snap.FreeSpaceRoot.Bytenr);
         if (snap.HasBlockGroup) ScrubRoot(snap.BlockGroupRoot.Bytenr);
         if (snap.HasUuidTree) ScrubRoot(snap.UuidRoot.Bytenr);
+        if (snap.HasQuotaTree) ScrubRoot(snap.QuotaRoot.Bytenr);
         if (snap.HasRaidStripeTree) ScrubRoot(snap.RaidStripeRoot.Bytenr);
         foreach (var (_, extraRi) in snap.ExtraRoots)
             ScrubRoot(extraRi.Bytenr);
@@ -516,6 +517,16 @@ public sealed partial class BtrfsFileSystem
 
         Flush();
         var report = new BalanceReport();
+        bool isMixedBg = (CurrentSnapshot().Sb.IncompatFlags & BtrfsConstants.IncompatMixedGroups) != 0;
+
+        if (isMixedBg)
+        {
+            ulong? targetMixed = opts.DataConvertProfile ?? opts.MetadataConvertProfile;
+            if (targetMixed.HasValue || opts.DataUsageMaxPct < 100)
+                RelocateMixedBlockGroups(targetMixed, opts.DataUsageMaxPct, report);
+            _compressedExtentCache.Clear();
+            return report;
+        }
 
         // Phase A: Relocate eligible DATA block groups.
         bool balanceData = opts.DataConvertProfile.HasValue || opts.DataUsageMaxPct < 100;
@@ -588,6 +599,7 @@ public sealed partial class BtrfsFileSystem
             if (bg is null)
                 return;
 
+            tx.SkipQuotaEnforcement = true;
             tx.ExcludedBgs = [bgStart];
             tx.PreferredDataProfile = targetProfile;
 
@@ -730,6 +742,7 @@ public sealed partial class BtrfsFileSystem
         int blocksRelocated = 0;
         RunTx(tx =>
         {
+            tx.SkipQuotaEnforcement = true;
             tx.ExcludedBgs = excluded;
             tx.RelocateTreeExcludedBgs = excluded;
             tx.PreferredMetadataProfile = targetProfile;
@@ -753,6 +766,8 @@ public sealed partial class BtrfsFileSystem
             blocksRelocated += tx.Tree(BtrfsConstants.DevTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
             if (tx.BaseSnap.HasUuidTree)
                 blocksRelocated += tx.Tree(BtrfsConstants.UuidTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasQuotaTree)
+                blocksRelocated += tx.Tree(BtrfsConstants.QuotaTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
             if (tx.BaseSnap.HasRaidStripeTree)
                 blocksRelocated += tx.Tree(BtrfsConstants.RaidStripeTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
             if (tx.BaseSnap.HasFreeSpace)
@@ -795,6 +810,201 @@ public sealed partial class BtrfsFileSystem
             }
         }, forceSync: true);
 
+        report.MetadataBlocksRelocated += blocksRelocated;
+    }
+
+    private void RelocateMixedBlockGroups(ulong? targetProfileOpt, int dUsageMaxPct, BalanceReport report)
+    {
+        var currentBgs = BlockGroups();
+        var oldMixedBgs = new List<BlockGroupItem>();
+        foreach (var bg in currentBgs)
+        {
+            if ((bg.Flags & (BtrfsConstants.BlockGroupData | BtrfsConstants.BlockGroupMetadata)) !=
+                (BtrfsConstants.BlockGroupData | BtrfsConstants.BlockGroupMetadata))
+            {
+                continue;
+            }
+            ulong curProf = bg.Flags & BtrfsConstants.BlockGroupProfileMask;
+            double usedPct = bg.Length > 0 ? (bg.Used * 100.0) / bg.Length : 0.0;
+            if (usedPct > dUsageMaxPct + 1e-9)
+                continue;
+            if (targetProfileOpt.HasValue && curProf == targetProfileOpt.Value && dUsageMaxPct == 100)
+                continue;
+            oldMixedBgs.Add(bg);
+        }
+
+        var oldSysBgs = targetProfileOpt.HasValue
+            ? currentBgs
+                .Where(bg => (bg.Flags & BtrfsConstants.BlockGroupSystem) != 0 &&
+                             (bg.Flags & BtrfsConstants.BlockGroupProfileMask) != targetProfileOpt.Value)
+                .Select(bg => bg.Start)
+                .ToList()
+            : [];
+
+        if (oldMixedBgs.Count == 0 && oldSysBgs.Count == 0)
+            return;
+
+        ulong targetProfile = targetProfileOpt ?? (oldMixedBgs[0].Flags & BtrfsConstants.BlockGroupProfileMask);
+
+        // Pre-allocate target mixed + system chunks before excluding old chunks.
+        RunTx(tx =>
+        {
+            tx.SkipQuotaEnforcement = true;
+            if (oldMixedBgs.Count > 0)
+                tx.AllocateNewChunk(BtrfsConstants.BlockGroupData | BtrfsConstants.BlockGroupMetadata, targetProfile);
+            if (oldSysBgs.Count > 0)
+                tx.AllocateNewChunk(BtrfsConstants.BlockGroupSystem, targetProfile);
+        }, forceSync: true);
+
+        var excluded = new HashSet<ulong>(oldMixedBgs.Select(b => b.Start));
+        foreach (ulong s in oldSysBgs)
+            excluded.Add(s);
+
+        int extentsMoved = 0;
+        int blocksRelocated = 0;
+
+        // Relocate ALL data extents AND ALL tree nodes out of excluded mixed/system BGs in one atomic COW tx!
+        RunTx(tx =>
+        {
+            tx.SkipQuotaEnforcement = true;
+            tx.ExcludedBgs = excluded;
+            tx.RelocateTreeExcludedBgs = excluded;
+            tx.PreferredDataProfile = targetProfile;
+            tx.PreferredMetadataProfile = targetProfile;
+            if (oldSysBgs.Count > 0)
+                tx.PreferredSystemProfile = targetProfile;
+
+            var extTree = tx.Tree(BtrfsConstants.ExtentTreeObjectId);
+            var extentsToMove = new List<(ulong OldBytenr, ulong DiskLen)>();
+            foreach (var bg in oldMixedBgs)
+            {
+                extTree.ScanRange(
+                    new DiskKey(bg.Start, BtrfsConstants.ExtentItemKey, 0),
+                    new DiskKey(bg.Start + bg.Length - 1, BtrfsConstants.ExtentItemKey, ulong.MaxValue),
+                    item =>
+                    {
+                        if (item.Key.Type != BtrfsConstants.ExtentItemKey) return true;
+                        var ei = ExtentItem.Parse(item.Key, item.Span, tx.BaseSnap.Sb.NodeSize);
+                        if ((ei.Flags & BtrfsConstants.ExtentFlagData) != 0)
+                            extentsToMove.Add((item.Key.ObjectId, item.Key.Offset));
+                        return true;
+                    });
+            }
+
+            if (extentsToMove.Count > 0)
+            {
+                ulong sectorSize = tx.BaseSnap.Sb.SectorSize;
+                int csumSz = Checksums.CsumSize(tx.BaseSnap.Sb.CsumType);
+                var oldToNew = new Dictionary<ulong, ulong>(extentsToMove.Count);
+                foreach (var (oldBytenr, diskLen) in extentsToMove)
+                {
+                    int lenInt = checked((int)diskLen);
+                    int numSectors = checked((int)(diskLen / sectorSize));
+                    byte[] rawRented = ArrayPool<byte>.Shared.Rent(lenInt);
+                    byte[] csumRented = ArrayPool<byte>.Shared.Rent(Math.Max(1, numSectors * csumSz));
+                    try
+                    {
+                        Span<byte> rawSpan = rawRented.AsSpan(0, lenInt);
+                        Span<byte> csumSpan = csumRented.AsSpan(0, numSectors * csumSz);
+                        bool hasCsums = TryLookupDataCsumsSnap(tx.BaseSnap, oldBytenr, numSectors, csumSz, csumSpan);
+                        ReadExtentVerifiedSnap(tx.BaseSnap, oldBytenr, rawSpan, verifyCsum: hasCsums);
+                        oldToNew[oldBytenr] = tx.AllocRelocatedDataExtent(rawSpan, hasCsums ? csumSpan : ReadOnlySpan<byte>.Empty);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(rawRented);
+                        ArrayPool<byte>.Shared.Return(csumRented);
+                    }
+                }
+
+                foreach (ulong svId in tx.BaseSnap.Subvols.Keys.Order())
+                {
+                    var svTree = tx.Tree(svId, allowReadOnlySubvol: true);
+                    var updates = new List<(DiskKey Key, FileExtent Fe, ulong OldAddr, ulong NewAddr)>();
+                    svTree.ScanRange(
+                        new DiskKey(0, 0, 0),
+                        new DiskKey(ulong.MaxValue, byte.MaxValue, ulong.MaxValue),
+                        item =>
+                        {
+                            if (item.Key.Type != BtrfsConstants.ExtentDataKey) return true;
+                            var fe = FileExtent.Parse(item.Key.Offset, item.Span);
+                            if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) &&
+                                fe.DiskBytenr != 0 &&
+                                oldToNew.TryGetValue(fe.DiskBytenr, out ulong newAddr))
+                            {
+                                updates.Add((item.Key, fe, fe.DiskBytenr, newAddr));
+                            }
+                            return true;
+                        });
+                    foreach (var (key, fe, oldAddr, newAddr) in updates)
+                    {
+                        fe.DiskBytenr = newAddr;
+                        svTree.Put(key, fe.Marshal());
+                        ulong origOff = unchecked(fe.FileOffset - fe.Offset);
+                        tx.QueueDataRefAdd(newAddr, fe.DiskNumBytes, svId, key.ObjectId, origOff);
+                        tx.QueueDataFree(oldAddr, fe.DiskNumBytes, svId, key.ObjectId, origOff);
+                    }
+                }
+                extentsMoved = extentsToMove.Count;
+            }
+
+            foreach (ulong svId in tx.BaseSnap.Subvols.Keys.Order())
+                blocksRelocated += tx.Tree(svId, allowReadOnlySubvol: true).ForceRelocateNodesInExcludedBgs(excluded);
+            foreach (ulong extraId in tx.BaseSnap.ExtraRoots.Keys.Order())
+                blocksRelocated += tx.Tree(extraId).ForceRelocateNodesInExcludedBgs(excluded);
+
+            blocksRelocated += tx.Tree(BtrfsConstants.CsumTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            blocksRelocated += tx.Tree(BtrfsConstants.DevTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasUuidTree)
+                blocksRelocated += tx.Tree(BtrfsConstants.UuidTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasQuotaTree)
+                blocksRelocated += tx.Tree(BtrfsConstants.QuotaTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasRaidStripeTree)
+                blocksRelocated += tx.Tree(BtrfsConstants.RaidStripeTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasFreeSpace)
+                blocksRelocated += tx.Tree(BtrfsConstants.FreeSpaceTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (tx.BaseSnap.HasBlockGroup)
+                blocksRelocated += tx.Tree(BtrfsConstants.BlockGroupTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            blocksRelocated += tx.Tree(BtrfsConstants.ExtentTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            blocksRelocated += tx.Tree(BtrfsConstants.RootTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+            if (oldSysBgs.Count > 0)
+                blocksRelocated += tx.Tree(BtrfsConstants.ChunkTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+        }, forceSync: true);
+
+        // Remove now-empty old mixed/system chunks.
+        RunTx(tx =>
+        {
+            tx.SkipQuotaEnforcement = true;
+            tx.ExcludedBgs = excluded;
+            tx.PreferredDataProfile = targetProfile;
+            tx.PreferredMetadataProfile = targetProfile;
+            if (oldSysBgs.Count > 0)
+                tx.PreferredSystemProfile = targetProfile;
+
+            foreach (var bg in oldMixedBgs)
+            {
+                var st = tx.Alloc.FindBg(bg.Start);
+                if (st is not null && st.Item.Used == 0)
+                {
+                    tx.RemoveEmptyChunk(bg.Start);
+                    report.DataChunksRelocated++;
+                    report.MetadataChunksRelocated++;
+                    report.ChunksRemoved++;
+                }
+            }
+            foreach (ulong s in oldSysBgs)
+            {
+                var st = tx.Alloc.FindBg(s);
+                if (st is not null && st.Item.Used == 0)
+                {
+                    tx.RemoveEmptyChunk(s);
+                    report.SystemChunksRelocated++;
+                    report.ChunksRemoved++;
+                }
+            }
+        }, forceSync: true);
+
+        report.DataExtentsRelocated += extentsMoved;
         report.MetadataBlocksRelocated += blocksRelocated;
     }
 }

@@ -1,9 +1,13 @@
 using System.Buffers;
 using System.Buffers.Binary;
-using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using ZstdSharp;
+
+#if CODEC_BACKEND_BUILTIN
+using ActiveCodecBackend = BtrfsWin.Core.Btrfs.BuiltinCodecBackend;
+#else
+using ActiveCodecBackend = BtrfsWin.Core.Btrfs.OssCodecBackend;
+#endif
 
 namespace BtrfsWin.Core.Btrfs;
 
@@ -11,12 +15,8 @@ namespace BtrfsWin.Core.Btrfs;
 public static class Compression
 {
     public const int MaxCompressedExtentBytes = 128 * 1024;
-
-    [ThreadStatic]
-    private static Decompressor? t_zstdDecompressor;
-
-    [ThreadStatic]
-    private static Compressor? t_zstdCompressor;
+    public static string ActiveBackendName => ActiveCodecBackend.Name;
+    public static string ActiveBackendDetails => ActiveCodecBackend.DescribeAlgorithms();
 
     /// <summary>
     /// Attempts to compress a sector-aligned uncompressed buffer (at most 128 KiB) into <paramref name="dest"/>.
@@ -41,9 +41,9 @@ public static class Compression
 
         int compLen = algo switch
         {
-            BtrfsConstants.CompressZstd => TryCompressZstd(src, dest[..maxAllowed]),
-            BtrfsConstants.CompressZlib => TryCompressZlib(src, dest[..maxAllowed]),
-            BtrfsConstants.CompressLzo => TryCompressBtrfsLzo(src, dest[..maxAllowed], sectorSize),
+            BtrfsConstants.CompressZstd => ActiveCodecBackend.TryCompressZstd(src, dest[..maxAllowed]),
+            BtrfsConstants.CompressZlib => ActiveCodecBackend.TryCompressZlib(src, dest[..maxAllowed]),
+            BtrfsConstants.CompressLzo => ActiveCodecBackend.TryCompressLzo(src, dest[..maxAllowed], sectorSize),
             _ => throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported compression algorithm {algo}"),
         };
 
@@ -60,44 +60,11 @@ public static class Compression
         return true;
     }
 
-    private static int TryCompressZstd(ReadOnlySpan<byte> src, Span<byte> dest)
-    {
-        var comp = t_zstdCompressor ??= new Compressor(3);
-        return comp.TryWrap(src, dest, out int written) ? written : -1;
-    }
-
-    private static int TryCompressZlib(ReadOnlySpan<byte> src, Span<byte> dest)
-    {
-        byte[] rented = ArrayPool<byte>.Shared.Rent(dest.Length + 64);
-        try
-        {
-            using var ms = new MemoryStream(rented, 0, dest.Length + 64, writable: true, publiclyVisible: true);
-            using (var zs = new ZLibStream(ms, CompressionLevel.Optimal, leaveOpen: true))
-            {
-                zs.Write(src);
-            }
-            int written = (int)ms.Position;
-            if (written <= 0 || written > dest.Length)
-                return -1;
-            rented.AsSpan(0, written).CopyTo(dest);
-            return written;
-        }
-        catch (NotSupportedException)
-        {
-            // MemoryStream fixed-capacity overflow -> incompressible
-            return -1;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
     /// <summary>
     /// Encodes a buffer into Btrfs-framed LZO1X-1 format (4B totalLen + per-sector 4B segLen + LZO1X-1 stream).
     /// Respects Btrfs's 4-byte page-boundary padding rule so Linux btrfs.ko decodes it identically.
     /// </summary>
-    internal static int TryCompressBtrfsLzo(ReadOnlySpan<byte> src, Span<byte> dest, int sectorSize)
+    internal static int TryCompressBtrfsLzoBuiltin(ReadOnlySpan<byte> src, Span<byte> dest, int sectorSize)
     {
         if (sectorSize <= 0) sectorSize = 4096;
         if (dest.Length < 8) return -1;
@@ -333,9 +300,9 @@ public static class Compression
         return algo switch
         {
             BtrfsConstants.CompressNone => CopyPlain(src, expectedLen),
-            BtrfsConstants.CompressZlib => DecompressZlib(src, expectedLen),
-            BtrfsConstants.CompressZstd => DecompressZstd(src, expectedLen),
-            BtrfsConstants.CompressLzo => DecompressBtrfsLzo(src, expectedLen, sectorSize),
+            BtrfsConstants.CompressZlib => ActiveCodecBackend.DecompressZlib(src, expectedLen),
+            BtrfsConstants.CompressZstd => ActiveCodecBackend.DecompressZstd(src, expectedLen),
+            BtrfsConstants.CompressLzo => ActiveCodecBackend.DecompressLzo(src, expectedLen, sectorSize),
             _ => throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported compression algorithm {algo}"),
         };
     }
@@ -347,72 +314,10 @@ public static class Compression
         return outBuf;
     }
 
-    private static byte[] DecompressZlib(ReadOnlySpan<byte> src, int expectedLen)
-    {
-        byte[] rented = ArrayPool<byte>.Shared.Rent(src.Length);
-        try
-        {
-            src.CopyTo(rented);
-            using var ms = new MemoryStream(rented, 0, src.Length, writable: false);
-            using var zs = new ZLibStream(ms, CompressionMode.Decompress);
-            return ReadUpTo(zs, expectedLen);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(rented);
-        }
-    }
-
-    private static byte[] DecompressZstd(ReadOnlySpan<byte> src, int expectedLen)
-    {
-        var dec = t_zstdDecompressor ??= new Decompressor();
-        dec.ResetStream();
-
-        var outBuf = new byte[expectedLen];
-        int srcPos = 0;
-        int dstPos = 0;
-
-        while (srcPos < src.Length && dstPos < expectedLen)
-        {
-            var status = dec.UnwrapStream(src[srcPos..], outBuf.AsSpan(dstPos), out int consumed, out int written);
-            srcPos += consumed;
-            dstPos += written;
-
-            if (status == OperationStatus.Done || status == OperationStatus.DestinationTooSmall)
-                break;
-            if (consumed == 0 && written == 0)
-                break;
-        }
-
-        if (dstPos == expectedLen)
-            return outBuf;
-        var trimmed = new byte[dstPos];
-        Buffer.BlockCopy(outBuf, 0, trimmed, 0, dstPos);
-        return trimmed;
-    }
-
-    private static byte[] ReadUpTo(Stream stream, int expectedLen)
-    {
-        var outBuf = new byte[expectedLen];
-        int total = 0;
-        while (total < expectedLen)
-        {
-            int n = stream.Read(outBuf, total, expectedLen - total);
-            if (n == 0)
-                break;
-            total += n;
-        }
-        if (total == expectedLen)
-            return outBuf;
-        var trimmed = new byte[total];
-        Buffer.BlockCopy(outBuf, 0, trimmed, 0, total);
-        return trimmed;
-    }
-
     /// <summary>
     /// Decodes Btrfs-framed LZO1X-1 streams directly into the output buffer without per-segment allocations.
     /// </summary>
-    private static byte[] DecompressBtrfsLzo(ReadOnlySpan<byte> src, int expectedLen, int sectorSize)
+    internal static byte[] DecompressBtrfsLzoBuiltin(ReadOnlySpan<byte> src, int expectedLen, int sectorSize)
     {
         if (src.Length < 4)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: lzo stream too short ({src.Length} bytes)");

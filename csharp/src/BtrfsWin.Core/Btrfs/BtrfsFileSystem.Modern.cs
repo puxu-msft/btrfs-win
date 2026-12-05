@@ -107,6 +107,8 @@ public sealed partial class BtrfsFileSystem
         var dstInode = GetInodeTx(dstTree, dstIno);
         if (dstInode.IsDir)
             throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: cannot clone into directory inode {dstIno}");
+        if ((dstInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+            throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: destination inode {dstIno} is protected by fs-verity (read-only)");
 
         // Reject cloning between checksummed and NODATASUM inodes (Linux btrfs_remap_file_range_prep invariant).
         bool srcNoSum = (srcInode.Flags & BtrfsConstants.InodeNoDataSum) != 0;

@@ -1272,10 +1272,11 @@ public sealed class ExtentItem
             var r = new ExtentInlineRef { Type = refType };
             switch (refType)
             {
+                case BtrfsConstants.ExtentOwnerRefKey:
                 case BtrfsConstants.TreeBlockRefKey:
                 case BtrfsConstants.SharedBlockRefKey:
                     if (pos + 8 > b.Length)
-                        throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs: truncated tree/shared block inline ref");
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs: truncated owner/tree/shared block inline ref");
                     r.Offset = BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(pos, 8));
                     pos += 8;
                     break;
@@ -1320,7 +1321,7 @@ public sealed class ExtentItem
             size++;
             size += r.Type switch
             {
-                BtrfsConstants.TreeBlockRefKey or BtrfsConstants.SharedBlockRefKey => 8,
+                BtrfsConstants.ExtentOwnerRefKey or BtrfsConstants.TreeBlockRefKey or BtrfsConstants.SharedBlockRefKey => 8,
                 BtrfsConstants.ExtentDataRefKey => BtrfsConstants.ExtentDataRefSize,
                 BtrfsConstants.SharedDataRefKey => 12,
                 _ => throw new BtrfsException(BtrfsErrorKind.Internal, $"Unknown inline ref type {r.Type}"),
@@ -1344,6 +1345,7 @@ public sealed class ExtentItem
             s[pos++] = r.Type;
             switch (r.Type)
             {
+                case BtrfsConstants.ExtentOwnerRefKey:
                 case BtrfsConstants.TreeBlockRefKey:
                 case BtrfsConstants.SharedBlockRefKey:
                     BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(pos, 8), r.Offset);
@@ -1453,6 +1455,167 @@ public sealed class StripeExtent
             BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off, 8), Strides[i].DevId);
             BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off + 8, 8), Strides[i].Physical);
         }
+        return b;
+    }
+}
+
+public sealed class QgroupStatusItem
+{
+    public ulong Version { get; set; } = BtrfsConstants.QgroupStatusVersion;
+    public ulong Generation { get; set; }
+    public ulong Flags { get; set; }
+    public ulong Rescan { get; set; }
+    public ulong EnableGen { get; set; }
+
+    public static QgroupStatusItem Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 32)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: qgroup_status_item too short ({b.Length})");
+        return new QgroupStatusItem
+        {
+            Version = BinaryPrimitives.ReadUInt64LittleEndian(b[0..8]),
+            Generation = BinaryPrimitives.ReadUInt64LittleEndian(b[8..16]),
+            Flags = BinaryPrimitives.ReadUInt64LittleEndian(b[16..24]),
+            Rescan = BinaryPrimitives.ReadUInt64LittleEndian(b[24..32]),
+            EnableGen = b.Length >= 40 ? BinaryPrimitives.ReadUInt64LittleEndian(b[32..40]) : 0,
+        };
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[40];
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(0, 8), Version);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8, 8), Generation);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(16, 8), Flags);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(24, 8), Rescan);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(32, 8), EnableGen);
+        return b;
+    }
+}
+
+public sealed class QgroupInfoItem
+{
+    public ulong Generation { get; set; }
+    public ulong Referenced { get; set; }
+    public ulong ReferencedCompressed { get; set; }
+    public ulong Exclusive { get; set; }
+    public ulong ExclusiveCompressed { get; set; }
+
+    public static QgroupInfoItem Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 40)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: qgroup_info_item too short ({b.Length})");
+        return new QgroupInfoItem
+        {
+            Generation = BinaryPrimitives.ReadUInt64LittleEndian(b[0..8]),
+            Referenced = BinaryPrimitives.ReadUInt64LittleEndian(b[8..16]),
+            ReferencedCompressed = BinaryPrimitives.ReadUInt64LittleEndian(b[16..24]),
+            Exclusive = BinaryPrimitives.ReadUInt64LittleEndian(b[24..32]),
+            ExclusiveCompressed = BinaryPrimitives.ReadUInt64LittleEndian(b[32..40]),
+        };
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[40];
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(0, 8), Generation);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8, 8), Referenced);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(16, 8), ReferencedCompressed);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(24, 8), Exclusive);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(32, 8), ExclusiveCompressed);
+        return b;
+    }
+}
+
+public sealed class QgroupLimitItem
+{
+    public ulong Flags { get; set; }
+    public ulong MaxReferenced { get; set; }
+    public ulong MaxExclusive { get; set; }
+    public ulong RsvReferenced { get; set; }
+    public ulong RsvExclusive { get; set; }
+
+    public static QgroupLimitItem Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < 40)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: qgroup_limit_item too short ({b.Length})");
+        return new QgroupLimitItem
+        {
+            Flags = BinaryPrimitives.ReadUInt64LittleEndian(b[0..8]),
+            MaxReferenced = BinaryPrimitives.ReadUInt64LittleEndian(b[8..16]),
+            MaxExclusive = BinaryPrimitives.ReadUInt64LittleEndian(b[16..24]),
+            RsvReferenced = BinaryPrimitives.ReadUInt64LittleEndian(b[24..32]),
+            RsvExclusive = BinaryPrimitives.ReadUInt64LittleEndian(b[32..40]),
+        };
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[40];
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(0, 8), Flags);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8, 8), MaxReferenced);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(16, 8), MaxExclusive);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(24, 8), RsvReferenced);
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(32, 8), RsvExclusive);
+        return b;
+    }
+}
+
+public readonly record struct BtrfsVerityDescHeader(ulong Size, byte Encryption)
+{
+    public static BtrfsVerityDescHeader Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < BtrfsConstants.BtrfsVerityDescItemSize)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: verity descriptor header too short ({b.Length})");
+        return new BtrfsVerityDescHeader(BinaryPrimitives.ReadUInt64LittleEndian(b[0..8]), b[24]);
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[BtrfsConstants.BtrfsVerityDescItemSize];
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(0, 8), Size);
+        b[24] = Encryption;
+        return b;
+    }
+}
+
+public sealed class FsVerityDescriptor
+{
+    public byte Version { get; set; } = 1;
+    public byte HashAlgorithm { get; set; } = BtrfsConstants.FsVerityHashAlgSha256;
+    public byte LogBlockSize { get; set; } = 12; // 4096
+    public byte SaltSize { get; set; }
+    public ulong DataSize { get; set; }
+    public byte[] RootHash { get; set; } = new byte[64];
+    public byte[] Salt { get; set; } = new byte[32];
+
+    public static FsVerityDescriptor Parse(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < BtrfsConstants.FsVerityDescriptorSize)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: fsverity_descriptor too short ({b.Length})");
+        var d = new FsVerityDescriptor
+        {
+            Version = b[0],
+            HashAlgorithm = b[1],
+            LogBlockSize = b[2],
+            SaltSize = b[3],
+            DataSize = BinaryPrimitives.ReadUInt64LittleEndian(b[8..16]),
+        };
+        b.Slice(16, 64).CopyTo(d.RootHash);
+        b.Slice(80, 32).CopyTo(d.Salt);
+        return d;
+    }
+
+    public byte[] Marshal()
+    {
+        var b = new byte[BtrfsConstants.FsVerityDescriptorSize];
+        b[0] = Version;
+        b[1] = HashAlgorithm;
+        b[2] = LogBlockSize;
+        b[3] = SaltSize;
+        BinaryPrimitives.WriteUInt64LittleEndian(b.AsSpan(8, 8), DataSize);
+        RootHash.AsSpan(0, 64).CopyTo(b.AsSpan(16, 64));
+        Salt.AsSpan(0, 32).CopyTo(b.AsSpan(80, 32));
         return b;
     }
 }

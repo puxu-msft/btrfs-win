@@ -44,6 +44,8 @@ pub const inode_item_key: u8 = 1;
 pub const inode_ref_key: u8 = 12;
 pub const inode_extref_key: u8 = 13;
 pub const xattr_item_key: u8 = 24;
+pub const verity_desc_item_key: u8 = 36;
+pub const verity_merkle_item_key: u8 = 37;
 pub const orphan_item_key: u8 = 48;
 pub const dir_log_item_key: u8 = 60;
 pub const dir_log_index_key: u8 = 72;
@@ -56,6 +58,7 @@ pub const root_backref_key: u8 = 144;
 pub const root_ref_key: u8 = 156;
 pub const extent_item_key: u8 = 168;
 pub const metadata_item_key: u8 = 169;
+pub const extent_owner_ref_key: u8 = 172;
 pub const tree_block_ref_key: u8 = 176;
 pub const extent_data_ref_key: u8 = 178;
 pub const shared_block_ref_key: u8 = 182;
@@ -68,6 +71,10 @@ pub const dev_extent_key: u8 = 204;
 pub const dev_item_key: u8 = 216;
 pub const chunk_item_key: u8 = 228;
 pub const raid_stripe_key: u8 = 230;
+pub const qgroup_status_key: u8 = 240;
+pub const qgroup_info_key: u8 = 242;
+pub const qgroup_limit_key: u8 = 244;
+pub const qgroup_relation_key: u8 = 246;
 pub const uuid_key_subvol: u8 = 251;
 pub const uuid_key_received_subvol: u8 = 252;
 pub const string_item_key: u8 = 253;
@@ -167,18 +174,36 @@ pub const incompat_raid1c34: u64 = 1 << 11;
 pub const incompat_zoned: u64 = 1 << 12;
 pub const incompat_extent_tree_v2: u64 = 1 << 13;
 pub const incompat_raid_stripe_tree: u64 = 1 << 14;
+pub const incompat_simple_quota: u64 = 1 << 16;
 
 // Header / superblock flags.
 pub const header_flag_written: u64 = 1 << 0;
 pub const header_flag_reloc: u64 = 1 << 1;
 pub const header_backref_rev1: u64 = 1 << 56;
 
-// Inode flags.
+// Inode flags (low 32 bits = RW flags, high 32 bits = RO flags).
 pub const inode_nodatasum: u64 = 1 << 0;
 pub const inode_nodatacow: u64 = 1 << 1;
 pub const inode_readonly: u64 = 1 << 2;
 pub const inode_nocompress: u64 = 1 << 3;
 pub const inode_prealloc: u64 = 1 << 4;
+pub const inode_ro_verity: u64 = 1 << 32;
+
+// Qgroup status flags (btrfs_qgroup_status_item.flags).
+pub const qgroup_status_flag_on: u64 = 1 << 0;
+pub const qgroup_status_flag_rescan: u64 = 1 << 1;
+pub const qgroup_status_flag_inconsistent: u64 = 1 << 2;
+pub const qgroup_status_flag_simple_mode: u64 = 1 << 3;
+
+// Qgroup limit flags (btrfs_qgroup_limit_item.flags).
+pub const qgroup_limit_max_rfer: u64 = 1 << 0;
+pub const qgroup_limit_max_excl: u64 = 1 << 1;
+pub const qgroup_limit_rsv_rfer: u64 = 1 << 2;
+pub const qgroup_limit_rsv_excl: u64 = 1 << 3;
+
+pub const qgroup_status_item_size: usize = 40;
+pub const qgroup_info_item_size: usize = 40;
+pub const qgroup_limit_item_size: usize = 40;
 
 // Root flags.
 pub const root_subvol_readonly: u64 = 1 << 0;

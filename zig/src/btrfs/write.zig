@@ -12,6 +12,7 @@ const CowTree = cow_mod.CowTree;
 const tx_mod = @import("tx.zig");
 const Tx = tx_mod.Tx;
 const wb = @import("writeback.zig");
+const quota = @import("quota.zig");
 
 extern "kernel32" fn GetTickCount64() callconv(.winapi) u64;
 
@@ -174,6 +175,8 @@ pub fn writeFileWithOptions(fs: *FS, p: []const u8, data: []const u8, mode_in: u
                     return fs_mod.FsError.IsDir;
                 }
                 ino = di.location.objectid;
+                const cur_in = try getInodeTx(fs_tree, ino);
+                if ((cur_in.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
                 existed = true;
             } else {
                 const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now);
@@ -235,11 +238,14 @@ pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u
             var res = res_val;
             defer res.deinit(fs.allocator);
             if (res.item.isDir()) return fs_mod.FsError.IsDir;
+            if ((res.item.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
             target_subvol = res.subvol_id;
             target_ino = res.ino;
             disk_inode = try fs.getInodeLocked(target_subvol, target_ino);
+            try quota.checkQuotaLimitLocked(fs, null, target_subvol, alloc_mod.alignUp(data.len, fs.sb.sectorsize));
         } else |err| {
             if (err != fs_mod.FsError.NotFound) return err;
+            try quota.checkQuotaLimitLocked(fs, null, subvol_id, alloc_mod.alignUp(data.len, fs.sb.sectorsize));
             var created_subvol: u64 = 0;
             var created_ino: u64 = 0;
             var created_inode: ondisk.InodeItem = .{};
@@ -299,6 +305,8 @@ pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u
                     return fs_mod.FsError.IsDir;
                 }
                 ino = di.location.objectid;
+                const cur_in = try getInodeTx(fs_tree, ino);
+                if ((cur_in.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
                 try truncateInodeTx(t, parent.parent.subvol_id, fs_tree, ino, 0, now);
             } else {
                 const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now);
@@ -325,8 +333,10 @@ pub fn writeAtInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u8,
     var r = try fs.resolvePathLocked(fs.allocator, subvol_id, p);
     defer r.deinit(fs.allocator);
     if (r.item.isDir()) return fs_mod.FsError.IsDir;
+    if ((r.item.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
 
     if (fs.writeback_enabled) {
+        try quota.checkQuotaLimitLocked(fs, null, r.subvol_id, alloc_mod.alignUp(data.len, fs.sb.sectorsize));
         const disk_inode = try fs.getInodeLocked(r.subvol_id, r.ino);
         const now = ondisk.Timespec.nowUtc();
         const df = try getOrCreateDirtyFileLocked(fs, r.subvol_id, r.ino, disk_inode);
@@ -363,6 +373,7 @@ pub fn writeAtByInoExt(
 
     const disk_inode = try fs.getInodeLocked(subvol_id, ino);
     if (disk_inode.isDir()) return fs_mod.FsError.IsDir;
+    if ((disk_inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
 
     var eff_inode = disk_inode;
     fs.applyDirtyToInodeLocked(subvol_id, ino, &eff_inode);
@@ -384,6 +395,7 @@ pub fn writeAtByInoExt(
 
     const slice = data[0..req_len];
     if (fs.writeback_enabled) {
+        try quota.checkQuotaLimitLocked(fs, null, subvol_id, alloc_mod.alignUp(slice.len, fs.sb.sectorsize));
         const now = ondisk.Timespec.nowUtc();
         const df = try getOrCreateDirtyFileLocked(fs, subvol_id, ino, disk_inode);
         const delta = try df.write(fs.allocator, write_off, slice, now);
@@ -436,6 +448,7 @@ pub fn truncateByIno(fs: *FS, subvol_id: u64, ino: u64, new_size: u64, set_alloc
 fn truncateByInoLocked(fs: *FS, subvol_id: u64, ino: u64, new_size: u64, set_alloc_only: bool) !fs_mod.StatInfo {
     const disk_inode = try fs.getInodeLocked(subvol_id, ino);
     if (disk_inode.isDir()) return fs_mod.FsError.IsDir;
+    if ((disk_inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
 
     var eff_inode = disk_inode;
     fs.applyDirtyToInodeLocked(subvol_id, ino, &eff_inode);
@@ -768,6 +781,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
             const now = ondisk.Timespec.nowUtc();
 
             var in = try getInodeTx(fs_tree, target.ino);
+            if ((in.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
             const old_nodatasum = (in.flags & c.inode_nodatasum) != 0;
             const new_flags = (in.flags | ctx.set_mask) & ~ctx.clear_mask;
             const new_nodatasum = (new_flags & c.inode_nodatasum) != 0;
@@ -1255,7 +1269,7 @@ pub fn attachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8,
     try ct.put(.{ .objectid = parent_ino, .key_type = c.dir_index_key, .offset = dir_idx }, idx_bytes);
 
     // 3. INODE_REF (spills to INODE_EXTREF + IncompatExtendedIref when item size exceeds threshold)
-    const max_iref_bytes: usize = @min(@as(usize, 2048), ct.maxLeafPayload() - 64);
+    const max_iref_bytes: usize = @min(@as(usize, 2048), ct.maxLeafPayload() / 2 - c.item_size - 64);
     const ref_key: ondisk.DiskKey = .{ .objectid = child_ino, .key_type = c.inode_ref_key, .offset = parent_ino };
     var refs_list: std.ArrayList(ondisk.InodeRef) = .empty;
     if (try ct.get(ref_key)) |hit| {
@@ -1313,7 +1327,7 @@ const DetachedEntry = struct {
     file_type: u8,
 };
 
-fn detachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, now: ondisk.Timespec) !DetachedEntry {
+pub fn detachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, now: ondisk.Timespec) !DetachedEntry {
     const di_key: ondisk.DiskKey = .{ .objectid = parent_ino, .key_type = c.dir_item_key, .offset = csum.nameHash(name) };
     const hit = (try ct.get(di_key)) orelse return fs_mod.FsError.NotFound;
     const raw_copy = blk: {
@@ -1457,7 +1471,7 @@ fn detachDirEntryTx(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, now
     return .{ .child_ino = child_ino, .file_type = tgt.file_type };
 }
 
-fn unlinkInDirTx(t: *Tx, subvol_id: u64, ct: *CowTree, parent_ino: u64, name: []const u8, now: ondisk.Timespec) !void {
+pub fn unlinkInDirTx(t: *Tx, subvol_id: u64, ct: *CowTree, parent_ino: u64, name: []const u8, now: ondisk.Timespec) !void {
     const di = (try lookupInDirTx(t, ct, parent_ino, name)) orelse return fs_mod.FsError.NotFound;
     if (di.location.key_type == c.root_item_key) return fs_mod.FsError.Unsupported;
     const child_ino = di.location.objectid;
@@ -1702,6 +1716,7 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
 
 pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec, opts: WriteOpts) !void {
     var inode = try getInodeTx(ct, ino);
+    if ((inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
     const new_size = @max(inode.size, off + data.len);
     const max_inline = t.fs.maxInlineSize();
     const sector_size: u64 = t.fs.sb.sectorsize;
@@ -1907,6 +1922,11 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         const file_off = win_start + pos;
         const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
 
+        if (!is_nocow and @import("simd_bytes.zig").allZero(plain_slice)) {
+            pos += chunk_len;
+            continue;
+        }
+
         var wrote_compressed = false;
         if (comp_algo != c.compress_none and chunk_len >= 2 * sector_size) {
             if (compress.compressExtent(t.allocator, comp_algo, plain_slice, @intCast(sector_size))) |comp_bytes| {
@@ -1978,6 +1998,7 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
 
 pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size: u64, now: ondisk.Timespec) !void {
     var inode = try getInodeTx(ct, ino);
+    if ((inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
     const old_size = inode.size;
     if (new_size == old_size) return;
 

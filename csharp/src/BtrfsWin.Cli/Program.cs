@@ -40,6 +40,10 @@ internal static class Program
                 "scrub" => CmdScrub(rest),
                 "balance" => CmdBalance(rest),
                 "discard" => CmdDiscard(rest),
+                "send" => CmdSend(rest),
+                "receive" => CmdReceive(rest),
+                "quota" => CmdQuota(rest),
+                "verity" => CmdVerity(rest),
                 "mount" => CmdMount(rest),
                 _ => UsageError(),
             };
@@ -63,7 +67,7 @@ internal static class Program
         Console.Error.WriteLine("Note: <devices> accepts a single path or comma-separated multi-device paths (e.g. d1.img,d2.img),");
         Console.Error.WriteLine("      and any command accepts [-scan-dir DIR] to discover peer member devices by FSID.");
         Console.Error.WriteLine("Commands:");
-        Console.Error.WriteLine("  inspect <devices>                     Show superblock, devices, chunks, block groups, and subvolumes");
+        Console.Error.WriteLine("  inspect [-backends] [devices]         Show superblock/devices/chunks/subvols and/or active backends + CPU ISA");
         Console.Error.WriteLine("  ls [-subvol ID] <devices> [path]      List directory entries");
         Console.Error.WriteLine("  cat [-subvol ID] <devices> <path>     Print file contents to stdout");
         Console.Error.WriteLine("  verify <devices>                      Verify all tree blocks, checksums, and compressed extents");
@@ -78,6 +82,8 @@ internal static class Program
         Console.Error.WriteLine("  subvol snapshot [-r] <devices> <src> <dst>  Create a COW snapshot");
         Console.Error.WriteLine("  subvol delete <devices> <path>        Delete a subvolume");
         Console.Error.WriteLine("  subvol set-ro <devices> <path> <true|false> Toggle read-only flag on subvolume");
+        Console.Error.WriteLine("  subvol get-default <devices>          Show default subvolume ID and path");
+        Console.Error.WriteLine("  subvol set-default <devices> <id|path> Set default subvolume");
         Console.Error.WriteLine("  reflink <devices> <src> <dst> [src_off dst_off length]  Zero-copy clone file or range");
         Console.Error.WriteLine("  ln <devices> <existing> <new_link>    Create a hard link");
         Console.Error.WriteLine("  xattr ls|get|set|rm <devices> <path> [name [value]]     Manage extended attributes");
@@ -85,6 +91,10 @@ internal static class Program
         Console.Error.WriteLine("  scrub [-repair] <devices>             Verify all replicas and optionally repair corrupt blocks");
         Console.Error.WriteLine("  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] <devices>  Online COW profile balance");
         Console.Error.WriteLine("  discard <devices>                     Discard/TRIM free physical space and block-group gaps");
+        Console.Error.WriteLine("  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->");
+        Console.Error.WriteLine("  receive <devices> <target_dir> <infile|->");
+        Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
+        Console.Error.WriteLine("  verity enable <devices> <path> | verity measure <devices> <path>");
         Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
     }
 
@@ -105,8 +115,28 @@ internal static class Program
     private static int CmdInspect(string[] rawArgs)
     {
         string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 1) throw new ArgumentException("usage: inspect <devices>");
-        using var devs = DeviceSet.Open(args[0], readOnly: true, scanDir: scanDir);
+        bool showBackends = false;
+        var pos = new List<string>();
+        foreach (string a in args)
+        {
+            if (a is "-backends" or "--backends") showBackends = true;
+            else if (a.StartsWith('-')) throw new ArgumentException($"unknown inspect flag: {a}");
+            else pos.Add(a);
+        }
+
+        if (showBackends)
+        {
+            Console.WriteLine($"HashBackend:     {Checksums.ActiveBackendName} ({Checksums.ActiveBackendDetails})");
+            Console.WriteLine($"CodecBackend:    {Compression.ActiveBackendName} ({Compression.ActiveBackendDetails})");
+            Console.WriteLine($"ActiveISA:       {CpuCapabilities.FormatIsaSummary()}");
+            Console.WriteLine($"HardwareCPUID:   {CpuCapabilities.FormatHardwareIsaSummary()}");
+            if (pos.Count == 0)
+                return 0;
+            Console.WriteLine();
+        }
+
+        if (pos.Count != 1) throw new ArgumentException("usage: inspect [-backends] [devices]");
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir);
         using var fs = BtrfsFileSystem.Open(devs);
 
         var sb = fs.Superblock;
@@ -429,8 +459,26 @@ internal static class Program
                 fs.SetSubvolumeReadOnly(rest[1], ro);
                 return 0;
             }
+            case "get-default":
+            {
+                if (rest.Length != 1) throw new ArgumentException("usage: subvol get-default <devices>");
+                using var devs = DeviceSet.Open(rest[0], readOnly: true, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs);
+                var (id, path) = fs.GetDefaultSubvolume();
+                Console.WriteLine(id == BtrfsConstants.FsTreeObjectId ? $"ID {id} (FS_TREE)" : $"ID {id} path {path}");
+                return 0;
+            }
+            case "set-default":
+            {
+                if (rest.Length != 2) throw new ArgumentException("usage: subvol set-default <devices> <subvol_id_or_path>");
+                using var devs = DeviceSet.Open(rest[0], readOnly: false, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                ulong newId = fs.SetDefaultSubvolume(rest[1]);
+                Console.WriteLine($"Default subvolume set to ID {newId}");
+                return 0;
+            }
             default:
-                throw new ArgumentException($"unknown subvol subcommand '{sub}' (expected list|create|snapshot|delete|set-ro)");
+                throw new ArgumentException($"unknown subvol subcommand '{sub}' (expected list|create|snapshot|delete|set-ro|get-default|set-default)");
         }
     }
 
@@ -614,6 +662,190 @@ internal static class Program
         var rep = fs.DiscardFreeSpace();
         Console.WriteLine($"Discard OK: ranges_discarded={rep.RangesDiscarded} bytes_discarded={rep.BytesDiscarded} ranges_skipped={rep.RangesSkipped}");
         return 0;
+    }
+
+    private static int CmdSend(string[] rawArgs)
+    {
+        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string? parentPath = null;
+        int proto = 1;
+        bool compressed = false;
+        var pos = new List<string>();
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (TryFlagVal(args, ref i, "-p", "--parent", out string p)) parentPath = p;
+            else if (TryFlagVal(args, ref i, "-proto", "--proto", out string pr)) proto = int.Parse(pr, CultureInfo.InvariantCulture);
+            else if (a is "-compressed" or "--compressed" or "--compressed-data") compressed = true;
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a != "-" && a.StartsWith('-'))
+                throw new ArgumentException($"unknown send flag: {a}");
+            else
+                pos.Add(a);
+        }
+
+        if (pos.Count != 3)
+            throw new ArgumentException("usage: send [-p <parent_subvol>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->");
+
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir);
+        using var fs = BtrfsFileSystem.Open(devs);
+        var opts = new SendOptions
+        {
+            ParentSubvolPath = parentPath,
+            ProtocolVersion = compressed ? Math.Max(2, proto) : proto,
+            CompressedData = compressed,
+        };
+
+        if (pos[2] == "-")
+        {
+            using var stdout = Console.OpenStandardOutput();
+            fs.Send(pos[1], stdout, opts);
+        }
+        else
+        {
+            using var fout = File.Create(pos[2]);
+            var rep = fs.Send(pos[1], fout, opts);
+            Console.WriteLine($"Send OK: proto={opts.ProtocolVersion} commands={rep.CommandsWritten} bytes={rep.BytesWritten} encoded_writes={rep.EncodedWrites} clones={rep.ClonesEmitted}");
+        }
+        return 0;
+    }
+
+    private static int CmdReceive(string[] rawArgs)
+    {
+        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        if (args.Length != 3)
+            throw new ArgumentException("usage: receive <devices> <target_dir_path> <infile|->");
+
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+
+        ReceiveReport rep;
+        if (args[2] == "-")
+        {
+            using var stdin = Console.OpenStandardInput();
+            rep = fs.Receive(args[1], stdin);
+        }
+        else
+        {
+            using var fin = File.OpenRead(args[2]);
+            rep = fs.Receive(args[1], fin);
+        }
+        Console.WriteLine($"Receive OK: subvol={rep.SubvolPath} (id={rep.SubvolId}) commands={rep.CommandsProcessed} encoded_writes={rep.EncodedWritesApplied} clones={rep.ClonesApplied}");
+        return 0;
+    }
+
+    private static int CmdQuota(string[] rawArgs)
+    {
+        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        if (args.Length < 1)
+            throw new ArgumentException("usage: quota <show|enable|limit> ...");
+        string sub = args[0];
+        string[] rest = args[1..];
+
+        switch (sub)
+        {
+            case "show":
+            {
+                if (rest.Length != 1) throw new ArgumentException("usage: quota show <devices>");
+                using var devs = DeviceSet.Open(rest[0], readOnly: true, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs);
+                var (st, groups) = fs.ShowQuotas();
+                if (st is null)
+                {
+                    Console.WriteLine("Quotas disabled.");
+                    return 0;
+                }
+                string mode = (st.Flags & BtrfsConstants.QgroupStatusFlagSimpleMode) != 0 ? "simple" : "qgroup";
+                Console.WriteLine($"QuotaStatus: mode={mode} gen={st.Generation} enable_gen={st.EnableGen} flags=0x{st.Flags:x}");
+                foreach (var g in groups)
+                {
+                    string maxRfer = (g.LimitFlags & BtrfsConstants.QgroupLimitMaxRfer) != 0 ? g.MaxReferenced.ToString(CultureInfo.InvariantCulture) : "none";
+                    string maxExcl = (g.LimitFlags & BtrfsConstants.QgroupLimitMaxExcl) != 0 ? g.MaxExclusive.ToString(CultureInfo.InvariantCulture) : "none";
+                    Console.WriteLine($"0/{g.SubvolId} referenced={g.Referenced} exclusive={g.Exclusive} max_rfer={maxRfer} max_excl={maxExcl} path={g.Path}");
+                }
+                return 0;
+            }
+            case "enable":
+            {
+                bool simple = true;
+                var pos = new List<string>();
+                foreach (string a in rest)
+                {
+                    if (a is "-simple" or "--simple") simple = true;
+                    else if (a.StartsWith('-')) throw new ArgumentException($"unknown quota enable flag: {a}");
+                    else pos.Add(a);
+                }
+                if (pos.Count != 1) throw new ArgumentException("usage: quota enable [-simple] <devices>");
+                using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                fs.EnableQuota(simple: simple);
+                Console.WriteLine("Enabled simple quotas (squota).");
+                return 0;
+            }
+            case "limit":
+            {
+                if (rest.Length is < 3 or > 4)
+                    throw new ArgumentException("usage: quota limit <devices> <subvol_path> <max_ref_bytes> [max_excl_bytes]");
+                ulong maxRfer = ParseQuotaBytes(rest[2]);
+                ulong? maxExcl = rest.Length == 4 ? ParseQuotaBytes(rest[3]) : null;
+                using var devs = DeviceSet.Open(rest[0], readOnly: false, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                fs.SetQuotaLimit(rest[1], maxRfer, maxExcl);
+                Console.WriteLine($"Set quota limit on {rest[1]}: max_rfer={maxRfer}" + (maxExcl.HasValue ? $" max_excl={maxExcl.Value}" : ""));
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"unknown quota subcommand '{sub}' (expected show|enable|limit)");
+        }
+    }
+
+    private static ulong ParseQuotaBytes(string s)
+    {
+        string t = s.Trim();
+        if (t.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return 0;
+        ulong mult = 1;
+        if (t.EndsWith("KiB", StringComparison.OrdinalIgnoreCase)) { mult = 1024; t = t[..^3]; }
+        else if (t.EndsWith("MiB", StringComparison.OrdinalIgnoreCase)) { mult = 1024 * 1024; t = t[..^3]; }
+        else if (t.EndsWith("GiB", StringComparison.OrdinalIgnoreCase)) { mult = 1024UL * 1024 * 1024; t = t[..^3]; }
+        else if (t.EndsWith('K') || t.EndsWith('k')) { mult = 1024; t = t[..^1]; }
+        else if (t.EndsWith('M') || t.EndsWith('m')) { mult = 1024 * 1024; t = t[..^1]; }
+        else if (t.EndsWith('G') || t.EndsWith('g')) { mult = 1024UL * 1024 * 1024; t = t[..^1]; }
+        return checked(ulong.Parse(t, CultureInfo.InvariantCulture) * mult);
+    }
+
+    private static int CmdVerity(string[] rawArgs)
+    {
+        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        if (args.Length != 3)
+            throw new ArgumentException("usage: verity <enable|measure> <devices> <path>");
+        string sub = args[0];
+        switch (sub)
+        {
+            case "enable":
+            {
+                using var devs = DeviceSet.Open(args[1], readOnly: false, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                string digest = fs.EnableVerity(args[2]);
+                Console.WriteLine(digest);
+                return 0;
+            }
+            case "measure":
+            {
+                using var devs = DeviceSet.Open(args[1], readOnly: true, scanDir: scanDir);
+                using var fs = BtrfsFileSystem.Open(devs);
+                string digest = fs.MeasureVerity(args[2]);
+                Console.WriteLine(digest);
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"unknown verity subcommand '{sub}' (expected enable|measure)");
+        }
     }
 
     private static int CmdMount(string[] rawArgs)

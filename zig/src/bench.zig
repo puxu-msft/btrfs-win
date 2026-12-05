@@ -41,6 +41,130 @@ fn fillPattern(buf: []u8, seed: u64) void {
     }
 }
 
+fn rate(bytes: usize, seconds: f64) f64 {
+    return @as(f64, @floatFromInt(bytes)) / (seconds * 1024 * 1024);
+}
+
+fn benchBackends(alloc: std.mem.Allocator, out: *Io.Writer) !void {
+    const comp = btrfs.compress;
+    const csum = btrfs.csum;
+    const c = btrfs.constants;
+    var features: [256]u8 = undefined;
+    try out.print("codec={s} hash={s} CPU={s}\n", .{
+        @tagName(comp.codec_backend), @tagName(csum.hash_backend), btrfs.cpu_features.get().formatActive(&features),
+    });
+    var payload: [128 * 1024]u8 = undefined;
+    var entropy: [8192]u8 = undefined;
+    fillPattern(&entropy, 0x173ab);
+    for (0..payload.len / 128) |i| {
+        const line = payload[i * 128 ..][0..128];
+        @memset(line, ' ');
+        _ = try std.fmt.bufPrint(line, "file={d:0>5} type=application/octet-stream profile=default sector=4096", .{i});
+        @memcpy(line[104..112], entropy[i * 8 ..][0..8]);
+    }
+    for ([_]u8{ c.compress_zstd, c.compress_zlib, c.compress_lzo }) |algo| {
+        const encoded = try comp.compressExtent(alloc, algo, &payload, 4096);
+        defer alloc.free(encoded);
+        const n = 3000;
+        const enc = Timer.begin();
+        for (0..n) |_| {
+            const result = try comp.compressExtent(alloc, algo, &payload, 4096);
+            std.mem.doNotOptimizeAway(result.ptr);
+            alloc.free(result);
+        }
+        const enc_sec = enc.elapsedSec();
+        const dec = Timer.begin();
+        for (0..n) |_| {
+            const result = try comp.decompressExtent(alloc, algo, encoded, payload.len, 4096);
+            std.mem.doNotOptimizeAway(result.ptr);
+            alloc.free(result);
+        }
+        const dec_sec = dec.elapsedSec();
+        try out.print("{s}: {d} B ({d:.2}x), encode {d:.1} MiB/s, decode {d:.1} MiB/s\n", .{
+            comp.compressAlgoName(algo),
+            encoded.len,
+            @as(f64, @floatFromInt(payload.len)) / @as(f64, @floatFromInt(encoded.len)),
+            rate(n * payload.len, enc_sec),
+            rate(n * payload.len, dec_sec),
+        });
+    }
+
+    const HashBench = struct {
+        fn run(writer: *Io.Writer, comptime label: []const u8, comptime hash: anytype, bytes: []const u8) !void {
+            const n = 250_000;
+            const begin = Timer.begin();
+            for (0..n) |_| {
+                std.mem.doNotOptimizeAway(bytes.ptr);
+                std.mem.doNotOptimizeAway(hash(bytes));
+            }
+            const seconds = begin.elapsedSec();
+            try writer.print("{s}: {d:.1} MiB/s, {d:.1} ns/{d} B\n", .{ label, rate(n * bytes.len, seconds), seconds * 1e9 / n, bytes.len });
+        }
+    };
+    try HashBench.run(out, "CRC32C dispatch (4 KiB)", csum.crc32c, payload[0..4096]);
+    try HashBench.run(out, "CRC32C tables (4 KiB)", csum.crc32cTableCombine, payload[0..4096]);
+    try HashBench.run(out, "CRC32C dispatch (16 KiB)", csum.crc32c, payload[0..16384]);
+    try HashBench.run(out, "CRC32C tables (16 KiB)", csum.crc32cTableCombine, payload[0..16384]);
+    try HashBench.run(out, "XXHash64 (4 KiB)", csum.xxhash64, payload[0..4096]);
+
+    const ByteBench = struct {
+        fn allZeroStd(bytes: []const u8) bool {
+            return std.mem.allEqual(u8, bytes, 0);
+        }
+
+        fn lastBitmapSet(bytes: []const u8) ?usize {
+            return btrfs.simd_bytes.nextBitmapSet(bytes, 0);
+        }
+
+        fn lastBitmapSetScalar(bytes: []const u8) ?usize {
+            for (bytes, 0..) |byte, i| {
+                if (byte != 0) return i * 8 + @ctz(byte);
+            }
+            return null;
+        }
+
+        fn lowerScalar(src: []const u8, dst: []u8) void {
+            for (src, dst) |byte, *out_byte| out_byte.* = std.ascii.toLower(byte);
+        }
+    };
+    var zero: [4096]u8 = @splat(0);
+    try HashBench.run(out, "Zero scan SSE2", btrfs.simd_bytes.allZero, &zero);
+    try HashBench.run(out, "Zero scan std", ByteBench.allZeroStd, &zero);
+    zero[255] = 128;
+    try HashBench.run(out, "Bitmap search SSE2", ByteBench.lastBitmapSet, zero[0..256]);
+    try HashBench.run(out, "Bitmap search scalar", ByteBench.lastBitmapSetScalar, zero[0..256]);
+    var lowered: [255]u8 = undefined;
+    inline for (.{ .{ "ASCII fold SSE2", btrfs.simd_bytes.lowerAscii }, .{ "ASCII fold baseline loop", ByteBench.lowerScalar } }) |entry| {
+        const n = 250_000;
+        const begin = Timer.begin();
+        for (0..n) |_| {
+            std.mem.doNotOptimizeAway(&payload);
+            entry[1](payload[0..lowered.len], &lowered);
+            std.mem.doNotOptimizeAway(&lowered);
+        }
+        const seconds = begin.elapsedSec();
+        try out.print("{s}: {d:.1} MiB/s, {d:.1} ns/{d} B\n", .{
+            entry[0], rate(n * lowered.len, seconds), seconds * 1e9 / n, lowered.len,
+        });
+    }
+
+    var output: [8][32]u8 = undefined;
+    const pages: *const [8][4096]u8 = @ptrCast(payload[0 .. 8 * 4096]);
+    inline for (.{ .{ "SHA-256 dispatch", csum.sha256Pages }, .{ "SHA-256 std scalar", csum.sha256PagesScalar } }) |entry| {
+        const n = 12_000;
+        const begin = Timer.begin();
+        for (0..n) |_| {
+            std.mem.doNotOptimizeAway(pages);
+            entry[1](pages, &output);
+            std.mem.doNotOptimizeAway(&output);
+        }
+        const seconds = begin.elapsedSec();
+        try out.print("{s}: {d:.1} MiB/s, {d:.1} ns/page (8 pages/call)\n", .{
+            entry[0], rate(n * 8 * 4096, seconds), seconds * 1e9 / (8 * n),
+        });
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     const io = init.io;
@@ -48,6 +172,12 @@ pub fn main(init: std.process.Init) !void {
     var out_buf: [8192]u8 = undefined;
     var out_fw: Io.File.Writer = .init(.stdout(), io, &out_buf);
     const out = &out_fw.interface;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len == 2 and std.mem.eql(u8, args[1], "-backends")) {
+        try benchBackends(alloc, out);
+        try out.flush();
+        return;
+    }
 
     try out.print("=== btrfs-win-zig Phase 3 Local Microbenchmark (SSE4.2={}) ===\n", .{btrfs.csum.hasHardwareCrc32c()});
 

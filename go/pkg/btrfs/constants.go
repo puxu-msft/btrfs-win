@@ -46,6 +46,8 @@ const (
 	InodeRefKey       uint8 = 12
 	InodeExtRefKey    uint8 = 13
 	XattrItemKey      uint8 = 24
+	VerityDescItemKey uint8 = 36
+	VerityMerkleItemKey uint8 = 37
 	OrphanItemKey     uint8 = 48
 	DirLogItemKey     uint8 = 60
 	DirLogIndexKey    uint8 = 72
@@ -58,6 +60,7 @@ const (
 	RootRefKey        uint8 = 156
 	ExtentItemKey     uint8 = 168
 	MetadataItemKey   uint8 = 169
+	ExtentOwnerRefKey uint8 = 172
 	TreeBlockRefKey   uint8 = 176
 	ExtentDataRefKey  uint8 = 178
 	SharedBlockRefKey uint8 = 182
@@ -70,7 +73,12 @@ const (
 	DevItemKey        uint8 = 216
 	ChunkItemKey      uint8 = 228
 	RaidStripeKey     uint8 = 230
+	QgroupStatusKey   uint8 = 240
+	QgroupInfoKey     uint8 = 242
+	QgroupLimitKey    uint8 = 244
+	QgroupRelationKey uint8 = 246
 	UUIDKeySubvol     uint8 = 251
+	UUIDKeyReceivedSubvol uint8 = 252
 	StringItemKey     uint8 = 253
 )
 
@@ -187,6 +195,7 @@ const (
 	IncompatZoned          uint64 = 1 << 12
 	IncompatExtentTreeV2   uint64 = 1 << 13
 	IncompatRAIDStripeTree uint64 = 1 << 14
+	IncompatSimpleQuota    uint64 = 1 << 16
 )
 
 // Header / superblock flags.
@@ -201,13 +210,36 @@ const (
 	SuperFlagChangingFSIDV2 uint64 = 1 << 36
 )
 
-// Inode flags.
+// Inode flags (low 32 bits = RW flags, high 32 bits = RO flags).
 const (
-	InodeNoDataSum uint64 = 1 << 0
-	InodeNoDataCow uint64 = 1 << 1
-	InodeReadOnly  uint64 = 1 << 2
+	InodeNoDataSum  uint64 = 1 << 0
+	InodeNoDataCow  uint64 = 1 << 1
+	InodeReadOnly   uint64 = 1 << 2
 	InodeNoCompress uint64 = 1 << 3
-	InodePrealloc  uint64 = 1 << 4
+	InodePrealloc   uint64 = 1 << 4
+	InodeROVerity   uint64 = 1 << 32
+)
+
+// Qgroup status flags (btrfs_qgroup_status_item.flags).
+const (
+	QgroupStatusFlagOn           uint64 = 1 << 0
+	QgroupStatusFlagRescan       uint64 = 1 << 1
+	QgroupStatusFlagInconsistent uint64 = 1 << 2
+	QgroupStatusFlagSimpleMode   uint64 = 1 << 3
+)
+
+// Qgroup limit flags (btrfs_qgroup_limit_item.flags).
+const (
+	QgroupLimitMaxRfer uint64 = 1 << 0
+	QgroupLimitMaxExcl uint64 = 1 << 1
+	QgroupLimitRsvRfer uint64 = 1 << 2
+	QgroupLimitRsvExcl uint64 = 1 << 3
+)
+
+const (
+	QgroupStatusItemSize = 40
+	QgroupInfoItemSize   = 40
+	QgroupLimitItemSize  = 40
 )
 
 // Root flags.

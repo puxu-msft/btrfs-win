@@ -81,7 +81,7 @@ pub const ExtentItem = struct {
             pos += 1;
             var ref: ExtentInlineRef = .{ .ref_type = ref_type };
             switch (ref_type) {
-                c.tree_block_ref_key, c.shared_block_ref_key => {
+                c.extent_owner_ref_key, c.tree_block_ref_key, c.shared_block_ref_key => {
                     if (pos + 8 > b.len) return ExtentParseError.TooShort;
                     ref.offset = std.mem.readInt(u64, b[pos..][0..8], .little);
                     pos += 8;
@@ -120,7 +120,7 @@ pub const ExtentItem = struct {
         for (self.inline_refs.items) |r| {
             size += 1;
             switch (r.ref_type) {
-                c.tree_block_ref_key, c.shared_block_ref_key => size += 8,
+                c.extent_owner_ref_key, c.tree_block_ref_key, c.shared_block_ref_key => size += 8,
                 c.extent_data_ref_key => size += c.extent_data_ref_size,
                 c.shared_data_ref_key => size += 12,
                 else => {},
@@ -141,7 +141,7 @@ pub const ExtentItem = struct {
             b[pos] = r.ref_type;
             pos += 1;
             switch (r.ref_type) {
-                c.tree_block_ref_key, c.shared_block_ref_key => {
+                c.extent_owner_ref_key, c.tree_block_ref_key, c.shared_block_ref_key => {
                     std.mem.writeInt(u64, b[pos..][0..8], r.offset, .little);
                     pos += 8;
                 },

@@ -60,6 +60,13 @@ func (fs *FS) CloneFile(srcPath, dstPath string) error {
 			fs.rollbackFailedCommitLocked()
 			return nil
 		}
+		if curDstIn, err := t.getInodeTx(dstTree, dstIno); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return err
+		} else if curDstIn.Flags&InodeROVerity != 0 {
+			fs.rollbackFailedCommitLocked()
+			return fmt.Errorf("%w: destination %s is protected by fs-verity", ErrReadOnlyFS, dstPath)
+		}
 		if err := t.truncateInodeTx(parent.subvolID, dstTree, dstIno, 0, now); err != nil {
 			fs.rollbackFailedCommitLocked()
 			return err
@@ -196,6 +203,9 @@ func (t *tx) cloneRangeInoTx(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dstOf
 	}
 	if dstInode.IsDir() {
 		return ErrIsDir
+	}
+	if dstInode.Flags&InodeROVerity != 0 {
+		return fmt.Errorf("%w: destination inode %d is protected by fs-verity", ErrReadOnlyFS, dstIno)
 	}
 
 	// Btrfs requires source and destination of a reflink to share the same NODATASUM flag

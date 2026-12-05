@@ -1,6 +1,41 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("constants.zig");
+const cpu_features = @import("cpu_features.zig");
+pub const hash_backend = @import("backend_options").hash_backend;
+
+extern fn XXH64([*]const u8, usize, u64) u64;
+extern fn btrfs_sha256_pages_avx2(*const [8][4096]u8, *[8][32]u8) void;
+
+const HashBackend = switch (hash_backend) {
+    .builtin => std.hash.XxHash64,
+    .oss => struct {
+        fn hash(seed: u64, bytes: []const u8) u64 {
+            return XXH64(bytes.ptr, bytes.len, seed);
+        }
+    },
+};
+
+pub fn xxhash64(bytes: []const u8) u64 {
+    return HashBackend.hash(0, bytes);
+}
+
+pub fn sha256Pages(pages: []const [4096]u8, output: [][32]u8) void {
+    std.debug.assert(pages.len == output.len);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (pages.len >= 8 and cpu_features.get().avx2) {
+            while (i + 8 <= pages.len) : (i += 8) {
+                btrfs_sha256_pages_avx2(pages[i..][0..8], output[i..][0..8]);
+            }
+        }
+    }
+    sha256PagesScalar(pages[i..], output[i..]);
+}
+
+pub fn sha256PagesScalar(pages: []const [4096]u8, output: [][32]u8) void {
+    for (pages, output) |*page, *digest| std.crypto.hash.sha2.Sha256.hash(page, digest, .{});
+}
 
 const SwCrc32c = std.hash.crc.@"CRC-32/ISCSI";
 // Btrfs name / extent-data-ref hash uses raw CRC32C with reflected register initialized to ~1 (0xfffffffe) and no final inversion.
@@ -20,6 +55,34 @@ const stride_long: usize = 1024; // 3 * 1024 = 3072 B (optimal for 4 KiB sectors
 const stride_short: usize = 256; // 3 * 256 = 768 B
 const long_shift_table = genShiftTable(stride_long);
 const short_shift_table = genShiftTable(stride_short);
+
+fn foldFactor(comptime bytes: usize) u64 {
+    var crc: u32 = 1;
+    for (0..(bytes - 8) * 8) |_| crc = (crc >> 1) ^ (if (crc & 1 != 0) crc32c_poly else 0);
+    return crc;
+}
+
+inline fn foldCrc(comptime stride: usize, crc0: u64, crc1: u64, crc2: u64) u64 {
+    @setEvalBranchQuota(100000);
+    const V = @Vector(2, u64);
+    var a: V = .{ crc0, 0 };
+    var b: V = .{ crc1, 0 };
+    asm ("pclmulqdq $0, %[factor], %[product]"
+        : [product] "+x" (a),
+        : [factor] "x" (@as(V, .{ comptime foldFactor(2 * stride), 0 })),
+    );
+    asm ("pclmulqdq $0, %[factor], %[product]"
+        : [product] "+x" (b),
+        : [factor] "x" (@as(V, .{ comptime foldFactor(stride), 0 })),
+    );
+    // CRC32Q reduces the combined product and supplies its last eight zero bytes.
+    var reduced: u64 = 0;
+    asm ("crc32q %[d], %[c]"
+        : [c] "+r" (reduced),
+        : [d] "r" ((a ^ b)[0]),
+    );
+    return reduced ^ crc2;
+}
 
 fn gf2Times(mat: *const [32]u32, vec: u32) u32 {
     var sum: u32 = 0;
@@ -79,30 +142,12 @@ inline fn shiftCrc(table: *const [4][256]u32, crc: u32) u32 {
         table[3][(crc >> 24) & 0xFF];
 }
 
-// 0 = undetected, 1 = software only, 2 = SSE4.2 available
-var sse42_state: std.atomic.Value(u8) = .init(0);
-
 pub fn hasHardwareCrc32c() bool {
-    if (comptime builtin.cpu.arch != .x86_64) return false;
-    if (comptime builtin.cpu.has(.x86, .sse4_2)) return true;
-
-    const cached = sse42_state.load(.acquire);
-    if (cached != 0) return cached == 2;
-
-    const ecx = asm volatile (
-        \\movl $1, %%eax
-        \\cpuid
-        : [_] "={ecx}" (-> u32),
-        :
-        : .{ .eax = true, .ebx = true, .edx = true }
-    );
-    const supported = (ecx & (@as(u32, 1) << 20)) != 0;
-    sse42_state.store(if (supported) 2 else 1, .release);
-    return supported;
+    return builtin.cpu.arch == .x86_64 and cpu_features.get().sse4_2;
 }
 
 /// Computes raw reflected CRC-32C starting from register value `init_raw` using 3-way parallel SSE4.2 crc32q.
-fn crc32cRawHw(init_raw: u32, input: []const u8) u32 {
+fn crc32cRawHw(init_raw: u32, input: []const u8, comptime fold: bool) u32 {
     if (comptime builtin.cpu.arch != .x86_64) unreachable;
     var crc0: u64 = init_raw;
     var next = input;
@@ -134,8 +179,7 @@ fn crc32cRawHw(init_raw: u32, input: []const u8) u32 {
             );
             ptr += 1;
         }
-        crc0 = shiftCrc(&long_shift_table, @truncate(crc0)) ^ crc1;
-        crc0 = shiftCrc(&long_shift_table, @truncate(crc0)) ^ crc2;
+        crc0 = if (fold) foldCrc(stride_long, crc0, crc1, crc2) else shiftCrc(&long_shift_table, @truncate(shiftCrc(&long_shift_table, @truncate(crc0)) ^ crc1)) ^ crc2;
         next = next[stride_long * 3 ..];
     }
 
@@ -158,8 +202,7 @@ fn crc32cRawHw(init_raw: u32, input: []const u8) u32 {
             );
             ptr += 1;
         }
-        crc0 = shiftCrc(&short_shift_table, @truncate(crc0)) ^ crc1;
-        crc0 = shiftCrc(&short_shift_table, @truncate(crc0)) ^ crc2;
+        crc0 = if (fold) foldCrc(stride_short, crc0, crc1, crc2) else shiftCrc(&short_shift_table, @truncate(shiftCrc(&short_shift_table, @truncate(crc0)) ^ crc1)) ^ crc2;
         next = next[stride_short * 3 ..];
     }
 
@@ -185,9 +228,20 @@ fn crc32cRawHw(init_raw: u32, input: []const u8) u32 {
 
 pub inline fn crc32c(data: []const u8) u32 {
     if (comptime builtin.cpu.arch == .x86_64) {
-        if (hasHardwareCrc32c()) {
-            return ~crc32cRawHw(0xffffffff, data);
+        const features = cpu_features.get();
+        if (features.sse4_2) {
+            return if (data.len >= stride_short * 3 and features.pclmulqdq)
+                ~crc32cRawHw(0xffffffff, data, true)
+            else
+                ~crc32cRawHw(0xffffffff, data, false);
         }
+    }
+    return SwCrc32c.hash(data);
+}
+
+pub fn crc32cTableCombine(data: []const u8) u32 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (hasHardwareCrc32c()) return ~crc32cRawHw(0xffffffff, data, false);
     }
     return SwCrc32c.hash(data);
 }
@@ -235,7 +289,7 @@ pub fn computeCsum(csum_type: u16, data: []const u8) CsumError!ComputedCsum {
             return .{ .bytes = out, .len = 4 };
         },
         c.csum_type_xxhash => {
-            const sum = std.hash.XxHash64.hash(0, data);
+            const sum = xxhash64(data);
             std.mem.writeInt(u64, out[0..8], sum, .little);
             return .{ .bytes = out, .len = 8 };
         },
@@ -278,11 +332,26 @@ fn crc32cRawSw(init_raw: u32, data: []const u8) u32 {
     return crc;
 }
 
+/// Computes raw reflected CRC-32C starting from `init_raw` with no final inversion.
+/// Used by Linux `btrfs-stream` command framing (`init_raw = 0`) and Btrfs hashes.
+pub fn crc32cRaw(init_raw: u32, data: []const u8) u32 {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        const features = cpu_features.get();
+        if (features.sse4_2) {
+            return if (data.len >= stride_short * 3 and features.pclmulqdq)
+                crc32cRawHw(init_raw, data, true)
+            else
+                crc32cRawHw(init_raw, data, false);
+        }
+    }
+    return crc32cRawSw(init_raw, data);
+}
+
 /// Computes the Btrfs DIR_ITEM / XATTR name hash: raw crc32c(~1, name) without final invert.
 pub fn nameHash(name: []const u8) u64 {
     if (comptime builtin.cpu.arch == .x86_64) {
         if (hasHardwareCrc32c()) {
-            return crc32cRawHw(0xfffffffe, name);
+            return crc32cRawHw(0xfffffffe, name, false);
         }
     }
     return SwBtrfsRawCrc32c.hash(name);
@@ -294,7 +363,7 @@ pub fn extrefHash(parent_ino: u64, name: []const u8) u64 {
     const seed: u32 = @truncate(parent_ino);
     if (comptime builtin.cpu.arch == .x86_64) {
         if (hasHardwareCrc32c()) {
-            return crc32cRawHw(seed, name);
+            return crc32cRawHw(seed, name, false);
         }
     }
     return crc32cRawSw(seed, name);
@@ -310,12 +379,12 @@ pub fn extentDataRefHash(root: u64, objectid: u64, offset: u64) u64 {
     std.mem.writeInt(u64, tail_buf[8..16], offset, .little);
 
     const hi: u32 = if (comptime builtin.cpu.arch == .x86_64)
-        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &root_buf) else crc32cRawSw(0xffffffff, &root_buf))
+        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &root_buf, false) else crc32cRawSw(0xffffffff, &root_buf))
     else
         crc32cRawSw(0xffffffff, &root_buf);
 
     const lo: u32 = if (comptime builtin.cpu.arch == .x86_64)
-        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &tail_buf) else crc32cRawSw(0xffffffff, &tail_buf))
+        (if (hasHardwareCrc32c()) crc32cRawHw(0xffffffff, &tail_buf, false) else crc32cRawSw(0xffffffff, &tail_buf))
     else
         crc32cRawSw(0xffffffff, &tail_buf);
 
@@ -350,11 +419,28 @@ test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
     for (&buf, 0..) |*b, i| b.* = @truncate((i *% 131) +% 17);
     const lengths = [_]usize{ 0, 1, 3, 7, 8, 9, 15, 31, 64, 255, 767, 768, 769, 1024, 3071, 3072, 3073, 4096, 8192, 16352 };
     for (lengths) |len| {
+        try std.testing.expectEqual(std.hash.XxHash64.hash(0, buf[0..len]), xxhash64(buf[0..len]));
         for ([_]usize{ 0, 1, 3, 5, 7 }) |skew| {
             if (skew + len > buf.len) continue;
             const s = buf[skew .. skew + len];
             try std.testing.expectEqual(SwCrc32c.hash(s), crc32c(s));
+            try std.testing.expectEqual(SwCrc32c.hash(s), crc32cTableCombine(s));
             try std.testing.expectEqual(@as(u64, SwBtrfsRawCrc32c.hash(s)), nameHash(s));
         }
+    }
+}
+
+test "4 KiB SHA-256 batch matches independent hashes, including the partial batch" {
+    var pages: [11][4096]u8 = undefined;
+    for (&pages, 0..) |*page, i| {
+        var random = std.Random.DefaultPrng.init(i);
+        random.random().bytes(page);
+    }
+    var got: [pages.len][32]u8 = undefined;
+    sha256Pages(&pages, &got);
+    for (&pages, got) |*page, digest| {
+        var want: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(page, &want, .{});
+        try std.testing.expectEqual(want, digest);
     }
 }

@@ -106,6 +106,9 @@ public sealed partial class BtrfsFileSystem
             if (tx.BaseSnap.HasUuidTree)
                 AddUuidTreeEntryTx(tx, newUuid, newSubvolId);
 
+            if (tx.HasActiveSimpleQuota)
+                EnsureQgroupEntriesTx(tx, newSubvolId);
+
             tx.RecordSubvolAddedOrUpdated(newSubvolId, newRi);
             tx.RecordSubvolLinkAdded(new SubvolLinkKey(parent.SubvolId, parent.Ino, name), newSubvolId);
             createdId = newSubvolId;
@@ -239,6 +242,9 @@ public sealed partial class BtrfsFileSystem
             if (tx.BaseSnap.HasUuidTree)
                 AddUuidTreeEntryTx(tx, newUuid, newSubvolId);
 
+            if (tx.HasActiveSimpleQuota)
+                EnsureQgroupEntriesTx(tx, newSubvolId);
+
             tx.RecordSubvolAddedOrUpdated(newSubvolId, snapRi);
             tx.RecordSubvolLinkAdded(new SubvolLinkKey(dstParent.SubvolId, dstParent.Ino, dstName), newSubvolId);
             snapId = newSubvolId;
@@ -343,6 +349,117 @@ public sealed partial class BtrfsFileSystem
             rootTree.Put(rootKey, ri.Marshal());
             tx.RecordSubvolAddedOrUpdated(r.SubvolId, ri);
         }, forceSync: Options.SyncMode);
+    }
+
+    public (ulong Id, string Path) GetDefaultSubvolume()
+    {
+        var snap = CurrentSnapshot();
+        ulong id = snap.DefaultSubvol;
+        if (id == BtrfsConstants.FsTreeObjectId)
+            return (id, "(FS_TREE)");
+        var match = ListSubvolumes().FirstOrDefault(s => s.Id == id);
+        return (id, string.IsNullOrEmpty(match.Path) ? $"subvol-{id}" : match.Path);
+    }
+
+    public ulong SetDefaultSubvolume(string idOrPath)
+    {
+        if (string.IsNullOrWhiteSpace(idOrPath))
+            throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs: default subvolume target cannot be empty");
+
+        string trimmed = idOrPath.Trim();
+        if (ulong.TryParse(trimmed, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out ulong numericId))
+        {
+            SetDefaultSubvolume(numericId);
+            return numericId;
+        }
+
+        // Resolve subvolume path relative to FS_TREE root (5), then fallback to current default subvol.
+        var snap = CurrentSnapshot();
+        ulong targetId;
+        if (trimmed is "/" or "(FS_TREE)")
+        {
+            targetId = BtrfsConstants.FsTreeObjectId;
+        }
+        else
+        {
+            try
+            {
+                var r = ResolvePathSnap(snap, BtrfsConstants.FsTreeObjectId, trimmed);
+                if (r.IsEmptySubvolStub || !snap.Subvols.TryGetValue(r.SubvolId, out var svRi) || r.Ino != svRi.RootDirId)
+                    throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: not a subvolume root: {idOrPath}");
+                targetId = r.SubvolId;
+            }
+            catch (BtrfsException) when (snap.DefaultSubvol != BtrfsConstants.FsTreeObjectId)
+            {
+                var r = ResolvePathSnap(snap, snap.DefaultSubvol, trimmed);
+                if (r.IsEmptySubvolStub || !snap.Subvols.TryGetValue(r.SubvolId, out var svRi) || r.Ino != svRi.RootDirId)
+                    throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: not a subvolume root: {idOrPath}");
+                targetId = r.SubvolId;
+            }
+        }
+
+        SetDefaultSubvolume(targetId);
+        return targetId;
+    }
+
+    public void SetDefaultSubvolume(ulong subvolId)
+    {
+        if (ReadOnly)
+            throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
+        Flush();
+
+        RunTx(tx =>
+        {
+            if (!tx.BaseSnap.Subvols.ContainsKey(subvolId))
+                throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs: subvolume {subvolId} not found");
+
+            var rootTree = tx.Tree(BtrfsConstants.RootTreeObjectId);
+            ulong dirObjId = tx.BaseSnap.Sb.RootDirObjectId;
+            ulong defHash = Checksums.NameHash("default"u8);
+            var key = new DiskKey(dirObjId, BtrfsConstants.DirItemKey, defHash);
+
+            List<DirItem> dis = rootTree.TryGet(key, out var existing) ? DirItem.ParseAll(existing.Span) : [];
+            var defEntry = new DirItem
+            {
+                Location = new DiskKey(subvolId, BtrfsConstants.RootItemKey, ulong.MaxValue),
+                TransId = 0,
+                Type = BtrfsConstants.FtDir,
+                Name = "default",
+            };
+
+            bool replaced = false;
+            for (int i = 0; i < dis.Count; i++)
+            {
+                if (dis[i].Name == "default")
+                {
+                    dis[i] = defEntry;
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                dis.Add(defEntry);
+
+            rootTree.Put(key, DirItem.MarshalAll(dis));
+            if (subvolId != BtrfsConstants.FsTreeObjectId)
+                tx.ExtraIncompatFlags |= BtrfsConstants.IncompatDefaultSubvol;
+            tx.UpdatedDefaultSubvol = subvolId;
+        }, forceSync: Options.SyncMode);
+    }
+
+    internal static void EnsureQgroupEntriesTx(BtrfsTransaction tx, ulong subvolId)
+    {
+        var qt = tx.Tree(BtrfsConstants.QuotaTreeObjectId);
+        var infoKey = new DiskKey(0, BtrfsConstants.QgroupInfoKey, subvolId);
+        if (!qt.TryGet(infoKey, out _))
+        {
+            qt.Put(infoKey, new QgroupInfoItem { Generation = tx.Gen }.Marshal());
+        }
+        var limKey = new DiskKey(0, BtrfsConstants.QgroupLimitKey, subvolId);
+        if (!qt.TryGet(limKey, out _))
+        {
+            qt.Put(limKey, new QgroupLimitItem().Marshal());
+        }
     }
 
     // --- Subvolume / Snapshot Internal Helpers ---

@@ -638,6 +638,15 @@ func (fs *FS) SubvolDelete(p string) error {
 		fs.rollbackFailedCommitLocked()
 		return err
 	}
+	var zeroUUID [16]byte
+	if fs.hasUUIDTree && liveTargetRI.ReceivedUUID != zeroUUID {
+		if uuidTree, uerr := t.tree(UUIDTreeObjectID); uerr == nil {
+			uk := UUIDKey(liveTargetRI.ReceivedUUID)
+			uk.Type = UUIDKeyReceivedSubvol
+			_, _ = uuidTree.Delete(uk)
+			t.uuidTreeDirty = true
+		}
+	}
 
 	// Ensure targetID isn't re-written by updateRootItem during commit.
 	delete(t.trees, targetID)
