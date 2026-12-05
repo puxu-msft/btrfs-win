@@ -123,13 +123,13 @@ public sealed class DeviceSet : IDisposable
     /// Opens a comma-separated device specification (and optionally scans <paramref name="scanDir"/> for
     /// peer member images sharing the same FSID) and assembles the complete multi-device pool.
     /// </summary>
-    public static DeviceSet Open(string deviceSpec, bool readOnly, string? scanDir = null)
+    public static DeviceSet Open(string deviceSpec, bool readOnly, string? scanDir = null, VhdxOpenOptions? vhdxOptions = null)
     {
         var paths = BlockDeviceFactory.SplitDeviceSpec(deviceSpec);
-        return Open(paths, readOnly, scanDir);
+        return Open(paths, readOnly, scanDir, vhdxOptions);
     }
 
-    public static DeviceSet Open(IReadOnlyList<string> paths, bool readOnly, string? scanDir = null)
+    public static DeviceSet Open(IReadOnlyList<string> paths, bool readOnly, string? scanDir = null, VhdxOpenOptions? vhdxOptions = null)
     {
         if (paths.Count == 0)
             throw new ArgumentException("btrfs: at least one device path is required", nameof(paths));
@@ -144,7 +144,7 @@ public sealed class DeviceSet : IDisposable
                 string key = BlockDeviceFactory.IsRawDevicePath(rawPath) ? rawPath : Path.GetFullPath(rawPath);
                 if (!openedFullPaths.Add(key))
                     continue;
-                opened.Add((BlockDeviceFactory.Open(rawPath, readOnly), rawPath));
+                opened.Add((BlockDeviceFactory.Open(rawPath, readOnly, vhdxOptions), rawPath));
             }
 
             // Determine target FSID and expected NumDevices from first device.
@@ -173,7 +173,7 @@ public sealed class DeviceSet : IDisposable
                         var fi = new FileInfo(full);
                         if (fi.Length < BtrfsConstants.SuperblockOffset0 + BtrfsConstants.SuperblockSize)
                             continue;
-                        probe = BlockDeviceFactory.Open(full, readOnly);
+                        probe = BlockDeviceFactory.Open(full, readOnly, vhdxOptions);
                         var candSb = BtrfsFileSystem.ReadBestSuperblock(probe);
                         if (candSb.Fsid.AsSpan().SequenceEqual(firstSb.Fsid) && knownIds.Add(candSb.DevItem.DevId))
                         {

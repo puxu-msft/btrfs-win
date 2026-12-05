@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const bw = @import("btrfs_win");
 const blockdev = bw.blockdev;
+const vhdx = bw.vhdx;
 const btrfs = bw.btrfs;
 
 extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) i32;
@@ -165,6 +166,67 @@ fn benchBackends(alloc: std.mem.Allocator, out: *Io.Writer) !void {
     }
 }
 
+fn benchVhdxLog(alloc: std.mem.Allocator, io: Io, out: *Io.Writer) !void {
+    try Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-vhdx-bench");
+    const mib: u64 = 1024 * 1024;
+    const disk_size: u64 = 128 * mib;
+    const block_count: usize = 32; // 32 x 2 MiB = 64 MiB newly allocated blocks (32 BAT allocations)
+    const block_stride: u64 = 2 * mib;
+
+    const chunk_64k = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(chunk_64k);
+    fillPattern(chunk_64k, 0x56484458);
+
+    try out.print("=== [MS-VHDX] Dynamic Block-Alloc Write Microbenchmark ({d} x 2 MiB = {d} MiB) ===\n", .{
+        block_count,
+        block_count * 2,
+    });
+
+    inline for (.{ .{ "default (log=off)", false }, .{ "-vhdx-log (log=on) ", true } }) |mode| {
+        const label = mode[0];
+        const use_log = mode[1];
+        const path = if (use_log) "..\\tmp\\zig-vhdx-bench\\bench_log_on.vhdx" else "..\\tmp\\zig-vhdx-bench\\bench_log_off.vhdx";
+        defer Io.Dir.cwd().deleteFile(io, path) catch {};
+
+        try vhdx.create(alloc, path, disk_size, false, true);
+
+        // 1. Metadata-heavy allocation path: 32 x 64 KiB writes touching 32 distinct 2 MiB blocks (triggers 32 BAT allocations)
+        const t_alloc = Timer.begin();
+        {
+            var d = try vhdx.VhdxDevice.openWithOptions(alloc, path, false, .{ .enable_log_journal = use_log });
+            defer d.close();
+            const dev = d.device();
+            for (0..block_count) |i| {
+                _ = try dev.writeAt(chunk_64k, @as(u64, i) * block_stride);
+            }
+            try dev.sync();
+        }
+        const alloc_sec = t_alloc.elapsedSec();
+
+        // 2. Steady-state overwrite path on already-allocated blocks: 32 MiB sequential (512 x 64 KiB) + sync
+        const t_seq = Timer.begin();
+        {
+            var d = try vhdx.VhdxDevice.openWithOptions(alloc, path, false, .{ .enable_log_journal = use_log });
+            defer d.close();
+            const dev = d.device();
+            for (0..512) |i| {
+                _ = try dev.writeAt(chunk_64k, @as(u64, i) * chunk_64k.len);
+            }
+            try dev.sync();
+        }
+        const seq_sec = t_seq.elapsedSec();
+
+        try out.print("  {s} | 32-blk BAT alloc+sync: {d:7.2} ms ({d:6.2} ms/blk) | 32 MiB overwrite+sync: {d:7.2} ms ({d:7.1} MiB/s)\n", .{
+            label,
+            alloc_sec * 1000.0,
+            (alloc_sec * 1000.0) / @as(f64, @floatFromInt(block_count)),
+            seq_sec * 1000.0,
+            32.0 / seq_sec,
+        });
+    }
+    Io.Dir.cwd().deleteDir(io, "..\\tmp\\zig-vhdx-bench") catch {};
+}
+
 pub fn main(init: std.process.Init) !void {
     const alloc = init.gpa;
     const io = init.io;
@@ -175,6 +237,11 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "-backends")) {
         try benchBackends(alloc, out);
+        try out.flush();
+        return;
+    }
+    if (args.len == 2 and std.mem.eql(u8, args[1], "-vhdx-log")) {
+        try benchVhdxLog(alloc, io, out);
         try out.flush();
         return;
     }

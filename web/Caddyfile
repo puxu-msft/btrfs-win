@@ -1,0 +1,28 @@
+# Btrfs-Win 独立前端托管配置（Caddy v2）
+# 默认仅绑定本机环回 127.0.0.1:8080（支持 http://127.0.0.1:8080 与 http://localhost:8080），
+# 可通过环境变量覆盖：BTRFS_UI_BIND / BTRFS_UI_LISTEN / BTRFS_API_UPSTREAM / BTRFS_UI_ROOT
+{
+	auto_https off
+	default_bind {$BTRFS_UI_BIND:127.0.0.1}
+}
+
+http://{$BTRFS_UI_LISTEN::8080} {
+	handle /api/* {
+		reverse_proxy {$BTRFS_API_UPSTREAM:127.0.0.1:8787} {
+			flush_interval -1
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 0
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	handle {
+		encode zstd gzip
+		root * {$BTRFS_UI_ROOT:./dist}
+		try_files {path} /index.html
+		file_server
+	}
+}

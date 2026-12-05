@@ -8,7 +8,20 @@ import (
 	"strings"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
+	"github.com/puxu/btrfs-win/go/pkg/vhdx"
 )
+
+// openBlockPath opens a raw disk/partition, a VHDX 1.0 container, or a regular image file.
+func openBlockPath(path string, readOnly bool) (blockdev.Device, error) {
+	return openBlockPathWithOptions(path, readOnly, vhdx.OpenOptions{})
+}
+
+func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOptions) (blockdev.Device, error) {
+	if vhdx.IsVHDXPath(path) || vhdx.HasVHDXSignature(path) {
+		return vhdx.OpenDeviceWithOptions(path, readOnly, vhdxOpts)
+	}
+	return blockdev.Open(path, readOnly)
+}
 
 // DeviceMember pairs an open block device with its Btrfs DEV_ITEM metadata and latest superblock.
 type DeviceMember struct {
@@ -155,6 +168,11 @@ func SplitDevicePaths(spec string) []string {
 // OpenDevices opens one or more comma-separated device paths, optionally scanning scanDir
 // for additional member images sharing the same Btrfs FSID.
 func OpenDevices(spec string, scanDir string, readOnly bool) ([]blockdev.Device, error) {
+	return OpenDevicesWithOptions(spec, scanDir, readOnly, vhdx.OpenOptions{})
+}
+
+// OpenDevicesWithOptions is like OpenDevices but forwards explicit VHDX open options (such as EnableWriteLog).
+func OpenDevicesWithOptions(spec string, scanDir string, readOnly bool, vhdxOpts vhdx.OpenOptions) ([]blockdev.Device, error) {
 	paths := SplitDevicePaths(spec)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("btrfs: empty device specification")
@@ -173,7 +191,7 @@ func OpenDevices(spec string, scanDir string, readOnly bool) ([]blockdev.Device,
 	}
 
 	for i, p := range paths {
-		d, err := blockdev.Open(p, readOnly)
+		d, err := openBlockPathWithOptions(p, readOnly, vhdxOpts)
 		if err != nil {
 			closeAll()
 			return nil, err
@@ -221,7 +239,7 @@ func OpenDevices(spec string, scanDir string, readOnly bool) ([]blockdev.Device,
 			if err != nil || info.Size() < SuperblockOffset0+SuperblockSize {
 				continue
 			}
-			probeDev, err := blockdev.Open(full, true)
+			probeDev, err := openBlockPath(full, true)
 			if err != nil {
 				continue
 			}
@@ -233,7 +251,7 @@ func OpenDevices(spec string, scanDir string, readOnly bool) ([]blockdev.Device,
 			if _, dup := seenDevID[sb.DevItem.DevID]; dup {
 				continue
 			}
-			d, err := blockdev.Open(full, readOnly)
+			d, err := openBlockPathWithOptions(full, readOnly, vhdxOpts)
 			if err != nil {
 				closeAll()
 				return nil, err

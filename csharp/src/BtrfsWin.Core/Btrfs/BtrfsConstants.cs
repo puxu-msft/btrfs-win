@@ -23,6 +23,7 @@ public static class BtrfsConstants
     public const ulong FreeSpaceTreeObjectId = 10;
     public const ulong BlockGroupTreeObjectId = 11;
     public const ulong RaidStripeTreeObjectId = 12;
+    public const ulong DataRelocTreeObjectId = unchecked((ulong)-9L); // 0xfffffffffffffff7
 
     public const ulong DevItemsObjectId = 1;
     public const ulong EmptySubvolDirObjectId = 2;

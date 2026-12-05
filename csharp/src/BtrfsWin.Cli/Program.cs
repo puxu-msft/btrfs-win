@@ -1,6 +1,7 @@
 using System.Globalization;
 using BtrfsWin.Core.BlockDev;
 using BtrfsWin.Core.Btrfs;
+using BtrfsWin.Core.Web;
 using BtrfsWin.Core.WinFsp;
 
 namespace BtrfsWin.Cli;
@@ -44,7 +45,11 @@ internal static class Program
                 "receive" => CmdReceive(rest),
                 "quota" => CmdQuota(rest),
                 "verity" => CmdVerity(rest),
+                "mkfs" => CmdMkfs(rest),
+                "vhdx" => CmdVhdx(rest),
+                "defender" => CmdDefender(rest),
                 "mount" => CmdMount(rest),
+                "ui" or "api" => CmdUi(rest),
                 _ => UsageError(),
             };
         }
@@ -95,7 +100,11 @@ internal static class Program
         Console.Error.WriteLine("  receive <devices> <target_dir> <infile|->");
         Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
         Console.Error.WriteLine("  verity enable <devices> <path> | verity measure <devices> <path>");
-        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
+        Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>");
+        Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
+        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
 
     private static string[] ExtractScanDir(string[] args, out string? scanDir)
@@ -854,6 +863,7 @@ internal static class Program
         bool ro = false;
         bool syncMode = false;
         bool discard = false;
+        bool vhdxLog = false;
         bool debug = false;
         byte compression = BtrfsConstants.CompressNone;
         string volName = string.Empty;
@@ -867,6 +877,7 @@ internal static class Program
             if (a is "-ro" or "--ro") ro = true;
             else if (a is "-sync" or "--sync") syncMode = true;
             else if (a is "-discard" or "--discard") discard = true;
+            else if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
             else if (a is "-debug" or "--debug") debug = true;
             else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp)) compression = BtrfsOptions.ParseCompression(comp);
             else if (TryFlagVal(args, ref i, "-volname", "--volname", out string v)) volName = v;
@@ -884,12 +895,13 @@ internal static class Program
         }
 
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
 
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
 
-        using var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir);
+        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !ro && vhdxLog };
+        using var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions
         {
             SyncMode = syncMode,
@@ -964,6 +976,286 @@ internal static class Program
             Console.CancelKeyPress -= cancelHandler;
             try { waitTask.Wait(TimeSpan.FromSeconds(5)); } catch { }
             try { stopPollTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+        return 0;
+    }
+
+    private static int CmdMkfs(string[] args)
+    {
+        var opts = MkfsOptions.Default();
+        ulong sizeBytes = 0;
+        bool useVhdx = false;
+        bool vhdxFixed = false;
+        bool vhdxLog = false;
+        bool force = false;
+        var pos = new List<string>();
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (TryFlagVal(args, ref i, "-label", "--label", out string lbl)) opts.Label = lbl;
+            else if (TryFlagVal(args, ref i, "-csum", "--csum", out string cs)) opts.CsumType = BtrfsMkfs.ParseCsumType(cs);
+            else if (TryFlagVal(args, ref i, "-data", "--data", out string dp) || TryFlagVal(args, ref i, "-d", "--d", out dp))
+            {
+                opts.DataProfile = BtrfsOptions.ParseProfile(dp);
+                opts.HasDataProfile = true;
+            }
+            else if (TryFlagVal(args, ref i, "-metadata", "--metadata", out string mp) || TryFlagVal(args, ref i, "-m", "--m", out mp))
+            {
+                opts.MetadataProfile = BtrfsOptions.ParseProfile(mp);
+                opts.HasMetadataProfile = true;
+            }
+            else if (TryFlagVal(args, ref i, "-features", "--features", out string feat) || TryFlagVal(args, ref i, "-O", "--O", out feat))
+                BtrfsMkfs.ParseFeatures(feat, opts);
+            else if (TryFlagVal(args, ref i, "-sectorsize", "--sectorsize", out string ss))
+                opts.SectorSize = uint.Parse(ss, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-nodesize", "--nodesize", out string ns))
+                opts.NodeSize = uint.Parse(ns, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-size", "--size", out string sz))
+                sizeBytes = BtrfsMkfs.ParseByteSize(sz);
+            else if (a is "-vhdx" or "--vhdx") useVhdx = true;
+            else if (a is "-vhdx-fixed" or "--vhdx-fixed") vhdxFixed = true;
+            else if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
+            else if (a is "-force" or "--force" or "-f") force = true;
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a.StartsWith('-'))
+                throw new ArgumentException($"unknown mkfs flag: {a}");
+            else
+                pos.Add(a);
+        }
+
+        if (pos.Count != 1)
+            throw new ArgumentException("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
+
+        string[] paths = BlockDeviceFactory.SplitDeviceSpec(pos[0]);
+        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = vhdxLog };
+        var rep = BtrfsMkfs.PrepareAndFormatPaths(paths, sizeBytes, useVhdx, vhdxFixed, force, opts, vhdxOpts);
+        Console.WriteLine(
+            $"mkfs: fsid={BtrfsFormatting.FormatUuid(rep.Fsid)} label=\"{rep.Label}\" devices={rep.NumDevices} " +
+            $"total={rep.TotalBytes} used={rep.BytesUsed} csum={Checksums.CsumTypeName(rep.CsumType)} " +
+            $"sector={rep.SectorSize} node={rep.NodeSize} data={rep.DataProfile} meta={rep.MetaProfile} sys={rep.SysProfile} " +
+            $"compat_ro=0x{rep.CompatRoFlags:x} incompat=0x{rep.IncompatFlags:x}");
+        return 0;
+    }
+
+    private static int CmdVhdx(string[] args)
+    {
+        if (args.Length < 1)
+            throw new ArgumentException("usage: vhdx <diff [-force] <parent.vhdx> <child.avhdx> | compact <file.vhdx>>");
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        string[] rest = args[1..];
+
+        switch (sub)
+        {
+            case "diff":
+            {
+                bool force = false;
+                var pos = new List<string>();
+                for (int i = 0; i < rest.Length; i++)
+                {
+                    string a = rest[i];
+                    if (a is "-force" or "--force" or "-f") force = true;
+                    else if (a == "--")
+                    {
+                        for (int j = i + 1; j < rest.Length; j++) pos.Add(rest[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown vhdx diff flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+                if (pos.Count != 2)
+                    throw new ArgumentException("usage: vhdx diff [-force] <parent.vhdx> <child.avhdx>");
+
+                VhdxNative.CreateDifferencing(pos[0], pos[1], overwrite: force);
+                using var child = VhdxBlockDevice.Open(pos[1], readOnly: true);
+                Console.WriteLine(
+                    $"vhdx diff: created '{Path.GetFullPath(pos[1])}' -> parent '{child.ParentPath}' " +
+                    $"(virtual_size={child.Size} block_size={child.BlockSize} sector_size={child.SectorSize})");
+                return 0;
+            }
+            case "compact":
+            {
+                bool vhdxLog = false;
+                var pos = new List<string>();
+                for (int i = 0; i < rest.Length; i++)
+                {
+                    string a = rest[i];
+                    if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
+                    else if (a == "--")
+                    {
+                        for (int j = i + 1; j < rest.Length; j++) pos.Add(rest[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown vhdx compact flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+                if (pos.Count != 1)
+                    throw new ArgumentException("usage: vhdx compact [-vhdx-log] <file.vhdx>");
+
+                var rep = VhdxBlockDevice.Compact(pos[0], new VhdxOpenOptions { EnableWriteLog = vhdxLog });
+                Console.WriteLine(
+                    $"vhdx compact: old_bytes={rep.OldFileBytes} new_bytes={rep.NewFileBytes} " +
+                    $"reclaimed={rep.BytesReclaimed} zero_blocks_freed={rep.ZeroBlocksFreed} blocks_relocated={rep.BlocksRelocated}");
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"unknown vhdx subcommand '{sub}' (expected diff|compact)");
+        }
+    }
+
+    private static int CmdDefender(string[] args)
+    {
+        if (args.Length < 1)
+            throw new ArgumentException("usage: defender <status | add -confirm [-process] <target> | remove [-process] <target>>");
+
+        string sub = args[0].Trim().ToLowerInvariant();
+        string[] rest = args[1..];
+        var mgr = WindowsDefenderManager.Default;
+
+        switch (sub)
+        {
+            case "status":
+            {
+                if (rest.Length != 0)
+                    throw new ArgumentException("usage: defender status");
+                var st = mgr.GetStatus();
+                Console.WriteLine($"Available:                  {st.Available}");
+                Console.WriteLine($"IsAdmin:                    {st.IsAdmin}");
+                Console.WriteLine($"CanManage:                  {st.CanManage}");
+                Console.WriteLine($"AntivirusEnabled:           {st.AntivirusEnabled}");
+                Console.WriteLine($"RealTimeProtectionEnabled:  {st.RealTimeProtectionEnabled}");
+                Console.WriteLine($"TamperProtected:            {st.TamperProtected}");
+                Console.WriteLine($"ExclusionPaths ({st.ExclusionPaths.Count}):" + (st.ExclusionPaths.Count == 0 ? " (none)" : ""));
+                foreach (string p in st.ExclusionPaths)
+                    Console.WriteLine($"  - {p}");
+                Console.WriteLine($"ExclusionProcesses ({st.ExclusionProcesses.Count}):" + (st.ExclusionProcesses.Count == 0 ? " (none)" : ""));
+                foreach (string p in st.ExclusionProcesses)
+                    Console.WriteLine($"  - {p}");
+                if (!string.IsNullOrEmpty(st.Error))
+                    Console.WriteLine($"Error:                      {st.Error}");
+                return 0;
+            }
+            case "add":
+            case "remove":
+            {
+                bool confirm = false;
+                bool isProcess = false;
+                var pos = new List<string>();
+                for (int i = 0; i < rest.Length; i++)
+                {
+                    string a = rest[i];
+                    if (a is "-confirm" or "--confirm") confirm = true;
+                    else if (a is "-process" or "--process") isProcess = true;
+                    else if (a == "--")
+                    {
+                        for (int j = i + 1; j < rest.Length; j++) pos.Add(rest[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown defender {sub} flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+
+                if (pos.Count != 1)
+                    throw new ArgumentException(sub == "add"
+                        ? "usage: defender add -confirm [-process] <target>"
+                        : "usage: defender remove [-process] <target>");
+
+                string kind = isProcess ? "process" : "path";
+                var resp = mgr.ApplyExclusion(sub, kind, pos[0], confirmed: confirm);
+                string verb = sub == "add" ? "Added" : "Removed";
+                Console.WriteLine($"{verb} Windows Defender {resp.Kind} exclusion: {resp.Target}");
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"unknown defender subcommand '{sub}' (expected status|add|remove)");
+        }
+    }
+
+    private static int CmdUi(string[] args)
+    {
+        string listenAddr = "127.0.0.1:8787";
+        string? stateFile = null;
+        string? readyFile = null;
+        string? stopFile = null;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (TryFlagVal(args, ref i, "-listen", "--listen", out string l)) listenAddr = l;
+            else if (TryFlagVal(args, ref i, "-state-file", "--state-file", out string sf)) stateFile = sf;
+            else if (TryFlagVal(args, ref i, "-ready-file", "--ready-file", out string rf)) readyFile = rf;
+            else if (TryFlagVal(args, ref i, "-stop-file", "--stop-file", out string stf)) stopFile = stf;
+            else if (TryFlagVal(args, ref i, "-web-dir", "--web-dir", out _)) { /* Static frontend is hosted externally via Caddy */ }
+            else if (a is "-open" or "--open") { /* Browser launch handled externally */ }
+            else
+                throw new ArgumentException($"unknown ui flag: {a}");
+        }
+
+        using var cp = new BtrfsControlPlane(new WebControlPlaneOptions
+        {
+            ListenAddr = listenAddr,
+            StateFilePath = stateFile,
+        });
+        cp.Start();
+
+        if (!string.IsNullOrEmpty(readyFile))
+        {
+            string tmp = readyFile + ".tmp";
+            File.WriteAllText(tmp, $"http://{cp.BoundAddress}\n");
+            File.Move(tmp, readyFile, overwrite: true);
+        }
+
+        Console.WriteLine($"btrfs-win C# API control plane listening on http://{cp.BoundAddress} (state: {cp.Store.StateFilePath}). Press Ctrl+C to stop.");
+        Console.Out.Flush();
+
+        using var exitSignal = new ManualResetEventSlim(false);
+        ConsoleCancelEventHandler cancelHandler = (_, e) =>
+        {
+            e.Cancel = true;
+            Console.WriteLine("Shutting down API control plane and unmounting active mounts...");
+            exitSignal.Set();
+        };
+        Console.CancelKeyPress += cancelHandler;
+
+        using var cts = new CancellationTokenSource();
+        Task? stopPollTask = null;
+        if (!string.IsNullOrEmpty(stopFile))
+        {
+            stopPollTask = Task.Run(() =>
+            {
+                while (!cts.IsCancellationRequested)
+                {
+                    if (File.Exists(stopFile))
+                    {
+                        exitSignal.Set();
+                        return;
+                    }
+                    Thread.Sleep(25);
+                }
+            });
+        }
+
+        try
+        {
+            exitSignal.Wait();
+        }
+        finally
+        {
+            cts.Cancel();
+            Console.CancelKeyPress -= cancelHandler;
+            try { stopPollTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            cp.Mounts.StopAll();
         }
         return 0;
     }

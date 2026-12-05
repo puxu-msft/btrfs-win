@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +18,9 @@ import (
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 	"github.com/puxu/btrfs-win/go/pkg/btrfs"
+	"github.com/puxu/btrfs-win/go/pkg/defender"
+	"github.com/puxu/btrfs-win/go/pkg/vhdx"
+	"github.com/puxu/btrfs-win/go/pkg/webui"
 	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
@@ -71,6 +78,14 @@ func main() {
 		err = cmdQuota(args)
 	case "verity":
 		err = cmdVerity(args)
+	case "mkfs":
+		err = cmdMkfs(args)
+	case "vhdx":
+		err = cmdVHDX(args)
+	case "defender":
+		err = cmdDefender(args)
+	case "ui", "api":
+		err = cmdUI(args)
 	case "mount":
 		err = cmdMount(args)
 	default:
@@ -115,7 +130,11 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  receive <devices> <target_dir_path> <infile|->")
 	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
 	fmt.Fprintln(os.Stderr, "  verity enable <devices> <path> | verity measure <devices> <path>")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
+	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
+	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
+	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> <mountpoint>")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
@@ -1043,11 +1062,324 @@ func cmdVerity(args []string) error {
 	}
 }
 
+func cmdMkfs(args []string) error {
+	fl := flag.NewFlagSet("mkfs", flag.ContinueOnError)
+	label := fl.String("label", "", "filesystem volume label (max 255 bytes)")
+	csumStr := fl.String("csum", "crc32c", "checksum algorithm: crc32c|xxhash|sha256|blake2")
+	dataStr := fl.String("data", "", "data RAID profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
+	metaStr := fl.String("metadata", "", "metadata RAID profile: dup|single|raid0|raid1|raid10|raid1c3|raid1c4")
+	features := fl.String("features", "", "comma-separated features (default: free-space-tree,no-holes,skinny-metadata; optional: block-group-tree,squota,mixed-bg,raid-stripe-tree, or ^feature)")
+	sectorSize := fl.Uint("sectorsize", 4096, "sector size in bytes (4096)")
+	nodeSize := fl.Uint("nodesize", 16384, "B-tree node size in bytes (4096..65536)")
+	sizeStr := fl.String("size", "", "size per new image/VHDX file (e.g. 128M, 1G, or bytes)")
+	useVHDX := fl.Bool("vhdx", false, "create and format Windows-native dynamic VHDX container(s)")
+	vhdxFixed := fl.Bool("vhdx-fixed", false, "create and format Windows-native fixed-size VHDX container(s)")
+	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (slower writes; default off)")
+	force := fl.Bool("force", false, "overwrite existing filesystem or image/VHDX file")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
+	}
+
+	paths := btrfs.SplitDevicePaths(rest[0])
+	if len(paths) == 0 {
+		return fmt.Errorf("mkfs: empty device list")
+	}
+
+	opts := btrfs.DefaultMkfsOptions()
+	opts.Label = *label
+	opts.SectorSize = uint32(*sectorSize)
+	opts.NodeSize = uint32(*nodeSize)
+
+	csumType, err := btrfs.ParseCsumType(*csumStr)
+	if err != nil {
+		return err
+	}
+	opts.CsumType = csumType
+
+	if *dataStr != "" {
+		dp, err := btrfs.ParseBlockGroupProfile(*dataStr)
+		if err != nil {
+			return err
+		}
+		opts.DataProfile = dp
+		opts.HasDataProfile = true
+	}
+	if *metaStr != "" {
+		mp, err := btrfs.ParseBlockGroupProfile(*metaStr)
+		if err != nil {
+			return err
+		}
+		opts.MetadataProfile = mp
+		opts.HasMetadataProfile = true
+	}
+	if err := btrfs.ParseMkfsFeatures(*features, &opts); err != nil {
+		return err
+	}
+
+	var sizeBytes uint64
+	if *sizeStr != "" {
+		sizeBytes, err = btrfs.ParseByteSize(*sizeStr)
+		if err != nil {
+			return err
+		}
+	}
+
+	rep, err := btrfs.PrepareAndFormatPathsWithOptions(paths, sizeBytes, *useVHDX, *vhdxFixed, *force, opts, vhdx.OpenOptions{
+		EnableWriteLog: *vhdxLog,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("mkfs: fsid=%s label=%q devices=%d total=%d used=%d csum=%s sector=%d node=%d data=%s meta=%s sys=%s compat_ro=0x%x incompat=0x%x\n",
+		btrfs.FormatUUID(rep.FSID), rep.Label, rep.NumDevices, rep.TotalBytes, rep.BytesUsed,
+		btrfs.CsumTypeName(rep.CsumType), rep.SectorSize, rep.NodeSize,
+		rep.DataProfile, rep.MetaProfile, rep.SysProfile, rep.CompatROFlags, rep.IncompatFlags)
+	return nil
+}
+
+func cmdVHDX(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	switch sub {
+	case "diff":
+		fl := flag.NewFlagSet("vhdx diff", flag.ContinueOnError)
+		force := fl.Bool("force", false, "overwrite existing child file")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: vhdx diff [-force] <parent.vhdx> <child.avhdx>")
+		}
+		if err := vhdx.CreateDifferencing(pos[0], pos[1], *force); err != nil {
+			return err
+		}
+		fmt.Printf("vhdx diff: created %q (parent=%q)\n", pos[1], pos[0])
+		return nil
+
+	case "compact":
+		fl := flag.NewFlagSet("vhdx compact", flag.ContinueOnError)
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 1 {
+			return fmt.Errorf("usage: vhdx compact <file.vhdx>")
+		}
+		rep, err := vhdx.Compact(pos[0])
+		if err != nil {
+			return err
+		}
+		fmt.Printf("vhdx compact: before=%d after=%d saved=%d blocks_reclaimed=%d blocks_moved=%d\n",
+			rep.BeforeBytes, rep.AfterBytes, rep.BeforeBytes-rep.AfterBytes, rep.BlocksReclaimed, rep.BlocksMoved)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown vhdx subcommand %q (expected diff|compact)", sub)
+	}
+}
+
+func cmdDefender(args []string) error {
+	return runDefenderCLI(defender.DefaultManager(), args, os.Stdout)
+}
+
+func runDefenderCLI(mgr *defender.Manager, args []string, out io.Writer) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+
+	switch sub {
+	case "status":
+		fl := flag.NewFlagSet("defender status", flag.ContinueOnError)
+		asJSON := fl.Bool("json", false, "output JSON")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		if len(fl.Args()) != 0 {
+			return fmt.Errorf("usage: defender status [-json]")
+		}
+		st := mgr.Status(context.Background())
+		if *asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		printDefenderStatus(out, st)
+		return nil
+
+	case "add", "remove":
+		confirm, isProcess, asJSON, positional, err := parseDefenderMutationArgs(sub, rest)
+		if err != nil {
+			return err
+		}
+		if len(positional) != 1 {
+			if sub == "add" {
+				return fmt.Errorf("usage: defender add -confirm [-process] [-json] <target>")
+			}
+			return fmt.Errorf("usage: defender remove [-process] [-json] <target>")
+		}
+		kind := "path"
+		if isProcess {
+			kind = "process"
+		}
+		res, err := mgr.ApplyExclusion(context.Background(), defender.ExclusionRequest{
+			Action:    sub,
+			Kind:      kind,
+			Target:    positional[0],
+			Confirmed: confirm,
+		})
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			enc := json.NewEncoder(out)
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		fmt.Fprintf(out, "defender %s: kind=%s target=%q ok=%v\n", res.Action, res.Kind, res.Target, res.OK)
+		printDefenderStatus(out, res.Status)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown defender subcommand %q (expected status|add|remove)", sub)
+	}
+}
+
+func parseDefenderMutationArgs(sub string, args []string) (confirm, isProcess, asJSON bool, positional []string, err error) {
+	endOfFlags := false
+	for _, a := range args {
+		if endOfFlags {
+			positional = append(positional, a)
+			continue
+		}
+		switch a {
+		case "--":
+			endOfFlags = true
+		case "-confirm", "--confirm":
+			confirm = true
+		case "-process", "--process":
+			isProcess = true
+		case "-json", "--json":
+			asJSON = true
+		default:
+			if strings.HasPrefix(a, "-") && a != "-" {
+				return false, false, false, nil, fmt.Errorf("unknown flag %q for defender %s", a, sub)
+			}
+			positional = append(positional, a)
+		}
+	}
+	return confirm, isProcess, asJSON, positional, nil
+}
+
+func printDefenderStatus(out io.Writer, st defender.Status) {
+	fmt.Fprintf(out, "Available:          %v\n", st.Available)
+	fmt.Fprintf(out, "IsAdmin:            %v\n", st.IsAdmin)
+	fmt.Fprintf(out, "AntivirusEnabled:   %v\n", st.AntivirusEnabled)
+	fmt.Fprintf(out, "RealTimeProtection: %v\n", st.RealTimeProtectionEnabled)
+	fmt.Fprintf(out, "TamperProtected:    %v\n", st.TamperProtected)
+	fmt.Fprintf(out, "CanManage:          %v\n", st.CanManage)
+	if len(st.ExclusionPaths) == 0 {
+		fmt.Fprintln(out, "ExclusionPaths:     (none)")
+	} else {
+		fmt.Fprintf(out, "ExclusionPaths:     %s\n", strings.Join(st.ExclusionPaths, ", "))
+	}
+	if len(st.ExclusionProcesses) == 0 {
+		fmt.Fprintln(out, "ExclusionProcesses: (none)")
+	} else {
+		fmt.Fprintf(out, "ExclusionProcesses: %s\n", strings.Join(st.ExclusionProcesses, ", "))
+	}
+	if st.Error != "" {
+		fmt.Fprintf(out, "Error:              %s\n", st.Error)
+	}
+}
+
+func defaultWebUIStateFile() string {
+	// Prefer <repo-root>/var/webui-volumes.json if running from repo checkout.
+	cwd, err := os.Getwd()
+	if err == nil {
+		cur := cwd
+		for i := 0; i < 4; i++ {
+			if st, serr := os.Stat(filepath.Join(cur, "var")); serr == nil && st.IsDir() {
+				return filepath.Join(cur, "var", "webui-volumes.json")
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+		return filepath.Join(cwd, "var", "webui-volumes.json")
+	}
+	return filepath.Join(os.TempDir(), "btrfs-win-webui-volumes.json")
+}
+
+func cmdUI(args []string) error {
+	fl := flag.NewFlagSet("ui", flag.ContinueOnError)
+	listen := fl.String("listen", "127.0.0.1:8787", "HTTP listen address (default 127.0.0.1:8787; use 0.0.0.0:8787 for LAN)")
+	stateFile := fl.String("state-file", "", "path to persisted volume registry JSON (default var/webui-volumes.json)")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	sf := *stateFile
+	if sf == "" {
+		sf = defaultWebUIStateFile()
+	}
+
+	srv, err := webui.NewServer(webui.Config{
+		ListenAddr: *listen,
+		StateFile:  sf,
+	})
+	if err != nil {
+		return err
+	}
+	defer srv.Close()
+
+	httpSrv := &http.Server{
+		Addr:    *listen,
+		Handler: srv.Handler(),
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	errCh := make(chan error, 1)
+	go func() {
+		fmt.Printf("btrfs-win Go REST API v1 control plane listening on http://%s (state=%s)\n", *listen, sf)
+		fmt.Printf("Serve web/dist separately with Caddy and proxy /api/* -> http://%s. Press Ctrl+C to stop.\n", *listen)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCh:
+		fmt.Println("\nShutting down control plane and unmounting active volumes...")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+		srv.Close()
+		return nil
+	}
+}
+
 func cmdMount(args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
 	ro := fl.Bool("ro", false, "mount read-only")
 	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
 	discardMode := fl.Bool("discard", false, "enable online discard/TRIM of freed extents after commit")
+	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (default off)")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	volName := fl.String("volname", "", "override Windows volume label")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
@@ -1059,7 +1391,7 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
 	}
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
 	if err != nil {
@@ -1071,7 +1403,9 @@ func cmdMount(args []string) error {
 		mountPoint = rest[1]
 	}
 
-	devs, err := btrfs.OpenDevices(src, *scanDir, *ro)
+	devs, err := btrfs.OpenDevicesWithOptions(src, *scanDir, *ro, vhdx.OpenOptions{
+		EnableWriteLog: *vhdxLog,
+	})
 	if err != nil {
 		return err
 	}

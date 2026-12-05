@@ -28,6 +28,7 @@ pub const block_group_tree_objectid: u64 = 11;
 pub const raid_stripe_tree_objectid: u64 = 12;
 
 pub const tree_log_objectid: u64 = ~@as(u64, 5); // -6 (root of log trees)
+pub const data_reloc_tree_objectid: u64 = ~@as(u64, 8); // -9 (DATA_RELOC_TREE)
 
 pub const dev_items_objectid: u64 = 1;
 pub const first_chunk_tree_objectid: u64 = 256;

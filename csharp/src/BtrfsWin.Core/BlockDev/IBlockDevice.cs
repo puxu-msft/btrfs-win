@@ -20,7 +20,7 @@ public static class BlockDeviceFactory
 {
     public const int DefaultSectorSize = 512;
 
-    public static IBlockDevice Open(string path, bool readOnly)
+    public static IBlockDevice Open(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null)
     {
         if (IsRawDevicePath(path))
         {
@@ -28,6 +28,8 @@ public static class BlockDeviceFactory
                 throw new PlatformNotSupportedException("Raw device paths are only supported on Windows.");
             return WindowsRawBlockDevice.Open(path, readOnly);
         }
+        if (VhdxBlockDevice.IsVhdxPath(path) || VhdxBlockDevice.HasVhdxSignature(path))
+            return VhdxBlockDevice.Open(path, readOnly, vhdxOptions);
         return FileBlockDevice.Open(path, readOnly);
     }
 

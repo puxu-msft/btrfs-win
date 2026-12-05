@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const vhdx = @import("vhdx.zig");
 
 pub const default_sector_size: usize = 512;
 
@@ -296,14 +297,27 @@ fn seekAndWriteExact(handle: HANDLE, data: []const u8, off: u64) Error!void {
     }
 }
 
-/// Owned handle wrapping either a FileDevice or WindowsRawDevice.
+/// Owned handle wrapping a FileDevice, WindowsRawDevice, or unprivileged VhdxDevice.
 pub const OpenedDevice = union(enum) {
     file: FileDevice,
     raw: WindowsRawDevice,
+    vhdx: vhdx.VhdxDevice,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) Error!OpenedDevice {
+        return openWithVhdxOptions(allocator, path, read_only, .{});
+    }
+
+    pub fn openWithVhdxOptions(
+        allocator: std.mem.Allocator,
+        path: []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+    ) Error!OpenedDevice {
         if (isRawDevicePath(path)) {
             return .{ .raw = try WindowsRawDevice.open(allocator, path, read_only) };
+        }
+        if (vhdx.isVhdxPath(path) or vhdx.hasVhdxSignature(allocator, path)) {
+            return .{ .vhdx = try vhdx.VhdxDevice.openWithOptions(allocator, path, read_only, vhdx_opts) };
         }
         return .{ .file = try FileDevice.open(allocator, path, read_only) };
     }
@@ -312,6 +326,7 @@ pub const OpenedDevice = union(enum) {
         return switch (self.*) {
             .file => |*f| f.device(),
             .raw => |*r| r.device(),
+            .vhdx => |*v| v.device(),
         };
     }
 
@@ -319,6 +334,7 @@ pub const OpenedDevice = union(enum) {
         switch (self.*) {
             .file => |*f| f.close(),
             .raw => |*r| r.close(),
+            .vhdx => |*v| v.close(),
         }
     }
 };
@@ -345,12 +361,30 @@ pub const OpenedDeviceSet = struct {
     devs: []Device,
 
     pub fn openSpec(allocator: std.mem.Allocator, spec: []const u8, read_only: bool) Error!OpenedDeviceSet {
+        return openSpecWithVhdxOptions(allocator, spec, read_only, .{});
+    }
+
+    pub fn openSpecWithVhdxOptions(
+        allocator: std.mem.Allocator,
+        spec: []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+    ) Error!OpenedDeviceSet {
         const paths = try splitDevicePaths(allocator, spec);
         defer allocator.free(paths);
-        return openPaths(allocator, paths, read_only);
+        return openPathsWithVhdxOptions(allocator, paths, read_only, vhdx_opts);
     }
 
     pub fn openPaths(allocator: std.mem.Allocator, paths: []const []const u8, read_only: bool) Error!OpenedDeviceSet {
+        return openPathsWithVhdxOptions(allocator, paths, read_only, .{});
+    }
+
+    pub fn openPathsWithVhdxOptions(
+        allocator: std.mem.Allocator,
+        paths: []const []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+    ) Error!OpenedDeviceSet {
         if (paths.len == 0) return Error.InvalidPath;
         const holders = allocator.alloc(OpenedDevice, paths.len) catch return Error.OutOfMemory;
         errdefer allocator.free(holders);
@@ -360,7 +394,7 @@ pub const OpenedDeviceSet = struct {
             for (0..opened) |i| holders[i].close();
         }
         for (paths, 0..) |p, i| {
-            holders[i] = try OpenedDevice.open(allocator, p, read_only);
+            holders[i] = try OpenedDevice.openWithVhdxOptions(allocator, p, read_only, vhdx_opts);
             opened += 1;
         }
 
@@ -378,7 +412,18 @@ pub const OpenedDeviceSet = struct {
     /// Appends any additional sibling `.img` files in `scan_dir` that share the same Btrfs FSID
     /// (magic `_BHRfS_M` at 0x10040 and matching 16-byte FSID at 0x10020) not already opened.
     pub fn openSpecWithScanDir(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, scan_dir: []const u8, read_only: bool) Error!OpenedDeviceSet {
-        if (scan_dir.len == 0) return openSpec(allocator, spec, read_only);
+        return openSpecWithScanDirAndVhdxOptions(allocator, io, spec, scan_dir, read_only, .{});
+    }
+
+    pub fn openSpecWithScanDirAndVhdxOptions(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        spec: []const u8,
+        scan_dir: []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+    ) Error!OpenedDeviceSet {
+        if (scan_dir.len == 0) return openSpecWithVhdxOptions(allocator, spec, read_only, vhdx_opts);
         const base_paths = try splitDevicePaths(allocator, spec);
         defer allocator.free(base_paths);
 
@@ -452,7 +497,7 @@ pub const OpenedDeviceSet = struct {
         const slices = allocator.alloc([]const u8, all_paths.items.len) catch return Error.OutOfMemory;
         defer allocator.free(slices);
         for (all_paths.items, 0..) |p, i| slices[i] = p;
-        return openPaths(allocator, slices, read_only);
+        return openPathsWithVhdxOptions(allocator, slices, read_only, vhdx_opts);
     }
 
     pub fn devices(self: *const OpenedDeviceSet) []const Device {

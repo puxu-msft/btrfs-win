@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const bw = @import("btrfs_win");
 const blockdev = bw.blockdev;
+const vhdx = bw.vhdx;
+const defender = bw.defender;
 const btrfs = bw.btrfs;
 const winfsp = bw.winfsp;
 
@@ -88,6 +90,12 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdQuota(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "verity")) {
             break :blk cmdVerity(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "mkfs")) {
+            break :blk cmdMkfs(allocator, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "vhdx")) {
+            break :blk cmdVhdx(allocator, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "defender")) {
+            break :blk cmdDefender(allocator, io, stdout, stderr, rest);
         } else if (std.mem.eql(u8, cmd, "mount")) {
             break :blk cmdMount(allocator, io, stdout, rest);
         } else {
@@ -133,7 +141,11 @@ fn printUsage(w: *Io.Writer) !void {
         \\  receive <devices> <target_dir> <infile|->            Receive Linux btrfs-stream v1/v2
         \\  quota show|enable [-simple]|limit <devices> ...      Manage simple quota (squota) and qgroup limits
         \\  verity enable|measure <devices> <path>               Enable or measure fs-verity SHA-256 Merkle tree
-        \\  mount [-ro] [-sync] [-discard] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data PROF] [-metadata PROF] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>
+        \\  vhdx diff [-force] <parent.vhdx> <child.avhdx>       Create differencing VHDX child referencing parent
+        \\  vhdx compact <file.vhdx>                             Reclaim holes and shrink physical VHDX size
+        \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
+        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\
     );
 }
@@ -143,7 +155,19 @@ const OpenedVolume = struct {
     fs: *btrfs.FS,
 
     fn open(allocator: std.mem.Allocator, io: Io, spec: []const u8, scan_dir: []const u8, read_only: bool, opts: btrfs.OpenOptions) !OpenedVolume {
-        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDir(allocator, io, spec, scan_dir, read_only);
+        return openWithVhdx(allocator, io, spec, scan_dir, read_only, opts, .{});
+    }
+
+    fn openWithVhdx(
+        allocator: std.mem.Allocator,
+        io: Io,
+        spec: []const u8,
+        scan_dir: []const u8,
+        read_only: bool,
+        opts: btrfs.OpenOptions,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+    ) !OpenedVolume {
+        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndVhdxOptions(allocator, io, spec, scan_dir, read_only, vhdx_opts);
         errdefer dev_set.close();
         const fs = try btrfs.FS.openMulti(allocator, dev_set.devices(), opts);
         return .{ .dev_set = dev_set, .fs = fs };
@@ -1106,10 +1130,284 @@ fn cmdVerity(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []cons
     return error.InvalidArguments;
 }
 
+fn parseBoolFlagVal(v: []const u8) !bool {
+    if (std.ascii.eqlIgnoreCase(v, "true") or std.mem.eql(u8, v, "1")) return true;
+    if (std.ascii.eqlIgnoreCase(v, "false") or std.mem.eql(u8, v, "0")) return false;
+    return error.InvalidArguments;
+}
+
+fn cmdMkfs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
+    var opts = btrfs.mkfs.defaultMkfsOptions();
+    var size_bytes: u64 = 0;
+    var use_vhdx = false;
+    var vhdx_fixed = false;
+    var vhdx_log = false;
+    var force = false;
+
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "label")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.label = args[i];
+        } else if (flagValueEq(a, "label")) |v| {
+            opts.label = v;
+        } else if (isFlag(a, "csum")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.csum_type = try btrfs.mkfs.parseCsumType(args[i]);
+        } else if (flagValueEq(a, "csum")) |v| {
+            opts.csum_type = try btrfs.mkfs.parseCsumType(v);
+        } else if (isFlag(a, "data")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.data_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
+        } else if (flagValueEq(a, "data")) |v| {
+            opts.data_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
+        } else if (isFlag(a, "metadata")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.metadata_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
+        } else if (flagValueEq(a, "metadata")) |v| {
+            opts.metadata_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
+        } else if (isFlag(a, "features")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            try btrfs.mkfs.parseMkfsFeatures(args[i], &opts);
+        } else if (flagValueEq(a, "features")) |v| {
+            try btrfs.mkfs.parseMkfsFeatures(v, &opts);
+        } else if (isFlag(a, "sectorsize")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.sector_size = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "sectorsize")) |v| {
+            opts.sector_size = try std.fmt.parseInt(u32, v, 10);
+        } else if (isFlag(a, "nodesize")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            opts.node_size = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "nodesize")) |v| {
+            opts.node_size = try std.fmt.parseInt(u32, v, 10);
+        } else if (isFlag(a, "size")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            size_bytes = try btrfs.mkfs.parseByteSize(args[i]);
+        } else if (flagValueEq(a, "size")) |v| {
+            size_bytes = try btrfs.mkfs.parseByteSize(v);
+        } else if (isFlag(a, "vhdx")) {
+            use_vhdx = true;
+        } else if (flagValueEq(a, "vhdx")) |v| {
+            use_vhdx = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "vhdx-fixed")) {
+            vhdx_fixed = true;
+        } else if (flagValueEq(a, "vhdx-fixed")) |v| {
+            vhdx_fixed = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "vhdx-log")) {
+            vhdx_log = true;
+        } else if (flagValueEq(a, "vhdx-log")) |v| {
+            vhdx_log = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "force")) {
+            force = true;
+        } else if (flagValueEq(a, "force")) |v| {
+            force = try parseBoolFlagVal(v);
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+
+    if (pos.items.len != 1) return error.InvalidArguments;
+    const paths = try blockdev.splitDevicePaths(allocator, pos.items[0]);
+    defer allocator.free(paths);
+
+    const rep = try btrfs.mkfs.prepareAndFormatPathsWithOptions(allocator, paths, size_bytes, use_vhdx, vhdx_fixed, vhdx_log, force, opts);
+    var uuid_buf: [36]u8 = undefined;
+    var data_buf: [64]u8 = undefined;
+    var meta_buf: [64]u8 = undefined;
+    var sys_buf: [64]u8 = undefined;
+    try out.print(
+        "mkfs: fsid={s} label=\"{s}\" devices={d} total={d} used={d} csum={s} sector={d} node={d} data={s} meta={s} sys={s} compat_ro=0x{x} incompat=0x{x}\n",
+        .{
+            btrfs.ondisk.formatUuid(rep.fsid, &uuid_buf),
+            rep.labelSlice(),
+            rep.num_devices,
+            rep.total_bytes,
+            rep.bytes_used,
+            btrfs.csum.csumTypeName(rep.csum_type),
+            rep.sector_size,
+            rep.node_size,
+            btrfs.ondisk.formatBlockGroupFlags(rep.data_chunk_type, &data_buf),
+            btrfs.ondisk.formatBlockGroupFlags(rep.meta_chunk_type, &meta_buf),
+            btrfs.ondisk.formatBlockGroupFlags(rep.sys_chunk_type, &sys_buf),
+            rep.compat_ro_flags,
+            rep.incompat_flags,
+        },
+    );
+}
+
+fn cmdVhdx(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 2) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+
+    if (std.mem.eql(u8, sub, "diff")) {
+        var force = false;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        for (rest) |a| {
+            if (isFlag(a, "force")) {
+                force = true;
+            } else if (flagValueEq(a, "force")) |v| {
+                force = try parseBoolFlagVal(v);
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 2) return error.InvalidArguments;
+        try vhdx.createDifferencing(allocator, pos.items[0], pos.items[1], force);
+        try out.print("Created differencing VHDX: {s} (parent={s})\n", .{ pos.items[1], pos.items[0] });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "compact")) {
+        if (rest.len != 1) return error.InvalidArguments;
+        const rep = try vhdx.compact(allocator, rest[0]);
+        try out.print(
+            "vhdx compact: blocks_moved={d} before={d} after={d} reclaimed={d}\n",
+            .{ rep.blocks_moved, rep.bytes_before, rep.bytes_after, rep.bytes_reclaimed },
+        );
+        return;
+    }
+
+    return error.InvalidArguments;
+}
+
+fn formatOptBool(v: ?bool) []const u8 {
+    return if (v) |b| (if (b) "true" else "false") else "unknown";
+}
+
+fn cmdDefender(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 1) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+
+    if (std.mem.eql(u8, sub, "status")) {
+        if (rest.len != 0) return error.InvalidArguments;
+        var st = try defender.getStatus(allocator, io);
+        defer st.deinit(allocator);
+
+        try out.print("admin: {}\n", .{st.is_admin});
+        try out.print("antivirus_enabled: {s}\n", .{formatOptBool(st.antivirus_enabled)});
+        try out.print("realtime_protection: {s}\n", .{formatOptBool(st.realtime_protection_enabled)});
+        try out.print("tamper_protection: {s}\n", .{formatOptBool(st.tamper_protection_enabled)});
+        if (st.status_error) |se| {
+            try out.print("status_error: {s}\n", .{se});
+        }
+        if (st.preference_error) |pe| {
+            try out.print("preference_error: {s}\n", .{pe});
+        }
+        try out.print("exclusion_paths ({d}):\n", .{st.exclusion_paths.len});
+        for (st.exclusion_paths) |p| {
+            try out.print("  {s}\n", .{p});
+        }
+        try out.print("exclusion_processes ({d}):\n", .{st.exclusion_processes.len});
+        for (st.exclusion_processes) |p| {
+            try out.print("  {s}\n", .{p});
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "add")) {
+        var confirm = false;
+        var is_process = false;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+
+        for (rest) |a| {
+            if (isFlag(a, "confirm")) {
+                confirm = true;
+            } else if (flagValueEq(a, "confirm")) |v| {
+                confirm = try parseBoolFlagVal(v);
+            } else if (isFlag(a, "process")) {
+                is_process = true;
+            } else if (flagValueEq(a, "process")) |v| {
+                is_process = try parseBoolFlagVal(v);
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 1) return error.InvalidArguments;
+
+        if (!confirm) {
+            try err_out.writeAll(defender.risk_warning_text);
+            return defender.DefenderError.ConfirmationRequired;
+        }
+
+        const applied = defender.addExclusion(allocator, io, pos.items[0], is_process, confirm) catch |err| {
+            switch (err) {
+                defender.DefenderError.UnsafeTarget => {
+                    try err_out.writeAll("Refusing to add unsafe, system root, wildcard, or protected system path/process to Windows Defender exclusions.\n");
+                },
+                defender.DefenderError.AdminRequired => {
+                    try err_out.writeAll("Administrator privileges are required to modify Windows Defender exclusions.\n");
+                },
+                else => {},
+            }
+            return err;
+        };
+        defer allocator.free(applied);
+        const kind = if (is_process) "process" else "path";
+        try out.print("Added Windows Defender {s} exclusion: {s}\n", .{ kind, applied });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "remove")) {
+        var is_process = false;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+
+        for (rest) |a| {
+            if (isFlag(a, "process")) {
+                is_process = true;
+            } else if (flagValueEq(a, "process")) |v| {
+                is_process = try parseBoolFlagVal(v);
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 1) return error.InvalidArguments;
+
+        const removed = defender.removeExclusion(allocator, io, pos.items[0], is_process) catch |err| {
+            if (err == defender.DefenderError.AdminRequired) {
+                try err_out.writeAll("Administrator privileges are required to modify Windows Defender exclusions.\n");
+            }
+            return err;
+        };
+        defer allocator.free(removed);
+        const kind = if (is_process) "process" else "path";
+        try out.print("Removed Windows Defender {s} exclusion: {s}\n", .{ kind, removed });
+        return;
+    }
+
+    return error.InvalidArguments;
+}
+
 fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var ro = false;
     var strict_sync = false;
     var enable_discard = false;
+    var vhdx_log = false;
     var debug_log = false;
     var comp_algo: u8 = btrfs.constants.compress_none;
     var vol_name: []const u8 = "";
@@ -1129,6 +1427,10 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             strict_sync = true;
         } else if (isFlag(a, "discard")) {
             enable_discard = true;
+        } else if (isFlag(a, "vhdx-log")) {
+            vhdx_log = true;
+        } else if (flagValueEq(a, "vhdx-log")) |v| {
+            vhdx_log = try parseBoolFlagVal(v);
         } else if (isFlag(a, "debug")) {
             debug_log = true;
         } else if (isFlag(a, "compress")) {
@@ -1171,11 +1473,11 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     const mount_point = if (pos.items.len == 2) pos.items[1] else "";
 
     const use_writeback = !ro and !strict_sync;
-    var vol = try OpenedVolume.open(allocator, io, src, scan_dir, ro, .{
+    var vol = try OpenedVolume.openWithVhdx(allocator, io, src, scan_dir, ro, .{
         .writeback = use_writeback,
         .compress = comp_algo,
         .discard = enable_discard,
-    });
+    }, .{ .enable_log_journal = vhdx_log and !ro });
     defer vol.close();
 
     const host = try winfsp.Host.mount(allocator, vol.fs, vol.dev_set.devices()[0], .{

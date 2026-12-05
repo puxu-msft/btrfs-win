@@ -21,6 +21,7 @@ pub const ops = @import("ops.zig");
 pub const quota = @import("quota.zig");
 pub const verity = @import("verity.zig");
 pub const sendrecv = @import("sendrecv.zig");
+pub const mkfs = @import("mkfs.zig");
 
 pub const ScrubReport = ops.ScrubReport;
 pub const BalanceOptions = ops.BalanceOptions;
@@ -33,6 +34,8 @@ pub const QgroupEntry = quota.QgroupEntry;
 pub const QuotaReport = quota.QuotaReport;
 pub const SendOptions = sendrecv.SendOptions;
 pub const ReceiveReport = sendrecv.ReceiveReport;
+pub const MkfsOptions = mkfs.MkfsOptions;
+pub const MkfsReport = mkfs.MkfsReport;
 
 pub fn freeXattrNames(allocator: std.mem.Allocator, names: [][]u8) void {
     for (names) |n| allocator.free(n);
@@ -67,4 +70,5 @@ test {
     _ = @import("modern_test.zig");
     _ = @import("raid_test.zig");
     _ = @import("phase6_test.zig");
+    _ = @import("mkfs_test.zig");
 }
