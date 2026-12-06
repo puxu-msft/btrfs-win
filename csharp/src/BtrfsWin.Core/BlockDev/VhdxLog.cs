@@ -27,7 +27,10 @@ public readonly record struct VhdxCompactReport(
     long NewFileBytes,
     long BytesReclaimed,
     int ZeroBlocksFreed,
-    int BlocksRelocated);
+    int BlocksRelocated,
+    bool WasSparse = false,
+    bool SparseCleared = false,
+    bool StillSparse = false);
 
 internal sealed class VhdxHeaderState
 {
@@ -89,24 +92,22 @@ internal static class VhdxLog
     }
 
     /// <summary>
-    /// Scans the circular log region per [MS-VHDX] §4.3.1, locates the active valid sequence,
-    /// validates FlushedFileOffset against host file length, and returns the ordered descriptors
-    /// either applied directly to disk (RW) or materialized into a read-only sector overlay (RO).
+    /// Scans and validates the circular log region per [MS-VHDX] §4.3.1 without mutating disk, returning the
+    /// complete read-only sector overlay so callers can validate resulting Region/Metadata/BAT layouts BEFORE
+    /// applying any RW replay writes (vhdx-open-validation).
     /// </summary>
-    public static VhdxLogReplayOverlay Replay(
+    public static VhdxLogReplayOverlay BuildOverlay(
         SafeFileHandle handle,
         VhdxHeaderState header,
-        long currentFileLength,
-        bool readOnly,
-        Action<SafeFileHandle, VhdxHeaderState> persistHeaders)
+        long currentFileLength)
     {
         if (header.LogVersion != 0)
             throw new IOException($"vhdx: unsupported log version {header.LogVersion} with non-zero LogGuid");
-        if (header.LogLength < OneMiB || (header.LogLength % (uint)OneMiB) != 0)
+        if (header.LogLength < OneMiB || (header.LogLength % (uint)OneMiB) != 0 || header.LogLength > 256u * (uint)OneMiB)
             throw new IOException($"vhdx: invalid log length 0x{header.LogLength:x}");
         if (header.LogOffset < (ulong)OneMiB || (header.LogOffset % (ulong)OneMiB) != 0)
             throw new IOException($"vhdx: invalid log offset 0x{header.LogOffset:x}");
-        if (header.LogOffset + header.LogLength > (ulong)currentFileLength)
+        if (header.LogOffset > (ulong)currentFileLength || header.LogLength > (ulong)currentFileLength - header.LogOffset)
             throw new IOException($"vhdx: log region [0x{header.LogOffset:x}, +0x{header.LogLength:x}) exceeds file length {currentFileLength}");
 
         uint logLen = header.LogLength;
@@ -128,52 +129,7 @@ internal static class VhdxLog
         int dataCount = 0;
         int zeroCount = 0;
 
-        if (readOnly)
-        {
-            var overlay = new Dictionary<long, byte[]>();
-            foreach (var entry in activeSeq)
-            {
-                foreach (var desc in entry.Descriptors)
-                {
-                    if (desc.IsZero)
-                    {
-                        zeroCount++;
-                        ulong end = desc.FileOffset + desc.ZeroLength;
-                        if ((long)end > effectiveLen)
-                            effectiveLen = checked((long)end);
-                        for (ulong off = desc.FileOffset; off < end; off += LogSectorSize)
-                            overlay[checked((long)off)] = ZeroSector;
-                    }
-                    else
-                    {
-                        dataCount++;
-                        long off = checked((long)desc.FileOffset);
-                        if (off + LogSectorSize > effectiveLen)
-                            effectiveLen = off + LogSectorSize;
-                        overlay[off] = desc.SectorData4K!;
-                    }
-                }
-            }
-            return new VhdxLogReplayOverlay(overlay, effectiveLen, activeSeq.Count, dataCount, zeroCount);
-        }
-
-        // RW replay: ensure host file is large enough, write every descriptor in order, flush, then clear LogGuid.
-        long maxNeeded = effectiveLen;
-        foreach (var entry in activeSeq)
-        {
-            foreach (var desc in entry.Descriptors)
-            {
-                long descEnd = desc.IsZero
-                    ? checked((long)(desc.FileOffset + desc.ZeroLength))
-                    : checked((long)(desc.FileOffset + LogSectorSize));
-                if (descEnd > maxNeeded)
-                    maxNeeded = descEnd;
-            }
-        }
-        if (maxNeeded > currentFileLength)
-            RandomAccess.SetLength(handle, maxNeeded);
-
-        byte[] zeroChunk = new byte[64 * 1024];
+        var overlay = new Dictionary<long, byte[]>();
         foreach (var entry in activeSeq)
         {
             foreach (var desc in entry.Descriptors)
@@ -181,32 +137,76 @@ internal static class VhdxLog
                 if (desc.IsZero)
                 {
                     zeroCount++;
-                    ulong rem = desc.ZeroLength;
-                    long pos = checked((long)desc.FileOffset);
-                    while (rem > 0)
-                    {
-                        int n = (int)Math.Min((ulong)zeroChunk.Length, rem);
-                        RandomAccess.Write(handle, zeroChunk.AsSpan(0, n), pos);
-                        pos += n;
-                        rem -= (ulong)n;
-                    }
+                    if (desc.ZeroLength > (ulong)long.MaxValue || desc.FileOffset > (ulong)long.MaxValue - desc.ZeroLength)
+                        throw new IOException("vhdx: zero descriptor offset+length overflow");
+                    ulong end = desc.FileOffset + desc.ZeroLength;
+                    if ((long)end > effectiveLen)
+                        effectiveLen = (long)end;
+                    for (ulong off = desc.FileOffset; off < end; off += LogSectorSize)
+                        overlay[(long)off] = ZeroSector;
                 }
                 else
                 {
                     dataCount++;
-                    RandomAccess.Write(handle, desc.SectorData4K!, checked((long)desc.FileOffset));
+                    if (desc.FileOffset > (ulong)long.MaxValue - LogSectorSize)
+                        throw new IOException("vhdx: data descriptor offset overflow");
+                    long off = (long)desc.FileOffset;
+                    if (off + LogSectorSize > effectiveLen)
+                        effectiveLen = off + LogSectorSize;
+                    overlay[off] = desc.SectorData4K!;
                 }
             }
         }
+        return new VhdxLogReplayOverlay(overlay, effectiveLen, activeSeq.Count, dataCount, zeroCount);
+    }
 
-        RandomAccess.FlushToDisk(handle);
-
-        // Clear LogGuid and commit both VHDX headers per [MS-VHDX] §4.3.2.
-        Array.Clear(header.LogGuid);
+    /// <summary>
+    /// Applies a pre-validated log replay overlay to disk in RW mode per [MS-VHDX] §4.3.2:
+    /// 1. Rotates FileWriteGuid (while keeping LogGuid non-zero) and flushes both headers (vhdx-replay-guid);
+    /// 2. Writes all replayed sectors and flushes;
+    /// 3. Clears LogGuid and flushes both headers.
+    /// </summary>
+    public static void ApplyOverlayAndClearLog(
+        SafeFileHandle handle,
+        VhdxHeaderState header,
+        VhdxLogReplayOverlay overlay,
+        long currentFileLength,
+        Action<SafeFileHandle, VhdxHeaderState> persistHeaders)
+    {
+        // Step 1: Per [MS-VHDX] §4.3.2, rotate FileWriteGuid BEFORE modifying file contents while keeping LogGuid non-zero!
+        System.Security.Cryptography.RandomNumberGenerator.Fill(header.FileWriteGuid);
         persistHeaders(handle, header);
         RandomAccess.FlushToDisk(handle);
 
-        return new VhdxLogReplayOverlay(new Dictionary<long, byte[]>(), maxNeeded, activeSeq.Count, dataCount, zeroCount);
+        // Step 2: Expand file if required and write all overlay sectors in ascending offset order + flush barrier.
+        if (overlay.EffectiveFileLength > currentFileLength)
+            RandomAccess.SetLength(handle, overlay.EffectiveFileLength);
+
+        var sortedOffsets = overlay.Sectors.Keys.ToArray();
+        Array.Sort(sortedOffsets);
+        foreach (long off in sortedOffsets)
+            RandomAccess.Write(handle, overlay.Sectors[off], off);
+
+        RandomAccess.FlushToDisk(handle);
+
+        // Step 3: Clear LogGuid and persist both headers + flush barrier.
+        Array.Clear(header.LogGuid);
+        persistHeaders(handle, header);
+        RandomAccess.FlushToDisk(handle);
+    }
+
+    public static VhdxLogReplayOverlay Replay(
+        SafeFileHandle handle,
+        VhdxHeaderState header,
+        long currentFileLength,
+        bool readOnly,
+        Action<SafeFileHandle, VhdxHeaderState> persistHeaders)
+    {
+        var overlay = BuildOverlay(handle, header, currentFileLength);
+        if (readOnly)
+            return overlay;
+        ApplyOverlayAndClearLog(handle, header, overlay, currentFileLength, persistHeaders);
+        return new VhdxLogReplayOverlay(new Dictionary<long, byte[]>(), overlay.EffectiveFileLength, overlay.EntriesReplayed, overlay.DataDescriptorsApplied, overlay.ZeroDescriptorsApplied);
     }
 
     private static List<ParsedLogEntry>? FindActiveSequence(byte[] logBuf, uint logLen, ReadOnlySpan<byte> expectedLogGuid)

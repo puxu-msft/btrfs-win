@@ -371,11 +371,13 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         if (depth > MaxParentChainDepth)
             throw new IOException($"vhdx: parent differencing chain exceeds maximum depth ({MaxParentChainDepth})");
 
+        // vhdx-multiwriter: enforce OS-level single-writer lease on RW opens AND write-protection on parent chain!
+        FileShare shareMode = (!readOnly || depth > 0) ? FileShare.Read : FileShare.ReadWrite;
         SafeFileHandle handle = File.OpenHandle(
             path,
             FileMode.Open,
             readOnly ? FileAccess.Read : FileAccess.ReadWrite,
-            FileShare.ReadWrite,
+            shareMode,
             FileOptions.RandomAccess);
 
         VhdxBlockDevice? parentDev = null;
@@ -390,8 +392,9 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             if (!sig.SequenceEqual(FileSig))
                 throw new IOException($"vhdx: invalid signature in '{path}'");
 
-            // 1. Strict Header parsing (0x10000 & 0x20000): valid iff Signature=="head", CRC32C OK, and Version==1.
-            VhdxHeaderState? bestHdr = null;
+            // 1. [MS-VHDX] §2.2.2 Active Header selection: pick highest valid SequenceNumber FIRST (reject equal
+            //    sequence numbers on two valid headers), THEN enforce Version == 1 so newer active headers aren't bypassed!
+            VhdxHeaderState?[] slotHdrs = new VhdxHeaderState?[2];
             byte[] hdrBuf = new byte[4096];
             for (int slot = 0; slot < 2; slot++)
             {
@@ -405,54 +408,62 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 BinaryPrimitives.WriteUInt32LittleEndian(hdrBuf.AsSpan(4, 4), 0);
                 if (Checksums.Crc32c(hdrBuf) != storedCrc)
                     continue;
-                ushort version = BinaryPrimitives.ReadUInt16LittleEndian(hdrBuf.AsSpan(66, 2));
-                if (version != 1)
-                    continue;
 
-                ulong seq = BinaryPrimitives.ReadUInt64LittleEndian(hdrBuf.AsSpan(8, 8));
-                if (bestHdr is null || seq > bestHdr.SequenceNumber)
+                slotHdrs[slot] = new VhdxHeaderState
                 {
-                    bestHdr = new VhdxHeaderState
-                    {
-                        ActiveSlot = slot,
-                        SequenceNumber = seq,
-                        FileWriteGuid = hdrBuf.AsSpan(16, 16).ToArray(),
-                        DataWriteGuid = hdrBuf.AsSpan(32, 16).ToArray(),
-                        LogGuid = hdrBuf.AsSpan(48, 16).ToArray(),
-                        LogVersion = BinaryPrimitives.ReadUInt16LittleEndian(hdrBuf.AsSpan(64, 2)),
-                        Version = version,
-                        LogLength = BinaryPrimitives.ReadUInt32LittleEndian(hdrBuf.AsSpan(68, 4)),
-                        LogOffset = BinaryPrimitives.ReadUInt64LittleEndian(hdrBuf.AsSpan(72, 8)),
-                    };
-                }
+                    ActiveSlot = slot,
+                    SequenceNumber = BinaryPrimitives.ReadUInt64LittleEndian(hdrBuf.AsSpan(8, 8)),
+                    FileWriteGuid = hdrBuf.AsSpan(16, 16).ToArray(),
+                    DataWriteGuid = hdrBuf.AsSpan(32, 16).ToArray(),
+                    LogGuid = hdrBuf.AsSpan(48, 16).ToArray(),
+                    LogVersion = BinaryPrimitives.ReadUInt16LittleEndian(hdrBuf.AsSpan(64, 2)),
+                    Version = BinaryPrimitives.ReadUInt16LittleEndian(hdrBuf.AsSpan(66, 2)),
+                    LogLength = BinaryPrimitives.ReadUInt32LittleEndian(hdrBuf.AsSpan(68, 4)),
+                    LogOffset = BinaryPrimitives.ReadUInt64LittleEndian(hdrBuf.AsSpan(72, 8)),
+                };
             }
-            if (bestHdr is null)
-                throw new IOException($"vhdx: no valid VHDX v1 header found in '{path}'");
 
-            // 2. [MS-VHDX] §4.3 Log Replay: if LogGuid != 0, replay on RW or build read-only overlay on RO.
+            VhdxHeaderState? bestHdr;
+            if (slotHdrs[0] is not null && slotHdrs[1] is not null)
+            {
+                if (slotHdrs[0]!.SequenceNumber == slotHdrs[1]!.SequenceNumber)
+                    throw new IOException($"vhdx: both headers in '{path}' share identical SequenceNumber {slotHdrs[0]!.SequenceNumber}");
+                bestHdr = slotHdrs[0]!.SequenceNumber > slotHdrs[1]!.SequenceNumber ? slotHdrs[0] : slotHdrs[1];
+            }
+            else
+            {
+                bestHdr = slotHdrs[0] ?? slotHdrs[1];
+            }
+
+            if (bestHdr is null)
+                throw new IOException($"vhdx: no valid VHDX header found in '{path}'");
+            if (bestHdr.Version != 1)
+                throw new IOException($"vhdx: unsupported active VHDX header version {bestHdr.Version} in '{path}' (only v1 is supported)");
+
+            // 2. [MS-VHDX] §4.3 Log Replay: ALWAYS build read-only overlay first and validate ALL regions,
+            //    metadata, and BAT extents BEFORE writing any replay sectors to disk (vhdx-open-validation)!
+            VhdxLogReplayOverlay? pendingOverlay = null;
             Dictionary<long, byte[]>? readOverlay = null;
             int replayedEntries = 0;
+            long rawFileLen = fileLen;
             if (!CpuCapabilities.IsAllZero(bestHdr.LogGuid))
             {
-                var replay = VhdxLog.Replay(handle, bestHdr, fileLen, readOnly, WriteBothHeaders);
-                replayedEntries = replay.EntriesReplayed;
-                if (readOnly)
-                {
-                    readOverlay = replay.Sectors;
-                    fileLen = replay.EffectiveFileLength;
-                }
-                else
-                {
-                    fileLen = RandomAccess.GetLength(handle);
-                }
+                var ov = VhdxLog.BuildOverlay(handle, bestHdr, fileLen);
+                pendingOverlay = ov;
+                readOverlay = ov.Sectors;
+                replayedEntries = ov.EntriesReplayed;
+                fileLen = ov.EffectiveFileLength;
             }
 
-            // 3. Strict dual Region Table validation (0x30000 & 0x40000) including unknown Required entries.
+            // 3. Strict dual Region Table validation (0x30000 & 0x40000) including alignment, bounds, non-overlap & Required flag.
             long batOff = 0, metaOff = 0;
             uint batLen = 0, metaLen = 0;
             var fixedRegions = new List<(long Start, long End)>();
             byte[] regBuf = new byte[65536];
             int validRegTables = 0;
+
+            long logStart = bestHdr.LogLength > 0 && bestHdr.LogOffset >= (ulong)VhdxMiB ? checked((long)bestHdr.LogOffset) : 0;
+            long logEnd = logStart > 0 ? checked(logStart + (long)bestHdr.LogLength) : 0;
 
             foreach (long off in new long[] { 0x30000L, 0x40000L })
             {
@@ -476,34 +487,60 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 {
                     int b = 16 + (int)(i * 32);
                     ReadOnlySpan<byte> g = regBuf.AsSpan(b, 16);
-                    long rOff = (long)BinaryPrimitives.ReadUInt64LittleEndian(regBuf.AsSpan(b + 16, 8));
+                    ulong rOffU64 = BinaryPrimitives.ReadUInt64LittleEndian(regBuf.AsSpan(b + 16, 8));
                     uint rLen = BinaryPrimitives.ReadUInt32LittleEndian(regBuf.AsSpan(b + 24, 4));
                     uint required = BinaryPrimitives.ReadUInt32LittleEndian(regBuf.AsSpan(b + 28, 4));
 
                     if (g.SequenceEqual(GuidRegionBat))
                     {
-                        if (takeRegions) { batOff = rOff; batLen = rLen; }
+                        if (takeRegions) { batOff = (long)rOffU64; batLen = rLen; }
                     }
                     else if (g.SequenceEqual(GuidRegionMetadata))
                     {
-                        if (takeRegions) { metaOff = rOff; metaLen = rLen; }
+                        if (rLen > (uint)VhdxMiB)
+                            throw new IOException($"vhdx: metadata region length 0x{rLen:x} exceeds 1 MiB specification cap in '{path}'");
+                        if (takeRegions) { metaOff = (long)rOffU64; metaLen = rLen; }
                     }
                     else if (required != 0)
                     {
                         throw new NotSupportedException($"vhdx: unsupported required region {new Guid(g)} in '{path}'");
                     }
+                    else if (rOffU64 == 0 && rLen == 0)
+                    {
+                        // Optional unknown region with zero length/offset occupies no file extent.
+                        continue;
+                    }
 
-                    if (takeRegions && rOff > 0 && rLen > 0)
-                        fixedRegions.Add((rOff, rOff + rLen));
+                    // Validate region alignment (1 MiB) and host file bounds strictly without overflow.
+                    if (rOffU64 < (ulong)VhdxMiB || (rOffU64 % (ulong)VhdxMiB) != 0 || rLen == 0 || (rLen % (uint)VhdxMiB) != 0)
+                        throw new IOException($"vhdx: misaligned or empty region [0x{rOffU64:x}, +0x{rLen:x}) in '{path}'");
+                    if (rOffU64 > (ulong)fileLen || rLen > (ulong)fileLen - rOffU64)
+                        throw new IOException($"vhdx: region [0x{rOffU64:x}, +0x{rLen:x}) exceeds file length {fileLen} in '{path}'");
+
+                    long rOff = (long)rOffU64;
+                    long rEnd = rOff + rLen;
+
+                    if (takeRegions)
+                    {
+                        // Check non-overlap against log region and all prior fixed regions.
+                        if (logEnd > logStart && rOff < logEnd && rEnd > logStart)
+                            throw new IOException($"vhdx: region [0x{rOff:x}, 0x{rEnd:x}) overlaps log region [0x{logStart:x}, 0x{logEnd:x})");
+                        foreach (var (s, e) in fixedRegions)
+                        {
+                            if (rOff < e && rEnd > s)
+                                throw new IOException($"vhdx: overlapping regions [0x{rOff:x}, 0x{rEnd:x}) and [0x{s:x}, 0x{e:x})");
+                        }
+                        fixedRegions.Add((rOff, rEnd));
+                    }
                 }
             }
 
             if (validRegTables == 0 || batOff == 0 || metaOff == 0)
                 throw new IOException($"vhdx: missing valid BAT or Metadata region in '{path}'");
 
-            // 4. Strict Metadata Table validation including unknown IsRequired (bit 2 = 0x4) items.
-            if (metaLen < 65536)
-                metaLen = 65536;
+            // 4. Strict Metadata Table validation (bounded <= 1 MiB) including unknown IsRequired (bit 2 = 0x4) items.
+            if (metaLen < 65536 || metaLen > (uint)VhdxMiB)
+                throw new IOException($"vhdx: invalid metadata region length {metaLen} in '{path}'");
             byte[] metaBuf = new byte[metaLen];
             ReadExactWithOverlay(handle, readOverlay, metaBuf, metaOff);
             if (!metaBuf.AsSpan(0, 8).SequenceEqual(MetaSig))
@@ -528,8 +565,10 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 uint itemFlags = BinaryPrimitives.ReadUInt32LittleEndian(metaBuf.AsSpan(b + 24, 4));
                 bool isRequired = (itemFlags & 0x4u) != 0;
 
-                bool boundsOk = (ulong)itemOff + itemLen <= (ulong)metaBuf.Length;
-                ReadOnlySpan<byte> val = boundsOk ? metaBuf.AsSpan((int)itemOff, (int)itemLen) : ReadOnlySpan<byte>.Empty;
+                bool boundsOk = itemLen == 0 || (itemOff >= 65536u && (ulong)itemOff + itemLen <= (ulong)metaBuf.Length);
+                if (!boundsOk)
+                    throw new IOException($"vhdx: metadata item {i} span [0x{itemOff:x}, +0x{itemLen:x}) out of bounds");
+                ReadOnlySpan<byte> val = itemLen > 0 ? metaBuf.AsSpan((int)itemOff, (int)itemLen) : ReadOnlySpan<byte>.Empty;
 
                 if (g.SequenceEqual(GuidMetaFileParameters))
                 {
@@ -558,8 +597,6 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 }
                 else if (g.SequenceEqual(GuidMetaParentLocator))
                 {
-                    if (!boundsOk)
-                        throw new IOException("vhdx: ParentLocator metadata item out of bounds");
                     parentLocator = ParseParentLocator(val);
                 }
                 else if (isRequired)
@@ -568,36 +605,34 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 }
             }
 
-            if (blockSize == 0 || virtualSize == 0 || logicalSectorSize == 0)
-                throw new IOException($"vhdx: incomplete metadata (blockSize={blockSize} virtualSize={virtualSize} sectorSize={logicalSectorSize})");
+            // Validate [MS-VHDX] §2.2.4 geometry invariants strictly (prevent chunkRatio==0 or malformed capacities!).
+            if (logicalSectorSize is not (512u or 4096u))
+                throw new IOException($"vhdx: invalid LogicalSectorSize {logicalSectorSize} in '{path}' (expected 512 or 4096)");
+            if (blockSize < (ulong)VhdxMiB || blockSize > 256UL * (ulong)VhdxMiB || (blockSize & (blockSize - 1)) != 0)
+                throw new IOException($"vhdx: invalid BlockSize 0x{blockSize:x} in '{path}' (must be power of 2 in 1..256 MiB)");
+            const ulong maxVirtualDiskSize = 64UL * 1024 * 1024 * 1024 * 1024; // 64 TiB [MS-VHDX] limit
+            if (virtualSize == 0 || virtualSize > maxVirtualDiskSize || (virtualSize % logicalSectorSize) != 0)
+                throw new IOException($"vhdx: invalid VirtualDiskSize {virtualSize} for sectorSize {logicalSectorSize} in '{path}'");
 
-            // 5. Differencing chain: resolve & open parent read-only and verify ParentLinkage == parent.DataWriteGuid.
+            ulong chunkRatio = ((1UL << 23) * logicalSectorSize) / blockSize;
+            if (chunkRatio == 0)
+                throw new IOException($"vhdx: computed chunkRatio is 0 (blockSize={blockSize}, sectorSize={logicalSectorSize})");
+
+            // 5. Differencing chain: evaluate candidates in spec order, opening & verifying DataWriteGuid + geometry on each!
             string? resolvedParentPath = null;
             if (hasParent)
             {
                 if (parentLocator is null)
                     throw new IOException($"vhdx: differencing disk '{path}' is missing ParentLocator metadata");
-                resolvedParentPath = ResolveParentPath(path, parentLocator);
-                parentDev = OpenInternal(resolvedParentPath, readOnly: true, VhdxOpenOptions.Default, depth + 1);
-
-                Guid parentDataGuid = parentDev.DataWriteGuid;
-                bool linkageOk =
-                    (parentLocator.ParentLinkage.HasValue && parentLocator.ParentLinkage.Value == parentDataGuid) ||
-                    (parentLocator.ParentLinkage2.HasValue && parentLocator.ParentLinkage2.Value == parentDataGuid);
-                if (!linkageOk)
-                {
-                    throw new IOException(
-                        $"vhdx: parent linkage mismatch for '{path}': expected {parentLocator.ParentLinkage} (or {parentLocator.ParentLinkage2}), " +
-                        $"but parent '{resolvedParentPath}' has DataWriteGuid {parentDataGuid}");
-                }
-                if (parentDev.Size != checked((long)virtualSize))
-                    throw new IOException($"vhdx: parent size {parentDev.Size} differs from child virtual size {virtualSize}");
-                if (parentDev.SectorSize != checked((int)logicalSectorSize))
-                    throw new IOException($"vhdx: parent sector size {parentDev.SectorSize} differs from child sector size {logicalSectorSize}");
+                (parentDev, resolvedParentPath) = OpenValidatedParentChain(
+                    path,
+                    parentLocator,
+                    checked((long)virtualSize),
+                    checked((int)logicalSectorSize),
+                    depth + 1);
             }
 
-            // 6. Load BAT (differencing disks include trailing Sector Bitmap BAT entry for the last chunk).
-            ulong chunkRatio = ((1UL << 23) * logicalSectorSize) / blockSize;
+            // 6. Load & validate complete BAT (alignment, valid state, host file bounds, no overlap with headers/regions/blocks!).
             ulong totalPayloadBlocks = (virtualSize + blockSize - 1) / blockSize;
             ulong totalBatEntries;
             if (totalPayloadBlocks == 0)
@@ -614,7 +649,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 totalBatEntries = totalPayloadBlocks + (totalPayloadBlocks - 1) / chunkRatio;
             }
 
-            if (batLen < totalBatEntries * 8)
+            if (totalBatEntries > (ulong)batLen / 8)
                 throw new IOException($"vhdx: BAT region too small ({batLen} < {totalBatEntries * 8})");
 
             byte[] batRaw = new byte[checked((int)(totalBatEntries * 8))];
@@ -623,12 +658,25 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             for (int i = 0; i < batEntries.Length; i++)
                 batEntries[i] = BinaryPrimitives.ReadUInt64LittleEndian(batRaw.AsSpan(i * 8, 8));
 
+            ValidateBatExtents(batEntries, totalPayloadBlocks, chunkRatio, blockSize, hasParent, fileLen, logStart, logEnd, fixedRegions, path);
+
+            // 7. Only NOW that ALL candidate regions, metadata, parent linkage, and BAT extents passed validation,
+            //    commit the RW log replay to disk (with FileWriteGuid rotation BEFORE any disk mutation)!
+            bool fileGuidRotatedDuringReplay = false;
+            if (pendingOverlay.HasValue && !readOnly)
+            {
+                VhdxLog.ApplyOverlayAndClearLog(handle, bestHdr, pendingOverlay.Value, rawFileLen, WriteBothHeaders);
+                readOverlay = null;
+                fileLen = RandomAccess.GetLength(handle);
+                fileGuidRotatedDuringReplay = true;
+            }
+
             long fileEnd = fileLen;
             long rem = fileEnd % VhdxMiB;
             if (rem != 0)
                 fileEnd += VhdxMiB - rem;
 
-            return new VhdxBlockDevice(
+            var dev = new VhdxBlockDevice(
                 handle,
                 readOnly,
                 bestHdr,
@@ -647,6 +695,9 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 parentDev,
                 resolvedParentPath,
                 options.EnableWriteLog);
+            if (fileGuidRotatedDuringReplay)
+                dev._fileWriteGuidRotated = true;
+            return dev;
         }
         catch
         {
@@ -654,6 +705,90 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             handle.Dispose();
             throw;
         }
+    }
+
+    private static void ValidateBatExtents(
+        ulong[] batEntries,
+        ulong totalPayloadBlocks,
+        ulong chunkRatio,
+        ulong blockSize,
+        bool hasParent,
+        long effectiveFileLen,
+        long logStart,
+        long logEnd,
+        List<(long Start, long End)> fixedRegions,
+        string path)
+    {
+        var occupied = new List<(long Start, long End)>(fixedRegions.Count + 4);
+        AddInterval(occupied, 0, VhdxMiB);
+        if (logEnd > logStart)
+            AddInterval(occupied, logStart, logEnd);
+        foreach (var r in fixedRegions)
+            AddInterval(occupied, r.Start, r.End);
+
+        ulong sbBlocksCount = hasParent && totalPayloadBlocks > 0
+            ? (totalPayloadBlocks + chunkRatio - 1) / chunkRatio
+            : 0;
+
+        for (ulong i = 0; i < (ulong)batEntries.Length; i++)
+        {
+            ulong entry = batEntries[i];
+            ulong state = entry & 0x7UL;
+            ulong reservedBits = (entry >> 3) & 0x1FFFFUL;
+            if (reservedBits != 0)
+                throw new IOException($"vhdx: BAT entry {i} has non-zero reserved bits (0x{entry:x}) in '{path}'");
+
+            bool isSbSlot = (i % (chunkRatio + 1)) == chunkRatio;
+            if (isSbSlot)
+            {
+                if (state == 0) continue; // SB_BLOCK_NOT_PRESENT
+                if (state != SbBlockPresent)
+                    throw new IOException($"vhdx: invalid sector bitmap BAT state {state} at index {i} in '{path}'");
+                if (!hasParent)
+                    throw new IOException($"vhdx: sector bitmap BAT entry present on non-differencing disk '{path}'");
+
+                ulong offMb = entry >> 20;
+                if (offMb == 0 || offMb > (ulong)(effectiveFileLen / VhdxMiB) - 1)
+                    throw new IOException($"vhdx: sector bitmap BAT[{i}] offset 0x{offMb << 20:x} out of bounds (fileLen={effectiveFileLen})");
+                long physOff = (long)(offMb * (ulong)VhdxMiB);
+                CheckAndAddBatExtent(occupied, physOff, VhdxMiB, i, path);
+            }
+            else
+            {
+                if (state is BatStateNotPresent or BatStateUndefined or BatStateZero or BatStateUnmapped)
+                    continue;
+                if (state is not (BatStateFullyPresent or BatStatePartiallyPresent))
+                    throw new IOException($"vhdx: invalid payload BAT state {state} at index {i} in '{path}'");
+                if (state == BatStatePartiallyPresent && !hasParent)
+                    throw new IOException($"vhdx: PARTIALLY_PRESENT payload block at index {i} on non-differencing disk '{path}'");
+
+                ulong offMb = entry >> 20;
+                ulong blkMbs = blockSize / (ulong)VhdxMiB;
+                if (offMb == 0 || blkMbs > (ulong)(effectiveFileLen / VhdxMiB) || offMb > (ulong)(effectiveFileLen / VhdxMiB) - blkMbs)
+                    throw new IOException($"vhdx: payload BAT[{i}] extent [0x{offMb << 20:x}, +0x{blockSize:x}) exceeds file length {effectiveFileLen} in '{path}'");
+                long physOff = (long)(offMb * (ulong)VhdxMiB);
+                CheckAndAddBatExtent(occupied, physOff, (long)blockSize, i, path);
+            }
+        }
+        _ = sbBlocksCount;
+    }
+
+    private static void CheckAndAddBatExtent(List<(long Start, long End)> occupied, long start, long length, ulong batIdx, string path)
+    {
+        long end = start + length;
+        int lo = 0, hi = occupied.Count;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (occupied[mid].End <= start) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo < occupied.Count && occupied[lo].Start < end)
+        {
+            throw new IOException(
+                $"vhdx: BAT[{batIdx}] extent [0x{start:x}, 0x{end:x}) overlaps existing container/block extent [0x{occupied[lo].Start:x}, 0x{occupied[lo].End:x}) in '{path}'");
+        }
+        occupied.Insert(lo, (start, end));
     }
 
     private ulong PayloadBatIndex(ulong blkIdx) => blkIdx + (blkIdx / _chunkRatio);
@@ -858,7 +993,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 }
                 else if (_parent is null)
                 {
-                    // Standalone dynamic VHDX fast allocation path.
+                    // Standalone dynamic VHDX allocation path: flush newly written payload BEFORE publishing BAT!
                     if (!CpuCapabilities.IsAllZero(slice))
                     {
                         long physBlkOff = _fileEndOff;
@@ -867,8 +1002,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                         _fileEndOff = newEnd;
 
                         RandomAccess.Write(handle, slice, physBlkOff + (long)inBlk);
-                        if (_enableWriteLog)
-                            RandomAccess.FlushToDisk(handle);
+                        RandomAccess.FlushToDisk(handle);
 
                         ulong newEntry = (((ulong)physBlkOff / (ulong)VhdxMiB) << 20) | BatStateFullyPresent;
                         WriteBatEntryLocked(handle, batIdx, newEntry);
@@ -910,8 +1044,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             _fileEndOff = newEnd;
 
             RandomAccess.Write(handle, slice, physBlkOff + (long)inBlk);
-            if (_enableWriteLog)
-                RandomAccess.FlushToDisk(handle);
+            RandomAccess.FlushToDisk(handle);
 
             ulong newEntry = (((ulong)physBlkOff / (ulong)VhdxMiB) << 20) | BatStateFullyPresent;
             WriteBatEntryLocked(handle, batIdx, newEntry);
@@ -932,8 +1065,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             _fileEndOff = newEnd;
 
             RandomAccess.Write(handle, slice, physBlkOff);
-            if (_enableWriteLog)
-                RandomAccess.FlushToDisk(handle);
+            RandomAccess.FlushToDisk(handle);
 
             ulong newEntry = (((ulong)physBlkOff / (ulong)VhdxMiB) << 20) | BatStateFullyPresent;
             WriteBatEntryLocked(handle, batIdx, newEntry);
@@ -966,6 +1098,13 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
 
         var (sb, sbPhysOff, newlyAllocatedSb, sbBatIdx, newSbEntry) = EnsureSectorBitmapAllocatedLocked(handle, chunkIdx);
 
+        // VHDX-DIFF-BITMAP-DURABILITY: for a newly allocated payload block, explicitly clear its bitmap range
+        // first so stale bits from an earlier crashed partial write can never be inherited!
+        int blockFirstSbByte = (int)(blockBaseSectorInChunk >> 3);
+        int blockLastSbByte = (int)((blockBaseSectorInChunk + sectorsPerBlock - 1) >> 3);
+        if (newlyAllocatedBlock)
+            Array.Clear(sb, blockFirstSbByte, blockLastSbByte - blockFirstSbByte + 1);
+
         // Handle unaligned leading/trailing sub-sector edges by seeding absent edge sectors from parent.
         ulong firstSecInBlk = inBlk / secSize;
         ulong lastByteInBlk = inBlk + (ulong)slice.Length;
@@ -994,12 +1133,13 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             }
         }
 
-        // Write payload bytes to child block.
+        // Write payload bytes to child block and flush BEFORE publishing Sector Bitmap & BAT!
         RandomAccess.Write(handle, slice, targetPhysOff + (long)inBlk);
+        RandomAccess.FlushToDisk(handle);
 
         // Mark all touched logical sectors present in the Sector Bitmap.
-        int firstSbByte = (int)((blockBaseSectorInChunk + firstSecInBlk) >> 3);
-        int lastSbByte = (int)((blockBaseSectorInChunk + lastSecInBlk) >> 3);
+        int firstSbByte = newlyAllocatedBlock ? blockFirstSbByte : (int)((blockBaseSectorInChunk + firstSecInBlk) >> 3);
+        int lastSbByte = newlyAllocatedBlock ? blockLastSbByte : (int)((blockBaseSectorInChunk + lastSecInBlk) >> 3);
         for (ulong s = firstSecInBlk; s <= lastSecInBlk; s++)
         {
             ulong sc = blockBaseSectorInChunk + s;
@@ -1013,10 +1153,6 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
 
         if (_enableWriteLog)
         {
-            // Flush newly grown payload/SB file length before journaling metadata sector updates.
-            if (newlyAllocatedBlock || newlyAllocatedSb)
-                RandomAccess.FlushToDisk(handle);
-
             var sectorUpdates = new Dictionary<ulong, byte[]>();
             int firstSbPage = firstSbByte / VhdxLog.LogSectorSize;
             int lastSbPage = lastSbByte / VhdxLog.LogSectorSize;
@@ -1041,9 +1177,10 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         }
         else
         {
-            // Fast direct metadata write path (no write-log barrier).
+            // Direct write with strict ordering: payload flushed above -> Sector Bitmap flushed -> BAT flushed!
             int sbLen = lastSbByte - firstSbByte + 1;
             RandomAccess.Write(handle, sb.AsSpan(firstSbByte, sbLen), sbPhysOff + firstSbByte);
+            RandomAccess.FlushToDisk(handle);
 
             Span<byte> eb = stackalloc byte[8];
             if (newlyAllocatedSb)
@@ -1058,6 +1195,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 BinaryPrimitives.WriteUInt64LittleEndian(eb, nextBlockEntry);
                 RandomAccess.Write(handle, eb, _batFileOff + (long)batIdx * 8);
             }
+            RandomAccess.FlushToDisk(handle);
         }
     }
 
@@ -1084,14 +1222,15 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         return true;
     }
 
-    private void WriteBatEntryLocked(SafeFileHandle handle, ulong batIdx, ulong newEntry)
+    private void WriteBatEntryLocked(SafeFileHandle handle, ulong batIdx, ulong newEntry, bool forceLog = false)
     {
         _batEntries[batIdx] = newEntry;
-        if (!_enableWriteLog)
+        if (!_enableWriteLog && !forceLog)
         {
             Span<byte> eb = stackalloc byte[8];
             BinaryPrimitives.WriteUInt64LittleEndian(eb, newEntry);
             RandomAccess.Write(handle, eb, _batFileOff + (long)batIdx * 8);
+            RandomAccess.FlushToDisk(handle);
             return;
         }
 
@@ -1115,39 +1254,63 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         updates[fileOff] = page;
     }
 
-    private void EnsureWriteLogActiveLocked(SafeFileHandle handle)
-    {
-        if (_logActive)
-            return;
-
-        if (_header.LogLength < VhdxMiB || _header.LogOffset < (ulong)VhdxMiB)
-        {
-            long logOff = _fileEndOff;
-            long newEnd = logOff + VhdxMiB;
-            RandomAccess.SetLength(handle, newEnd);
-            _fileEndOff = newEnd;
-            RandomAccess.FlushToDisk(handle);
-            _header.LogOffset = (ulong)logOff;
-            _header.LogLength = (uint)VhdxMiB;
-            _header.LogVersion = 0;
-        }
-
-        RandomNumberGenerator.Fill(_header.LogGuid);
-        _header.LogVersion = 0;
-        WriteBothHeaders(handle, _header);
-        RandomAccess.FlushToDisk(handle);
-        _logActive = true;
-        _logNextSeq = 1;
-        _logWriteOffset = 0;
-    }
-
     private void CommitJournaledMetadataSectorsLocked(SafeFileHandle handle, Dictionary<ulong, byte[]> sectorUpdates)
     {
-        EnsureWriteLogActiveLocked(handle);
-
         var list = new List<(ulong FileOffset, byte[] Sector4K)>(sectorUpdates.Count);
         foreach (var (off, data) in sectorUpdates)
             list.Add((off, data));
+
+        if (!_logActive)
+        {
+            // vhdx-first-log-entry: ALWAYS persist the first valid log entry to disk BEFORE writing non-zero
+            // LogGuid into the VHDX headers! Every crash boundary is either a clean header or a valid replayable log.
+            if (_header.LogLength < VhdxMiB || _header.LogOffset < (ulong)VhdxMiB)
+            {
+                long logOff = _fileEndOff;
+                long newEnd = logOff + VhdxMiB;
+                RandomAccess.SetLength(handle, newEnd);
+                _fileEndOff = newEnd;
+                RandomAccess.FlushToDisk(handle);
+                _header.LogOffset = (ulong)logOff;
+                _header.LogLength = (uint)VhdxMiB;
+                _header.LogVersion = 0;
+            }
+
+            byte[] pendingLogGuid = new byte[16];
+            RandomNumberGenerator.Fill(pendingLogGuid);
+            _logNextSeq = 1;
+            _logWriteOffset = 0;
+
+            byte[] firstEntry = VhdxLog.BuildLogEntry(
+                0u,
+                _logNextSeq++,
+                pendingLogGuid,
+                (ulong)_fileEndOff,
+                (ulong)_fileEndOff,
+                list);
+
+            if ((uint)firstEntry.Length > _header.LogLength)
+                throw new IOException($"vhdx: log entry size {firstEntry.Length} exceeds log region length {_header.LogLength}");
+
+            // 1. Write & flush the first valid log entry while headers STILL have LogGuid == 0!
+            VhdxLog.WriteCircularLogEntry(handle, _header.LogOffset, _header.LogLength, 0, firstEntry);
+            RandomAccess.FlushToDisk(handle);
+
+            // 2. Now publish non-zero LogGuid into both VHDX headers + flush barrier!
+            pendingLogGuid.CopyTo(_header.LogGuid, 0);
+            _header.LogVersion = 0;
+            WriteBothHeaders(handle, _header);
+            RandomAccess.FlushToDisk(handle);
+            _logActive = true;
+
+            // 3. Apply metadata sectors in place + flush barrier!
+            foreach (var (off, data) in list)
+                RandomAccess.Write(handle, data, checked((long)off));
+            RandomAccess.FlushToDisk(handle);
+
+            _logWriteOffset = (uint)firstEntry.Length % _header.LogLength;
+            return;
+        }
 
         uint entryTail = _logWriteOffset;
         byte[] logEntry = VhdxLog.BuildLogEntry(
@@ -1232,10 +1395,10 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                         EnsureWriteGuidsRotatedLocked(handle, rotateDataGuid: true);
 
                     long physBlkOff = (long)((entry >> 20) << 20);
-                    // Clear FileOffsetMB and set BatStateZero so readers see zeros and Compact reclaims the hole.
-                    WriteBatEntryLocked(handle, batIdx, BatStateZero);
+                    // vhdx-unlogged-metadata: persist BatStateZero via crash-safe log/flush barrier BEFORE punching any sparse hole!
+                    WriteBatEntryLocked(handle, batIdx, BatStateZero, forceLog: true);
 
-                    // Best-effort OS sparse hole-punch (degrades safely if filesystem does not support sparse files).
+                    // Best-effort OS sparse hole-punch ONLY if the file already has FILE_ATTRIBUTE_SPARSE_FILE.
                     if (physBlkOff >= VhdxMiB)
                         _ = TryPunchSparseHole(handle, physBlkOff, (long)_blockSize);
 

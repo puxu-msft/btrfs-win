@@ -26,7 +26,14 @@ public sealed class HttpRequestContext
     {
         if (Body.Length == 0)
             return null;
-        return JsonSerializer.Deserialize(Body, typeInfo);
+        try
+        {
+            return JsonSerializer.Deserialize(Body, typeInfo);
+        }
+        catch (JsonException ex)
+        {
+            throw new HttpBadRequestException(400, $"Invalid JSON request body: {ex.Message}", "INVALID_REQUEST");
+        }
     }
 }
 
@@ -48,8 +55,11 @@ public sealed class HttpResponseWriter
         return WriteBytesAsync(statusCode, "application/json; charset=utf-8", bytes);
     }
 
-    public Task WriteErrorAsync(int statusCode, string message, string? code = null) =>
-        WriteJsonAsync(statusCode, new ApiErrorResponse { Error = message, Code = code }, BtrfsWebJsonContext.Default.ApiErrorResponse);
+    public Task WriteErrorAsync(int statusCode, string message, string? code = null, string? mountId = null, bool? canUnmount = null) =>
+        WriteJsonAsync(
+            statusCode,
+            new ApiErrorResponse { Error = message, Code = code, MountId = mountId, CanUnmount = canUnmount },
+            BtrfsWebJsonContext.Default.ApiErrorResponse);
 
     public async Task WriteBytesAsync(
         int statusCode,
@@ -109,26 +119,38 @@ public sealed class HttpResponseWriter
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         409 => "Conflict",
         413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Status",
     };
 }
 
 /// <summary>
 /// Zero-dependency, zero-URLACL, NativeAOT-friendly HTTP/1.1 server built directly on TcpListener.
-/// Supports Content-Length, Transfer-Encoding: chunked, Expect: 100-continue, CORS, and multipart/form-data.
+/// Enforces bounded connection concurrency, per-request async deadlines, strict HTTP/1.1 framing,
+/// bounded chunked line/trailer decoding, and strict RFC 7578 multipart boundary parsing.
 /// </summary>
 public sealed class LightweightHttpServer : IDisposable
 {
     private const int MaxHeaderBytes = 64 * 1024;
+    private const int MaxChunkLineBytes = 4 * 1024;
+    private const int MaxTrailerBytes = 16 * 1024;
     private const long MaxBodyBytes = 256L * 1024 * 1024; // 256 MiB max upload / receive stream
+    private const int MaxConcurrentConnections = 64;
+    private static readonly TimeSpan HeaderReadTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan BodyReadTimeout = TimeSpan.FromSeconds(120);
 
     private readonly TcpListener _listener;
     private readonly Func<HttpRequestContext, HttpResponseWriter, Task> _handler;
     private readonly CancellationTokenSource _cts = new();
+    private readonly SemaphoreSlim _connLimit = new(MaxConcurrentConnections, MaxConcurrentConnections);
+    private int _activeConns;
     private Task? _acceptLoop;
     private int _disposed;
 
@@ -219,7 +241,24 @@ public sealed class LightweightHttpServer : IDisposable
                 continue;
             }
 
-            _ = Task.Run(() => HandleClientAsync(client, ct), CancellationToken.None);
+            if (!_connLimit.Wait(0))
+            {
+                try { client.Dispose(); } catch { }
+                continue;
+            }
+            Interlocked.Increment(ref _activeConns);
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await HandleClientAsync(client, ct).ConfigureAwait(false);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _activeConns);
+                    _connLimit.Release();
+                }
+            }, CancellationToken.None);
         }
     }
 
@@ -252,7 +291,15 @@ public sealed class LightweightHttpServer : IDisposable
             catch (HttpBadRequestException bad)
             {
                 if (!res.HasSent)
-                    await res.WriteErrorAsync(bad.StatusCode, bad.Message, bad.Code).ConfigureAwait(false);
+                    await res.WriteErrorAsync(bad.StatusCode, bad.Message, bad.Code, bad.MountId, bad.CanUnmount).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                if (!res.HasSent)
+                {
+                    try { await res.WriteErrorAsync(408, "HTTP request timed out", "REQUEST_TIMEOUT").ConfigureAwait(false); }
+                    catch { }
+                }
             }
             catch (Exception ex)
             {
@@ -265,20 +312,24 @@ public sealed class LightweightHttpServer : IDisposable
         }
     }
 
-    private static async Task<HttpRequestContext?> ReadHttpRequestAsync(NetworkStream stream, CancellationToken ct)
+    private static async Task<HttpRequestContext?> ReadHttpRequestAsync(NetworkStream stream, CancellationToken serverCt)
     {
+        using var headerCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        headerCts.CancelAfter(HeaderReadTimeout);
+        CancellationToken headerCt = headerCts.Token;
+
         using var ms = new MemoryStream(4096);
         byte[] tmp = new byte[8192];
         int headerEnd = -1;
 
         while (headerEnd < 0)
         {
-            int n = await stream.ReadAsync(tmp, ct).ConfigureAwait(false);
+            int n = await stream.ReadAsync(tmp, headerCt).ConfigureAwait(false);
             if (n == 0)
                 return null;
             ms.Write(tmp, 0, n);
             if (ms.Length > MaxHeaderBytes)
-                throw new HttpBadRequestException(400, "HTTP headers exceed limit");
+                throw new HttpBadRequestException(400, "HTTP headers exceed 64 KiB limit", "HEADERS_TOO_LARGE");
 
             ReadOnlySpan<byte> buf = ms.GetBuffer().AsSpan(0, (int)ms.Length);
             headerEnd = buf.IndexOf("\r\n\r\n"u8);
@@ -308,37 +359,75 @@ public sealed class LightweightHttpServer : IDisposable
         string decodedPath = Uri.UnescapeDataString(pathPart);
         var query = ParseQueryString(queryPart);
 
+        // http-resource-framing: strictly detect duplicate/conflicting Content-Length & Transfer-Encoding headers!
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        long? parsedContentLength = null;
+        string? transferEncoding = null;
+
         for (int i = 1; i < lines.Length; i++)
         {
             int colon = lines[i].IndexOf(':');
-            if (colon <= 0) continue;
+            if (colon <= 0)
+                throw new HttpBadRequestException(400, $"Malformed HTTP header line '{lines[i]}'");
             string hk = lines[i][..colon].Trim();
             string hv = lines[i][(colon + 1)..].Trim();
+
+            if (hk.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+            {
+                foreach (string clTok in hv.Split(','))
+                {
+                    string t = clTok.Trim();
+                    if (!long.TryParse(t, NumberStyles.None, CultureInfo.InvariantCulture, out long v))
+                        throw new HttpBadRequestException(400, $"Invalid Content-Length header '{hv}'", "INVALID_FRAMING");
+                    if (parsedContentLength.HasValue && parsedContentLength.Value != v)
+                        throw new HttpBadRequestException(400, "Conflicting duplicate Content-Length headers", "INVALID_FRAMING");
+                    parsedContentLength = v;
+                }
+            }
+            else if (hk.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase))
+            {
+                transferEncoding = transferEncoding is null ? hv : $"{transferEncoding}, {hv}";
+            }
+
             headers[hk] = hv;
         }
+
+        if (transferEncoding is not null && parsedContentLength.HasValue)
+            throw new HttpBadRequestException(400, "Conflicting Transfer-Encoding and Content-Length headers", "INVALID_FRAMING");
+
+        bool isChunked = false;
+        if (transferEncoding is not null)
+        {
+            var codings = transferEncoding.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (codings.Length != 1 || !codings[0].Equals("chunked", StringComparison.OrdinalIgnoreCase))
+                throw new HttpBadRequestException(501, $"Unsupported Transfer-Encoding '{transferEncoding}'", "UNSUPPORTED_TRANSFER_ENCODING");
+            isChunked = true;
+        }
+
+        using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+        bodyCts.CancelAfter(BodyReadTimeout);
+        CancellationToken bodyCt = bodyCts.Token;
 
         // Send 100-continue if requested (curl / HttpClient uploads)
         if (headers.TryGetValue("Expect", out string? expect) &&
             expect.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
         {
-            await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
-            await stream.FlushAsync(ct).ConfigureAwait(false);
+            await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), bodyCt).ConfigureAwait(false);
+            await stream.FlushAsync(bodyCt).ConfigureAwait(false);
         }
 
         int alreadyReadBody = (int)ms.Length - bodyOffset;
         byte[] bodyBytes;
 
-        if (headers.TryGetValue("Transfer-Encoding", out string? te) &&
-            te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        if (isChunked)
         {
-            bodyBytes = await ReadChunkedBodyAsync(stream, ms.GetBuffer(), bodyOffset, alreadyReadBody, ct).ConfigureAwait(false);
+            bodyBytes = await ReadChunkedBodyAsync(stream, ms.GetBuffer(), bodyOffset, alreadyReadBody, bodyCt).ConfigureAwait(false);
         }
-        else if (headers.TryGetValue("Content-Length", out string? clStr) &&
-                 long.TryParse(clStr, NumberStyles.Integer, CultureInfo.InvariantCulture, out long contentLen))
+        else if (parsedContentLength.HasValue)
         {
+            long contentLen = parsedContentLength.Value;
             if (contentLen < 0 || contentLen > MaxBodyBytes)
-                throw new HttpBadRequestException(413, $"Request body too large ({contentLen} bytes)");
+                throw new HttpBadRequestException(413, $"Request body too large ({contentLen} bytes)", "PAYLOAD_TOO_LARGE");
             bodyBytes = new byte[contentLen];
             int copied = Math.Min(alreadyReadBody, (int)contentLen);
             if (copied > 0)
@@ -346,9 +435,9 @@ public sealed class LightweightHttpServer : IDisposable
             int total = copied;
             while (total < contentLen)
             {
-                int n = await stream.ReadAsync(bodyBytes.AsMemory(total, (int)contentLen - total), ct).ConfigureAwait(false);
+                int n = await stream.ReadAsync(bodyBytes.AsMemory(total, (int)contentLen - total), bodyCt).ConfigureAwait(false);
                 if (n == 0)
-                    throw new HttpBadRequestException(400, "Unexpected EOF reading request body");
+                    throw new HttpBadRequestException(400, "Unexpected EOF reading request body", "TRUNCATED_BODY");
                 total += n;
             }
         }
@@ -383,35 +472,53 @@ public sealed class LightweightHttpServer : IDisposable
         int parsePos = 0;
         byte[] tmp = new byte[8192];
 
+        void CompactBufferIfNeeded()
+        {
+            if (parsePos >= 65536 && parsePos >= raw.Length / 2)
+            {
+                int rem = (int)raw.Length - parsePos;
+                if (rem > 0)
+                    Buffer.BlockCopy(raw.GetBuffer(), parsePos, raw.GetBuffer(), 0, rem);
+                raw.SetLength(rem);
+                parsePos = 0;
+            }
+        }
+
         async Task EnsureAvailableAsync(int needed)
         {
             while (raw.Length - parsePos < needed)
             {
                 int n = await stream.ReadAsync(tmp, ct).ConfigureAwait(false);
                 if (n == 0)
-                    throw new HttpBadRequestException(400, "Unexpected EOF in chunked body");
+                    throw new HttpBadRequestException(400, "Unexpected EOF in chunked body", "TRUNCATED_BODY");
                 raw.Position = raw.Length;
                 raw.Write(tmp, 0, n);
-                if (raw.Length > MaxBodyBytes + 1024 * 1024)
-                    throw new HttpBadRequestException(413, "Chunked request body too large");
+                if (raw.Length - parsePos > MaxBodyBytes + 1024 * 1024)
+                    throw new HttpBadRequestException(413, "Chunked request body too large", "PAYLOAD_TOO_LARGE");
             }
         }
 
-        async Task<string> ReadLineAsync()
+        async Task<string> ReadLineBoundedAsync(int maxLineBytes)
         {
             while (true)
             {
-                ReadOnlySpan<byte> span = raw.GetBuffer().AsSpan(parsePos, (int)raw.Length - parsePos);
+                int avail = (int)raw.Length - parsePos;
+                ReadOnlySpan<byte> span = raw.GetBuffer().AsSpan(parsePos, avail);
                 int idx = span.IndexOf("\r\n"u8);
                 if (idx >= 0)
                 {
+                    if (idx > maxLineBytes)
+                        throw new HttpBadRequestException(400, "Chunked framing line exceeds limit", "INVALID_FRAMING");
                     string line = Encoding.ASCII.GetString(raw.GetBuffer(), parsePos, idx);
                     parsePos += idx + 2;
                     return line;
                 }
+                if (avail > maxLineBytes)
+                    throw new HttpBadRequestException(400, "Chunked framing line exceeds limit", "INVALID_FRAMING");
+
                 int n = await stream.ReadAsync(tmp, ct).ConfigureAwait(false);
                 if (n == 0)
-                    throw new HttpBadRequestException(400, "Unexpected EOF reading chunk size");
+                    throw new HttpBadRequestException(400, "Unexpected EOF reading chunk framing", "TRUNCATED_BODY");
                 raw.Position = raw.Length;
                 raw.Write(tmp, 0, n);
             }
@@ -419,19 +526,43 @@ public sealed class LightweightHttpServer : IDisposable
 
         while (true)
         {
-            string sizeLine = (await ReadLineAsync().ConfigureAwait(false)).Trim();
+            string sizeLine = (await ReadLineBoundedAsync(MaxChunkLineBytes).ConfigureAwait(false)).Trim();
             int semi = sizeLine.IndexOf(';');
             if (semi >= 0) sizeLine = sizeLine[..semi].Trim();
-            if (!int.TryParse(sizeLine, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int chunkSize) || chunkSize < 0)
-                throw new HttpBadRequestException(400, $"Invalid chunk size '{sizeLine}'");
+            if (sizeLine.Length == 0 ||
+                !int.TryParse(sizeLine, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out int chunkSize) ||
+                chunkSize < 0)
+            {
+                throw new HttpBadRequestException(400, $"Invalid chunk size '{sizeLine}'", "INVALID_FRAMING");
+            }
+
             if (chunkSize == 0)
+            {
+                // Strictly consume bounded trailers until empty CRLF terminator line!
+                int trailerBytes = 0;
+                while (true)
+                {
+                    string tLine = await ReadLineBoundedAsync(MaxChunkLineBytes).ConfigureAwait(false);
+                    if (tLine.Length == 0)
+                        break;
+                    trailerBytes += tLine.Length + 2;
+                    if (trailerBytes > MaxTrailerBytes)
+                        throw new HttpBadRequestException(400, "Chunked trailers exceed limit", "INVALID_FRAMING");
+                }
                 break;
+            }
+
             if (decoded.Length + chunkSize > MaxBodyBytes)
-                throw new HttpBadRequestException(413, "Chunked request body exceeds limit");
+                throw new HttpBadRequestException(413, "Chunked request body exceeds limit", "PAYLOAD_TOO_LARGE");
 
             await EnsureAvailableAsync(chunkSize + 2).ConfigureAwait(false);
-            decoded.Write(raw.GetBuffer(), parsePos, chunkSize);
-            parsePos += chunkSize + 2; // skip trailing \r\n
+            byte[] buf = raw.GetBuffer();
+            if (buf[parsePos + chunkSize] != (byte)'\r' || buf[parsePos + chunkSize + 1] != (byte)'\n')
+                throw new HttpBadRequestException(400, "Missing CRLF terminator after chunk payload", "INVALID_FRAMING");
+
+            decoded.Write(buf, parsePos, chunkSize);
+            parsePos += chunkSize + 2;
+            CompactBufferIfNeeded();
         }
 
         return decoded.ToArray();
@@ -461,8 +592,14 @@ public sealed class LightweightHttpServer : IDisposable
         Uri.UnescapeDataString(s.Replace('+', ' '));
 
     /// <summary>
-    /// Minimal AOT-safe multipart/form-data parser for file upload and btrfs receive endpoints.
+    /// Strict RFC 7578 multipart/form-data parser: validates exact boundary lines (CRLF/LF + "--boundary" + CRLF/LF or "--")
+    /// and REQUIRES an explicit closing boundary "--boundary--" so embedded prefixes or truncated streams never corrupt files
+    /// (http-multipart-delimiters).
     /// </summary>
+    public static bool IsMultipartContentType(string? contentType) =>
+        !string.IsNullOrEmpty(contentType) &&
+        contentType.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase);
+
     public static bool TryParseMultipart(
         string? contentType,
         ReadOnlySpan<byte> body,
@@ -474,14 +611,11 @@ public sealed class LightweightHttpServer : IDisposable
         fileData = null;
         fileName = null;
 
-        if (string.IsNullOrEmpty(contentType) ||
-            !contentType.Contains("multipart/form-data", StringComparison.OrdinalIgnoreCase))
-        {
+        if (!IsMultipartContentType(contentType))
             return false;
-        }
 
         string? boundary = null;
-        foreach (string seg in contentType.Split(';'))
+        foreach (string seg in contentType!.Split(';'))
         {
             string trimmed = seg.Trim();
             if (trimmed.StartsWith("boundary=", StringComparison.OrdinalIgnoreCase))
@@ -490,34 +624,59 @@ public sealed class LightweightHttpServer : IDisposable
                 break;
             }
         }
-        if (string.IsNullOrEmpty(boundary))
+        if (string.IsNullOrEmpty(boundary) || boundary.Length > 70)
             return false;
 
         byte[] delim = Encoding.ASCII.GetBytes("--" + boundary);
-        int pos = body.IndexOf(delim);
-        if (pos < 0)
+        if (body.Length < delim.Length + 2)
             return false;
 
+        // First boundary must appear at offset 0 (or after preamble ending with CRLF/LF).
+        int pos;
+        if (body.StartsWith(delim))
+        {
+            pos = 0;
+        }
+        else
+        {
+            pos = FindNextBoundaryLine(body, 0, delim, out _);
+            if (pos < 0)
+                return false;
+        }
+
+        bool sawClosingBoundary = false;
         while (pos >= 0)
         {
-            pos += delim.Length;
-            if (pos + 2 <= body.Length && body[pos] == (byte)'-' && body[pos + 1] == (byte)'-')
-                break;
-            if (pos + 2 <= body.Length && body[pos] == (byte)'\r' && body[pos + 1] == (byte)'\n')
-                pos += 2;
-            else if (pos < body.Length && body[pos] == (byte)'\n')
-                pos += 1;
+            int afterDelim = pos + delim.Length;
+            if (afterDelim + 2 <= body.Length && body[afterDelim] == (byte)'-' && body[afterDelim + 1] == (byte)'-')
+            {
+                // Verify closing boundary ends cleanly (EOF or optional transport padding + CRLF/LF).
+                int tail = afterDelim + 2;
+                while (tail < body.Length && (body[tail] == (byte)' ' || body[tail] == (byte)'\t'))
+                    tail++;
+                if (tail == body.Length ||
+                    body[tail] == (byte)'\n' ||
+                    (tail + 1 < body.Length && body[tail] == (byte)'\r' && body[tail + 1] == (byte)'\n'))
+                {
+                    sawClosingBoundary = true;
+                    break;
+                }
+                return false;
+            }
 
-            int nextDelim = body[pos..].IndexOf(delim);
-            if (nextDelim < 0)
-                break;
+            int partStart;
+            if (afterDelim + 2 <= body.Length && body[afterDelim] == (byte)'\r' && body[afterDelim + 1] == (byte)'\n')
+                partStart = afterDelim + 2;
+            else if (afterDelim + 1 <= body.Length && body[afterDelim] == (byte)'\n')
+                partStart = afterDelim + 1;
+            else
+                return false; // Invalid boundary line (e.g. prefix match inside data)
 
-            ReadOnlySpan<byte> part = body.Slice(pos, nextDelim);
-            if (part.Length >= 2 && part[^2] == (byte)'\r' && part[^1] == (byte)'\n')
-                part = part[..^2];
-            else if (part.Length >= 1 && part[^1] == (byte)'\n')
-                part = part[..^1];
+            int nextBoundaryLine = FindNextBoundaryLine(body, partStart, delim, out int partEnd);
+            if (nextBoundaryLine < 0)
+                return false; // Truncated multipart body missing closing boundary!
 
+            ReadOnlySpan<byte> part = body.Slice(partStart, partEnd - partStart);
             int hdrEnd = part.IndexOf("\r\n\r\n"u8);
             int hdrSkip = 4;
             if (hdrEnd < 0)
@@ -525,28 +684,76 @@ public sealed class LightweightHttpServer : IDisposable
                 hdrEnd = part.IndexOf("\n\n"u8);
                 hdrSkip = 2;
             }
-            if (hdrEnd >= 0)
-            {
-                string partHdr = Encoding.UTF8.GetString(part[..hdrEnd]);
-                ReadOnlySpan<byte> partBody = part[(hdrEnd + hdrSkip)..];
-                string? name = ExtractHeaderParam(partHdr, "name");
-                string? fn = ExtractHeaderParam(partHdr, "filename");
+            if (hdrEnd < 0)
+                return false; // Malformed part without header/body separator
 
-                if (fn is not null || string.Equals(name, "file", StringComparison.OrdinalIgnoreCase))
-                {
-                    fileData = partBody.ToArray();
-                    fileName = fn;
-                }
-                else if (!string.IsNullOrEmpty(name))
-                {
-                    fields[name] = Encoding.UTF8.GetString(partBody);
-                }
+            string partHdr = Encoding.UTF8.GetString(part[..hdrEnd]);
+            ReadOnlySpan<byte> partBody = part[(hdrEnd + hdrSkip)..];
+            string? name = ExtractHeaderParam(partHdr, "name");
+            string? fn = ExtractHeaderParam(partHdr, "filename");
+
+            if (fn is not null || string.Equals(name, "file", StringComparison.OrdinalIgnoreCase))
+            {
+                fileData = partBody.ToArray();
+                fileName = fn;
+            }
+            else if (!string.IsNullOrEmpty(name))
+            {
+                fields[name] = Encoding.UTF8.GetString(partBody);
             }
 
-            pos += nextDelim;
+            pos = nextBoundaryLine;
         }
 
-        return true;
+        return sawClosingBoundary;
+    }
+
+    /// <summary>
+    /// Searches <paramref name="body"/> from <paramref name="searchFrom"/> for a valid boundary line preceded by
+    /// CRLF or LF and followed by CRLF, LF, or "--" (closing delimiter), ignoring any embedded raw prefix occurrences.
+    /// </summary>
+    private static int FindNextBoundaryLine(ReadOnlySpan<byte> body, int searchFrom, ReadOnlySpan<byte> delim, out int partEnd)
+    {
+        partEnd = -1;
+        int cursor = searchFrom;
+        while (cursor < body.Length)
+        {
+            int rel = body[cursor..].IndexOf(delim);
+            if (rel < 0)
+                return -1;
+            int idx = cursor + rel;
+
+            // Boundary MUST be preceded by CRLF or LF (and that preceding line break belongs to the boundary, not part data).
+            int lineBreakLen = 0;
+            if (idx >= searchFrom + 2 && body[idx - 2] == (byte)'\r' && body[idx - 1] == (byte)'\n')
+                lineBreakLen = 2;
+            else if (idx >= searchFrom + 1 && body[idx - 1] == (byte)'\n')
+                lineBreakLen = 1;
+            else
+            {
+                cursor = idx + 1;
+                continue;
+            }
+
+            // Boundary MUST be followed by CRLF, LF, or "--" (+ optional whitespace + CRLF/LF/EOF).
+            int after = idx + delim.Length;
+            bool validAfter = false;
+            if (after + 2 <= body.Length && body[after] == (byte)'\r' && body[after + 1] == (byte)'\n')
+                validAfter = true;
+            else if (after + 1 <= body.Length && body[after] == (byte)'\n')
+                validAfter = true;
+            else if (after + 2 <= body.Length && body[after] == (byte)'-' && body[after + 1] == (byte)'-')
+                validAfter = true;
+
+            if (validAfter)
+            {
+                partEnd = idx - lineBreakLen;
+                return idx;
+            }
+
+            cursor = idx + 1;
+        }
+        return -1;
     }
 
     private static string? ExtractHeaderParam(string headerBlock, string paramName)
@@ -579,6 +786,11 @@ public sealed class LightweightHttpServer : IDisposable
         _cts.Cancel();
         try { _listener.Stop(); } catch { }
         try { _acceptLoop?.Wait(TimeSpan.FromSeconds(3)); } catch { }
+        // Wait briefly for active client handlers to drain cleanly.
+        var drainDeadline = DateTime.UtcNow.AddSeconds(3);
+        while (Volatile.Read(ref _activeConns) > 0 && DateTime.UtcNow < drainDeadline)
+            Thread.Sleep(20);
+        _connLimit.Dispose();
         _cts.Dispose();
     }
 }
@@ -587,10 +799,15 @@ public sealed class HttpBadRequestException : Exception
 {
     public int StatusCode { get; }
     public string? Code { get; }
+    public string? MountId { get; }
+    public bool? CanUnmount { get; }
 
-    public HttpBadRequestException(int statusCode, string message, string? code = null) : base(message)
+    public HttpBadRequestException(int statusCode, string message, string? code = null, string? mountId = null, bool? canUnmount = null)
+        : base(message)
     {
         StatusCode = statusCode;
         Code = code;
+        MountId = mountId;
+        CanUnmount = canUnmount;
     }
 }

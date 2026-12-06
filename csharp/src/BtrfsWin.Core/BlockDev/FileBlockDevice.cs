@@ -46,7 +46,9 @@ public sealed unsafe class FileBlockDevice : IBlockDevice
     public static FileBlockDevice Open(string path, bool readOnly)
     {
         var access = readOnly ? FileAccess.Read : FileAccess.ReadWrite;
-        var handle = File.OpenHandle(path, FileMode.Open, access, FileShare.ReadWrite, FileOptions.RandomAccess);
+        // vhdx-multiwriter / OS single-writer lease: RW writers disallow concurrent FileShare.Write across processes!
+        var share = readOnly ? FileShare.ReadWrite : FileShare.Read;
+        var handle = File.OpenHandle(path, FileMode.Open, access, share, FileOptions.RandomAccess);
         try
         {
             long length = RandomAccess.GetLength(handle);

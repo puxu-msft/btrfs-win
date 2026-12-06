@@ -66,16 +66,18 @@ public sealed unsafe class WindowsRawBlockDevice : IBlockDevice
     {
         uint access = GenericRead;
         uint flags = FileFlagNoBuffering;
+        uint share = FileShareRead | FileShareWrite;
         if (!readOnly)
         {
             access |= GenericWrite;
             flags |= FileFlagWriteThrough;
+            share = FileShareRead; // Single-writer OS sharing guard for raw device RW access
         }
 
         nint handle;
         fixed (char* pPath = path)
         {
-            handle = CreateFileW(pPath, access, FileShareRead | FileShareWrite, null, OpenExisting, flags, 0);
+            handle = CreateFileW(pPath, access, share, null, OpenExisting, flags, 0);
         }
         if (handle == InvalidHandleValue || handle == 0)
         {

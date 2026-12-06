@@ -16,6 +16,7 @@ public sealed class MkfsOptions
     public bool HasMetadataProfile { get; set; }
     public uint SectorSize { get; set; } = 4096;
     public uint NodeSize { get; set; } = 16384;
+    public bool HasNodeSize { get; set; }
     public bool FreeSpaceTree { get; set; } = true;
     public bool BlockGroupTree { get; set; }
     public bool SimpleQuota { get; set; }
@@ -177,7 +178,186 @@ public static class BtrfsMkfs
     }
 
     /// <summary>
+    /// Validates all mkfs options, device sizes, RAID profiles, and simulates full initial chunk allocation
+    /// (SYSTEM + METADATA + DATA) in memory without touching any device or creating/truncating any file.
+    /// </summary>
+    public static void ValidatePreflight(IReadOnlyList<ulong> rawDeviceSizes, MkfsOptions opts)
+    {
+        if (rawDeviceSizes.Count == 0)
+            throw new ArgumentException("btrfs mkfs: no devices provided", nameof(rawDeviceSizes));
+        _ = Checksums.CsumSize(opts.CsumType);
+
+        uint sectorSize = opts.SectorSize == 0 ? 4096u : opts.SectorSize;
+        if (sectorSize < 4096u || sectorSize > 65536u || (sectorSize & (sectorSize - 1u)) != 0)
+            throw new ArgumentException($"btrfs mkfs: unsupported sector size {sectorSize} (must be power of 2 in 4096..65536, e.g. 4096, 16384, 65536)");
+
+        uint nodeSizeU32;
+        if (opts.MixedBg)
+            nodeSizeU32 = sectorSize;
+        else if (opts.HasNodeSize && opts.NodeSize != 0)
+            nodeSizeU32 = opts.NodeSize;
+        else
+            nodeSizeU32 = Math.Max(opts.NodeSize == 0 ? 16384u : opts.NodeSize, sectorSize);
+
+        if (nodeSizeU32 < 4096u || nodeSizeU32 > 65536u || (nodeSizeU32 & (nodeSizeU32 - 1u)) != 0)
+            throw new ArgumentException($"btrfs mkfs: invalid nodesize {nodeSizeU32} (must be power of 2 in 4096..65536)");
+        if (nodeSizeU32 < sectorSize)
+            throw new ArgumentException($"btrfs mkfs: nodesize ({nodeSizeU32}) must be >= sectorsize ({sectorSize})");
+
+        if (Encoding.UTF8.GetByteCount(opts.Label ?? string.Empty) > 255)
+            throw new ArgumentException("btrfs mkfs: label exceeds 255 bytes");
+
+        int numDevs = rawDeviceSizes.Count;
+        ulong dataProf = opts.DataProfile;
+        ulong metaProf = opts.MetadataProfile;
+        if (!opts.HasDataProfile)
+            dataProf = (numDevs == 1 || opts.MixedBg) ? 0UL : BtrfsConstants.BlockGroupRaid0;
+        if (!opts.HasMetadataProfile)
+            metaProf = opts.MixedBg ? dataProf : (numDevs == 1 ? BtrfsConstants.BlockGroupDup : BtrfsConstants.BlockGroupRaid1);
+        if (opts.MixedBg)
+        {
+            if (opts.HasDataProfile && opts.HasMetadataProfile && dataProf != metaProf)
+            {
+                throw new ArgumentException(
+                    $"btrfs mkfs: mixed-bg requires matching data and metadata profiles ({BtrfsOptions.ProfileName(dataProf)} vs {BtrfsOptions.ProfileName(metaProf)})");
+            }
+            if (opts.HasMetadataProfile && !opts.HasDataProfile)
+                dataProf = metaProf;
+            else
+                metaProf = dataProf;
+        }
+
+        int reqData = MinDevicesForProfile(dataProf);
+        if (numDevs < reqData)
+            throw new ArgumentException($"btrfs mkfs: data profile {BtrfsOptions.ProfileName(dataProf)} requires at least {reqData} devices (have {numDevs})");
+        int reqMeta = MinDevicesForProfile(metaProf);
+        if (numDevs < reqMeta)
+            throw new ArgumentException($"btrfs mkfs: metadata profile {BtrfsOptions.ProfileName(metaProf)} requires at least {reqMeta} devices (have {numDevs})");
+
+        ulong sysProf = metaProf;
+        if (sysProf is BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid10)
+            sysProf = numDevs >= 2 ? BtrfsConstants.BlockGroupRaid1 : 0UL;
+
+        var devTotals = new ulong[numDevs];
+        var devCursors = new ulong[numDevs];
+        for (int i = 0; i < numDevs; i++)
+        {
+            ulong sz = (rawDeviceSizes[i] / OneMiB) * OneMiB;
+            if (sz < MinDeviceBytes)
+                throw new ArgumentException($"btrfs mkfs: device[{i}] too small ({rawDeviceSizes[i]} bytes; minimum 16 MiB)");
+            devTotals[i] = sz;
+            devCursors[i] = OneMiB;
+        }
+
+        // Simulate initial chunk allocations (SYS + META + DATA) to guarantee layout succeeds BEFORE any destructive I/O!
+        void SimAllocChunk(ulong profile, ulong desiredStripe, string label)
+        {
+            int[] order = new int[numDevs];
+            for (int i = 0; i < numDevs; i++) order[i] = i;
+            Array.Sort(order, (a, b) =>
+            {
+                ulong remA = devTotals[a] - devCursors[a];
+                ulong remB = devTotals[b] - devCursors[b];
+                int cmp = remB.CompareTo(remA);
+                return cmp != 0 ? cmp : a.CompareTo(b);
+            });
+
+            switch (profile)
+            {
+                case 0:
+                {
+                    int idx = order[0];
+                    ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                    if (rem < OneMiB)
+                        throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for SINGLE {label} chunk");
+                    devCursors[idx] += Math.Min(desiredStripe, rem);
+                    break;
+                }
+                case BtrfsConstants.BlockGroupDup:
+                {
+                    int idx = order[0];
+                    ulong half = (((devTotals[idx] - devCursors[idx]) / 2) / OneMiB) * OneMiB;
+                    if (half < OneMiB)
+                        throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for DUP {label} chunk");
+                    devCursors[idx] += 2 * Math.Min(desiredStripe, half);
+                    break;
+                }
+                case BtrfsConstants.BlockGroupRaid0:
+                {
+                    ulong stripe = desiredStripe;
+                    foreach (int idx in order)
+                    {
+                        ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                        if (rem < OneMiB)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for RAID0 {label} chunk on device {idx + 1}");
+                        if (rem < stripe) stripe = rem;
+                    }
+                    foreach (int idx in order) devCursors[idx] += stripe;
+                    break;
+                }
+                case BtrfsConstants.BlockGroupRaid1:
+                case BtrfsConstants.BlockGroupRaid1C3:
+                case BtrfsConstants.BlockGroupRaid1C4:
+                {
+                    int need = profile switch
+                    {
+                        BtrfsConstants.BlockGroupRaid1C3 => 3,
+                        BtrfsConstants.BlockGroupRaid1C4 => 4,
+                        _ => 2,
+                    };
+                    ulong stripe = desiredStripe;
+                    for (int i = 0; i < need; i++)
+                    {
+                        int idx = order[i];
+                        ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                        if (rem < OneMiB)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for {BtrfsOptions.ProfileName(profile)} {label} chunk");
+                        if (rem < stripe) stripe = rem;
+                    }
+                    for (int i = 0; i < need; i++) devCursors[order[i]] += stripe;
+                    break;
+                }
+                case BtrfsConstants.BlockGroupRaid10:
+                {
+                    int cnt = numDevs - (numDevs % 2);
+                    ulong stripe = desiredStripe;
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        int idx = order[i];
+                        ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                        if (rem < OneMiB)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for RAID10 {label} chunk");
+                        if (rem < stripe) stripe = rem;
+                    }
+                    for (int i = 0; i < cnt; i++) devCursors[order[i]] += stripe;
+                    break;
+                }
+                default:
+                    throw new ArgumentException($"btrfs mkfs: unsupported profile {BtrfsOptions.ProfileName(profile)}");
+            }
+        }
+
+        ulong minDev = devTotals.Min();
+        ulong sysStripe = Math.Min(8 * OneMiB, Math.Max(4 * OneMiB, minDev / 16));
+        ulong metaStripe = Math.Min(32 * OneMiB, Math.Max(8 * OneMiB, minDev / 8));
+        ulong dataStripe = Math.Min(64 * OneMiB, Math.Max(8 * OneMiB, minDev / 4));
+
+        SimAllocChunk(sysProf, sysStripe, "SYSTEM");
+        if (opts.MixedBg)
+        {
+            SimAllocChunk(dataProf, Math.Max(metaStripe, dataStripe), "DATA|METADATA");
+        }
+        else
+        {
+            SimAllocChunk(metaProf, metaStripe, "METADATA");
+            SimAllocChunk(dataProf, dataStripe, "DATA");
+        }
+    }
+
+    /// <summary>
     /// Creates (if requested) and formats one or more image files, VHDX containers, or Windows raw disks.
+    /// Performs full non-destructive preflight validation before touching any file/device, and stages newly
+    /// created raw image files to temp paths before atomic publish.
     /// </summary>
     public static MkfsReport PrepareAndFormatPaths(
         IReadOnlyList<string> paths,
@@ -194,67 +374,164 @@ public static class BtrfsMkfs
         if (sizeBytes > 0 && sizeBytes % OneMiB != 0)
             sizeBytes = ((sizeBytes + OneMiB - 1) / OneMiB) * OneMiB;
 
-        var devs = new List<IBlockDevice>(paths.Count);
-        try
+        // Phase 1: Pure non-destructive preflight across ALL targets (zero file creations/truncations/writes!).
+        var specs = new List<(string FinalPath, bool IsRaw, bool IsVhdx, bool Existed, ulong TargetSize)>(paths.Count);
+        var plannedSizes = new ulong[paths.Count];
+        for (int i = 0; i < paths.Count; i++)
         {
-            foreach (string rawPath in paths)
+            string p = paths[i].Trim();
+            bool isRaw = BlockDeviceFactory.IsRawDevicePath(p);
+            bool isVhdx = !isRaw && (useVhdx || vhdxFixed || VhdxBlockDevice.IsVhdxPath(p));
+
+            if (isRaw)
             {
-                string p = rawPath.Trim();
-                bool isRaw = BlockDeviceFactory.IsRawDevicePath(p);
-                bool isVhdx = !isRaw && (useVhdx || vhdxFixed || VhdxBlockDevice.IsVhdxPath(p));
+                using var probe = BlockDeviceFactory.OpenRawUnpartitioned(p, readOnly: true);
+                if (!force)
+                    EnsureDeviceBlankOrFail(probe, p);
+                ulong sz = checked((ulong)probe.Size);
+                specs.Add((p, true, false, true, sz));
+                plannedSizes[i] = sz;
+                continue;
+            }
 
-                if (isRaw)
-                {
-                    if (!force)
-                        EnsureNoExistingBtrfs(p, isVhdx: false);
-                    devs.Add(BlockDeviceFactory.Open(p, readOnly: false));
-                    continue;
-                }
-
-                string full = Path.GetFullPath(p);
-                string? parentDir = Path.GetDirectoryName(full);
-                if (!string.IsNullOrEmpty(parentDir))
-                    Directory.CreateDirectory(parentDir);
-
-                bool exists = File.Exists(full);
-                if (isVhdx)
-                {
-                    if (exists && !force && sizeBytes == 0)
-                        EnsureNoExistingBtrfs(full, isVhdx: true);
-
-                    if (!exists || sizeBytes > 0)
-                    {
-                        if (sizeBytes == 0)
-                            throw new ArgumentException($"btrfs mkfs: -size is required to create new VHDX '{full}'");
-                        VhdxNative.Create(full, sizeBytes, fixedSize: vhdxFixed, overwrite: force);
-                    }
-                    devs.Add(VhdxBlockDevice.Open(full, readOnly: false, vhdxOptions));
-                    continue;
-                }
-
-                // Regular raw image file (.img)
+            string full = Path.GetFullPath(p);
+            bool exists = File.Exists(full);
+            if (isVhdx)
+            {
                 if (exists)
                 {
-                    if (!force && new FileInfo(full).Length > 0)
-                        EnsureNoExistingBtrfs(full, isVhdx: false);
-                    if (sizeBytes > 0)
+                    if (!force)
                     {
-                        using var f = new FileStream(full, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
-                        f.SetLength(checked((long)sizeBytes));
+                        using var probe = VhdxBlockDevice.Open(full, readOnly: true);
+                        EnsureDeviceBlankOrFail(probe, full);
+                        if (sizeBytes > 0)
+                            throw new InvalidOperationException($"btrfs mkfs: '{full}' already exists (pass -force to recreate/overwrite)");
+                        ulong existSz = checked((ulong)probe.Size);
+                        specs.Add((full, false, true, true, existSz));
+                        plannedSizes[i] = existSz;
+                    }
+                    else
+                    {
+                        ulong targetSz = sizeBytes;
+                        if (targetSz == 0)
+                        {
+                            using var probe = VhdxBlockDevice.Open(full, readOnly: true);
+                            targetSz = checked((ulong)probe.Size);
+                        }
+                        specs.Add((full, false, true, true, targetSz));
+                        plannedSizes[i] = targetSz;
                     }
                 }
                 else
                 {
                     if (sizeBytes == 0)
-                        throw new ArgumentException($"btrfs mkfs: -size is required to create new image '{full}'");
-                    using var f = new FileStream(full, FileMode.Create, FileAccess.ReadWrite, FileShare.ReadWrite);
-                    f.SetLength(checked((long)sizeBytes));
+                        throw new ArgumentException($"btrfs mkfs: -size is required to create new VHDX '{full}'");
+                    specs.Add((full, false, true, false, sizeBytes));
+                    plannedSizes[i] = sizeBytes;
                 }
-
-                devs.Add(FileBlockDevice.Open(full, readOnly: false));
+                continue;
             }
 
-            return Format(devs, opts);
+            // Regular raw image file (.img)
+            if (exists)
+            {
+                long curLen = new FileInfo(full).Length;
+                if (!force && curLen > 0)
+                {
+                    using var probe = BlockDeviceFactory.OpenRawUnpartitioned(full, readOnly: true);
+                    EnsureDeviceBlankOrFail(probe, full);
+                }
+                ulong targetSz = sizeBytes > 0 ? sizeBytes : checked((ulong)curLen);
+                if (targetSz == 0)
+                    throw new ArgumentException($"btrfs mkfs: -size is required to format empty image '{full}'");
+                specs.Add((full, false, false, true, targetSz));
+                plannedSizes[i] = targetSz;
+            }
+            else
+            {
+                if (sizeBytes == 0)
+                    throw new ArgumentException($"btrfs mkfs: -size is required to create new image '{full}'");
+                specs.Add((full, false, false, false, sizeBytes));
+                plannedSizes[i] = sizeBytes;
+            }
+        }
+
+        // Validate ALL options, profiles, and full chunk layout BEFORE creating/truncating any file or wiping disk!
+        ValidatePreflight(plannedSizes, opts);
+
+        // Phase 2: Materialize targets (new .img files staged to temp paths, published atomically after Format succeeds!).
+        var devs = new List<IBlockDevice>(specs.Count);
+        var stagedMoves = new List<(string TempPath, string FinalPath)>();
+        var createdArtifacts = new List<string>();
+        bool published = false;
+        try
+        {
+            foreach (var sp in specs)
+            {
+                if (sp.IsRaw)
+                {
+                    devs.Add(BlockDeviceFactory.OpenRawUnpartitioned(sp.FinalPath, readOnly: false));
+                    continue;
+                }
+
+                string? parentDir = Path.GetDirectoryName(sp.FinalPath);
+                if (!string.IsNullOrEmpty(parentDir))
+                    Directory.CreateDirectory(parentDir);
+
+                if (sp.IsVhdx)
+                {
+                    if (!sp.Existed || sizeBytes > 0)
+                    {
+                        string vhdxTarget = !sp.Existed
+                            ? Path.Combine(parentDir ?? ".", Path.GetFileNameWithoutExtension(sp.FinalPath) + ".mkfs-" + Guid.NewGuid().ToString("N")[..8] + ".vhdx")
+                            : sp.FinalPath;
+                        VhdxNative.Create(vhdxTarget, sp.TargetSize, fixedSize: vhdxFixed, overwrite: force);
+                        if (!sp.Existed)
+                        {
+                            createdArtifacts.Add(vhdxTarget);
+                            stagedMoves.Add((vhdxTarget, sp.FinalPath));
+                        }
+                        devs.Add(VhdxBlockDevice.Open(vhdxTarget, readOnly: false, vhdxOptions));
+                    }
+                    else
+                    {
+                        devs.Add(VhdxBlockDevice.Open(sp.FinalPath, readOnly: false, vhdxOptions));
+                    }
+                    continue;
+                }
+
+                if (!sp.Existed)
+                {
+                    string tmpImg = sp.FinalPath + ".mkfs.tmp." + Guid.NewGuid().ToString("N")[..8];
+                    createdArtifacts.Add(tmpImg);
+                    stagedMoves.Add((tmpImg, sp.FinalPath));
+                    using (var f = new FileStream(tmpImg, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+                        f.SetLength(checked((long)sp.TargetSize));
+                    devs.Add(FileBlockDevice.Open(tmpImg, readOnly: false));
+                }
+                else
+                {
+                    if (sizeBytes > 0)
+                    {
+                        using var f = new FileStream(sp.FinalPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                        f.SetLength(checked((long)sp.TargetSize));
+                    }
+                    devs.Add(FileBlockDevice.Open(sp.FinalPath, readOnly: false));
+                }
+            }
+
+            var report = Format(devs, opts);
+
+            // Close all handles BEFORE atomic rename of staged temp files!
+            foreach (var d in devs)
+                d.Dispose();
+            devs.Clear();
+
+            foreach (var (tmp, finalPath) in stagedMoves)
+                File.Move(tmp, finalPath, overwrite: force);
+            published = true;
+
+            return report;
         }
         finally
         {
@@ -262,26 +539,49 @@ public static class BtrfsMkfs
             {
                 try { d.Dispose(); } catch { }
             }
+            if (!published)
+            {
+                foreach (string artifact in createdArtifacts)
+                {
+                    try { if (File.Exists(artifact)) File.Delete(artifact); } catch { }
+                }
+            }
         }
     }
 
-    private static void EnsureNoExistingBtrfs(string path, bool isVhdx)
+    /// <summary>
+    /// Fail-closed preflight signature check: refuses to overwrite any device/image containing a Btrfs superblock,
+    /// GPT/MBR partition table, known filesystem signature (NTFS/FAT/ext/exFAT), or non-zero header data unless -force is passed.
+    /// Any I/O or read error propagates immediately rather than treating unreadable media as blank!
+    /// </summary>
+    private static void EnsureDeviceBlankOrFail(IBlockDevice dev, string path)
     {
-        bool hasBtrfs = false;
+        if (dev.Size <= 0)
+            return;
+
+        if (PartitionTable.HasBtrfsMagic(dev, 0, dev.Size))
+            throw new InvalidOperationException($"btrfs mkfs: '{path}' already contains a Btrfs filesystem (pass -force to overwrite)");
+
+        var partProbe = PartitionTable.Probe(dev);
+        if (partProbe.Scheme is "gpt" or "mbr")
+            throw new InvalidOperationException($"btrfs mkfs: '{path}' already contains a {partProbe.Scheme.ToUpperInvariant()} partition table (pass -force to overwrite)");
+
+        int probeLen = (int)Math.Min(dev.Size, 128 * 1024);
+        byte[] head = System.Buffers.ArrayPool<byte>.Shared.Rent(probeLen);
         try
         {
-            using IBlockDevice probe = isVhdx
-                ? VhdxBlockDevice.Open(path, readOnly: true)
-                : BlockDeviceFactory.Open(path, readOnly: true);
-            _ = BtrfsFileSystem.ReadBestSuperblock(probe);
-            hasBtrfs = true;
+            int n = dev.ReadAt(head.AsSpan(0, probeLen), 0);
+            if (n < probeLen)
+                throw new IOException($"btrfs mkfs: short read while probing '{path}' ({n}/{probeLen} bytes)");
+
+            ReadOnlySpan<byte> span = head.AsSpan(0, probeLen);
+            if (!CpuCapabilities.IsAllZero(span))
+                throw new InvalidOperationException($"btrfs mkfs: '{path}' contains existing non-zero data/filesystem signatures (pass -force to overwrite)");
         }
-        catch
+        finally
         {
-            // Not a valid Btrfs filesystem -> safe to format.
+            System.Buffers.ArrayPool<byte>.Shared.Return(head);
         }
-        if (hasBtrfs)
-            throw new InvalidOperationException($"btrfs mkfs: '{path}' already contains a Btrfs filesystem (pass -force to overwrite)");
     }
 
     private sealed class AllocTreeSpec
@@ -309,12 +609,27 @@ public static class BtrfsMkfs
         _ = Checksums.CsumSize(opts.CsumType);
 
         uint sectorSize = opts.SectorSize == 0 ? 4096u : opts.SectorSize;
-        if (sectorSize != 4096u)
-            throw new ArgumentException($"btrfs mkfs: unsupported sector size {sectorSize} (only 4096 is supported)");
+        if (sectorSize < 4096u || sectorSize > 65536u || (sectorSize & (sectorSize - 1u)) != 0)
+            throw new ArgumentException($"btrfs mkfs: unsupported sector size {sectorSize} (must be power of 2 in 4096..65536, e.g. 4096, 16384, 65536)");
 
-        uint nodeSizeU32 = opts.MixedBg ? sectorSize : (opts.NodeSize == 0 ? 16384u : opts.NodeSize);
+        uint nodeSizeU32;
+        if (opts.MixedBg)
+        {
+            nodeSizeU32 = sectorSize;
+        }
+        else if (opts.HasNodeSize && opts.NodeSize != 0)
+        {
+            nodeSizeU32 = opts.NodeSize;
+        }
+        else
+        {
+            uint defNode = opts.NodeSize == 0 ? 16384u : opts.NodeSize;
+            nodeSizeU32 = Math.Max(defNode, sectorSize);
+        }
         if (nodeSizeU32 < 4096u || nodeSizeU32 > 65536u || (nodeSizeU32 & (nodeSizeU32 - 1u)) != 0)
             throw new ArgumentException($"btrfs mkfs: invalid nodesize {nodeSizeU32} (must be power of 2 in 4096..65536)");
+        if (nodeSizeU32 < sectorSize)
+            throw new ArgumentException($"btrfs mkfs: nodesize ({nodeSizeU32}) must be >= sectorsize ({sectorSize})");
 
         byte[] labelBytes = Encoding.UTF8.GetBytes(opts.Label ?? string.Empty);
         if (labelBytes.Length > 255)
@@ -367,7 +682,10 @@ public static class BtrfsMkfs
             totalBytes += sz;
         }
 
-        // Wipe any stale superblock copies on every device before formatting.
+        // Validate full initial chunk layout BEFORE wiping any existing superblocks on disk!
+        ValidatePreflight(devTotals, opts);
+
+        // Wipe any stale superblock copies on every device now that full layout is verified.
         byte[] zeroSb = new byte[BtrfsConstants.SuperblockSize];
         foreach (var d in devs)
         {

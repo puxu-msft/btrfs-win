@@ -13,6 +13,7 @@ public sealed class WebControlPlaneOptions
     public string? StateFilePath { get; init; }
     public string? EngineSearchRoot { get; init; }
     public IDefenderExecutor? DefenderExecutor { get; init; }
+    internal Func<List<PhysicalDiskDto>>? DiskEnumeratorOverride { get; init; }
 }
 
 /// <summary>
@@ -119,6 +120,11 @@ public sealed class BtrfsControlPlane : IDisposable
                 await HandleCreateVolumeAsync(req, res).ConfigureAwait(false);
                 return;
             }
+            if (path == "/api/v1/volumes/probe" && req.Method == "POST")
+            {
+                await HandleProbeVolumeAsync(req, res).ConfigureAwait(false);
+                return;
+            }
 
             // Mounts collection
             if (path == "/api/v1/mounts" && req.Method == "GET")
@@ -134,7 +140,8 @@ public sealed class BtrfsControlPlane : IDisposable
             if (path.StartsWith("/api/v1/mounts/", StringComparison.Ordinal) && req.Method == "DELETE")
             {
                 string mountId = path["/api/v1/mounts/".Length..];
-                var stopped = _mounts.Unmount(mountId);
+                bool forceUnmount = ParseBool(req.GetQuery("force"));
+                var stopped = _mounts.Unmount(mountId, force: forceUnmount);
                 var job = _store.StartJob("unmount", stopped.VolumeId, stopped.Engine);
                 _store.CompleteJob(job, $"Unmounted {stopped.MountPoint}");
                 await res.WriteJsonAsync(200, stopped, BtrfsWebJsonContext.Default.MountDto).ConfigureAwait(false);
@@ -157,7 +164,7 @@ public sealed class BtrfsControlPlane : IDisposable
         }
         catch (HttpBadRequestException httpEx)
         {
-            await res.WriteErrorAsync(httpEx.StatusCode, httpEx.Message, httpEx.Code).ConfigureAwait(false);
+            await res.WriteErrorAsync(httpEx.StatusCode, httpEx.Message, httpEx.Code, httpEx.MountId, httpEx.CanUnmount).ConfigureAwait(false);
         }
         catch (DefenderOperationException defEx)
         {
@@ -463,17 +470,12 @@ public sealed class BtrfsControlPlane : IDisposable
             throw new HttpBadRequestException(400, "Provide 'paths', 'devices', or 'path' for volume creation");
         }
 
-        // Protect system/boot raw disks from accidental formatting.
+        // api-destructive-guard: authoritative physical disk/partition identity check — FAIL CLOSED if disk
+        // identity cannot be verified, and NEVER let -force bypass system/boot disk protection!
         bool isPhysical = kind == "physical" || targetDevices.Any(BlockDeviceFactory.IsRawDevicePath);
         if (isPhysical)
         {
-            var disks = SystemDiscovery.EnumerateDisks();
-            foreach (string td in targetDevices)
-            {
-                var match = disks.FirstOrDefault(d => string.Equals(d.DevicePath, td, StringComparison.OrdinalIgnoreCase));
-                if (match is not null && (match.IsSystem || match.IsBoot))
-                    throw new HttpBadRequestException(403, $"Refusing to format system/boot disk '{td}'", "SYSTEM_DISK_PROTECTED");
-            }
+            ValidatePhysicalTargetsNotSystemOrBoot(targetDevices);
         }
 
         string engine = NormalizeEngine(body.Engine);
@@ -504,7 +506,11 @@ public sealed class BtrfsControlPlane : IDisposable
                     opts.HasMetadataProfile = true;
                 }
                 if (body.SectorSize > 0) opts.SectorSize = (uint)body.SectorSize;
-                if (body.NodeSize > 0) opts.NodeSize = (uint)body.NodeSize;
+                if (body.NodeSize > 0)
+                {
+                    opts.NodeSize = (uint)body.NodeSize;
+                    opts.HasNodeSize = true;
+                }
                 if (body.Mixed) opts.MixedBg = true;
                 if (body.Features is { Count: > 0 })
                     BtrfsMkfs.ParseFeatures(string.Join(',', body.Features), opts);
@@ -668,20 +674,77 @@ public sealed class BtrfsControlPlane : IDisposable
             var vol = RequireVolume(volId);
             EnsureNotMountedForOfflineWrite(vol);
             bool deleteFiles = ParseBool(req.GetQuery("deleteFiles"));
-            bool filesDeleted = false;
+            bool anyDeleted = false;
+            var failedFiles = new List<string>();
+            var remainingDevices = new List<string>();
+
             if (deleteFiles)
             {
                 foreach (string d in vol.Devices)
                 {
-                    if (!BlockDeviceFactory.IsRawDevicePath(d) && File.Exists(d))
+                    if (BlockDeviceFactory.IsRawDevicePath(d))
+                    {
+                        failedFiles.Add($"{d}: refusing to delete raw physical device");
+                        remainingDevices.Add(d);
+                        continue;
+                    }
+                    if (!File.Exists(d))
+                    {
+                        failedFiles.Add($"{d}: file not found");
+                        continue;
+                    }
+                    try
                     {
                         File.Delete(d);
-                        filesDeleted = true;
+                        anyDeleted = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        failedFiles.Add($"{d}: {ex.Message}");
+                        remainingDevices.Add(d);
                     }
                 }
             }
+
+            // delete-false-success: if deleteFiles=true and any target failed, keep remaining entry for retry & report ok=false!
+            if (deleteFiles && failedFiles.Count > 0)
+            {
+                if (remainingDevices.Count > 0)
+                {
+                    vol.Devices = remainingDevices;
+                    vol.UpdatedAt = DateTime.UtcNow;
+                    _store.UpsertVolume(vol);
+                }
+                else
+                {
+                    _store.RemoveVolume(volId, out _);
+                }
+                await res.WriteJsonAsync(
+                    409,
+                    new DeleteVolumeResponse
+                    {
+                        Ok = false,
+                        Deleted = remainingDevices.Count == 0,
+                        Id = volId,
+                        FilesDeleted = anyDeleted,
+                        FailedFiles = failedFiles,
+                    },
+                    BtrfsWebJsonContext.Default.DeleteVolumeResponse).ConfigureAwait(false);
+                return;
+            }
+
             _store.RemoveVolume(volId, out _);
-            await res.WriteJsonAsync(200, new DeleteVolumeResponse { Deleted = true, Id = volId, FilesDeleted = filesDeleted }, BtrfsWebJsonContext.Default.DeleteVolumeResponse).ConfigureAwait(false);
+            await res.WriteJsonAsync(
+                200,
+                new DeleteVolumeResponse
+                {
+                    Ok = true,
+                    Deleted = true,
+                    Id = volId,
+                    FilesDeleted = anyDeleted,
+                    FailedFiles = [],
+                },
+                BtrfsWebJsonContext.Default.DeleteVolumeResponse).ConfigureAwait(false);
             return;
         }
 
@@ -742,6 +805,11 @@ public sealed class BtrfsControlPlane : IDisposable
         if (subPath == "/ops/verify" && req.Method == "POST")
         {
             await HandleVerifyAsync(req, res, volId).ConfigureAwait(false);
+            return;
+        }
+        if (subPath == "/ops/check" && req.Method == "POST")
+        {
+            await HandleCheckAsync(req, res, volId).ConfigureAwait(false);
             return;
         }
 
@@ -1089,17 +1157,148 @@ public sealed class BtrfsControlPlane : IDisposable
         catch (Exception ex) { _store.FailJob(job, ex.Message); throw; }
     }
 
+    // --- Probe Partitions (POST /api/v1/volumes/probe) ---
+
+    private Task HandleProbeVolumeAsync(HttpRequestContext req, HttpResponseWriter res)
+    {
+        var body = req.ReadJson(BtrfsWebJsonContext.Default.ProbeVolumeRequest)
+            ?? throw new HttpBadRequestException(400, "Missing JSON body", "INVALID_REQUEST");
+        if (string.IsNullOrWhiteSpace(body.Path))
+            throw new HttpBadRequestException(400, "Provide 'path' to probe partitions", "INVALID_REQUEST");
+
+        string targetPath = body.Path.Trim();
+        IBlockDevice rawDev;
+        try
+        {
+            rawDev = BlockDeviceFactory.OpenRawUnpartitioned(targetPath, readOnly: true);
+        }
+        catch (Exception ex)
+        {
+            throw new HttpBadRequestException(400, $"Failed to open '{targetPath}': {ex.Message}", "PROBE_OPEN_FAILED");
+        }
+
+        PartitionProbeResult probe;
+        using (rawDev)
+        {
+            try
+            {
+                probe = PartitionTable.Probe(rawDev);
+            }
+            catch (Exception ex)
+            {
+                throw new HttpBadRequestException(422, $"Failed to scan partition table on '{targetPath}': {ex.Message}", "PROBE_SCAN_FAILED");
+            }
+        }
+
+        var resp = new ProbeVolumeResponse
+        {
+            Scheme = probe.Scheme,
+            Partitions = probe.Partitions.Select(p => new ProbedPartitionDto
+            {
+                Index = p.Index,
+                StartOffset = p.StartOffset,
+                Length = p.Length,
+                IsBtrfs = p.IsBtrfs,
+                Name = p.Name,
+                Label = p.Label,
+                Fsid = p.Fsid,
+            }).ToList(),
+        };
+        return res.WriteJsonAsync(200, resp, BtrfsWebJsonContext.Default.ProbeVolumeResponse);
+    }
+
     // --- Maintenance Ops ---
+
+    private Task HandleCheckAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
+    {
+        var vol = RequireVolume(volId);
+        var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.CheckRequest) : null;
+        bool repair = body?.Repair ?? ParseBool(req.GetQuery("repair"));
+        bool checkData = body?.Data ?? ParseBool(req.GetQuery("data"));
+        if (repair)
+            EnsureNotMountedForOfflineWrite(vol);
+
+        string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
+        if (engine != "csharp")
+            _ = RequireExternalEngine(engine);
+
+        var job = _store.StartJob(repair ? "check-repair" : "check", vol.Id, engine);
+        var sw = Stopwatch.StartNew();
+        try
+        {
+            CheckOpResponse resp;
+            if (engine == "csharp")
+            {
+                using var devs = DeviceSet.Open(vol.Devices, readOnly: !repair);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                var rep = fs.Check(repair: repair, checkData: checkData);
+                sw.Stop();
+                var sbOut = new StringBuilder();
+                foreach (var f in rep.Findings)
+                    sbOut.AppendLine($"  [{(f.Repaired ? "REPAIRED" : "ERROR")}] [dim{f.Dimension}:{f.Category}] {f.Message}");
+                sbOut.Append(
+                    $"check: errors={rep.Errors} repaired={rep.Repaired} remaining={rep.Remaining} " +
+                    $"superblocks={rep.SuperblocksChecked} chunks={rep.ChunksChecked} tree_blocks={rep.TreeBlocksChecked} " +
+                    $"extents={rep.ExtentsChecked} subvols={rep.SubvolsChecked} data_sectors={rep.DataSectorsChecked}");
+                resp = new CheckOpResponse
+                {
+                    Ok = rep.Remaining == 0,
+                    Output = sbOut.ToString(),
+                    DurationMs = sw.ElapsedMilliseconds,
+                    Engine = "csharp",
+                    Repair = repair,
+                    Data = checkData,
+                    Errors = rep.Errors,
+                    Repaired = rep.Repaired,
+                    Remaining = rep.Remaining,
+                };
+            }
+            else
+            {
+                var cliArgs = new List<string> { "check" };
+                if (repair) cliArgs.Add("-repair");
+                if (checkData) cliArgs.Add("-data");
+                cliArgs.Add(DeviceSpec(vol));
+                bool ok = SystemDiscovery.TryRunCliQuick(RequireExternalEngine(engine), cliArgs, out string stdout, out string stderr, timeoutMs: 120_000);
+                sw.Stop();
+                resp = new CheckOpResponse
+                {
+                    Ok = ok,
+                    Output = (stdout + "\n" + stderr).Trim(),
+                    DurationMs = sw.ElapsedMilliseconds,
+                    Engine = engine,
+                    Repair = repair,
+                    Data = checkData,
+                    // Explicitly null (unavailable) rather than fabricated zeros for external CLI runs.
+                    Errors = null,
+                    Repaired = null,
+                    Remaining = null,
+                };
+            }
+
+            // api-check-result: never mark a failing check job as "ok"!
+            if (resp.Ok)
+                _store.CompleteJob(job, $"Check passed (errors={resp.Errors?.ToString() ?? "n/a"}, repaired={resp.Repaired?.ToString() ?? "n/a"}, remaining={resp.Remaining?.ToString() ?? "n/a"})", resp.Output);
+            else
+                _store.FailJob(job, $"Check reported errors (errors={resp.Errors?.ToString() ?? "n/a"}, remaining={resp.Remaining?.ToString() ?? "n/a"})", resp.Output);
+
+            return res.WriteJsonAsync(200, resp, BtrfsWebJsonContext.Default.CheckOpResponse);
+        }
+        catch (Exception ex) { _store.FailJob(job, ex.Message); throw; }
+    }
 
     private Task HandleScrubAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
     {
         var vol = RequireVolume(volId);
-        var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.ScrubRequest) : new ScrubRequest();
+        var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.ScrubRequest) : null;
         bool repair = body?.Repair ?? ParseBool(req.GetQuery("repair"));
         if (repair)
             EnsureNotMountedForOfflineWrite(vol);
 
         string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
+        if (engine != "csharp")
+            _ = RequireExternalEngine(engine);
+
         var job = _store.StartJob(repair ? "scrub-repair" : "scrub", vol.Id, engine);
         var sw = Stopwatch.StartNew();
         try
@@ -1149,7 +1348,12 @@ public sealed class BtrfsControlPlane : IDisposable
                     Repair = repair,
                 };
             }
-            _store.CompleteJob(job, $"Scrub complete (ok={resp.Ok}, metaErr={resp.MetadataErrors}, dataErr={resp.DataErrors}, repaired={resp.RepairedCount})", resp.Output);
+
+            if (resp.Ok)
+                _store.CompleteJob(job, $"Scrub passed (metaErr={resp.MetadataErrors?.ToString() ?? "n/a"}, dataErr={resp.DataErrors?.ToString() ?? "n/a"}, repaired={resp.RepairedCount?.ToString() ?? "n/a"})", resp.Output);
+            else
+                _store.FailJob(job, $"Scrub reported errors (metaErr={resp.MetadataErrors?.ToString() ?? "n/a"}, dataErr={resp.DataErrors?.ToString() ?? "n/a"})", resp.Output);
+
             return res.WriteJsonAsync(200, resp, BtrfsWebJsonContext.Default.ScrubOpResponse);
         }
         catch (Exception ex) { _store.FailJob(job, ex.Message); throw; }
@@ -1375,16 +1579,78 @@ public sealed class BtrfsControlPlane : IDisposable
 
     // --- Files / Upload / Reflink / Xattr / Chattr / Verity ---
 
+    /// <summary>
+    /// Strictly resolves an explicit subvolume selector (numeric ID or subvolume path) for file operations
+    /// (web-subvol-sink). Rejects invalid/unknown values with 400 INVALID_SUBVOL instead of silently falling back
+    /// to DefaultSubvolId!
+    /// </summary>
+    private static ulong ResolveFileOpSubvolId(BtrfsFileSystem fs, string? subvolStr, ulong? subvolIdNum, out bool explicitNonDefault)
+    {
+        explicitNonDefault = false;
+        if (subvolIdNum.HasValue && subvolIdNum.Value > 0)
+        {
+            ulong id = subvolIdNum.Value;
+            try
+            {
+                var (resolvedId, _, _) = fs.ResolveSubvolumeMountPrefix(id.ToString(CultureInfo.InvariantCulture));
+                explicitNonDefault = resolvedId != fs.DefaultSubvolId;
+                return resolvedId;
+            }
+            catch (BtrfsException ex)
+            {
+                throw new HttpBadRequestException(400, $"Invalid subvolId '{id}': {ex.Message}", "INVALID_SUBVOL");
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(subvolStr))
+        {
+            string spec = subvolStr.Trim();
+            try
+            {
+                var (resolvedId, _, _) = fs.ResolveSubvolumeMountPrefix(spec);
+                explicitNonDefault = resolvedId != fs.DefaultSubvolId;
+                return resolvedId;
+            }
+            catch (BtrfsException ex)
+            {
+                throw new HttpBadRequestException(400, $"Invalid subvol '{spec}': {ex.Message}", "INVALID_SUBVOL");
+            }
+        }
+
+        return fs.DefaultSubvolId;
+    }
+
+    private static string? PickSubvolQuery(HttpRequestContext req, string? bodySubvol, ulong? bodySubvolId, out ulong? resolvedIdNum)
+    {
+        if (bodySubvolId.HasValue && bodySubvolId.Value > 0)
+        {
+            resolvedIdNum = bodySubvolId.Value;
+            return null;
+        }
+        string? qId = req.GetQuery("subvolId");
+        if (!string.IsNullOrWhiteSpace(qId))
+        {
+            if (ulong.TryParse(qId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong parsed) && parsed > 0)
+            {
+                resolvedIdNum = parsed;
+                return null;
+            }
+            throw new HttpBadRequestException(400, $"Invalid numeric subvolId '{qId}'", "INVALID_SUBVOL");
+        }
+        resolvedIdNum = null;
+        return !string.IsNullOrWhiteSpace(bodySubvol) ? bodySubvol : req.GetQuery("subvol");
+    }
+
     private Task HandleListFilesAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
     {
         var vol = RequireVolume(volId);
         string dirPath = req.GetQuery("path") ?? "/";
         if (string.IsNullOrWhiteSpace(dirPath)) dirPath = "/";
-        ulong subvolOverride = ulong.TryParse(req.GetQuery("subvol"), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong sv) ? sv : 0;
+        string? svRaw = PickSubvolQuery(req, null, null, out ulong? svIdNum);
 
         using var devs = DeviceSet.Open(vol.Devices, readOnly: true);
         using var fs = BtrfsFileSystem.Open(devs);
-        ulong svId = subvolOverride == 0 ? fs.DefaultSubvolId : subvolOverride;
+        ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
         var entries = fs.ReadDirInSubvol(svId, dirPath);
         entries.Sort((a, b) => string.CompareOrdinal(a.Name, b.Name));
 
@@ -1448,11 +1714,11 @@ public sealed class BtrfsControlPlane : IDisposable
     {
         var vol = RequireVolume(volId);
         string filePath = req.GetQuery("path") ?? throw new HttpBadRequestException(400, "Query parameter 'path' is required");
-        ulong subvolOverride = ulong.TryParse(req.GetQuery("subvol"), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong sv) ? sv : 0;
+        string? svRaw = PickSubvolQuery(req, null, null, out ulong? svIdNum);
 
         using var devs = DeviceSet.Open(vol.Devices, readOnly: true);
         using var fs = BtrfsFileSystem.Open(devs);
-        ulong svId = subvolOverride == 0 ? fs.DefaultSubvolId : subvolOverride;
+        ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
         byte[] data = fs.ReadFileInSubvol(svId, filePath);
 
         string fileName = Path.GetFileName(filePath.TrimEnd('/'));
@@ -1471,15 +1737,18 @@ public sealed class BtrfsControlPlane : IDisposable
         var body = req.ReadJson(BtrfsWebJsonContext.Default.PathRequest)
             ?? throw new HttpBadRequestException(400, "JSON body with 'path' is required");
         string engine = NormalizeEngine(body.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body.Subvol, body.SubvolId, out ulong? svIdNum);
 
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-            fs.Mkdir(body.Path, 0x1ED);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            fs.MkdirInSubvol(svId, body.Path, 0x1ED);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             RunExternalEngine(RequireExternalEngine(engine), ["mkdir", DeviceSpec(vol), body.Path]);
         }
         return res.WriteJsonAsync(201, new SimpleOkResponse { Message = $"Created directory {body.Path}" }, BtrfsWebJsonContext.Default.SimpleOkResponse);
@@ -1494,11 +1763,19 @@ public sealed class BtrfsControlPlane : IDisposable
         string? compStr = req.GetQuery("compress");
         bool noCow = ParseBool(req.GetQuery("nocow"));
         string? engineReq = req.GetQuery("engine");
+        string? svRaw = PickSubvolQuery(req, null, null, out ulong? svIdNum);
         byte[] fileBytes;
 
-        if (LightweightHttpServer.TryParseMultipart(req.GetHeader("Content-Type"), req.Body, out var fields, out byte[]? mpFile, out string? mpName))
+        string? ct = req.GetHeader("Content-Type");
+        if (LightweightHttpServer.IsMultipartContentType(ct))
         {
-            fileBytes = mpFile ?? [];
+            // http-multipart-delimiters: NEVER fall back to writing raw multipart bytes when parsing fails!
+            if (!LightweightHttpServer.TryParseMultipart(ct, req.Body, out var fields, out byte[]? mpFile, out string? mpName))
+                throw new HttpBadRequestException(400, "Malformed or truncated multipart/form-data upload payload", "INVALID_MULTIPART");
+            if (mpFile is null)
+                throw new HttpBadRequestException(400, "Multipart upload is missing required 'file' part", "INVALID_MULTIPART");
+
+            fileBytes = mpFile;
             if (string.IsNullOrWhiteSpace(targetPath) && fields.TryGetValue("path", out string? fp))
                 targetPath = fp;
             if (string.IsNullOrWhiteSpace(targetPath) && !string.IsNullOrWhiteSpace(mpName))
@@ -1509,6 +1786,14 @@ public sealed class BtrfsControlPlane : IDisposable
                 noCow = ParseBool(fn);
             if (string.IsNullOrWhiteSpace(engineReq) && fields.TryGetValue("engine", out string? fe))
                 engineReq = fe;
+            if (!svIdNum.HasValue && fields.TryGetValue("subvolId", out string? fsId) && !string.IsNullOrWhiteSpace(fsId))
+            {
+                if (!ulong.TryParse(fsId.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ulong pId) || pId == 0)
+                    throw new HttpBadRequestException(400, $"Invalid numeric subvolId '{fsId}'", "INVALID_SUBVOL");
+                svIdNum = pId;
+            }
+            if (string.IsNullOrWhiteSpace(svRaw) && fields.TryGetValue("subvol", out string? fsv))
+                svRaw = fsv;
         }
         else
         {
@@ -1529,10 +1814,12 @@ public sealed class BtrfsControlPlane : IDisposable
             {
                 using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
                 using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true, Compression = compAlgo });
-                fs.WriteFile(targetPath, fileBytes, 0x1A4, compression: compAlgo, noCow: noCow);
+                ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+                fs.WriteFileInSubvol(svId, targetPath, fileBytes, 0x1A4, compression: compAlgo, noCow: noCow);
             }
             else
             {
+                EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
                 string tmpFile = Path.Combine(Path.GetTempPath(), $"btrfs-upload-{Guid.NewGuid():N}.bin");
                 try
                 {
@@ -1570,15 +1857,18 @@ public sealed class BtrfsControlPlane : IDisposable
         string path = body?.Path ?? req.GetQuery("path")
             ?? throw new HttpBadRequestException(400, "Missing 'path'");
         string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body?.Subvol, body?.SubvolId, out ulong? svIdNum);
 
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-            fs.Remove(path);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            fs.RemoveInSubvol(svId, path);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             RunExternalEngine(RequireExternalEngine(engine), ["rm", DeviceSpec(vol), path]);
         }
         return res.WriteJsonAsync(200, new SimpleOkResponse { Message = $"Removed {path}" }, BtrfsWebJsonContext.Default.SimpleOkResponse);
@@ -1591,6 +1881,7 @@ public sealed class BtrfsControlPlane : IDisposable
         var body = req.ReadJson(BtrfsWebJsonContext.Default.ReflinkRequest)
             ?? throw new HttpBadRequestException(400, "JSON body with 'srcPath' and 'dstPath' is required");
         string engine = NormalizeEngine(body.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body.Subvol, body.SubvolId, out ulong? svIdNum);
 
         ulong? srcOff = body.SrcOff ?? body.SrcOffset;
         ulong? dstOff = body.DstOff ?? body.DstOffset;
@@ -1599,13 +1890,15 @@ public sealed class BtrfsControlPlane : IDisposable
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
             if (hasRange)
-                fs.CloneRange(body.SrcPath, body.DstPath, srcOff ?? 0, dstOff ?? 0, body.Length ?? 0);
+                fs.CloneRangeInSubvol(svId, body.SrcPath, body.DstPath, srcOff ?? 0, dstOff ?? 0, body.Length ?? 0);
             else
-                fs.CloneFile(body.SrcPath, body.DstPath);
+                fs.CloneRangeInSubvol(svId, body.SrcPath, body.DstPath, 0, 0, 0, createDstIfMissing: true);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             var cliArgs = new List<string> { "reflink", DeviceSpec(vol), body.SrcPath, body.DstPath };
             if (hasRange)
             {
@@ -1622,13 +1915,16 @@ public sealed class BtrfsControlPlane : IDisposable
     {
         var vol = RequireVolume(volId);
         string path = req.GetQuery("path") ?? throw new HttpBadRequestException(400, "Query parameter 'path' is required");
+        string? svRaw = PickSubvolQuery(req, null, null, out ulong? svIdNum);
+
         using var devs = DeviceSet.Open(vol.Devices, readOnly: true);
         using var fs = BtrfsFileSystem.Open(devs);
-        var names = fs.ListXattrs(path);
+        ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+        var names = fs.ListXattrsInSubvol(svId, path);
         var entries = new List<XattrEntryDto>(names.Count);
         foreach (string n in names)
         {
-            byte[] val = fs.GetXattr(path, n);
+            byte[] val = fs.GetXattrInSubvol(svId, path, n);
             entries.Add(new XattrEntryDto
             {
                 Name = n,
@@ -1650,15 +1946,18 @@ public sealed class BtrfsControlPlane : IDisposable
             ? Convert.FromBase64String(body.ValueBase64)
             : Encoding.UTF8.GetBytes(body.Value ?? string.Empty);
         string engine = NormalizeEngine(body.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body.Subvol, body.SubvolId, out ulong? svIdNum);
 
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-            fs.SetXattr(body.Path, body.Name, valBytes);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            fs.SetXattrInSubvol(svId, body.Path, body.Name, valBytes);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             RunExternalEngine(RequireExternalEngine(engine), ["xattr", "set", DeviceSpec(vol), body.Path, body.Name, Encoding.UTF8.GetString(valBytes)]);
         }
         return res.WriteJsonAsync(200, new SimpleOkResponse { Message = $"Set xattr {body.Name}" }, BtrfsWebJsonContext.Default.SimpleOkResponse);
@@ -1672,15 +1971,18 @@ public sealed class BtrfsControlPlane : IDisposable
         string path = body?.Path ?? req.GetQuery("path") ?? throw new HttpBadRequestException(400, "Missing 'path'");
         string name = body?.Name ?? req.GetQuery("name") ?? throw new HttpBadRequestException(400, "Missing 'name'");
         string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body?.Subvol, body?.SubvolId, out ulong? svIdNum);
 
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-            fs.RemoveXattr(path, name);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            fs.RemoveXattrInSubvol(svId, path, name);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             RunExternalEngine(RequireExternalEngine(engine), ["xattr", "rm", DeviceSpec(vol), path, name]);
         }
         return res.WriteJsonAsync(200, new SimpleOkResponse { Message = $"Removed xattr {name}" }, BtrfsWebJsonContext.Default.SimpleOkResponse);
@@ -1695,15 +1997,18 @@ public sealed class BtrfsControlPlane : IDisposable
         string spec = body.Flag ?? body.Spec ?? body.Mode ?? body.Flags
             ?? throw new HttpBadRequestException(400, "Missing chattr 'flag' (+C|-C|+m|-m)");
         string engine = NormalizeEngine(body.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body.Subvol, body.SubvolId, out ulong? svIdNum);
 
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
             using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-            fs.ApplyChattrSpec(body.Path, spec);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            fs.ApplyChattrSpecInSubvol(svId, body.Path, spec);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             RunExternalEngine(RequireExternalEngine(engine), ["chattr", DeviceSpec(vol), body.Path, spec]);
         }
         return res.WriteJsonAsync(200, new SimpleOkResponse { Message = $"Applied chattr {spec} on {body.Path}" }, BtrfsWebJsonContext.Default.SimpleOkResponse);
@@ -1716,6 +2021,7 @@ public sealed class BtrfsControlPlane : IDisposable
         var body = req.ReadJson(BtrfsWebJsonContext.Default.PathRequest)
             ?? throw new HttpBadRequestException(400, "JSON body with 'path' is required");
         string engine = NormalizeEngine(body.Engine ?? req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, body.Subvol, body.SubvolId, out ulong? svIdNum);
         var job = _store.StartJob("verity-enable", vol.Id, engine);
         try
         {
@@ -1724,10 +2030,12 @@ public sealed class BtrfsControlPlane : IDisposable
             {
                 using var devs = DeviceSet.Open(vol.Devices, readOnly: false);
                 using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
-                digest = fs.EnableVerity(body.Path);
+                ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+                digest = fs.EnableVerityInSubvol(svId, body.Path);
             }
             else
             {
+                EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
                 digest = RunExternalEngine(RequireExternalEngine(engine), ["verity", "enable", DeviceSpec(vol), body.Path]).Trim();
             }
             _store.CompleteJob(job, $"Enabled fs-verity on {body.Path}: {digest}");
@@ -1741,18 +2049,37 @@ public sealed class BtrfsControlPlane : IDisposable
         var vol = RequireVolume(volId);
         string path = req.GetQuery("path") ?? throw new HttpBadRequestException(400, "Query parameter 'path' is required");
         string engine = NormalizeEngine(req.GetQuery("engine"));
+        string? svRaw = PickSubvolQuery(req, null, null, out ulong? svIdNum);
         string digest;
         if (engine == "csharp")
         {
             using var devs = DeviceSet.Open(vol.Devices, readOnly: true);
             using var fs = BtrfsFileSystem.Open(devs);
-            digest = fs.MeasureVerity(path);
+            ulong svId = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out _);
+            digest = fs.MeasureVerityInSubvol(svId, path);
         }
         else
         {
+            EnsureExternalSupportsSubvol(vol, engine, svRaw, svIdNum);
             digest = RunExternalEngine(RequireExternalEngine(engine), ["verity", "measure", DeviceSpec(vol), path]).Trim();
         }
         return res.WriteJsonAsync(200, new VerityResponse { Path = path, Digest = digest }, BtrfsWebJsonContext.Default.VerityResponse);
+    }
+
+    private static void EnsureExternalSupportsSubvol(VolumeRecord vol, string engine, string? svRaw, ulong? svIdNum)
+    {
+        if (string.IsNullOrWhiteSpace(svRaw) && (!svIdNum.HasValue || svIdNum.Value == 0))
+            return;
+        using var devs = DeviceSet.Open(vol.Devices, readOnly: true);
+        using var fs = BtrfsFileSystem.Open(devs);
+        _ = ResolveFileOpSubvolId(fs, svRaw, svIdNum, out bool nonDefault);
+        if (nonDefault)
+        {
+            throw new HttpBadRequestException(
+                400,
+                $"External engine '{engine}' CLI does not support non-default subvolume targeting for this operation; use engine='csharp'.",
+                "UNSUPPORTED_SUBVOL_OP");
+        }
     }
 
     // --- Send / Receive ---
@@ -1790,8 +2117,11 @@ public sealed class BtrfsControlPlane : IDisposable
             }
             else
             {
-                string tmpOut = !string.IsNullOrWhiteSpace(body.OutFile)
-                    ? Path.GetFullPath(body.OutFile)
+                string? finalOut = !string.IsNullOrWhiteSpace(body.OutFile) ? Path.GetFullPath(body.OutFile) : null;
+                if (finalOut is not null)
+                    EnsureSendOutFileDoesNotAliasVolume(vol, finalOut);
+                string tmpOut = finalOut is not null
+                    ? finalOut + ".send.tmp." + Guid.NewGuid().ToString("N")[..8]
                     : Path.Combine(Path.GetTempPath(), $"btrfs-send-{Guid.NewGuid():N}.stream");
                 string? outDir = Path.GetDirectoryName(tmpOut);
                 if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
@@ -1804,14 +2134,15 @@ public sealed class BtrfsControlPlane : IDisposable
                     cliArgs.Add(subvolPath);
                     cliArgs.Add(tmpOut);
                     sendSummary = RunExternalEngine(RequireExternalEngine(engine), cliArgs, timeoutMs: 180_000);
-                    if (!string.IsNullOrWhiteSpace(body.OutFile))
+                    if (finalOut is not null)
                     {
-                        long sz = new FileInfo(tmpOut).Length;
-                        _store.CompleteJob(job, $"Sent {subvolPath} to {tmpOut} ({sz} bytes via {engine})", sendSummary);
+                        File.Move(tmpOut, finalOut, overwrite: true);
+                        long sz = new FileInfo(finalOut).Length;
+                        _store.CompleteJob(job, $"Sent {subvolPath} to {finalOut} ({sz} bytes via {engine})", sendSummary);
                         return res.WriteJsonAsync(200, new SendFileResponse
                         {
                             Ok = true,
-                            OutFile = tmpOut,
+                            OutFile = finalOut,
                             SizeBytes = sz,
                             Output = sendSummary,
                         }, BtrfsWebJsonContext.Default.SendFileResponse);
@@ -1821,19 +2152,26 @@ public sealed class BtrfsControlPlane : IDisposable
                 }
                 finally
                 {
-                    if (string.IsNullOrWhiteSpace(body.OutFile))
-                    {
-                        try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
-                    }
+                    try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
                 }
             }
 
             if (!string.IsNullOrWhiteSpace(body.OutFile))
             {
                 string fullOut = Path.GetFullPath(body.OutFile);
+                EnsureSendOutFileDoesNotAliasVolume(vol, fullOut);
                 string? outDir = Path.GetDirectoryName(fullOut);
                 if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
-                File.WriteAllBytes(fullOut, streamBytes);
+                string tmpOut = fullOut + ".send.tmp." + Guid.NewGuid().ToString("N")[..8];
+                try
+                {
+                    File.WriteAllBytes(tmpOut, streamBytes);
+                    File.Move(tmpOut, fullOut, overwrite: true);
+                }
+                finally
+                {
+                    try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+                }
                 return res.WriteJsonAsync(200, new SendFileResponse
                 {
                     Ok = true,
@@ -1877,9 +2215,11 @@ public sealed class BtrfsControlPlane : IDisposable
                 throw new HttpBadRequestException(404, $"Stream file '{inFilePath}' not found", "FILE_NOT_FOUND");
             streamBytes = File.ReadAllBytes(inFilePath);
         }
-        else if (LightweightHttpServer.TryParseMultipart(ct, req.Body, out var fields, out byte[]? mpFile, out _))
+        else if (LightweightHttpServer.IsMultipartContentType(ct))
         {
-            streamBytes = mpFile ?? throw new HttpBadRequestException(400, "Multipart request missing stream 'file'");
+            if (!LightweightHttpServer.TryParseMultipart(ct, req.Body, out var fields, out byte[]? mpFile, out _))
+                throw new HttpBadRequestException(400, "Malformed or truncated multipart/form-data receive stream", "INVALID_MULTIPART");
+            streamBytes = mpFile ?? throw new HttpBadRequestException(400, "Multipart request missing stream 'file'", "INVALID_MULTIPART");
             if (fields.TryGetValue("targetDir", out string? td) && !string.IsNullOrWhiteSpace(td)) targetDir = td;
             else if (fields.TryGetValue("path", out string? p) && !string.IsNullOrWhiteSpace(p)) targetDir = p;
             if (string.IsNullOrWhiteSpace(engineReq) && fields.TryGetValue("engine", out string? e)) engineReq = e;
@@ -1952,9 +2292,208 @@ public sealed class BtrfsControlPlane : IDisposable
             throw new HttpBadRequestException(
                 409,
                 $"Volume '{vol.Name}' is currently mounted at {active.MountPoint} (mountId={active.Id}). Unmount it before performing offline writes.",
-                "VOLUME_MOUNTED");
+                "VOLUME_MOUNTED",
+                mountId: active.Id,
+                canUnmount: active.Status is "mounted" or "starting");
         }
     }
+
+    private static void EnsureSendOutFileDoesNotAliasVolume(VolumeRecord vol, string fullOutPath)
+    {
+        string normOut = StateAndJobStore.NormalizeDevicePath(fullOutPath);
+        foreach (string dev in vol.Devices)
+        {
+            if (string.Equals(StateAndJobStore.NormalizeDevicePath(dev), normOut, StringComparison.OrdinalIgnoreCase))
+                throw new HttpBadRequestException(400, $"Refusing to write send stream over source volume device '{fullOutPath}'", "INVALID_REQUEST");
+        }
+    }
+
+    /// <summary>
+    /// Authoritative physical disk/partition protection (api-destructive-guard):
+    /// resolves every physical target (PhysicalDriveN, HarddiskNPartitionM, drive letters, Volume{...}) to its
+    /// underlying physical disk number, FAILS CLOSED if disk inventory or target identity cannot be verified,
+    /// and unconditionally rejects any system/boot disk regardless of -force!
+    /// </summary>
+    private void ValidatePhysicalTargetsNotSystemOrBoot(IReadOnlyList<string> targetDevices)
+    {
+        List<PhysicalDiskDto> disks;
+        try
+        {
+            disks = _opts.DiskEnumeratorOverride is not null
+                ? _opts.DiskEnumeratorOverride()
+                : SystemDiscovery.EnumerateDisks();
+        }
+        catch (Exception ex)
+        {
+            throw new HttpBadRequestException(
+                403,
+                $"Refusing physical disk write because system/boot disk inventory failed (fail-closed): {ex.Message}",
+                "SYSTEM_DISK_UNVERIFIED");
+        }
+
+        if (disks is null || disks.Count == 0)
+        {
+            throw new HttpBadRequestException(
+                403,
+                "Refusing physical disk write because no host disks could be verified (fail-closed).",
+                "SYSTEM_DISK_UNVERIFIED");
+        }
+
+        foreach (string rawTarget in targetDevices)
+        {
+            string td = rawTarget.Trim();
+            if (!TryResolvePhysicalDiskNumber(td, disks, out int diskNum))
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    $"Refusing to format unverified raw device/partition '{td}' (unable to resolve parent physical disk identity; fail-closed).",
+                    "SYSTEM_DISK_UNVERIFIED");
+            }
+
+            var disk = disks.FirstOrDefault(d => d.Number == diskNum);
+            if (disk is null)
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    $"Refusing to format raw device '{td}' (PhysicalDrive{diskNum} not present in verified disk inventory; fail-closed).",
+                    "SYSTEM_DISK_UNVERIFIED");
+            }
+
+            if (disk.IsSystem || disk.IsBoot || disk.Partitions.Any(p => p.IsSystem || p.IsBoot))
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    $"Refusing to format system/boot disk or partition '{td}' (PhysicalDrive{disk.Number}; -force cannot override system disk protection).",
+                    "SYSTEM_DISK_PROTECTED");
+            }
+        }
+    }
+
+    private static unsafe bool TryResolvePhysicalDiskNumber(string rawPath, List<PhysicalDiskDto> disks, out int diskNumber)
+    {
+        diskNumber = -1;
+        if (string.IsNullOrWhiteSpace(rawPath))
+            return false;
+
+        string p = rawPath.Trim().Replace('/', '\\');
+
+        // 1. Direct disk/partition match against enumerated disks & partitions.
+        foreach (var d in disks)
+        {
+            if (string.Equals(d.DevicePath, p, StringComparison.OrdinalIgnoreCase))
+            {
+                diskNumber = d.Number;
+                return true;
+            }
+            foreach (var part in d.Partitions)
+            {
+                if (!string.IsNullOrEmpty(part.DevicePath) && string.Equals(part.DevicePath, p, StringComparison.OrdinalIgnoreCase))
+                {
+                    diskNumber = d.Number;
+                    return true;
+                }
+                if (!string.IsNullOrEmpty(part.DriveLetter))
+                {
+                    string dl = part.DriveLetter.TrimEnd(':', '\\');
+                    if (dl.Length == 1 &&
+                        (p.Equals($@"\\.\{dl}:", StringComparison.OrdinalIgnoreCase) ||
+                         p.Equals($@"\\?\{dl}:", StringComparison.OrdinalIgnoreCase) ||
+                         p.Equals($"{dl}:", StringComparison.OrdinalIgnoreCase) ||
+                         p.Equals($"{dl}:\\", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        diskNumber = d.Number;
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // 2. Parse canonical \\.\PhysicalDriveN / \\?\PhysicalDriveN / \\.\HarddiskNPartitionM / \Device\HarddiskN\...
+        string stripped = p;
+        if (stripped.StartsWith(@"\\.\", StringComparison.Ordinal) || stripped.StartsWith(@"\\?\", StringComparison.Ordinal))
+            stripped = stripped[4..];
+        if (stripped.StartsWith("GLOBALROOT\\Device\\", StringComparison.OrdinalIgnoreCase))
+            stripped = stripped["GLOBALROOT\\Device\\".Length..];
+        else if (stripped.StartsWith(@"\Device\", StringComparison.OrdinalIgnoreCase))
+            stripped = stripped[@"\Device\".Length..];
+
+        if (stripped.StartsWith("PhysicalDrive", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(stripped["PhysicalDrive".Length..], NumberStyles.None, CultureInfo.InvariantCulture, out int pdNum))
+        {
+            diskNumber = pdNum;
+            return true;
+        }
+        if (stripped.StartsWith("Harddisk", StringComparison.OrdinalIgnoreCase))
+        {
+            int idx = "Harddisk".Length;
+            int end = idx;
+            while (end < stripped.Length && char.IsAsciiDigit(stripped[end])) end++;
+            if (end > idx && int.TryParse(stripped[idx..end], NumberStyles.None, CultureInfo.InvariantCulture, out int hdNum))
+            {
+                diskNumber = hdNum;
+                return true;
+            }
+        }
+
+        // 3. Authoritative Win32 IOCTL_STORAGE_GET_DEVICE_NUMBER query (handles \\?\Volume{GUID}, mounted drive letters, symlinks).
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        {
+            const uint ioctlStorageGetDeviceNumber = 0x002D1080u;
+            const uint fileShareAll = 0x00000007u;
+            const uint openExisting = 3u;
+            nint invalidHandle = new(-1);
+
+            fixed (char* pWin = p)
+            {
+                nint h = CreateFileW(pWin, 0u, fileShareAll, null, openExisting, 0u, 0);
+                if (h != 0 && h != invalidHandle)
+                {
+                    try
+                    {
+                        uint* devNumBuf = stackalloc uint[3]; // STORAGE_DEVICE_NUMBER { DeviceType, DeviceNumber, PartitionNumber }
+                        uint bytesRet = 0;
+                        if (DeviceIoControl(h, ioctlStorageGetDeviceNumber, null, 0, devNumBuf, 12u, &bytesRet, null) && bytesRet >= 8)
+                        {
+                            diskNumber = unchecked((int)devNumBuf[1]);
+                            return diskNumber >= 0;
+                        }
+                    }
+                    finally
+                    {
+                        CloseHandle(h);
+                    }
+                }
+            }
+        }
+
+        return false;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern unsafe nint CreateFileW(
+        char* lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        void* lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern unsafe bool DeviceIoControl(
+        nint hDevice,
+        uint dwIoControlCode,
+        void* lpInBuffer,
+        uint nInBufferSize,
+        void* lpOutBuffer,
+        uint nOutBufferSize,
+        uint* lpBytesReturned,
+        void* lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 
     private string RequireExternalEngine(string engine)
     {

@@ -1425,33 +1425,64 @@ public readonly record struct RaidStride(ulong DevId, ulong Physical);
 public sealed class StripeExtent
 {
     public byte Encoding { get; set; }
+    public bool IsLegacyEncoded { get; set; }
     public RaidStride[] Strides { get; set; } = [];
 
+    /// <summary>
+    /// Parses a RAID_STRIPE_KEY(230) item supporting Linux 6.12+/6.18 UAPI raw <c>strides[]</c> (16 * N bytes at offset 0)
+    /// as well as read-only recognition of legacy experimental 6.7-6.11 8-byte-header items (8 + 16 * N bytes).
+    /// </summary>
     public static StripeExtent Parse(ReadOnlySpan<byte> b)
     {
-        if (b.Length < 8 || (b.Length - 8) % 16 != 0)
-            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: invalid RAID_STRIPE_KEY item size {b.Length}");
-        byte enc = b[0];
-        int count = (b.Length - 8) / 16;
-        var strides = new RaidStride[count];
-        for (int i = 0; i < count; i++)
+        if (b.Length >= 16 && b.Length % 16 == 0)
         {
-            int off = 8 + i * 16;
-            strides[i] = new RaidStride(
-                BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off, 8)),
-                BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off + 8, 8)));
+            int count = b.Length / 16;
+            var strides = new RaidStride[count];
+            for (int i = 0; i < count; i++)
+            {
+                int off = i * 16;
+                strides[i] = new RaidStride(
+                    BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off, 8)),
+                    BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off + 8, 8)));
+            }
+            return new StripeExtent { Encoding = 0, IsLegacyEncoded = false, Strides = strides };
         }
-        return new StripeExtent { Encoding = enc, Strides = strides };
+        if (b.Length >= 24 && (b.Length - 8) % 16 == 0)
+        {
+            bool reservedZero = true;
+            for (int z = 1; z < 8; z++)
+            {
+                if (b[z] != 0) { reservedZero = false; break; }
+            }
+            if (reservedZero)
+            {
+                byte enc = b[0];
+                int count = (b.Length - 8) / 16;
+                var strides = new RaidStride[count];
+                for (int i = 0; i < count; i++)
+                {
+                    int off = 8 + i * 16;
+                    strides[i] = new RaidStride(
+                        BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off, 8)),
+                        BinaryPrimitives.ReadUInt64LittleEndian(b.Slice(off + 8, 8)));
+                }
+                return new StripeExtent { Encoding = enc, IsLegacyEncoded = true, Strides = strides };
+            }
+        }
+        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: invalid RAID_STRIPE_KEY item size {b.Length}");
     }
 
+    /// <summary>
+    /// Serializes according to Linux 6.18 UAPI (<c>struct btrfs_stripe_extent</c>): raw 16-byte <c>btrfs_raid_stride</c>
+    /// elements starting at offset 0 (no 8-byte encoding prefix).
+    /// </summary>
     public byte[] Marshal()
     {
-        var b = new byte[8 + Strides.Length * 16];
+        var b = new byte[Strides.Length * 16];
         Span<byte> s = b;
-        s[0] = Encoding;
         for (int i = 0; i < Strides.Length; i++)
         {
-            int off = 8 + i * 16;
+            int off = i * 16;
             BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off, 8), Strides[i].DevId);
             BinaryPrimitives.WriteUInt64LittleEndian(s.Slice(off + 8, 8), Strides[i].Physical);
         }

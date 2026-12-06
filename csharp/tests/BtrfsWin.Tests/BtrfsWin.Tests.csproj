@@ -20,5 +20,6 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\BtrfsWin.Core\BtrfsWin.Core.csproj" />
+    <ProjectReference Include="..\..\src\BtrfsWin.Cli\BtrfsWin.Cli.csproj" ReferenceOutputAssembly="false" />
   </ItemGroup>
 </Project>

@@ -145,7 +145,9 @@ public sealed unsafe partial class VhdxBlockDevice
             _dataWriteGuidRotated = true;
         }
 
+        // vhdx-replay-guid: persist rotated FileWriteGuid/DataWriteGuid headers BEFORE modifying payload/metadata!
         WriteBothHeaders(handle, _header);
+        RandomAccess.FlushToDisk(handle);
     }
 
     // --- Parent Locator Parsing & Resolution ([MS-VHDX] §2.2.4.2.6) ---
@@ -211,49 +213,97 @@ public sealed unsafe partial class VhdxBlockDevice
             }
         }
 
-        if (info.ParentLinkage is null && info.ParentLinkage2 is null)
+        // [MS-VHDX] §2.2.4.2.6: parent_linkage is mandatory (parent_linkage2 is only an additional merge-state key).
+        if (info.ParentLinkage is null)
             throw new IOException("vhdx: parent locator missing required parent_linkage GUID");
 
         return info;
     }
 
-    private static string ResolveParentPath(string childPath, ParentLocatorInfo loc)
+    /// <summary>
+    /// Evaluates ParentLocator candidates in [MS-VHDX] §2.2.4.2.6 order (relative_path -> volume_path -> absolute_win32_path),
+    /// opening and verifying DataWriteGuid + VirtualDiskSize + LogicalSectorSize on each candidate so a stale file at an
+    /// earlier path never blocks a valid parent at a subsequent path (vhdx-parent-locator).
+    /// </summary>
+    private static (VhdxBlockDevice Parent, string ResolvedPath) OpenValidatedParentChain(
+        string childPath,
+        ParentLocatorInfo loc,
+        long expectedVirtualSize,
+        int expectedSectorSize,
+        int nextDepth)
     {
         string childDir = Path.GetDirectoryName(Path.GetFullPath(childPath)) ?? Environment.CurrentDirectory;
-        var tried = new List<string>(3);
+        var candidates = new List<string>(4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        // [MS-VHDX] §2.2.4.2.6 evaluation order: relative_path -> volume_path -> absolute_win32_path.
+        void AddCand(string? p)
+        {
+            if (string.IsNullOrWhiteSpace(p)) return;
+            if (seen.Add(p)) candidates.Add(p);
+        }
+
         if (!string.IsNullOrWhiteSpace(loc.RelativePath))
-        {
-            string candidate = Path.GetFullPath(Path.Combine(childDir, loc.RelativePath));
-            tried.Add(candidate);
-            if (File.Exists(candidate))
-                return candidate;
-        }
-
+            AddCand(Path.GetFullPath(Path.Combine(childDir, loc.RelativePath)));
         if (!string.IsNullOrWhiteSpace(loc.VolumePath))
-        {
-            tried.Add(loc.VolumePath);
-            if (File.Exists(loc.VolumePath))
-                return loc.VolumePath;
-        }
-
+            AddCand(loc.VolumePath);
         if (!string.IsNullOrWhiteSpace(loc.AbsoluteWin32Path))
         {
-            string abs = loc.AbsoluteWin32Path;
-            tried.Add(abs);
-            if (File.Exists(abs))
-                return abs;
-            if (abs.StartsWith(@"\\?\", StringComparison.Ordinal))
+            AddCand(loc.AbsoluteWin32Path);
+            if (loc.AbsoluteWin32Path.StartsWith(@"\\?\", StringComparison.Ordinal) &&
+                loc.AbsoluteWin32Path.Length >= 7 &&
+                char.IsAsciiLetter(loc.AbsoluteWin32Path[4]) &&
+                loc.AbsoluteWin32Path[5] == ':')
             {
-                string stripped = abs[4..];
-                if (File.Exists(stripped))
-                    return stripped;
+                AddCand(loc.AbsoluteWin32Path[4..]);
             }
         }
 
-        throw new FileNotFoundException(
-            $"vhdx: unable to locate parent VHDX for '{childPath}' (tried: {string.Join(", ", tried)})");
+        var errors = new List<string>(candidates.Count);
+        foreach (string cand in candidates)
+        {
+            if (!File.Exists(cand))
+            {
+                errors.Add($"'{cand}' (not found)");
+                continue;
+            }
+
+            VhdxBlockDevice? opened = null;
+            try
+            {
+                opened = OpenInternal(cand, readOnly: true, VhdxOpenOptions.Default, nextDepth);
+                Guid parentDataGuid = opened.DataWriteGuid;
+                bool linkageOk =
+                    loc.ParentLinkage!.Value == parentDataGuid ||
+                    (loc.ParentLinkage2.HasValue && loc.ParentLinkage2.Value == parentDataGuid);
+                if (!linkageOk)
+                {
+                    errors.Add($"'{cand}' (DataWriteGuid {parentDataGuid} != expected {loc.ParentLinkage})");
+                    opened.Dispose();
+                    continue;
+                }
+                if (opened.Size != expectedVirtualSize)
+                {
+                    errors.Add($"'{cand}' (size {opened.Size} != expected {expectedVirtualSize})");
+                    opened.Dispose();
+                    continue;
+                }
+                if (opened.SectorSize != expectedSectorSize)
+                {
+                    errors.Add($"'{cand}' (sectorSize {opened.SectorSize} != expected {expectedSectorSize})");
+                    opened.Dispose();
+                    continue;
+                }
+                return (opened, cand);
+            }
+            catch (Exception ex)
+            {
+                opened?.Dispose();
+                errors.Add($"'{cand}' ({ex.Message})");
+            }
+        }
+
+        throw new IOException(
+            $"vhdx: unable to locate valid parent VHDX for '{childPath}' (expected linkage {loc.ParentLinkage}; candidates: {string.Join("; ", errors)})");
     }
 
     // --- Physical File Compaction (`vhdx compact`) ---
@@ -320,7 +370,7 @@ public sealed unsafe partial class VhdxBlockDevice
                     // On differencing disks keep BatStateZero so zeros still shadow parent data;
                     // on standalone dynamic disks BatStateNotPresent is cleanest.
                     ulong newState = _parent is not null ? BatStateZero : BatStateNotPresent;
-                    WriteBatEntryLocked(handle, batIdx, newState);
+                    WriteBatEntryLocked(handle, batIdx, newState, forceLog: true);
                     zeroFreed++;
                 }
             }
@@ -380,14 +430,16 @@ public sealed unsafe partial class VhdxBlockDevice
                 }
             }
 
-            // Step 3: Relocate highest-offset tail blocks into lowest available 1 MiB-aligned holes.
+            // Step 3: Relocate highest-offset tail blocks ONLY into strictly NON-OVERLAPPING lower 1 MiB-aligned holes
+            // (VHDX-COMPACT-OVERLAP + vhdx-unlogged-metadata):
+            // Keep blk's original range in `occupied` while searching so target + blk.Length <= blk.PhysOffset,
+            // flush relocated data BEFORE publishing the new BAT via crash-safe log, then release the old slot!
             movables.Sort((a, b) => b.PhysOffset.CompareTo(a.PhysOffset));
 
             foreach (var blk in movables)
             {
-                RemoveExactInterval(occupied, blk.PhysOffset, blk.PhysOffset + blk.Length);
                 long target = FindLowestFreeSlot(occupied, blk.Length, blk.PhysOffset);
-                if (target >= 0 && target < blk.PhysOffset)
+                if (target >= 0 && target + blk.Length <= blk.PhysOffset)
                 {
                     if (!modified)
                     {
@@ -398,18 +450,19 @@ public sealed unsafe partial class VhdxBlockDevice
                     byte[] copyBuf = blk.Length == blockBuf.Length ? blockBuf : new byte[checked((int)blk.Length)];
                     ReadExact(handle, copyBuf, blk.PhysOffset);
                     RandomAccess.Write(handle, copyBuf, target);
-                    if (_enableWriteLog)
-                        RandomAccess.FlushToDisk(handle);
+                    RandomAccess.FlushToDisk(handle);
 
                     ulong newEntry = (((ulong)target / (ulong)VhdxMiB) << 20) | blk.State;
-                    WriteBatEntryLocked(handle, blk.BatIndex, newEntry);
+                    WriteBatEntryLocked(handle, blk.BatIndex, newEntry, forceLog: true);
+
+                    RemoveExactInterval(occupied, blk.PhysOffset, blk.PhysOffset + blk.Length);
                     blk.PhysOffset = target;
+                    AddInterval(occupied, blk.PhysOffset, blk.PhysOffset + blk.Length);
                     moved++;
                 }
-                AddInterval(occupied, blk.PhysOffset, blk.PhysOffset + blk.Length);
             }
 
-            // Step 4: Truncate host file to highest occupied 1 MiB boundary.
+            // Step 4: Truncate host file to highest occupied 1 MiB boundary AFTER clearing log cleanly.
             long newEnd = VhdxMiB;
             foreach (var (_, end) in occupied)
             {
@@ -420,6 +473,9 @@ public sealed unsafe partial class VhdxBlockDevice
             if (rem != 0)
                 newEnd += VhdxMiB - rem;
 
+            if (_logActive)
+                ResetActiveLogLocked(handle);
+
             if (newEnd < oldLen)
             {
                 if (!modified)
@@ -427,8 +483,6 @@ public sealed unsafe partial class VhdxBlockDevice
                     EnsureWriteGuidsRotatedLocked(handle, rotateDataGuid: false);
                     modified = true;
                 }
-                if (_logActive)
-                    ResetActiveLogLocked(handle);
                 RandomAccess.FlushToDisk(handle);
                 RandomAccess.SetLength(handle, newEnd);
                 _fileEndOff = newEnd;
@@ -439,12 +493,12 @@ public sealed unsafe partial class VhdxBlockDevice
                 RandomAccess.FlushToDisk(handle);
             }
 
-            // Clear NTFS FILE_ATTRIBUTE_SPARSE_FILE if set by prior Discard so Windows virtdisk.dll / Mount-DiskImage accepts the compacted VHDX.
-            _ = TryClearSparseFlag(handle, occupied, newEnd);
+            // Clear NTFS FILE_ATTRIBUTE_SPARSE_FILE if set, and accurately report whether sparse attribute remains!
+            var (wasSparse, sparseCleared, stillSparse) = TryClearSparseFlag(handle, occupied, newEnd);
 
             long finalLen = RandomAccess.GetLength(handle);
             long reclaimed = Math.Max(0, oldLen - finalLen);
-            return new VhdxCompactReport(oldLen, finalLen, reclaimed, zeroFreed, moved);
+            return new VhdxCompactReport(oldLen, finalLen, reclaimed, zeroFreed, moved, wasSparse, sparseCleared, stillSparse);
         }
         finally
         {
@@ -452,10 +506,13 @@ public sealed unsafe partial class VhdxBlockDevice
         }
     }
 
-    private static bool TryClearSparseFlag(SafeFileHandle handle, List<(long Start, long End)> occupied, long newEnd)
+    private static (bool WasSparse, bool SparseCleared, bool StillSparse) TryClearSparseFlag(
+        SafeFileHandle handle,
+        List<(long Start, long End)> occupied,
+        long newEnd)
     {
         if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-            return false;
+            return (false, false, false);
 
         bool addedRef = false;
         try
@@ -463,16 +520,15 @@ public sealed unsafe partial class VhdxBlockDevice
             handle.DangerousAddRef(ref addedRef);
             nint rawHandle = handle.DangerousGetHandle();
             if (!IsHandleSparse(rawHandle))
-                return false;
+                return (false, false, false);
 
             byte setSparse = 0; // FILE_SET_SPARSE_BUFFER { BOOLEAN SetSparse = FALSE }
             uint bytesReturned = 0;
 
-            if (DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null))
-                return true;
+            if (DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null) && !IsHandleSparse(rawHandle))
+                return (true, true, false);
 
-            // If any unallocated interior sparse gap remains below newEnd, materialize zeros across those gaps
-            // and retry clearing FILE_ATTRIBUTE_SPARSE_FILE so Windows virtdisk.dll / Mount-DiskImage accepts the file.
+            // Materialize zeros across any unallocated interior gaps below newEnd and retry clearing FILE_ATTRIBUTE_SPARSE_FILE.
             byte[] zeroBuf = new byte[64 * 1024];
             long cursor = 0;
             foreach (var (s, e) in occupied)
@@ -488,7 +544,8 @@ public sealed unsafe partial class VhdxBlockDevice
                 WriteZeros(handle, zeroBuf, cursor, newEnd - cursor);
 
             RandomAccess.FlushToDisk(handle);
-            return DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null);
+            bool cleared = DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null) && !IsHandleSparse(rawHandle);
+            return (true, cleared, !cleared);
         }
         finally
         {

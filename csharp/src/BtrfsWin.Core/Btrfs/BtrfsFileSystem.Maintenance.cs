@@ -48,36 +48,52 @@ public sealed partial class BtrfsFileSystem
     {
         if (repair && ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: cannot run scrub -repair on read-only filesystem");
+
+        if (repair)
+        {
+            ThrowIfStickyWriteError();
+            lock (_commitLock)
+            {
+                ThrowIfStickyWriteError();
+                CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
+                return ScrubCore(_committedSnap, repair: true);
+            }
+        }
+
         if (!ReadOnly)
             Flush();
+        using var lease = AcquireSnapshotLease();
+        return ScrubCore(lease.Snapshot, repair: false);
+    }
 
-        var snap = CurrentSnapshot();
+    private ScrubReport ScrubCore(FsSnapshot snap, bool repair)
+    {
         var report = new ScrubReport();
         var visitedTrees = new HashSet<ulong>();
         var dirtyDevIds = new HashSet<ulong>();
 
-        void ScrubRoot(ulong rootBytenr)
+        void ScrubRoot(ulong rootBytenr, byte expectedLevel, ulong expectedGen)
         {
             if (rootBytenr == 0)
                 return;
-            ScrubTreeRecursive(snap, rootBytenr, visitedTrees, repair, report, dirtyDevIds);
+            ScrubTreeRecursive(snap, rootBytenr, expectedLevel, expectedGen, null, visitedTrees, repair, report, dirtyDevIds);
         }
 
-        // 1. Scrub all metadata trees across EVERY physical replica.
-        ScrubRoot(snap.Sb.Root);
-        ScrubRoot(snap.Sb.ChunkRoot);
-        ScrubRoot(snap.ExtentRoot.Bytenr);
-        ScrubRoot(snap.DevRoot.Bytenr);
-        ScrubRoot(snap.CsumRoot.Bytenr);
-        if (snap.HasFreeSpace) ScrubRoot(snap.FreeSpaceRoot.Bytenr);
-        if (snap.HasBlockGroup) ScrubRoot(snap.BlockGroupRoot.Bytenr);
-        if (snap.HasUuidTree) ScrubRoot(snap.UuidRoot.Bytenr);
-        if (snap.HasQuotaTree) ScrubRoot(snap.QuotaRoot.Bytenr);
-        if (snap.HasRaidStripeTree) ScrubRoot(snap.RaidStripeRoot.Bytenr);
+        // 1. Scrub all metadata trees across EVERY physical replica with generation/level/firstKey verification.
+        ScrubRoot(snap.Sb.Root, snap.Sb.RootLevel, snap.Sb.Generation);
+        ScrubRoot(snap.Sb.ChunkRoot, snap.Sb.ChunkRootLevel, snap.Sb.ChunkRootGeneration);
+        ScrubRoot(snap.ExtentRoot.Bytenr, snap.ExtentRoot.Level, snap.ExtentRoot.Generation);
+        ScrubRoot(snap.DevRoot.Bytenr, snap.DevRoot.Level, snap.DevRoot.Generation);
+        ScrubRoot(snap.CsumRoot.Bytenr, snap.CsumRoot.Level, snap.CsumRoot.Generation);
+        if (snap.HasFreeSpace) ScrubRoot(snap.FreeSpaceRoot.Bytenr, snap.FreeSpaceRoot.Level, snap.FreeSpaceRoot.Generation);
+        if (snap.HasBlockGroup) ScrubRoot(snap.BlockGroupRoot.Bytenr, snap.BlockGroupRoot.Level, snap.BlockGroupRoot.Generation);
+        if (snap.HasUuidTree) ScrubRoot(snap.UuidRoot.Bytenr, snap.UuidRoot.Level, snap.UuidRoot.Generation);
+        if (snap.HasQuotaTree) ScrubRoot(snap.QuotaRoot.Bytenr, snap.QuotaRoot.Level, snap.QuotaRoot.Generation);
+        if (snap.HasRaidStripeTree) ScrubRoot(snap.RaidStripeRoot.Bytenr, snap.RaidStripeRoot.Level, snap.RaidStripeRoot.Generation);
         foreach (var (_, extraRi) in snap.ExtraRoots)
-            ScrubRoot(extraRi.Bytenr);
+            ScrubRoot(extraRi.Bytenr, extraRi.Level, extraRi.Generation);
         foreach (var (_, ri) in snap.Subvols)
-            ScrubRoot(ri.Bytenr);
+            ScrubRoot(ri.Bytenr, ri.Level, ri.Generation);
 
         // 2. Scrub all committed data extents in EXTENT_TREE across EVERY physical replica.
         var dataExtents = new List<(ulong Bytenr, ulong Length)>();
@@ -242,6 +258,9 @@ public sealed partial class BtrfsFileSystem
     private void ScrubTreeRecursive(
         FsSnapshot snap,
         ulong bytenr,
+        byte expectedLevel,
+        ulong expectedGen,
+        DiskKey? expectedFirstKey,
         HashSet<ulong> visited,
         bool repair,
         ScrubReport report,
@@ -271,6 +290,13 @@ public sealed partial class BtrfsFileSystem
                 {
                     Devices.GetDevice(reps[r].DevId).ReadAt(buf, reps[r].PhysOffset);
                     var parsed = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, bytenr);
+                    // CHECK-STALE-REPLICA: verify level, generation, and first_key BEFORE accepting as a healing source!
+                    if (parsed.Header.Level != expectedLevel)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"level mismatch ({parsed.Header.Level} != {expectedLevel})");
+                    if (expectedGen != 0 && parsed.Header.Generation != expectedGen)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"generation mismatch ({parsed.Header.Generation} != {expectedGen})");
+                    if (expectedFirstKey.HasValue && parsed.FirstKey() != expectedFirstKey.Value)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"first_key mismatch ({parsed.FirstKey()} != {expectedFirstKey.Value})");
                     if (goodNode is null)
                     {
                         goodNode = parsed;
@@ -316,7 +342,14 @@ public sealed partial class BtrfsFileSystem
             {
                 var buf = new byte[nodeSize];
                 snap.ChunksMap.ReadLogical(Devices, bytenr, buf);
-                goodNode = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, bytenr);
+                var parsed = TreeNode.ParseOwned(buf, snap.Sb.CsumType, metaUuid, bytenr);
+                if (parsed.Header.Level != expectedLevel)
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"level mismatch ({parsed.Header.Level} != {expectedLevel})");
+                if (expectedGen != 0 && parsed.Header.Generation != expectedGen)
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"generation mismatch ({parsed.Header.Generation} != {expectedGen})");
+                if (expectedFirstKey.HasValue && parsed.FirstKey() != expectedFirstKey.Value)
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"first_key mismatch ({parsed.FirstKey()} != {expectedFirstKey.Value})");
+                goodNode = parsed;
             }
             catch
             {
@@ -327,8 +360,9 @@ public sealed partial class BtrfsFileSystem
 
         if (goodNode is not null && goodNode.Header.Level > 0)
         {
+            byte childLvl = (byte)(goodNode.Header.Level - 1);
             foreach (var kp in goodNode.KeyPtrs)
-                ScrubTreeRecursive(snap, kp.BlockPtr, visited, repair, report, dirtyDevIds);
+                ScrubTreeRecursive(snap, kp.BlockPtr, childLvl, kp.Generation, kp.Key, visited, repair, report, dirtyDevIds);
         }
     }
 
@@ -521,6 +555,18 @@ public sealed partial class BtrfsFileSystem
 
         if (isMixedBg)
         {
+            // mixed-balance-conflict: reject conflicting -dconvert vs -mconvert before modifying anything!
+            if (opts.DataConvertProfile.HasValue && opts.MetadataConvertProfile.HasValue)
+            {
+                ulong dProf = opts.DataConvertProfile.Value & BtrfsConstants.BlockGroupProfileMask;
+                ulong mProf = opts.MetadataConvertProfile.Value & BtrfsConstants.BlockGroupProfileMask;
+                if (dProf != mProf)
+                {
+                    throw new BtrfsException(
+                        BtrfsErrorKind.InvalidPath,
+                        $"btrfs balance: conflicting -dconvert ({BtrfsOptions.ProfileName(dProf)}) and -mconvert ({BtrfsOptions.ProfileName(mProf)}) on mixed-bg filesystem (must match)");
+                }
+            }
             ulong? targetMixed = opts.DataConvertProfile ?? opts.MetadataConvertProfile;
             if (targetMixed.HasValue || opts.DataUsageMaxPct < 100)
                 RelocateMixedBlockGroups(targetMixed, opts.DataUsageMaxPct, report);

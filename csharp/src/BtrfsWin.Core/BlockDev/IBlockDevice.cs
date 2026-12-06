@@ -20,7 +20,39 @@ public static class BlockDeviceFactory
 {
     public const int DefaultSectorSize = 512;
 
-    public static IBlockDevice Open(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null)
+    public static IBlockDevice Open(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null, int part = 0)
+    {
+        IBlockDevice raw;
+        if (IsRawDevicePath(path))
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                throw new PlatformNotSupportedException("Raw device paths are only supported on Windows.");
+            raw = WindowsRawBlockDevice.Open(path, readOnly);
+        }
+        else if (VhdxBlockDevice.IsVhdxPath(path) || VhdxBlockDevice.HasVhdxSignature(path))
+        {
+            raw = VhdxBlockDevice.Open(path, readOnly, vhdxOptions);
+        }
+        else
+        {
+            raw = FileBlockDevice.Open(path, readOnly);
+        }
+
+        try
+        {
+            return PartitionTable.OpenSlice(raw, part);
+        }
+        catch
+        {
+            raw.Dispose();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Opens the raw underlying disk/image/VHDX without automatic partition slicing (used for partition table probing).
+    /// </summary>
+    public static IBlockDevice OpenRawUnpartitioned(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null)
     {
         if (IsRawDevicePath(path))
         {

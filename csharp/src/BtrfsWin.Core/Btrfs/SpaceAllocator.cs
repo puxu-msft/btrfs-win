@@ -4,11 +4,14 @@ namespace BtrfsWin.Core.Btrfs;
 
 internal readonly record struct ByteInterval(ulong Start, ulong End);
 
+internal readonly record struct PinnedExtent(ulong FreedAtGen, ByteInterval Interval);
+
 internal sealed class BlockGroupState
 {
     public BlockGroupItem Item { get; }
     public List<ByteInterval> Allocated { get; set; } = [];
     public List<ByteInterval> Pinned { get; set; } = [];
+    public List<PinnedExtent> PinnedByGen { get; set; } = [];
     public ulong HintCursor { get; set; }
     public bool Dirty { get; set; }
 
@@ -17,6 +20,35 @@ internal sealed class BlockGroupState
         Item = item;
         HintCursor = item.Start;
     }
+
+    public BlockGroupStateSnapshot CreateSnapshot() => new(
+        Item.Start,
+        Item.Length,
+        Item.Used,
+        Item.ChunkObjectId,
+        Item.Flags,
+        [.. Allocated],
+        [.. Pinned],
+        [.. PinnedByGen],
+        HintCursor,
+        Dirty);
+}
+
+internal readonly record struct BlockGroupStateSnapshot(
+    ulong Start,
+    ulong Length,
+    ulong Used,
+    ulong ChunkObjectId,
+    ulong Flags,
+    List<ByteInterval> Allocated,
+    List<ByteInterval> Pinned,
+    List<PinnedExtent> PinnedByGen,
+    ulong HintCursor,
+    bool Dirty);
+
+internal sealed class SpaceAllocatorSnapshot
+{
+    public required List<BlockGroupStateSnapshot> Groups { get; init; }
 }
 
 /// <summary>
@@ -75,14 +107,77 @@ internal sealed class SpaceAllocator
         return alloc;
     }
 
+    public SpaceAllocatorSnapshot CreateSnapshot()
+    {
+        var list = new List<BlockGroupStateSnapshot>(Groups.Count);
+        foreach (var bg in Groups)
+            list.Add(bg.CreateSnapshot());
+        return new SpaceAllocatorSnapshot { Groups = list };
+    }
+
+    public void RestoreSnapshot(SpaceAllocatorSnapshot snap)
+    {
+        Groups.Clear();
+        foreach (var g in snap.Groups)
+        {
+            var bg = new BlockGroupState(new BlockGroupItem
+            {
+                Start = g.Start,
+                Length = g.Length,
+                Used = g.Used,
+                ChunkObjectId = g.ChunkObjectId,
+                Flags = g.Flags,
+            })
+            {
+                Allocated = [.. g.Allocated],
+                Pinned = [.. g.Pinned],
+                PinnedByGen = [.. g.PinnedByGen],
+                HintCursor = g.HintCursor,
+                Dirty = g.Dirty,
+            };
+            Groups.Add(bg);
+        }
+    }
+
     /// <summary>
-    /// Releases pinned extents from the committed transaction so they become reusable in the next generation.
+    /// Releases pinned extents ONLY after both superblock barriers have completed AND no active reader
+    /// holds a snapshot lease at or below the generation in which the extent was freed.
     /// </summary>
-    public void OnCommitSucceeded()
+    public void OnCommitSucceeded(ulong minActiveReaderGen = ulong.MaxValue)
     {
         foreach (var bg in Groups)
         {
-            if (bg.Pinned.Count > 0)
+            if (bg.PinnedByGen.Count > 0)
+            {
+                bool anyReleased = false;
+                var kept = new List<PinnedExtent>();
+                ulong earliestFreed = ulong.MaxValue;
+
+                foreach (var pe in bg.PinnedByGen)
+                {
+                    if (pe.FreedAtGen < minActiveReaderGen)
+                    {
+                        anyReleased = true;
+                        if (pe.Interval.Start < earliestFreed)
+                            earliestFreed = pe.Interval.Start;
+                    }
+                    else
+                    {
+                        kept.Add(pe);
+                    }
+                }
+
+                if (anyReleased)
+                {
+                    bg.PinnedByGen = kept;
+                    bg.Pinned.Clear();
+                    foreach (var pe in kept)
+                        InsertIntervalInPlace(bg.Pinned, pe.Interval);
+                    if (earliestFreed < bg.HintCursor)
+                        bg.HintCursor = earliestFreed;
+                }
+            }
+            else if (bg.Pinned.Count > 0 && minActiveReaderGen == ulong.MaxValue)
             {
                 ulong firstFreed = bg.Pinned[0].Start;
                 if (firstFreed < bg.HintCursor)
@@ -90,6 +185,40 @@ internal sealed class SpaceAllocator
                 bg.Pinned.Clear();
             }
             bg.Dirty = false;
+        }
+    }
+
+    public void ReleasePinnedForReaders(ulong minActiveReaderGen)
+    {
+        foreach (var bg in Groups)
+        {
+            if (bg.PinnedByGen.Count == 0)
+                continue;
+            bool anyReleased = false;
+            var kept = new List<PinnedExtent>();
+            ulong earliestFreed = ulong.MaxValue;
+            foreach (var pe in bg.PinnedByGen)
+            {
+                if (pe.FreedAtGen < minActiveReaderGen)
+                {
+                    anyReleased = true;
+                    if (pe.Interval.Start < earliestFreed)
+                        earliestFreed = pe.Interval.Start;
+                }
+                else
+                {
+                    kept.Add(pe);
+                }
+            }
+            if (anyReleased)
+            {
+                bg.PinnedByGen = kept;
+                bg.Pinned.Clear();
+                foreach (var pe in kept)
+                    InsertIntervalInPlace(bg.Pinned, pe.Interval);
+                if (earliestFreed < bg.HintCursor)
+                    bg.HintCursor = earliestFreed;
+            }
         }
     }
 
@@ -232,11 +361,12 @@ internal sealed class SpaceAllocator
         return false;
     }
 
-    public void FreeRange(ulong addr, ulong length, bool pin)
+    public void FreeRange(ulong addr, ulong length, bool pin, ulong freedAtGen = 0)
     {
         var bg = FindBg(addr)
             ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: freeRange 0x{addr:x} len {length}: no owning block group");
-        ulong removed = RemoveIntervalInPlace(bg.Allocated, new ByteInterval(addr, addr + length));
+        var iv = new ByteInterval(addr, addr + length);
+        ulong removed = RemoveIntervalInPlace(bg.Allocated, iv);
         if (removed > 0)
         {
             bg.Item.Used = bg.Item.Used >= removed ? bg.Item.Used - removed : 0;
@@ -244,7 +374,8 @@ internal sealed class SpaceAllocator
         }
         if (pin)
         {
-            InsertIntervalInPlace(bg.Pinned, new ByteInterval(addr, addr + length));
+            InsertIntervalInPlace(bg.Pinned, iv);
+            bg.PinnedByGen.Add(new PinnedExtent(freedAtGen, iv));
         }
         else if (addr < bg.HintCursor)
         {

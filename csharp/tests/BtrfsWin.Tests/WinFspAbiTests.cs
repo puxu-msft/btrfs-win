@@ -46,6 +46,19 @@ public sealed unsafe class WinFspAbiTests
         Assert.Equal((nint)8, Marshal.OffsetOf<FspDirInfoHeader>(nameof(FspDirInfoHeader.FileInfo)));
         Assert.Equal((nint)80, Marshal.OffsetOf<FspDirInfoHeader>(nameof(FspDirInfoHeader.Padding)));
 
+        // FSP_FSCTL_STREAM_INFO = 24 bytes (with 6B padding after Size before StreamSize)
+        Assert.Equal(24, sizeof(FspStreamInfoHeader));
+        Assert.Equal(24, Marshal.SizeOf<FspStreamInfoHeader>());
+        Assert.Equal((nint)0, Marshal.OffsetOf<FspStreamInfoHeader>(nameof(FspStreamInfoHeader.Size)));
+        Assert.Equal((nint)8, Marshal.OffsetOf<FspStreamInfoHeader>(nameof(FspStreamInfoHeader.StreamSize)));
+        Assert.Equal((nint)16, Marshal.OffsetOf<FspStreamInfoHeader>(nameof(FspStreamInfoHeader.StreamAllocationSize)));
+
+        // IO_STATUS_BLOCK = 16 bytes on 64-bit (Status + 4B align + Information)
+        Assert.Equal(16, sizeof(IoStatusBlock));
+        Assert.Equal(16, Marshal.SizeOf<IoStatusBlock>());
+        Assert.Equal((nint)0, Marshal.OffsetOf<IoStatusBlock>(nameof(IoStatusBlock.Status)));
+        Assert.Equal((nint)8, Marshal.OffsetOf<IoStatusBlock>(nameof(IoStatusBlock.Information)));
+
         // FSP_FILE_SYSTEM = 792 bytes
         Assert.Equal(792, sizeof(FspFileSystem));
         Assert.Equal(792, Marshal.SizeOf<FspFileSystem>());
@@ -65,12 +78,43 @@ public sealed unsafe class WinFspAbiTests
         Assert.Equal((nint)16, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.TargetFileOffset)));
         Assert.Equal((nint)24, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.ByteCount)));
 
+        // FILE_FULL_EA_INFORMATION fixed header = 8 bytes
+        Assert.Equal(8, sizeof(FspFullEaInfoHeader));
+        Assert.Equal(8, Marshal.SizeOf<FspFullEaInfoHeader>());
+        Assert.Equal((nint)0, Marshal.OffsetOf<FspFullEaInfoHeader>(nameof(FspFullEaInfoHeader.NextEntryOffset)));
+        Assert.Equal((nint)4, Marshal.OffsetOf<FspFullEaInfoHeader>(nameof(FspFullEaInfoHeader.Flags)));
+        Assert.Equal((nint)5, Marshal.OffsetOf<FspFullEaInfoHeader>(nameof(FspFullEaInfoHeader.EaNameLength)));
+        Assert.Equal((nint)6, Marshal.OffsetOf<FspFullEaInfoHeader>(nameof(FspFullEaInfoHeader.EaValueLength)));
+
         // FSP_FILE_SYSTEM_INTERFACE = 512 bytes (64 pointers)
         Assert.Equal(512, sizeof(FspFileSystemInterface));
         Assert.Equal(512, Marshal.SizeOf<FspFileSystemInterface>());
+        Assert.Equal((nint)(1 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.SetVolumeLabel)));
         Assert.Equal((nint)(18 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.ReadDirectory)));
+        Assert.Equal((nint)(19 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.ResolveReparsePoints)));
+        Assert.Equal((nint)(20 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.GetReparsePoint)));
+        Assert.Equal((nint)(21 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.SetReparsePoint)));
+        Assert.Equal((nint)(22 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.DeleteReparsePoint)));
+        Assert.Equal((nint)(23 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.GetStreamInfo)));
+        Assert.Equal((nint)(24 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.GetDirInfoByName)));
         Assert.Equal((nint)(25 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.Control)));
+        Assert.Equal((nint)(26 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.SetDelete)));
+        Assert.Equal((nint)(27 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.CreateEx)));
+        Assert.Equal((nint)(28 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.OverwriteEx)));
+        Assert.Equal((nint)(29 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.GetEa)));
+        Assert.Equal((nint)(30 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.SetEa)));
         Assert.Equal((nint)(32 * 8), Marshal.OffsetOf<FspFileSystemInterface>(nameof(FspFileSystemInterface.DispatcherStopped)));
+
+        // Large-sector WinFsp VolumeParams geometry mapping (prevents uint16 overflow at 65536!)
+        WinFspAbi.MapVolumeSectorGeometry(4096, out ushort ss4, out ushort spau4);
+        Assert.Equal((ushort)4096, ss4);
+        Assert.Equal((ushort)1, spau4);
+        WinFspAbi.MapVolumeSectorGeometry(16384, out ushort ss16, out ushort spau16);
+        Assert.Equal((ushort)4096, ss16);
+        Assert.Equal((ushort)4, spau16);
+        WinFspAbi.MapVolumeSectorGeometry(65536, out ushort ss64, out ushort spau64);
+        Assert.Equal((ushort)4096, ss64);
+        Assert.Equal((ushort)16, spau64);
     }
 
     [Fact]
@@ -118,7 +162,19 @@ public sealed unsafe class WinFspAbiTests
         Assert.NotEqual(0, tbl->Rename);
         Assert.NotEqual(0, tbl->CanDelete);
         Assert.NotEqual(0, tbl->Cleanup);
+        Assert.NotEqual(0, tbl->SetVolumeLabel);
+        Assert.NotEqual(0, tbl->ResolveReparsePoints);
+        Assert.NotEqual(0, tbl->GetReparsePoint);
+        Assert.NotEqual(0, tbl->SetReparsePoint);
+        Assert.NotEqual(0, tbl->DeleteReparsePoint);
+        Assert.NotEqual(0, tbl->GetStreamInfo);
+        Assert.NotEqual(0, tbl->GetDirInfoByName);
         Assert.NotEqual(0, tbl->Control);
+        Assert.NotEqual(0, tbl->SetDelete);
+        Assert.NotEqual(0, tbl->CreateEx);
+        Assert.NotEqual(0, tbl->OverwriteEx);
+        Assert.NotEqual(0, tbl->GetEa);
+        Assert.NotEqual(0, tbl->SetEa);
         Assert.NotEqual(0, tbl->DispatcherStopped);
     }
 

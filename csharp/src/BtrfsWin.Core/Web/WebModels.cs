@@ -16,6 +16,8 @@ public sealed class ApiErrorResponse
 {
     public required string Error { get; init; }
     public string? Code { get; init; }
+    public string? MountId { get; init; }
+    public bool? CanUnmount { get; init; }
 }
 
 // --- GET /api/v1/system ---
@@ -25,7 +27,9 @@ public sealed class SystemInfoResponse
     public string ControlPlane { get; init; } = "csharp";
     public string Version { get; init; } = "0.7.0";
     public required string ListenAddr { get; init; }
+    [JsonPropertyName("winfspInstalled")]
     public bool WinFspInstalled { get; init; }
+    [JsonPropertyName("winfspVersion")]
     public string WinFspVersion { get; init; } = string.Empty;
     public required List<string> FreeDriveLetters { get; init; }
     public required List<EngineInfoDto> Engines { get; init; }
@@ -174,6 +178,7 @@ public sealed class DeleteVolumeResponse
     public bool Deleted { get; init; } = true;
     public required string Id { get; init; }
     public bool FilesDeleted { get; init; }
+    public List<string> FailedFiles { get; init; } = [];
 }
 
 // --- Volume Inspect ---
@@ -243,6 +248,14 @@ public sealed class BlockGroupDto
 
 // --- Mounts ---
 
+public sealed class MountReadyPayload
+{
+    public required string MountPoint { get; init; }
+    public bool ReadOnly { get; init; }
+    public bool RequestedReadOnly { get; init; }
+    public string? ReadOnlyReason { get; init; }
+}
+
 public sealed class MountDto
 {
     public required string Id { get; init; }
@@ -251,10 +264,19 @@ public sealed class MountDto
     public required string MountPoint { get; init; }
     public required string Engine { get; init; }
     public bool ReadOnly { get; init; }
+    public bool RequestedReadOnly { get; init; }
+    public string? ReadOnlyReason { get; init; }
     public bool Sync { get; init; }
     public string Compress { get; init; } = "none";
     public bool Discard { get; init; }
     public string VolName { get; init; } = string.Empty;
+    public string? UncPrefix { get; init; }
+    public string? Subvol { get; init; }
+    public int Part { get; init; }
+    public bool HideDotFiles { get; init; }
+    public bool CaseSensitive { get; init; }
+    public bool EnableStreams { get; init; }
+    public bool EnableAcl { get; init; }
     public int Pid { get; init; }
     public required string StartedAt { get; init; }
     public required string Status { get; init; }
@@ -284,6 +306,37 @@ public sealed class CreateMountRequest
     public string? Compress { get; init; }
     public string? VolName { get; init; }
     public string? VolumeName { get; init; }
+    public string? UncPrefix { get; init; }
+    public string? Subvol { get; init; }
+    public int Part { get; init; }
+    public bool HideDotFiles { get; init; }
+    public bool CaseSensitive { get; init; }
+    public bool EnableStreams { get; init; }
+    public bool EnableAcl { get; init; }
+}
+
+// --- Probe Partitions ---
+
+public sealed class ProbeVolumeRequest
+{
+    public string? Path { get; init; }
+}
+
+public sealed class ProbedPartitionDto
+{
+    public int Index { get; init; }
+    public long StartOffset { get; init; }
+    public long Length { get; init; }
+    public bool IsBtrfs { get; init; }
+    public string Name { get; init; } = string.Empty;
+    public string Label { get; init; } = string.Empty;
+    public string Fsid { get; init; } = string.Empty;
+}
+
+public sealed class ProbeVolumeResponse
+{
+    public required string Scheme { get; init; }
+    public required List<ProbedPartitionDto> Partitions { get; init; }
 }
 
 // --- Subvolumes & Snapshots ---
@@ -346,7 +399,7 @@ public sealed class DefaultSubvolResponse
 
 public sealed class ScrubRequest
 {
-    public bool Repair { get; init; }
+    public bool? Repair { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -357,14 +410,14 @@ public sealed class ScrubOpResponse
     public long DurationMs { get; init; }
     public required string Engine { get; init; }
     public bool Repair { get; init; }
-    public int TreeBlocksChecked { get; init; }
-    public int TreeReplicasChecked { get; init; }
-    public int DataExtentsChecked { get; init; }
-    public long DataSectorsChecked { get; init; }
-    public int MetadataErrors { get; init; }
-    public int DataErrors { get; init; }
-    public int RepairedCount { get; init; }
-    public int UnrepairableCount { get; init; }
+    public int? TreeBlocksChecked { get; init; }
+    public int? TreeReplicasChecked { get; init; }
+    public int? DataExtentsChecked { get; init; }
+    public long? DataSectorsChecked { get; init; }
+    public int? MetadataErrors { get; init; }
+    public int? DataErrors { get; init; }
+    public int? RepairedCount { get; init; }
+    public int? UnrepairableCount { get; init; }
 }
 
 public sealed class BalanceRequest
@@ -423,6 +476,26 @@ public sealed class VerifyOpResponse
     public int TreeBlocksChecked { get; init; }
     public int FilesChecked { get; init; }
     public int DataSectorsChecked { get; init; }
+}
+
+public sealed class CheckRequest
+{
+    public bool? Repair { get; init; }
+    public bool? Data { get; init; }
+    public string? Engine { get; init; }
+}
+
+public sealed class CheckOpResponse
+{
+    public bool Ok { get; init; }
+    public string Output { get; init; } = string.Empty;
+    public long DurationMs { get; init; }
+    public required string Engine { get; init; }
+    public bool Repair { get; init; }
+    public bool Data { get; init; }
+    public int? Errors { get; init; }
+    public int? Repaired { get; init; }
+    public int? Remaining { get; init; }
 }
 
 // --- Quotas ---
@@ -494,6 +567,8 @@ public sealed class FileListResponse
 public sealed class PathRequest
 {
     public required string Path { get; init; }
+    public string? Subvol { get; init; }
+    public ulong? SubvolId { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -501,6 +576,8 @@ public sealed class ReflinkRequest
 {
     public required string SrcPath { get; init; }
     public required string DstPath { get; init; }
+    public string? Subvol { get; init; }
+    public ulong? SubvolId { get; init; }
     public ulong? SrcOff { get; init; }
     public ulong? DstOff { get; init; }
     public ulong? SrcOffset { get; init; }
@@ -529,6 +606,8 @@ public sealed class SetXattrRequest
     public required string Name { get; init; }
     public string? Value { get; init; }
     public string? ValueBase64 { get; init; }
+    public string? Subvol { get; init; }
+    public ulong? SubvolId { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -536,6 +615,8 @@ public sealed class DeleteXattrRequest
 {
     public required string Path { get; init; }
     public required string Name { get; init; }
+    public string? Subvol { get; init; }
+    public ulong? SubvolId { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -546,6 +627,8 @@ public sealed class ChattrRequest
     public string? Spec { get; init; }
     public string? Mode { get; init; }
     public string? Flags { get; init; }
+    public string? Subvol { get; init; }
+    public ulong? SubvolId { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -704,10 +787,14 @@ internal sealed class PsDiskProbeRoot
 [JsonSerializable(typeof(ChunkStripeDto))]
 [JsonSerializable(typeof(ChunkDto))]
 [JsonSerializable(typeof(BlockGroupDto))]
+[JsonSerializable(typeof(MountReadyPayload))]
 [JsonSerializable(typeof(MountDto))]
 [JsonSerializable(typeof(MountsListResponse))]
 [JsonSerializable(typeof(CreateMountResponse))]
 [JsonSerializable(typeof(CreateMountRequest))]
+[JsonSerializable(typeof(ProbeVolumeRequest))]
+[JsonSerializable(typeof(ProbedPartitionDto))]
+[JsonSerializable(typeof(ProbeVolumeResponse))]
 [JsonSerializable(typeof(SubvolDto))]
 [JsonSerializable(typeof(SubvolsResponse))]
 [JsonSerializable(typeof(CreateSubvolRequest))]
@@ -723,6 +810,8 @@ internal sealed class PsDiskProbeRoot
 [JsonSerializable(typeof(DiscardOpResponse))]
 [JsonSerializable(typeof(VerifyRequest))]
 [JsonSerializable(typeof(VerifyOpResponse))]
+[JsonSerializable(typeof(CheckRequest))]
+[JsonSerializable(typeof(CheckOpResponse))]
 [JsonSerializable(typeof(QuotaResponse))]
 [JsonSerializable(typeof(QgroupDto))]
 [JsonSerializable(typeof(QuotaEnableRequest))]

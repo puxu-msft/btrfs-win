@@ -20,73 +20,117 @@ public sealed partial class BtrfsFileSystem
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: cannot enable fs-verity on read-only filesystem");
-        Flush();
+        ThrowIfStickyWriteError();
 
-        byte[] data = ReadFileInSubvol(startSubvol, path);
-        var (rootHash, merkleBytes) = BuildFsVerityMerkleTree(data);
-
-        var desc = new FsVerityDescriptor
+        // Hold _commitLock for the entire flush + bounded Merkle tree build + atomic inode freeze
+        // so concurrent writes/truncates/replaces cannot race with the hashed bytes (verity-enable-race).
+        lock (_commitLock)
         {
-            Version = 1,
-            HashAlgorithm = BtrfsConstants.FsVerityHashAlgSha256,
-            LogBlockSize = 12,
-            SaltSize = 0,
-            DataSize = (ulong)data.Length,
-        };
-        rootHash.CopyTo(desc.RootHash, 0);
-        byte[] descRaw = desc.Marshal();
-        byte[] descHdrRaw = new BtrfsVerityDescHeader((ulong)descRaw.Length, 0).Marshal();
+            ThrowIfStickyWriteError();
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
 
-        RunTx(tx =>
-        {
-            var r = ResolvePathTx(tx, startSubvol, path);
-            if (r.IsEmptySubvolStub || !r.Item.IsRegular)
+            var snap = _committedSnap;
+            var resolved = ResolvePathSnap(snap, startSubvol, path);
+            if (resolved.IsEmptySubvolStub || !resolved.Item.IsRegular)
                 throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: fs-verity requires a regular file: {path}");
-            if ((r.Item.Flags & BtrfsConstants.InodeRoVerity) != 0)
+            if ((resolved.Item.Flags & BtrfsConstants.InodeRoVerity) != 0)
                 throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs: fs-verity is already enabled on {path}");
-            if (r.Item.Size != (ulong)data.Length)
-                throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: file size changed concurrently while enabling fs-verity: {path}");
 
-            var fsTree = tx.Tree(r.SubvolId);
-            // Store Btrfs verity descriptor header at offset 0 and 256B fsverity_descriptor at offset 1.
-            fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.VerityDescItemKey, 0), descHdrRaw);
-            fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.VerityDescItemKey, 1), descRaw);
+            // Guard against unbounded sparse files exhausting RAM during Merkle tree construction.
+            const ulong maxVerityDataSize = 16UL * 1024 * 1024 * 1024; // 16 GiB logical cap (Merkle tree <= 128 MiB)
+            ulong dataSize = resolved.Item.Size;
+            if (dataSize > maxVerityDataSize)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: fs-verity file size {dataSize} exceeds bounded limit ({maxVerityDataSize} bytes)");
 
-            // Store Merkle tree chunks (<= 2048 bytes each so even 4 KiB mixed-bg nodes fit comfortably).
-            int chunkMax = Math.Min(2048, (int)tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize - BtrfsConstants.ItemSize - 256);
-            for (int off = 0; off < merkleBytes.Length; off += chunkMax)
+            // Also ensure no dirty writeback data was queued concurrently before freezing.
+            var inoKey = new InodeKey(resolved.SubvolId, resolved.Ino);
+            lock (_wbLock)
             {
-                int n = Math.Min(chunkMax, merkleBytes.Length - off);
-                fsTree.Put(
-                    new DiskKey(r.Ino, BtrfsConstants.VerityMerkleItemKey, (ulong)off),
-                    merkleBytes.AsSpan(off, n).ToArray());
+                if (_dirtyFiles.ContainsKey(inoKey) || (_flushingFiles?.ContainsKey(inoKey) ?? false))
+                    throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: concurrent buffered write detected while enabling fs-verity on {path}");
             }
 
-            // Lock inode read-only (set INODE_RO_VERITY in ro_flags high 32 bits + clear POSIX write bits).
-            var inode = GetInodeTx(fsTree, r.Ino);
-            inode.Flags |= BtrfsConstants.InodeRoVerity;
-            inode.Mode &= ~0x92u;
-            inode.TransId = tx.Gen;
-            inode.Sequence++;
-            inode.CTime = Timespec.FromDateTime(DateTime.UtcNow);
-            fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
+            var (rootHash, merkleBytes) = BuildFsVerityMerkleTreeStreaming(snap, resolved.SubvolId, resolved.Ino, dataSize, resolved.Item.Flags);
 
-            tx.ExtraCompatRoFlags |= BtrfsConstants.CompatRoVerity;
-        }, forceSync: Options.SyncMode);
+            var desc = new FsVerityDescriptor
+            {
+                Version = 1,
+                HashAlgorithm = BtrfsConstants.FsVerityHashAlgSha256,
+                LogBlockSize = 12,
+                SaltSize = 0,
+                DataSize = dataSize,
+            };
+            rootHash.CopyTo(desc.RootHash, 0);
+            byte[] descRaw = desc.Marshal();
+            byte[] descHdrRaw = new BtrfsVerityDescHeader((ulong)descRaw.Length, 0).Marshal();
 
-        return FormatFsVerityDigest(descRaw);
+            ulong snapSubvol = resolved.SubvolId;
+            ulong snapIno = resolved.Ino;
+            ulong snapSeq = resolved.Item.Sequence;
+            ulong snapTrans = resolved.Item.TransId;
+
+            RunTxAlreadyLocked(tx =>
+            {
+                var r = ResolvePathTx(tx, startSubvol, path);
+                if (r.IsEmptySubvolStub || !r.Item.IsRegular)
+                    throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: fs-verity requires a regular file: {path}");
+                if ((r.Item.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                    throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs: fs-verity is already enabled on {path}");
+                if (r.SubvolId != snapSubvol || r.Ino != snapIno || r.Item.Size != dataSize ||
+                    r.Item.Sequence != snapSeq || r.Item.TransId != snapTrans)
+                {
+                    throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: file changed concurrently while enabling fs-verity: {path}");
+                }
+
+                // Double-check no buffered write arrived while building Merkle tree.
+                lock (_wbLock)
+                {
+                    if (_dirtyFiles.ContainsKey(inoKey) || (_flushingFiles?.ContainsKey(inoKey) ?? false))
+                        throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: concurrent buffered write arrived while enabling fs-verity on {path}");
+                }
+
+                var fsTree = tx.Tree(r.SubvolId);
+                // Store Btrfs verity descriptor header at offset 0 and 256B fsverity_descriptor at offset 1.
+                fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.VerityDescItemKey, 0), descHdrRaw);
+                fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.VerityDescItemKey, 1), descRaw);
+
+                // Store Merkle tree chunks (<= 2048 bytes each so even 4 KiB mixed-bg nodes fit comfortably).
+                int chunkMax = Math.Min(2048, (int)tx.BaseSnap.Sb.NodeSize - BtrfsConstants.HeaderSize - BtrfsConstants.ItemSize - 256);
+                for (int off = 0; off < merkleBytes.Length; off += chunkMax)
+                {
+                    int n = Math.Min(chunkMax, merkleBytes.Length - off);
+                    fsTree.Put(
+                        new DiskKey(r.Ino, BtrfsConstants.VerityMerkleItemKey, (ulong)off),
+                        merkleBytes.AsSpan(off, n).ToArray());
+                }
+
+                // Lock inode read-only (set INODE_RO_VERITY in ro_flags high 32 bits + clear POSIX write bits).
+                var inode = GetInodeTx(fsTree, r.Ino);
+                inode.Flags |= BtrfsConstants.InodeRoVerity;
+                inode.Mode &= ~0x92u;
+                inode.TransId = tx.Gen;
+                inode.Sequence++;
+                inode.CTime = Timespec.FromDateTime(DateTime.UtcNow);
+                fsTree.Put(new DiskKey(r.Ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
+
+                tx.ExtraCompatRoFlags |= BtrfsConstants.CompatRoVerity;
+            }, syncToDisk: true);
+
+            return FormatFsVerityDigest(descRaw);
+        }
     }
 
     /// <summary>
-    /// Verifies the complete fs-verity descriptor, Merkle tree, and every 4 KiB data page of <paramref name="path"/>,
-    /// returning the standard Linux fs-verity file digest ("sha256:&lt;64-hex&gt;").
+    /// Verifies the complete fs-verity descriptor, Merkle tree, and every 4 KiB data page of <paramref name="path"/>
+    /// using bounded streaming I/O, returning the standard Linux fs-verity file digest ("sha256:&lt;64-hex&gt;").
     /// Throws BtrfsException(CorruptData) on any single-byte tampering in data or Merkle tree.
     /// </summary>
     public string MeasureVerity(string path) => MeasureVerityInSubvol(DefaultSubvolId, path);
 
     public string MeasureVerityInSubvol(ulong startSubvol, string path)
     {
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         var r = ResolvePathSnap(snap, startSubvol, path);
         if (r.IsEmptySubvolStub || !r.Item.IsRegular)
             throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: not a regular file: {path}");
@@ -99,18 +143,98 @@ public sealed partial class BtrfsFileSystem
         if (desc.DataSize != r.Item.Size)
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: fs-verity data_size mismatch ({desc.DataSize} != {r.Item.Size})");
 
-        // Read raw data directly (bypassing per-page verity hook) and verify entire Merkle tree & root hash!
-        var fileBytes = new byte[checked((int)desc.DataSize)];
-        if (fileBytes.Length > 0)
-            ReadInodeDataFastSnap(snap, r.SubvolId, r.Ino, r.Item.Size, r.Item.Flags & ~BtrfsConstants.InodeRoVerity, fileBytes, 0, out _);
-
-        var (computedRoot, computedMerkle) = BuildFsVerityMerkleTree(fileBytes);
+        var (computedRoot, computedMerkle) = BuildFsVerityMerkleTreeStreaming(
+            snap, r.SubvolId, r.Ino, desc.DataSize, r.Item.Flags & ~BtrfsConstants.InodeRoVerity);
         if (!computedRoot.AsSpan().SequenceEqual(desc.RootHash.AsSpan(0, VerityDigestSize)))
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: fs-verity root hash mismatch on {path}");
         if (!computedMerkle.AsSpan().SequenceEqual(merkle))
             throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: fs-verity Merkle tree tampered on {path}");
 
         return FormatFsVerityDigest(descRaw);
+    }
+
+    /// <summary>
+    /// Builds the fs-verity SHA-256 Merkle tree using a bounded 256 KiB streaming read window (never allocates the full file in RAM).
+    /// </summary>
+    private (byte[] RootHash, byte[] MerkleTree) BuildFsVerityMerkleTreeStreaming(
+        FsSnapshot snap,
+        ulong subvolId,
+        ulong ino,
+        ulong dataSize,
+        ulong inodeFlags)
+    {
+        if (dataSize == 0)
+            return (new byte[VerityDigestSize], []);
+
+        ulong dataBlocksU64 = (dataSize + VerityBlockSize - 1) / VerityBlockSize;
+        int dataBlocks = checked((int)dataBlocksU64);
+
+        const int batchBlocks = 64; // 256 KiB bounded streaming buffer
+        byte[] chunkBuf = ArrayPool<byte>.Shared.Rent(batchBlocks * VerityBlockSize);
+        try
+        {
+            if (dataBlocks == 1)
+            {
+                Span<byte> page = chunkBuf.AsSpan(0, VerityBlockSize);
+                page.Clear();
+                ReadInodeDataFastSnap(snap, subvolId, ino, dataSize, inodeFlags, page[..(int)dataSize], 0, out _);
+                var root = new byte[VerityDigestSize];
+                Checksums.Sha256(page, root);
+                return (root, []);
+            }
+
+            int l0Blocks = (dataBlocks + VerityHashesPerBlock - 1) / VerityHashesPerBlock;
+            var level0 = new byte[checked(l0Blocks * VerityBlockSize)];
+
+            int blk = 0;
+            while (blk < dataBlocks)
+            {
+                int takeBlocks = Math.Min(batchBlocks, dataBlocks - blk);
+                ulong off = (ulong)blk * VerityBlockSize;
+                int bytesToRead = (int)Math.Min((ulong)takeBlocks * VerityBlockSize, dataSize - off);
+                int paddedBytes = takeBlocks * VerityBlockSize;
+
+                Span<byte> span = chunkBuf.AsSpan(0, paddedBytes);
+                if (bytesToRead < paddedBytes)
+                    span[bytesToRead..].Clear();
+
+                ReadInodeDataFastSnap(snap, subvolId, ino, dataSize, inodeFlags, span[..bytesToRead], off, out _);
+                Checksums.Sha256Batch4K(span, takeBlocks, level0.AsSpan(blk * VerityDigestSize, takeBlocks * VerityDigestSize));
+                blk += takeBlocks;
+            }
+
+            var levels = new List<byte[]> { level0 };
+            byte[] cur = level0;
+            int curBlocks = l0Blocks;
+            while (curBlocks > 1)
+            {
+                int nextBlocks = (curBlocks + VerityHashesPerBlock - 1) / VerityHashesPerBlock;
+                var next = new byte[checked(nextBlocks * VerityBlockSize)];
+                Checksums.Sha256Batch4K(cur, curBlocks, next);
+                levels.Add(next);
+                cur = next;
+                curBlocks = nextBlocks;
+            }
+
+            var rootHash = new byte[VerityDigestSize];
+            Checksums.Sha256(cur.AsSpan(0, VerityBlockSize), rootHash);
+
+            int totalMerkleBytes = 0;
+            foreach (var lv in levels)
+                totalMerkleBytes = checked(totalMerkleBytes + lv.Length);
+            var merkleTree = new byte[totalMerkleBytes];
+            int pos = 0;
+            for (int i = levels.Count - 1; i >= 0; i--)
+            {
+                Buffer.BlockCopy(levels[i], 0, merkleTree, pos, levels[i].Length);
+                pos += levels[i].Length;
+            }
+            return (rootHash, merkleTree);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(chunkBuf);
+        }
     }
 
     public static string FormatFsVerityDigest(ReadOnlySpan<byte> descriptor256)

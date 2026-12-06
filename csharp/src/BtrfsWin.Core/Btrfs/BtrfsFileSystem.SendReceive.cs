@@ -98,6 +98,10 @@ public sealed partial class BtrfsFileSystem
     private const uint EncodedCompZlib = 1;
     private const uint EncodedCompZstd = 2;
     private const uint EncodedCompLzo4K = 3;
+    private const uint EncodedCompLzo8K = 4;
+    private const uint EncodedCompLzo16K = 5;
+    private const uint EncodedCompLzo32K = 6;
+    private const uint EncodedCompLzo64K = 7;
 
     private sealed class SendSnapshotEntry
     {
@@ -488,6 +492,70 @@ public sealed partial class BtrfsFileSystem
 
     // --- Btrfs Receive (v1 & v2, Full, Incremental, ENCODED_WRITE direct compressed write, CLONE, received_uuid) ---
 
+    private static string ValidateReceiveSingleName(string rawName)
+    {
+        if (string.IsNullOrEmpty(rawName) || rawName.Contains('\0') ||
+            rawName.Contains('/') || rawName.Contains('\\') ||
+            rawName == "." || rawName == "..")
+        {
+            throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs receive: invalid subvolume name '{rawName}'");
+        }
+        return rawName;
+    }
+
+    private static string ValidateReceiveRelPath(string rawRel, bool allowRoot)
+    {
+        if (rawRel is null || rawRel.Contains('\0'))
+            throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs receive: null byte in stream path");
+        if (rawRel.Length == 0)
+        {
+            if (allowRoot) return "/";
+            throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs receive: empty stream path");
+        }
+        if (rawRel.StartsWith('/') || rawRel.EndsWith('/'))
+            throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs receive: stream path must be strictly relative: '{rawRel}'");
+
+        string[] parts = rawRel.Split('/');
+        foreach (string seg in parts)
+        {
+            if (seg.Length == 0 || seg == "." || seg == "..")
+                throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs receive: invalid path component '{seg}' in '{rawRel}'");
+        }
+        return "/" + rawRel;
+    }
+
+    private void EnsurePathStaysInSubvol(ulong recvSubvolId, string relPath)
+    {
+        if (relPath == "/")
+            return;
+        string[] parts = relPath.TrimStart('/').Split('/');
+        // Verify every ancestor directory resolves inside recvSubvolId and is not a symlink/nested subvolume.
+        string cur = string.Empty;
+        for (int i = 0; i < parts.Length - 1; i++)
+        {
+            cur = cur + "/" + parts[i];
+            var st = StatInSubvol(recvSubvolId, cur);
+            if (st.SubvolId != recvSubvolId || !st.IsDir)
+                throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs receive: path '{relPath}' escapes receive subvolume {recvSubvolId}");
+        }
+    }
+
+    private ulong? FindSubvolIdByUuid(byte[] targetUuid)
+    {
+        foreach (var sv in ListSubvolumes())
+        {
+            if (sv.Uuid.AsSpan().SequenceEqual(targetUuid))
+                return sv.Id;
+        }
+        var snap = CurrentSnapshot();
+        foreach (var (id, ri) in snap.Subvols)
+        {
+            if (ri.IsV2 && ri.ReceivedUuid.AsSpan().SequenceEqual(targetUuid))
+                return id;
+        }
+        return null;
+    }
+
     public ReceiveReport Receive(string targetDirPath, Stream input)
     {
         if (ReadOnly)
@@ -507,230 +575,298 @@ public sealed partial class BtrfsFileSystem
 
         var report = new ReceiveReport();
         ulong recvSubvolId = 0;
-        string recvSubvolPath = string.Empty;
+        string finalSubvolPath = string.Empty;
+        string stagingSubvolPath = string.Empty;
         byte[] recvStreamUuid = new byte[16];
         ulong recvStreamCTransId = 0;
+        bool published = false;
 
-        string MapRel(string rel)
+        string RequireConfinedPath(string rawRel, bool allowRoot = false)
         {
-            string clean = rel.TrimStart('/');
-            if (clean.Length == 0) return recvSubvolPath;
-            return recvSubvolPath.TrimEnd('/') + "/" + clean;
+            if (recvSubvolId == 0)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: received filesystem command before SUBVOL/SNAPSHOT header");
+            string rel = ValidateReceiveRelPath(rawRel, allowRoot);
+            EnsurePathStaysInSubvol(recvSubvolId, rel);
+            return rel;
         }
 
-        Span<byte> cmdHdr = stackalloc byte[10];
-        bool sawEnd = false;
-
-        while (true)
+        try
         {
-            int got = ReadUpToExact(input, cmdHdr);
-            if (got == 0)
-                break;
-            if (got < 10)
-                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: truncated command header");
+            Span<byte> cmdHdr = stackalloc byte[10];
+            bool sawEnd = false;
 
-            uint cmdLen = BinaryPrimitives.ReadUInt32LittleEndian(cmdHdr[0..4]);
-            ushort cmdType = BinaryPrimitives.ReadUInt16LittleEndian(cmdHdr[4..6]);
-            uint wantCrc = BinaryPrimitives.ReadUInt32LittleEndian(cmdHdr[6..10]);
-
-            byte[] frame = ArrayPool<byte>.Shared.Rent(10 + checked((int)cmdLen));
-            try
+            while (true)
             {
-                cmdHdr.CopyTo(frame.AsSpan(0, 10));
-                BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(6, 4), 0u);
-                if (cmdLen > 0)
-                    ReadExact(input, frame.AsSpan(10, (int)cmdLen));
-
-                uint gotCrc = Checksums.Crc32cUpdateRaw(0u, frame.AsSpan(0, 10 + (int)cmdLen));
-                if (gotCrc != wantCrc)
-                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs receive: command {cmdType} CRC32C mismatch (got 0x{gotCrc:x8} want 0x{wantCrc:x8})");
-
-                var attrs = ParseStreamAttrs(frame.AsSpan(10, (int)cmdLen), version, cmdType);
-                report.CommandsProcessed++;
-
-                if (cmdType == SendCmdEnd)
-                {
-                    sawEnd = true;
+                int got = ReadUpToExact(input, cmdHdr);
+                if (got == 0)
                     break;
-                }
+                if (got < 10)
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: truncated command header");
 
-                switch (cmdType)
+                uint cmdLen = BinaryPrimitives.ReadUInt32LittleEndian(cmdHdr[0..4]);
+                ushort cmdType = BinaryPrimitives.ReadUInt16LittleEndian(cmdHdr[4..6]);
+                uint wantCrc = BinaryPrimitives.ReadUInt32LittleEndian(cmdHdr[6..10]);
+                if (cmdLen > 16u * 1024 * 1024)
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs receive: command frame length {cmdLen} exceeds 16 MiB safety limit");
+
+                byte[] frame = ArrayPool<byte>.Shared.Rent(10 + checked((int)cmdLen));
+                try
                 {
-                    case SendCmdSubvol:
-                    {
-                        string name = attrs.GetString(SendAttrPath);
-                        recvStreamUuid = attrs.GetBytes(SendAttrUuid);
-                        recvStreamCTransId = attrs.GetU64(SendAttrCTransId);
-                        recvSubvolPath = (normTarget == "/" ? "" : normTarget) + "/" + name.Trim('/');
-                        var sv = CreateSubvolume(recvSubvolPath);
-                        recvSubvolId = sv.Id;
-                        break;
-                    }
-                    case SendCmdSnapshot:
-                    {
-                        string name = attrs.GetString(SendAttrPath);
-                        recvStreamUuid = attrs.GetBytes(SendAttrUuid);
-                        recvStreamCTransId = attrs.GetU64(SendAttrCTransId);
-                        byte[] parentUuid = attrs.GetBytes(SendAttrCloneUuid);
-                        string parentSvPath = FindSubvolPathByUuid(parentUuid)
-                            ?? throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs receive: parent subvolume UUID {BtrfsFormatting.FormatUuid(parentUuid)} not found");
-                        recvSubvolPath = (normTarget == "/" ? "" : normTarget) + "/" + name.Trim('/');
-                        var sv = CreateSnapshot(parentSvPath, recvSubvolPath, readOnly: false);
-                        recvSubvolId = sv.Id;
-                        break;
-                    }
-                    case SendCmdMkfile:
-                    {
-                        CreateFile(MapRel(attrs.GetString(SendAttrPath)), 0x1A4);
-                        break;
-                    }
-                    case SendCmdMkdir:
-                    {
-                        Mkdir(MapRel(attrs.GetString(SendAttrPath)), 0x1ED);
-                        break;
-                    }
-                    case SendCmdSymlink:
-                    {
-                        Symlink(attrs.GetString(SendAttrPathLink), MapRel(attrs.GetString(SendAttrPath)));
-                        break;
-                    }
-                    case SendCmdRename:
-                    {
-                        Rename(MapRel(attrs.GetString(SendAttrPath)), MapRel(attrs.GetString(SendAttrPathTo)));
-                        break;
-                    }
-                    case SendCmdLink:
-                    {
-                        Link(MapRel(attrs.GetString(SendAttrPathLink)), MapRel(attrs.GetString(SendAttrPath)));
-                        break;
-                    }
-                    case SendCmdUnlink:
-                    case SendCmdRmdir:
-                    {
-                        Remove(MapRel(attrs.GetString(SendAttrPath)));
-                        break;
-                    }
-                    case SendCmdSetXattr:
-                    {
-                        SetXattr(MapRel(attrs.GetString(SendAttrPath)), attrs.GetString(SendAttrXattrName), attrs.GetBytes(SendAttrXattrData));
-                        break;
-                    }
-                    case SendCmdRemoveXattr:
-                    {
-                        RemoveXattr(MapRel(attrs.GetString(SendAttrPath)), attrs.GetString(SendAttrXattrName));
-                        break;
-                    }
-                    case SendCmdWrite:
-                    {
-                        string p = MapRel(attrs.GetString(SendAttrPath));
-                        ulong off = attrs.GetU64(SendAttrFileOffset);
-                        byte[] data = attrs.GetBytes(SendAttrData);
-                        if (data.Length > 0)
-                            WriteAt(p, data, checked((long)off));
-                        break;
-                    }
-                    case SendCmdEncodedWrite:
-                    {
-                        string p = MapRel(attrs.GetString(SendAttrPath));
-                        ulong fileOff = attrs.GetU64(SendAttrFileOffset);
-                        ulong unencFileLen = attrs.GetU64(SendAttrUnencodedFileLen);
-                        ulong unencLen = attrs.GetU64(SendAttrUnencodedLen);
-                        ulong unencOff = attrs.GetU64(SendAttrUnencodedOffset);
-                        uint comp = attrs.GetU32(SendAttrCompression);
-                        uint enc = attrs.Has(SendAttrEncryption) ? attrs.GetU32(SendAttrEncryption) : 0u;
-                        byte[] encData = attrs.GetBytes(SendAttrData);
-                        ApplyEncodedWrite(p, fileOff, unencFileLen, unencLen, unencOff, comp, enc, encData);
-                        report.EncodedWritesApplied++;
-                        break;
-                    }
-                    case SendCmdClone:
-                    {
-                        string dstPath = MapRel(attrs.GetString(SendAttrPath));
-                        ulong dstOff = attrs.GetU64(SendAttrFileOffset);
-                        ulong cloneLen = attrs.GetU64(SendAttrCloneLen);
-                        ulong srcOff = attrs.GetU64(SendAttrCloneOffset);
-                        string cloneRel = attrs.GetString(SendAttrClonePath);
-                        byte[] cloneUuid = attrs.GetBytes(SendAttrCloneUuid);
+                    cmdHdr.CopyTo(frame.AsSpan(0, 10));
+                    BinaryPrimitives.WriteUInt32LittleEndian(frame.AsSpan(6, 4), 0u);
+                    if (cmdLen > 0)
+                        ReadExact(input, frame.AsSpan(10, (int)cmdLen));
 
-                        string srcSubvolPrefix;
-                        if (cloneUuid.AsSpan().SequenceEqual(recvStreamUuid))
+                    uint gotCrc = Checksums.Crc32cUpdateRaw(0u, frame.AsSpan(0, 10 + (int)cmdLen));
+                    if (gotCrc != wantCrc)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs receive: command {cmdType} CRC32C mismatch (got 0x{gotCrc:x8} want 0x{wantCrc:x8})");
+
+                    var attrs = ParseStreamAttrs(frame.AsSpan(10, (int)cmdLen), version, cmdType);
+                    report.CommandsProcessed++;
+
+                    if (cmdType == SendCmdEnd)
+                    {
+                        sawEnd = true;
+                        break;
+                    }
+
+                    switch (cmdType)
+                    {
+                        case SendCmdSubvol:
                         {
-                            srcSubvolPrefix = recvSubvolPath;
+                            if (recvSubvolId != 0)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: duplicate SUBVOL/SNAPSHOT header in stream");
+                            string name = ValidateReceiveSingleName(attrs.GetString(SendAttrPath));
+                            recvStreamUuid = attrs.GetBytes(SendAttrUuid);
+                            if (recvStreamUuid.Length != 16)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: invalid SUBVOL UUID length");
+                            recvStreamCTransId = attrs.GetU64(SendAttrCTransId);
+
+                            finalSubvolPath = (normTarget == "/" ? "" : normTarget) + "/" + name;
+                            // Fail fast if final target already exists before creating staging subvolume.
+                            try { _ = Stat(finalSubvolPath); throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs receive: destination already exists: {finalSubvolPath}"); }
+                            catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NotFound) { }
+
+                            stagingSubvolPath = (normTarget == "/" ? "" : normTarget) + "/.btrfs-recv-tmp-" + Guid.NewGuid().ToString("N")[..12];
+                            var sv = CreateSubvolume(stagingSubvolPath);
+                            recvSubvolId = sv.Id;
+                            break;
                         }
-                        else
+                        case SendCmdSnapshot:
                         {
-                            srcSubvolPrefix = FindSubvolPathByUuid(cloneUuid)
-                                ?? throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs receive: clone source UUID {BtrfsFormatting.FormatUuid(cloneUuid)} not found");
+                            if (recvSubvolId != 0)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: duplicate SUBVOL/SNAPSHOT header in stream");
+                            string name = ValidateReceiveSingleName(attrs.GetString(SendAttrPath));
+                            recvStreamUuid = attrs.GetBytes(SendAttrUuid);
+                            if (recvStreamUuid.Length != 16)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: invalid SNAPSHOT UUID length");
+                            recvStreamCTransId = attrs.GetU64(SendAttrCTransId);
+                            byte[] parentUuid = attrs.GetBytes(SendAttrCloneUuid);
+                            string parentSvPath = FindSubvolPathByUuid(parentUuid)
+                                ?? throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs receive: parent subvolume UUID {BtrfsFormatting.FormatUuid(parentUuid)} not found");
+
+                            finalSubvolPath = (normTarget == "/" ? "" : normTarget) + "/" + name;
+                            try { _ = Stat(finalSubvolPath); throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs receive: destination already exists: {finalSubvolPath}"); }
+                            catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NotFound) { }
+
+                            stagingSubvolPath = (normTarget == "/" ? "" : normTarget) + "/.btrfs-recv-tmp-" + Guid.NewGuid().ToString("N")[..12];
+                            var sv = CreateSnapshot(parentSvPath, stagingSubvolPath, readOnly: false);
+                            recvSubvolId = sv.Id;
+                            break;
                         }
-                        string srcPath = srcSubvolPrefix.TrimEnd('/') + "/" + cloneRel.TrimStart('/');
-                        CloneRange(srcPath, dstPath, srcOff, dstOff, cloneLen);
-                        report.ClonesApplied++;
-                        break;
+                        case SendCmdMkfile:
+                        {
+                            CreateFileInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath)), 0x1A4);
+                            break;
+                        }
+                        case SendCmdMkdir:
+                        {
+                            MkdirInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath)), 0x1ED);
+                            break;
+                        }
+                        case SendCmdSymlink:
+                        {
+                            // Symlink target (SendAttrPathLink) is arbitrary POSIX text; link path (SendAttrPath) MUST stay confined!
+                            SymlinkInSubvol(recvSubvolId, attrs.GetString(SendAttrPathLink), RequireConfinedPath(attrs.GetString(SendAttrPath)));
+                            break;
+                        }
+                        case SendCmdRename:
+                        {
+                            RenameInSubvol(
+                                recvSubvolId,
+                                RequireConfinedPath(attrs.GetString(SendAttrPath)),
+                                RequireConfinedPath(attrs.GetString(SendAttrPathTo)));
+                            break;
+                        }
+                        case SendCmdLink:
+                        {
+                            LinkInSubvol(
+                                recvSubvolId,
+                                RequireConfinedPath(attrs.GetString(SendAttrPathLink)),
+                                RequireConfinedPath(attrs.GetString(SendAttrPath)));
+                            break;
+                        }
+                        case SendCmdUnlink:
+                        case SendCmdRmdir:
+                        {
+                            RemoveInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath)));
+                            break;
+                        }
+                        case SendCmdSetXattr:
+                        {
+                            SetXattrInSubvol(
+                                recvSubvolId,
+                                RequireConfinedPath(attrs.GetString(SendAttrPath), allowRoot: true),
+                                attrs.GetString(SendAttrXattrName),
+                                attrs.GetBytes(SendAttrXattrData));
+                            break;
+                        }
+                        case SendCmdRemoveXattr:
+                        {
+                            RemoveXattrInSubvol(
+                                recvSubvolId,
+                                RequireConfinedPath(attrs.GetString(SendAttrPath), allowRoot: true),
+                                attrs.GetString(SendAttrXattrName));
+                            break;
+                        }
+                        case SendCmdWrite:
+                        {
+                            string p = RequireConfinedPath(attrs.GetString(SendAttrPath));
+                            ulong off = attrs.GetU64(SendAttrFileOffset);
+                            byte[] data = attrs.GetBytes(SendAttrData);
+                            if (data.Length > 0)
+                                WriteAtInSubvol(recvSubvolId, p, data, checked((long)off));
+                            break;
+                        }
+                        case SendCmdEncodedWrite:
+                        {
+                            string p = RequireConfinedPath(attrs.GetString(SendAttrPath));
+                            ulong fileOff = attrs.GetU64(SendAttrFileOffset);
+                            ulong unencFileLen = attrs.GetU64(SendAttrUnencodedFileLen);
+                            ulong unencLen = attrs.GetU64(SendAttrUnencodedLen);
+                            ulong unencOff = attrs.GetU64(SendAttrUnencodedOffset);
+                            uint comp = attrs.GetU32(SendAttrCompression);
+                            uint enc = attrs.Has(SendAttrEncryption) ? attrs.GetU32(SendAttrEncryption) : 0u;
+                            byte[] encData = attrs.GetBytes(SendAttrData);
+                            ApplyEncodedWriteInSubvol(recvSubvolId, p, fileOff, unencFileLen, unencLen, unencOff, comp, enc, encData);
+                            report.EncodedWritesApplied++;
+                            break;
+                        }
+                        case SendCmdClone:
+                        {
+                            string dstRel = RequireConfinedPath(attrs.GetString(SendAttrPath));
+                            ulong dstOff = attrs.GetU64(SendAttrFileOffset);
+                            ulong cloneLen = attrs.GetU64(SendAttrCloneLen);
+                            ulong srcOff = attrs.GetU64(SendAttrCloneOffset);
+                            string srcRel = ValidateReceiveRelPath(attrs.GetString(SendAttrClonePath), allowRoot: false);
+                            byte[] cloneUuid = attrs.GetBytes(SendAttrCloneUuid);
+
+                            ulong srcSubvolId = cloneUuid.AsSpan().SequenceEqual(recvStreamUuid)
+                                ? recvSubvolId
+                                : (FindSubvolIdByUuid(cloneUuid)
+                                    ?? throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs receive: clone source UUID {BtrfsFormatting.FormatUuid(cloneUuid)} not found"));
+                            EnsurePathStaysInSubvol(srcSubvolId, srcRel);
+                            CloneRangeAcrossSubvols(srcSubvolId, srcRel, recvSubvolId, dstRel, srcOff, dstOff, cloneLen);
+                            report.ClonesApplied++;
+                            break;
+                        }
+                        case SendCmdTruncate:
+                        {
+                            TruncateInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath)), attrs.GetU64(SendAttrSize));
+                            break;
+                        }
+                        case SendCmdChmod:
+                        {
+                            ChmodInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath), allowRoot: true), (uint)(attrs.GetU64(SendAttrMode) & 0x0FFF));
+                            break;
+                        }
+                        case SendCmdChown:
+                        {
+                            SetOwnerInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath), allowRoot: true), (uint)attrs.GetU64(SendAttrUid), (uint)attrs.GetU64(SendAttrGid));
+                            break;
+                        }
+                        case SendCmdUtimes:
+                        {
+                            DateTime? at = attrs.Has(SendAttrATime) ? Timespec.Parse(attrs.GetBytes(SendAttrATime)).ToDateTimeUtc() : null;
+                            DateTime? mt = attrs.Has(SendAttrMTime) ? Timespec.Parse(attrs.GetBytes(SendAttrMTime)).ToDateTimeUtc() : null;
+                            DateTime? ct = attrs.Has(SendAttrCTime) ? Timespec.Parse(attrs.GetBytes(SendAttrCTime)).ToDateTimeUtc() : null;
+                            SetTimesInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath), allowRoot: true), at, mt, ct);
+                            break;
+                        }
+                        case SendCmdFallocate:
+                        {
+                            string p = RequireConfinedPath(attrs.GetString(SendAttrPath));
+                            ulong off = attrs.GetU64(SendAttrFileOffset);
+                            ulong len = attrs.GetU64(SendAttrSize);
+                            var fi = StatInSubvol(recvSubvolId, p);
+                            if (len > ulong.MaxValue - off)
+                                throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs receive: fallocate range overflow");
+                            if (off + len > fi.Size)
+                                TruncateInSubvol(recvSubvolId, p, off + len);
+                            break;
+                        }
+                        case SendCmdEnableVerity:
+                        {
+                            EnableVerityInSubvol(recvSubvolId, RequireConfinedPath(attrs.GetString(SendAttrPath)));
+                            break;
+                        }
+                        case SendCmdUpdateExtent:
+                        case SendCmdFileAttr:
+                            if (recvSubvolId == 0)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: hint command before SUBVOL/SNAPSHOT header");
+                            break;
+                        default:
+                            throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs receive: unsupported stream command {cmdType}");
                     }
-                    case SendCmdTruncate:
-                    {
-                        Truncate(MapRel(attrs.GetString(SendAttrPath)), attrs.GetU64(SendAttrSize));
-                        break;
-                    }
-                    case SendCmdChmod:
-                    {
-                        Chmod(MapRel(attrs.GetString(SendAttrPath)), (uint)(attrs.GetU64(SendAttrMode) & 0x0FFF));
-                        break;
-                    }
-                    case SendCmdChown:
-                    {
-                        SetOwner(MapRel(attrs.GetString(SendAttrPath)), (uint)attrs.GetU64(SendAttrUid), (uint)attrs.GetU64(SendAttrGid));
-                        break;
-                    }
-                    case SendCmdUtimes:
-                    {
-                        DateTime? at = attrs.Has(SendAttrATime) ? Timespec.Parse(attrs.GetBytes(SendAttrATime)).ToDateTimeUtc() : null;
-                        DateTime? mt = attrs.Has(SendAttrMTime) ? Timespec.Parse(attrs.GetBytes(SendAttrMTime)).ToDateTimeUtc() : null;
-                        DateTime? ct = attrs.Has(SendAttrCTime) ? Timespec.Parse(attrs.GetBytes(SendAttrCTime)).ToDateTimeUtc() : null;
-                        SetTimes(MapRel(attrs.GetString(SendAttrPath)), at, mt, ct);
-                        break;
-                    }
-                    case SendCmdFallocate:
-                    {
-                        string p = MapRel(attrs.GetString(SendAttrPath));
-                        ulong off = attrs.GetU64(SendAttrFileOffset);
-                        ulong len = attrs.GetU64(SendAttrSize);
-                        var fi = Stat(p);
-                        if (off + len > fi.Size)
-                            Truncate(p, off + len);
-                        break;
-                    }
-                    case SendCmdEnableVerity:
-                    {
-                        EnableVerity(MapRel(attrs.GetString(SendAttrPath)));
-                        break;
-                    }
-                    case SendCmdUpdateExtent:
-                    case SendCmdFileAttr:
-                        break; // Optional hints
-                    default:
-                        throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs receive: unsupported stream command {cmdType}");
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(frame);
                 }
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(frame);
-            }
-        }
 
-        if (!sawEnd)
-            throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: stream ended without END command");
+            if (!sawEnd)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: stream ended without END command");
+            if (recvSubvolId == 0)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, "btrfs receive: stream contained no SUBVOL/SNAPSHOT command");
 
-        Flush();
+            Flush();
 
-        // Finalize received subvolume: record received_uuid / stransid / rtransid / rtime and lock read-only!
-        if (recvSubvolId != 0)
-        {
+            // Publish staging subvolume atomically to its final name, set received_uuid / stransid / rtransid, and lock RO in ONE tx!
             RunTx(tx =>
             {
+                var (oldParent, oldName) = ResolveParentTx(tx, DefaultSubvolId, stagingSubvolPath);
+                var (newParent, newName) = ResolveParentTx(tx, DefaultSubvolId, finalSubvolPath);
+                var oldParentTree = tx.Tree(oldParent.SubvolId);
+                var newParentTree = tx.Tree(newParent.SubvolId);
+                if (TryLookupInDirTx(newParentTree, newParent.Ino, newName, out _))
+                    throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs receive: destination already exists: {finalSubvolPath}");
+
                 var rootTree = tx.Tree(BtrfsConstants.RootTreeObjectId);
-                DiskKey rk = FindRootItemKeyTx(rootTree, recvSubvolId, out var ri);
                 var now = Timespec.FromDateTime(DateTime.UtcNow);
+
+                // Detach staging directory entry & old ROOT_REF/ROOT_BACKREF.
+                ulong oldDirIdx = 0;
+                bool hasOldDirIdx = false;
+                var oldRrKey = new DiskKey(oldParent.SubvolId, BtrfsConstants.RootRefKey, recvSubvolId);
+                if (rootTree.TryGet(oldRrKey, out var oldRrItem))
+                {
+                    oldDirIdx = RootRef.Parse(oldRrItem.Span).Sequence;
+                    hasOldDirIdx = true;
+                }
+                DetachSubvolDirEntryTx(tx, oldParentTree, oldParent.Ino, oldName, oldDirIdx, hasOldDirIdx, now);
+                rootTree.Delete(oldRrKey);
+                rootTree.Delete(new DiskKey(recvSubvolId, BtrfsConstants.RootBackrefKey, oldParent.SubvolId));
+                tx.RecordSubvolLinkRemoved(new SubvolLinkKey(oldParent.SubvolId, oldParent.Ino, oldName));
+
+                // Attach final directory entry & new ROOT_REF/ROOT_BACKREF.
+                ulong newDirIdx = AttachSubvolDirEntryTx(tx, newParentTree, newParent.Ino, newName, recvSubvolId, now);
+                byte[] newRrRaw = new RootRef(newParent.Ino, newDirIdx, newName).Marshal();
+                rootTree.Put(new DiskKey(newParent.SubvolId, BtrfsConstants.RootRefKey, recvSubvolId), newRrRaw);
+                rootTree.Put(new DiskKey(recvSubvolId, BtrfsConstants.RootBackrefKey, newParent.SubvolId), newRrRaw);
+                tx.RecordSubvolLinkAdded(new SubvolLinkKey(newParent.SubvolId, newParent.Ino, newName), recvSubvolId);
+
+                DiskKey rk = FindRootItemKeyTx(rootTree, recvSubvolId, out var ri);
                 ri.Flags |= BtrfsConstants.RootSubvolReadOnly;
                 if (ri.IsV2)
                 {
@@ -747,14 +883,30 @@ public sealed partial class BtrfsFileSystem
                 if (tx.BaseSnap.HasUuidTree)
                     AddReceivedUuidTreeEntryTx(tx, recvStreamUuid, recvSubvolId);
             }, forceSync: true);
-        }
+            published = true;
 
-        report.SubvolId = recvSubvolId;
-        report.SubvolPath = recvSubvolPath;
-        return report;
+            report.SubvolId = recvSubvolId;
+            report.SubvolPath = finalSubvolPath;
+            return report;
+        }
+        finally
+        {
+            // RECV-FAILED-PUBLISH: reclaim incomplete staging subvolume on ANY failure so no half-received subvol remains!
+            if (!published && !string.IsNullOrEmpty(stagingSubvolPath))
+            {
+                try
+                {
+                    DeleteSubvolume(stagingSubvolPath);
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 
-    private void ApplyEncodedWrite(
+    private void ApplyEncodedWriteInSubvol(
+        ulong targetSubvolId,
         string path,
         ulong fileOff,
         ulong unencFileLen,
@@ -769,10 +921,21 @@ public sealed partial class BtrfsFileSystem
 
         byte btrfsAlgo = MapEncodedCompToBtrfs(encodedComp);
         ulong sectorSize = CurrentSnapshot().Sb.SectorSize;
+        int srcLzoSectorSize = encodedComp switch
+        {
+            EncodedCompLzo4K => 4096,
+            EncodedCompLzo8K => 8192,
+            EncodedCompLzo16K => 16384,
+            EncodedCompLzo32K => 32768,
+            EncodedCompLzo64K => 65536,
+            _ => (int)sectorSize,
+        };
+        bool lzoSectorMatch = btrfsAlgo != BtrfsConstants.CompressLzo || srcLzoSectorSize == (int)sectorSize;
 
         // Fast direct-compressed path: store raw compressed payload directly on disk without decompress+recompress!
         ulong diskAligned = SpaceAllocator.AlignUp((ulong)encData.Length, sectorSize);
         if (btrfsAlgo != BtrfsConstants.CompressNone &&
+            lzoSectorMatch &&
             fileOff % sectorSize == 0 &&
             unencOff == 0 &&
             unencLen > 0 &&
@@ -783,7 +946,9 @@ public sealed partial class BtrfsFileSystem
             Flush();
             RunTx(tx =>
             {
-                var r = ResolvePathTx(tx, DefaultSubvolId, path);
+                var r = ResolvePathTx(tx, targetSubvolId, path);
+                if (r.SubvolId != targetSubvolId)
+                    throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs receive: encoded write target escapes subvolume {targetSubvolId}");
                 var fsTree = tx.Tree(r.SubvolId);
                 var inode = GetInodeTx(fsTree, r.Ino);
                 if (inode.IsDir)
@@ -838,18 +1003,18 @@ public sealed partial class BtrfsFileSystem
 
         // General fallback: decompress and write exact slice [unencOff .. unencOff + unencFileLen).
         byte[] plain = btrfsAlgo != BtrfsConstants.CompressNone
-            ? Compression.DecompressExtent(btrfsAlgo, encData, checked((int)unencLen), (int)sectorSize)
+            ? Compression.DecompressExtent(btrfsAlgo, encData, checked((int)unencLen), srcLzoSectorSize)
             : encData;
         int take = checked((int)Math.Min(unencFileLen, (ulong)Math.Max(0, plain.Length - (int)unencOff)));
         if (take > 0)
-            WriteAt(path, plain.AsSpan((int)unencOff, take), checked((long)fileOff));
+            WriteAtInSubvol(targetSubvolId, path, plain.AsSpan((int)unencOff, take), checked((long)fileOff));
     }
 
-    private void SetOwner(string path, uint uid, uint gid)
+    private void SetOwnerInSubvol(ulong subvolId, string path, uint uid, uint gid)
     {
         RunMetadataTx(tx =>
         {
-            var r = ResolvePathTx(tx, DefaultSubvolId, path);
+            var r = ResolvePathTx(tx, subvolId, path);
             if (r.IsEmptySubvolStub) return;
             var fsTree = tx.Tree(r.SubvolId);
             var inode = GetInodeTx(fsTree, r.Ino);
@@ -1120,6 +1285,10 @@ public sealed partial class BtrfsFileSystem
         BtrfsConstants.CompressZlib => EncodedCompZlib,
         BtrfsConstants.CompressZstd => EncodedCompZstd,
         BtrfsConstants.CompressLzo when sectorSize == 4096 => EncodedCompLzo4K,
+        BtrfsConstants.CompressLzo when sectorSize == 8192 => EncodedCompLzo8K,
+        BtrfsConstants.CompressLzo when sectorSize == 16384 => EncodedCompLzo16K,
+        BtrfsConstants.CompressLzo when sectorSize == 32768 => EncodedCompLzo32K,
+        BtrfsConstants.CompressLzo when sectorSize == 65536 => EncodedCompLzo64K,
         _ => EncodedCompNone,
     };
 
@@ -1128,7 +1297,7 @@ public sealed partial class BtrfsFileSystem
         EncodedCompNone => BtrfsConstants.CompressNone,
         EncodedCompZlib => BtrfsConstants.CompressZlib,
         EncodedCompZstd => BtrfsConstants.CompressZstd,
-        EncodedCompLzo4K => BtrfsConstants.CompressLzo,
+        EncodedCompLzo4K or EncodedCompLzo8K or EncodedCompLzo16K or EncodedCompLzo32K or EncodedCompLzo64K => BtrfsConstants.CompressLzo,
         _ => throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs receive: unsupported encoded compression {encComp}"),
     };
 

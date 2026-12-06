@@ -17,19 +17,22 @@ public sealed partial class BtrfsFileSystem
 
     private void RunTx(Action<BtrfsTransaction> body, bool? forceSync = null)
     {
+        ThrowIfStickyWriteError();
         lock (_commitLock)
         {
+            ThrowIfStickyWriteError();
             RunTxAlreadyLocked(body, forceSync ?? Options.SyncMode);
         }
     }
 
     /// <summary>
     /// Runs a pure FS-tree metadata mutation (CreateFile/Mkdir/Remove/Rename/Symlink/Link/Xattr/Chmod/SetTimes).
-    /// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction and publishes
-    /// a lock-free immutable snapshot view so bulk creates/renames/deletes batch into 1 atomic disk commit!
+    /// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction with
+    /// per-operation savepoints so a failing op never discards previously confirmed operations in the batch.
     /// </summary>
     private void RunMetadataTx(Action<BtrfsTransaction> body)
     {
+        ThrowIfStickyWriteError();
         if (Options.SyncMode)
         {
             RunTx(body, forceSync: true);
@@ -40,6 +43,7 @@ public sealed partial class BtrfsFileSystem
 
         lock (_commitLock)
         {
+            ThrowIfStickyWriteError();
             if (_stagedTx is null)
             {
                 var alloc = GetOrCreateAllocatorLocked(_committedSnap);
@@ -48,25 +52,16 @@ public sealed partial class BtrfsFileSystem
                 _stagedOps = 0;
             }
 
+            // Capture complete per-operation savepoint so any mid-op failure rolls back ONLY this operation!
+            var sp = _stagedTx.CreateSavepoint();
             _stagedTx.LastOpTouchedNodes.Clear();
-            int prevRefsCount = _stagedTx.DelayedRefs.Count;
             try
             {
                 body(_stagedTx);
             }
             catch
             {
-                // If an exception happened AFTER mutating DirtyNodes/DelayedRefs (e.g. disk full mid-split),
-                // roll back the staged transaction cleanly to _committedSnap. Validation errors never mutate!
-                if (_stagedTx.LastOpTouchedNodes.Count > 0 || _stagedTx.DelayedRefs.Count != prevRefsCount)
-                {
-                    _stagedTx = null;
-                    _stagedClones = null;
-                    _stagedOps = 0;
-                    Volatile.Write(ref _hasStagedTx, 0);
-                    Volatile.Write(ref _snapshot, _committedSnap);
-                    _persistentAllocator = null;
-                }
+                _stagedTx.RestoreSavepoint(sp);
                 throw;
             }
 
@@ -153,14 +148,16 @@ public sealed partial class BtrfsFileSystem
             Volatile.Write(ref _hasStagedTx, 1);
             _stagedOps++;
 
-            // Bound memory for massive bulk creates by committing staged metadata periodically without forcing Dev.Sync.
+            // Bound memory for massive bulk creates by committing staged metadata periodically (always with full COW barriers).
             if (_stagedOps >= 512 || _stagedTx.DirtyNodes.Count >= 64 || _stagedTx.DelayedRefs.Count >= 256)
-                CommitStagedAndDirtyAlreadyLocked(syncToDisk: false);
+                CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
         }
     }
 
     private void CommitStagedAndDirtyAlreadyLocked(bool syncToDisk)
     {
+        ThrowIfStickyWriteError();
+
         List<DirtyFileState>? batch = null;
         lock (_wbLock)
         {
@@ -175,6 +172,9 @@ public sealed partial class BtrfsFileSystem
 
         if (batch is null && _stagedTx is null)
         {
+            ulong minReaderGen = MinActiveReaderGeneration();
+            _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
+            FlushEligibleDiscardsLocked(minReaderGen);
             if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
             {
                 Devices.SyncAll();
@@ -184,12 +184,17 @@ public sealed partial class BtrfsFileSystem
         }
 
         bool committed = false;
+        BtrfsTransaction? tx = null;
+        TxSavepoint? preBatchSp = null;
+        bool hadStaged = _stagedTx is not null;
         try
         {
-            var tx = _stagedTx ?? new BtrfsTransaction(this, _committedSnap, GetOrCreateAllocatorLocked(_committedSnap));
+            tx = _stagedTx ?? new BtrfsTransaction(this, _committedSnap, GetOrCreateAllocatorLocked(_committedSnap));
+            if (hadStaged)
+                preBatchSp = tx.CreateSavepoint();
             if (batch is not null)
                 ApplyDirtyBatchTx(tx, batch);
-            var nextSnap = tx.Commit(syncToDisk);
+            var nextSnap = tx.Commit(syncToDisk: true);
 
             _stagedTx = null;
             _stagedClones = null;
@@ -197,17 +202,42 @@ public sealed partial class BtrfsFileSystem
             Volatile.Write(ref _hasStagedTx, 0);
             _committedSnap = nextSnap;
             Volatile.Write(ref _snapshot, nextSnap);
-            Volatile.Write(ref _needsDiskSync, syncToDisk ? 0 : 1);
+            Volatile.Write(ref _needsDiskSync, 0);
             committed = true;
         }
-        catch
+        catch (Exception ex)
         {
-            _stagedTx = null;
-            _stagedClones = null;
-            _stagedOps = 0;
-            Volatile.Write(ref _hasStagedTx, 0);
-            Volatile.Write(ref _snapshot, _committedSnap);
-            _persistentAllocator = null;
+            bool indeterminate = tx is not null && tx.SuperblockPublishStarted;
+            if (indeterminate)
+            {
+                // WB-SB-PARTIAL: superblock publish already started; freeze RW to prevent allocating over high-gen blocks!
+                Volatile.Write(ref _commitIndeterminate, 1);
+                RecordStickyWriteError(ex);
+                _stagedTx = null;
+                _stagedClones = null;
+                _stagedOps = 0;
+                Volatile.Write(ref _hasStagedTx, 0);
+                _persistentAllocator = null;
+                ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+            }
+            else
+            {
+                // Pre-publish failure: preserve already-confirmed staged metadata AND dirty file buffers intact!
+                RecordStickyWriteError(ex);
+                if (hadStaged && tx is not null && preBatchSp is not null)
+                {
+                    tx.RestoreSavepoint(preBatchSp);
+                }
+                else
+                {
+                    _stagedTx = null;
+                    _stagedClones = null;
+                    _stagedOps = 0;
+                    Volatile.Write(ref _hasStagedTx, 0);
+                    Volatile.Write(ref _snapshot, _committedSnap);
+                    _persistentAllocator = null;
+                }
+            }
 
             if (batch is not null)
             {
@@ -250,8 +280,9 @@ public sealed partial class BtrfsFileSystem
 
     private void RunTxAlreadyLocked(Action<BtrfsTransaction> body, bool syncToDisk)
     {
+        ThrowIfStickyWriteError();
         if (_stagedTx is not null)
-            CommitStagedAndDirtyAlreadyLocked(syncToDisk: false);
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
 
         var baseSnap = _committedSnap;
         var alloc = GetOrCreateAllocatorLocked(baseSnap);
@@ -259,32 +290,42 @@ public sealed partial class BtrfsFileSystem
         try
         {
             body(tx);
-            var nextSnap = tx.Commit(syncToDisk);
+            var nextSnap = tx.Commit(syncToDisk: true);
             _committedSnap = nextSnap;
             Volatile.Write(ref _snapshot, nextSnap);
-            Volatile.Write(ref _needsDiskSync, syncToDisk ? 0 : 1);
+            Volatile.Write(ref _needsDiskSync, 0);
         }
-        catch
+        catch (Exception ex)
         {
-            // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
-            _persistentAllocator = null;
+            if (tx.SuperblockPublishStarted)
+            {
+                Volatile.Write(ref _commitIndeterminate, 1);
+                RecordStickyWriteError(ex);
+                _persistentAllocator = null;
+                ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+            }
+            else
+            {
+                // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
+                _persistentAllocator = null;
+            }
             throw;
         }
     }
 
     /// <summary>
     /// Atomically commits all staged metadata operations and buffered writeback dirty files in one COW transaction
-    /// and syncs the underlying device. Safe and fast no-op when nothing is dirty, staged, or unsynced.
+    /// and syncs the underlying device. Propagates any sticky async writeback failure loudly.
     /// </summary>
     public void Flush()
     {
+        ThrowIfStickyWriteError();
         if (ReadOnly)
-            return;
-        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
             return;
 
         lock (_commitLock)
         {
+            ThrowIfStickyWriteError();
             CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
         }
     }
@@ -421,6 +462,7 @@ public sealed partial class BtrfsFileSystem
         }
 
         // Writeback buffered path
+        ThrowIfStickyWriteError();
         var key = new InodeKey(subvolId, ino);
         bool needFlush;
         while (true)
@@ -435,9 +477,9 @@ public sealed partial class BtrfsFileSystem
                 }
                 else
                 {
+                    var snap = Volatile.Read(ref _snapshot);
                     if (!_dirtyFiles.TryGetValue(key, out var state))
                     {
-                        var snap = Volatile.Read(ref _snapshot);
                         var committedInode = GetInodeSnap(snap, subvolId, ino);
                         if (committedInode.IsDir)
                             throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
@@ -445,8 +487,13 @@ public sealed partial class BtrfsFileSystem
                             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
                         if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
                             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
+                        EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, committedInode.Size);
                         state = new DirtyFileState(key, committedInode.Size);
                         _dirtyFiles[key] = state;
+                    }
+                    else
+                    {
+                        EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, state.LogicalSize);
                     }
 
                     long delta = state.AddWrite((ulong)offset, data, DateTime.UtcNow);
@@ -467,6 +514,53 @@ public sealed partial class BtrfsFileSystem
             Flush();
 
         return data.Length;
+    }
+
+    private void EnforceSimpleQuotaForBufferedWriteLocked(FsSnapshot snap, ulong subvolId, ulong writeEnd, ulong currentLogicalSize)
+    {
+        if (!snap.HasSimpleQuota || snap.QuotaRoot.Bytenr == 0)
+            return;
+
+        if (!SearchSnap(snap, snap.QuotaRoot.Bytenr, new DiskKey(0, BtrfsConstants.QgroupLimitKey, subvolId), out var limItem))
+            return;
+        var lim = QgroupLimitItem.Parse(limItem.Span);
+        bool checkRfer = (lim.Flags & BtrfsConstants.QgroupLimitMaxRfer) != 0 && lim.MaxReferenced > 0;
+        bool checkExcl = (lim.Flags & BtrfsConstants.QgroupLimitMaxExcl) != 0 && lim.MaxExclusive > 0;
+        if (!checkRfer && !checkExcl)
+            return;
+
+        ulong curRfer = 0, curExcl = 0;
+        if (SearchSnap(snap, snap.QuotaRoot.Bytenr, new DiskKey(0, BtrfsConstants.QgroupInfoKey, subvolId), out var infoItem))
+        {
+            var info = QgroupInfoItem.Parse(infoItem.Span);
+            curRfer = info.Referenced;
+            curExcl = info.Exclusive;
+        }
+
+        ulong sectorSize = snap.Sb.SectorSize;
+        ulong pendingBytes = 0;
+        foreach (var (k, df) in _dirtyFiles)
+        {
+            if (k.SubvolId == subvolId)
+                pendingBytes += SpaceAllocator.AlignUp((ulong)Math.Max(0L, df.DirtyBytes), sectorSize);
+        }
+        if (_flushingFiles is not null)
+        {
+            foreach (var (k, df) in _flushingFiles)
+            {
+                if (k.SubvolId == subvolId)
+                    pendingBytes += SpaceAllocator.AlignUp((ulong)Math.Max(0L, df.DirtyBytes), sectorSize);
+            }
+        }
+
+        ulong growth = writeEnd > currentLogicalSize ? SpaceAllocator.AlignUp(writeEnd - currentLogicalSize, sectorSize) : 0;
+        ulong projectedRfer = curRfer + pendingBytes + growth;
+        ulong projectedExcl = curExcl + pendingBytes + growth;
+
+        if (checkRfer && projectedRfer > lim.MaxReferenced)
+            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: quota exceeded for qgroup 0/{subvolId} (projected referenced {projectedRfer} > max_rfer {lim.MaxReferenced})");
+        if (checkExcl && projectedExcl > lim.MaxExclusive)
+            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: quota exceeded for qgroup 0/{subvolId} (projected exclusive {projectedExcl} > max_excl {lim.MaxExclusive})");
     }
 
     public void Truncate(string path, ulong size) => TruncateInSubvol(DefaultSubvolId, path, size);
@@ -504,6 +598,7 @@ public sealed partial class BtrfsFileSystem
         }
 
         // Buffer truncate into Writeback state so Shrink + Regrow and Overwrite(0) are O(1) in-memory!
+        ThrowIfStickyWriteError();
         var key = new InodeKey(subvolId, ino);
         while (true)
         {
@@ -642,14 +737,20 @@ public sealed partial class BtrfsFileSystem
 
             if (srcInode.IsDir)
             {
+                // RENAME-ANCESTRY-CAP: walk deterministically to rootDirId with cycle detection (no arbitrary 256-depth cap).
                 ulong cur = newParent.Ino;
                 ulong rootDirId = tx.BaseSnap.Subvols[subvol].RootDirId;
-                for (int depth = 0; depth < 256; depth++)
+                var visitedAncestors = new HashSet<ulong>();
+                while (true)
                 {
                     if (cur == srcIno)
                         throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: cannot move directory {oldPath} into its own descendant {newPath}");
-                    if (cur == rootDirId) break;
-                    if (!TryParentOfDirTx(fsTree, cur, out ulong pIno) || pIno == cur) break;
+                    if (cur == rootDirId)
+                        break;
+                    if (!visitedAncestors.Add(cur))
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: directory ancestry cycle detected at inode {cur} during rename");
+                    if (!TryParentOfDirTx(fsTree, cur, out ulong pIno) || pIno == cur)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: broken parent link at directory inode {cur} during rename");
                     cur = pIno;
                 }
             }
@@ -1046,20 +1147,11 @@ public sealed partial class BtrfsFileSystem
             if (fe.Type != BtrfsConstants.FileExtentReg || fe.DiskBytenr == 0 || fe.Compression != BtrfsConstants.CompressNone)
                 return false;
 
-            // Check snapshot sharing (generation <= RootLastSnapshot) and leaf ownership/refcount.
+            // SNAP-NOCOW-ALIAS: prove the ENTIRE root-to-leaf ancestor path AND leaf AND data extent are strictly exclusive!
             if (fe.Generation <= ct.RootLastSnapshot)
                 return false;
-            if (ct.TryGetLeafNode(new DiskKey(ino, BtrfsConstants.ExtentDataKey, fe.FileOffset), out var leaf))
-            {
-                if (leaf.Header.Owner != ct.Owner)
-                    return false;
-                if (leaf.Header.Generation <= ct.RootLastSnapshot)
-                {
-                    var (leafRefs, leafFull, _) = tx.InspectTreeExtent(leaf.Header.Bytenr);
-                    if (leafRefs > 1 || leafFull)
-                        return false;
-                }
-            }
+            if (!ct.IsLeafPathExclusive(new DiskKey(ino, BtrfsConstants.ExtentDataKey, fe.FileOffset)))
+                return false;
 
             // Check EXTENT_TREE data refcount (must be strictly 1; reflink/snapshot sharing forces COW!).
             if (tx.InspectDataExtentRefs(fe.DiskBytenr, fe.DiskNumBytes) != 1)

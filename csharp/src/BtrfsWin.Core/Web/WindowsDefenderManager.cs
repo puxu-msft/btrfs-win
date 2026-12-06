@@ -94,11 +94,12 @@ public sealed class WindowsDefenderManager
     {
         string action = (rawAction ?? string.Empty).Trim().ToLowerInvariant();
         if (action is not ("add" or "remove"))
-            throw new DefenderOperationException(400, "INVALID_ACTION", $"Invalid action '{rawAction}'. Expected 'add' or 'remove'.");
+            throw new DefenderOperationException(400, "INVALID_REQUEST", $"Invalid action '{rawAction}'. Expected 'add' or 'remove'.");
 
-        string kind = string.IsNullOrWhiteSpace(rawKind) ? "path" : rawKind.Trim().ToLowerInvariant();
+        // probe-defender-contract: require explicit 'kind' (aligned with Go control plane returning INVALID_REQUEST).
+        string kind = (rawKind ?? string.Empty).Trim().ToLowerInvariant();
         if (kind is not ("path" or "process"))
-            throw new DefenderOperationException(400, "INVALID_KIND", $"Invalid kind '{rawKind}'. Expected 'path' or 'process'.");
+            throw new DefenderOperationException(400, "INVALID_REQUEST", $"Invalid or missing kind '{rawKind}'. Expected 'path' or 'process'.");
 
         string normalizedTarget = ValidateAndNormalizeTarget(action, kind, rawTarget);
 
@@ -320,17 +321,33 @@ public sealed class WindowsDefenderManager
     }
 
     /// <summary>
-    /// Strict PowerShell single-quoted literal escaping (doubles embedded single quotes, rejects control characters).
+    /// Strict PowerShell single-quoted literal escaping covering BOTH ASCII apostrophe (U+0027) AND all Unicode
+    /// typographic single quotes that PowerShell treats as string delimiters (U+2018, U+2019, U+201A, U+201B).
+    /// Note: production Defender mutations do NOT interpolate user input into PowerShell scripts at all —
+    /// they pass targets via the BTRFS_DEFENDER_TARGET environment variable to fixed constant scripts!
     /// </summary>
     public static string EscapePsSingleQuoted(string value)
     {
         ArgumentNullException.ThrowIfNull(value);
+        var sb = new StringBuilder(value.Length + 4);
+        sb.Append('\'');
         foreach (char c in value)
         {
             if (char.IsControl(c))
                 throw new DefenderOperationException(400, "UNSAFE_TARGET", "PowerShell literal must not contain control characters.");
+            if (c is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B')
+            {
+                // Double every PowerShell single-quote delimiter character (ASCII or Unicode typographic).
+                sb.Append(c);
+                sb.Append(c);
+            }
+            else
+            {
+                sb.Append(c);
+            }
         }
-        return "'" + value.Replace("'", "''") + "'";
+        sb.Append('\'');
+        return sb.ToString();
     }
 
     /// <summary>
@@ -455,7 +472,7 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
             } | ConvertTo-Json -Depth 3 -Compress
             """;
 
-        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 15_000);
+        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 45_000);
         if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
         {
             string err = !string.IsNullOrWhiteSpace(stderr) ? stderr : $"Get-MpComputerStatus exited with code {exitCode}";
@@ -506,25 +523,67 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
         }
     }
 
+    internal const string TargetEnvVarName = "BTRFS_DEFENDER_TARGET";
+
+    // defender-literal: 100% fixed compile-time constant PowerShell scripts — ZERO user input interpolation!
+    // Targets are passed out-of-band via the BTRFS_DEFENDER_TARGET process environment variable and never parsed as code.
+    internal const string AddPathFixedScript =
+        "$ProgressPreference = 'SilentlyContinue'\n" +
+        "$ErrorActionPreference = 'Stop'\n" +
+        "$t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET')\n" +
+        "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" +
+        "Add-MpPreference -ExclusionPath $t\n";
+
+    internal const string AddProcessFixedScript =
+        "$ProgressPreference = 'SilentlyContinue'\n" +
+        "$ErrorActionPreference = 'Stop'\n" +
+        "$t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET')\n" +
+        "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" +
+        "Add-MpPreference -ExclusionProcess $t\n";
+
+    internal const string RemovePathFixedScript =
+        "$ProgressPreference = 'SilentlyContinue'\n" +
+        "$ErrorActionPreference = 'Stop'\n" +
+        "$t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET')\n" +
+        "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" +
+        "Remove-MpPreference -ExclusionPath $t\n";
+
+    internal const string RemoveProcessFixedScript =
+        "$ProgressPreference = 'SilentlyContinue'\n" +
+        "$ErrorActionPreference = 'Stop'\n" +
+        "$t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET')\n" +
+        "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" +
+        "Remove-MpPreference -ExclusionProcess $t\n";
+
+    internal static string SelectFixedMutationScript(string action, string kind) =>
+        (action, kind) switch
+        {
+            ("add", "path") => AddPathFixedScript,
+            ("add", "process") => AddProcessFixedScript,
+            ("remove", "path") => RemovePathFixedScript,
+            ("remove", "process") => RemoveProcessFixedScript,
+            _ => throw new DefenderOperationException(400, "INVALID_REQUEST", $"Unsupported mutation ({action}, {kind})."),
+        };
+
     public void AddExclusion(string kind, string target) =>
-        RunExclusionMutation("Add-MpPreference", kind, target);
+        RunExclusionMutation("add", kind, target);
 
     public void RemoveExclusion(string kind, string target) =>
-        RunExclusionMutation("Remove-MpPreference", kind, target);
+        RunExclusionMutation("remove", kind, target);
 
-    private static void RunExclusionMutation(string cmdlet, string kind, string target)
+    private static void RunExclusionMutation(string action, string kind, string target)
     {
-        string param = kind == "process" ? "-ExclusionProcess" : "-ExclusionPath";
-        string escapedTarget = WindowsDefenderManager.EscapePsSingleQuoted(target);
-        string script =
-            "$ProgressPreference = 'SilentlyContinue'\n" +
-            "$ErrorActionPreference = 'Stop'\n" +
-            $"{cmdlet} {param} {escapedTarget}\n";
+        foreach (char c in target)
+        {
+            if (char.IsControl(c))
+                throw new DefenderOperationException(400, "UNSAFE_TARGET", "Exclusion target must not contain control characters.");
+        }
 
-        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 20_000);
+        string script = SelectFixedMutationScript(action, kind);
+        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 45_000, targetEnvValue: target);
         if (exitCode != 0)
         {
-            string msg = !string.IsNullOrWhiteSpace(stderr) ? stderr : (!string.IsNullOrWhiteSpace(stdout) ? stdout : $"{cmdlet} failed with exit code {exitCode}");
+            string msg = !string.IsNullOrWhiteSpace(stderr) ? stderr : (!string.IsNullOrWhiteSpace(stdout) ? stdout : $"Defender {action} failed with exit code {exitCode}");
             if (msg.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
                 msg.Contains("0x80070005", StringComparison.OrdinalIgnoreCase) ||
                 msg.Contains("not have permission", StringComparison.OrdinalIgnoreCase))
@@ -535,7 +594,7 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
         }
     }
 
-    private static (int ExitCode, string Stdout, string Stderr) RunEncodedPowerShell(string script, int timeoutMs)
+    private static (int ExitCode, string Stdout, string Stderr) RunEncodedPowerShell(string script, int timeoutMs, string? targetEnvValue = null)
     {
         string encoded = WindowsDefenderManager.EncodePowerShellCommand(script);
         var psi = new ProcessStartInfo
@@ -546,6 +605,8 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
             UseShellExecute = false,
             CreateNoWindow = true,
         };
+        if (targetEnvValue is not null)
+            psi.Environment[TargetEnvVarName] = targetEnvValue;
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-NonInteractive");
         psi.ArgumentList.Add("-EncodedCommand");

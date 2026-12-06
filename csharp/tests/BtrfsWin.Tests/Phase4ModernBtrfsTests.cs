@@ -605,16 +605,19 @@ public sealed class Phase4ModernBtrfsTests(ITestOutputHelper output)
             Assert.Equal(fakeLogRootBytenr, fsRo.Superblock.LogRoot);
         }
 
-        // 2. Read-write open automatically replays logged updates & clears sb.LogRoot!
+        // 2. Default RW open MUST NOT silently clear a dirty Linux log_root (LOG-REPLAY-TRUNCATED safety):
+        //    it degrades gracefully to ReadOnlyForced = true while preserving sb.LogRoot intact on disk!
         using (var devRw = BlockDeviceFactory.Open(img, readOnly: false))
         using (var fsRw = BtrfsFileSystem.Open(devRw))
         {
-            Assert.False(fsRw.HasDirtyLogTree);
-            Assert.Equal(0UL, fsRw.Superblock.LogRoot);
-            Assert.Equal(0UL, fsRw.Superblock.LogRootTransId);
-            Assert.Equal("replayed-ok"u8.ToArray(), fsRw.GetXattr("/log_target.txt", "user.from_log"));
+            Assert.True(fsRw.IsReadOnly);
+            Assert.True(fsRw.ReadOnlyForced);
+            Assert.True(fsRw.HasDirtyLogTree);
+            Assert.Equal(fakeLogRootBytenr, fsRw.Superblock.LogRoot);
+            Assert.Contains("log_root", fsRw.ReadOnlyReason, StringComparison.OrdinalIgnoreCase);
             Assert.Equal("before-crash"u8.ToArray(), fsRw.ReadFile("/log_target.txt"));
-            fsRw.Verify();
+            var ex = Assert.Throws<BtrfsException>(() => fsRw.WriteFile("/should_block.txt", "no"u8));
+            Assert.Equal(BtrfsErrorKind.ReadOnlyFs, ex.Kind);
         }
 
         string wslImg = ToWslPath(img);

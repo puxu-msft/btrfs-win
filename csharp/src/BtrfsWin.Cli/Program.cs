@@ -27,6 +27,7 @@ internal static class Program
                 "ls" => CmdLs(rest),
                 "cat" => CmdCat(rest),
                 "verify" => CmdVerify(rest),
+                "check" => CmdCheck(rest),
                 "write" => CmdWrite(rest),
                 "mkdir" => CmdMkdir(rest),
                 "rm" => CmdRm(rest),
@@ -70,12 +71,13 @@ internal static class Program
     {
         Console.Error.WriteLine("Usage: btrfs-win-csharp <command> [args...]");
         Console.Error.WriteLine("Note: <devices> accepts a single path or comma-separated multi-device paths (e.g. d1.img,d2.img),");
-        Console.Error.WriteLine("      and any command accepts [-scan-dir DIR] to discover peer member devices by FSID.");
+        Console.Error.WriteLine("      and commands accept [-scan-dir DIR] to discover peer devices and [-part N] (1-based MBR/GPT partition).");
         Console.Error.WriteLine("Commands:");
-        Console.Error.WriteLine("  inspect [-backends] [devices]         Show superblock/devices/chunks/subvols and/or active backends + CPU ISA");
+        Console.Error.WriteLine("  inspect [-backends] [-partitions] [-part N] [devices]  Show superblock/chunks/subvols, partitions, or active backends + CPU ISA");
         Console.Error.WriteLine("  ls [-subvol ID] <devices> [path]      List directory entries");
         Console.Error.WriteLine("  cat [-subvol ID] <devices> <path>     Print file contents to stdout");
         Console.Error.WriteLine("  verify <devices>                      Verify all tree blocks, checksums, and compressed extents");
+        Console.Error.WriteLine("  check [-repair] [-data] <devices>     Offline 7-dimension filesystem integrity check and lightweight repair");
         Console.Error.WriteLine("  write [-compress none|zlib|zstd|lzo] [-nocow] <devices> <path> [srcfile]");
         Console.Error.WriteLine("  mkdir <devices> <path>                Create directory");
         Console.Error.WriteLine("  rm <devices> <path>                   Remove file, symlink, or empty directory");
@@ -103,18 +105,24 @@ internal static class Program
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
-        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
 
-    private static string[] ExtractScanDir(string[] args, out string? scanDir)
+    private static string[] ExtractScanDir(string[] args, out string? scanDir) =>
+        ExtractCommonFlags(args, out scanDir, out _);
+
+    private static string[] ExtractCommonFlags(string[] args, out string? scanDir, out int part)
     {
         scanDir = null;
+        part = 0;
         var kept = new List<string>(args.Length);
         for (int i = 0; i < args.Length; i++)
         {
             if (TryFlagVal(args, ref i, "-scan-dir", "--scan-dir", out string sd))
                 scanDir = sd;
+            else if (TryFlagVal(args, ref i, "-part", "--part", out string partStr))
+                part = int.Parse(partStr, CultureInfo.InvariantCulture);
             else
                 kept.Add(args[i]);
         }
@@ -123,12 +131,14 @@ internal static class Program
 
     private static int CmdInspect(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool showBackends = false;
+        bool showPartitions = false;
         var pos = new List<string>();
         foreach (string a in args)
         {
             if (a is "-backends" or "--backends") showBackends = true;
+            else if (a is "-partitions" or "--partitions") showPartitions = true;
             else if (a.StartsWith('-')) throw new ArgumentException($"unknown inspect flag: {a}");
             else pos.Add(a);
         }
@@ -139,13 +149,28 @@ internal static class Program
             Console.WriteLine($"CodecBackend:    {Compression.ActiveBackendName} ({Compression.ActiveBackendDetails})");
             Console.WriteLine($"ActiveISA:       {CpuCapabilities.FormatIsaSummary()}");
             Console.WriteLine($"HardwareCPUID:   {CpuCapabilities.FormatHardwareIsaSummary()}");
-            if (pos.Count == 0)
+            if (pos.Count == 0 && !showPartitions)
                 return 0;
             Console.WriteLine();
         }
 
-        if (pos.Count != 1) throw new ArgumentException("usage: inspect [-backends] [devices]");
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir);
+        if (showPartitions)
+        {
+            if (pos.Count != 1) throw new ArgumentException("usage: inspect -partitions <disk-or-image>");
+            using var rawDev = BlockDeviceFactory.OpenRawUnpartitioned(pos[0], readOnly: true);
+            var probe = PartitionTable.Probe(rawDev);
+            Console.WriteLine($"Scheme: {probe.Scheme} (partitions={probe.Partitions.Count}, device_bytes={rawDev.Size})");
+            foreach (var p in probe.Partitions)
+            {
+                Console.WriteLine(
+                    $"  part={p.Index} offset={p.StartOffset} length={p.Length} btrfs={(p.IsBtrfs ? "true" : "false")} " +
+                    $"name=\"{p.Name}\" label=\"{p.Label}\" fsid={p.Fsid}");
+            }
+            return 0;
+        }
+
+        if (pos.Count != 1) throw new ArgumentException("usage: inspect [-backends] [-partitions] [-part N] [devices]");
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
 
         var sb = fs.Superblock;
@@ -164,6 +189,8 @@ internal static class Program
             Console.WriteLine("RaidStripeTree:  enabled");
         if (sb.LogRoot != 0)
             Console.WriteLine($"LogRoot:         0x{sb.LogRoot:x} (transid={sb.LogRootTransId}, dirty)");
+        if (fs.ReadOnlyForced)
+            Console.WriteLine($"ReadOnlyForced:  true ({fs.ReadOnlyReason})");
         Console.WriteLine($"DefaultSubvol:   {fs.DefaultSubvolId}");
 
         Console.WriteLine($"\nDevices ({devs.Count}):");
@@ -217,12 +244,12 @@ internal static class Program
 
     private static int CmdLs(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         var (subvol, pos) = ParseSubvolArgs(args);
-        if (pos.Count is < 1 or > 2) throw new ArgumentException("usage: ls [-subvol ID] <devices> [path]");
+        if (pos.Count is < 1 or > 2) throw new ArgumentException("usage: ls [-subvol ID] [-part N] <devices> [path]");
         string p = pos.Count == 2 ? pos[1] : "/";
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir);
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
         ulong sv = subvol == 0 ? fs.DefaultSubvolId : subvol;
 
@@ -256,11 +283,11 @@ internal static class Program
 
     private static int CmdCat(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         var (subvol, pos) = ParseSubvolArgs(args);
-        if (pos.Count != 2) throw new ArgumentException("usage: cat [-subvol ID] <devices> <path>");
+        if (pos.Count != 2) throw new ArgumentException("usage: cat [-subvol ID] [-part N] <devices> <path>");
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir);
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
         ulong sv = subvol == 0 ? fs.DefaultSubvolId : subvol;
 
@@ -273,13 +300,54 @@ internal static class Program
 
     private static int CmdVerify(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 1) throw new ArgumentException("usage: verify <devices>");
-        using var devs = DeviceSet.Open(args[0], readOnly: true, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 1) throw new ArgumentException("usage: verify [-part N] <devices>");
+        using var devs = DeviceSet.Open(args[0], readOnly: true, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
         var rep = fs.Verify();
         Console.WriteLine($"OK: roots={rep.RootsChecked} tree_blocks={rep.TreeBlocksChecked} files={rep.FilesChecked} data_sectors={rep.DataSectorsChecked}");
         return 0;
+    }
+
+    private static int CmdCheck(string[] rawArgs)
+    {
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        bool repair = false;
+        bool checkData = false;
+        var pos = new List<string>();
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a is "-repair" or "--repair") repair = true;
+            else if (a is "-data" or "--data" or "--check-data-csum") checkData = true;
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a.StartsWith('-'))
+                throw new ArgumentException($"unknown check flag: {a}");
+            else
+                pos.Add(a);
+        }
+        if (pos.Count != 1)
+            throw new ArgumentException("usage: check [-repair] [-data] [-part N] <devices>");
+
+        using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir, part: part);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+        var rep = fs.Check(repair: repair, checkData: checkData);
+
+        foreach (var f in rep.Findings)
+        {
+            string tag = f.Repaired ? "REPAIRED" : "ERROR";
+            Console.WriteLine($"  [{tag}] [dim{f.Dimension}:{f.Category}] {f.Message}");
+        }
+        Console.WriteLine(
+            $"check: errors={rep.Errors} repaired={rep.Repaired} remaining={rep.Remaining} " +
+            $"superblocks={rep.SuperblocksChecked} chunks={rep.ChunksChecked} tree_blocks={rep.TreeBlocksChecked} " +
+            $"extents={rep.ExtentsChecked} subvols={rep.SubvolsChecked} data_sectors={rep.DataSectorsChecked}");
+        return rep.Remaining == 0 ? 0 : 1;
     }
 
     private static bool TryFlagVal(string[] a, ref int i, string shortName, string longName, out string value)
@@ -307,7 +375,7 @@ internal static class Program
 
     private static int CmdWrite(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         byte compression = BtrfsConstants.CompressNone;
         bool noCow = false;
         var pos = new List<string>();
@@ -330,7 +398,7 @@ internal static class Program
         }
 
         if (pos.Count is < 2 or > 3)
-            throw new ArgumentException("usage: write [-compress none|zlib|zstd|lzo] [-nocow] <devices> <path> [srcfile]");
+            throw new ArgumentException("usage: write [-compress none|zlib|zstd|lzo] [-nocow] [-part N] <devices> <path> [srcfile]");
 
         byte[] data;
         if (pos.Count == 3)
@@ -344,7 +412,7 @@ internal static class Program
             stdin.CopyTo(ms);
             data = ms.ToArray();
         }
-        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir);
+        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true, Compression = compression });
         fs.WriteFile(pos[1], data, 0x1A4, compression: compression, noCow: noCow);
         return 0;
@@ -352,9 +420,9 @@ internal static class Program
 
     private static int CmdMkdir(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 2) throw new ArgumentException("usage: mkdir <devices> <path>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 2) throw new ArgumentException("usage: mkdir [-part N] <devices> <path>");
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         fs.Mkdir(args[1], 0x1ED);
         return 0;
@@ -362,9 +430,9 @@ internal static class Program
 
     private static int CmdRm(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 2) throw new ArgumentException("usage: rm <devices> <path>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 2) throw new ArgumentException("usage: rm [-part N] <devices> <path>");
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         fs.Remove(args[1]);
         return 0;
@@ -372,9 +440,9 @@ internal static class Program
 
     private static int CmdMv(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 3) throw new ArgumentException("usage: mv <devices> <oldpath> <newpath>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 3) throw new ArgumentException("usage: mv [-part N] <devices> <oldpath> <newpath>");
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         fs.Rename(args[1], args[2]);
         return 0;
@@ -382,10 +450,10 @@ internal static class Program
 
     private static int CmdTruncate(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 3) throw new ArgumentException("usage: truncate <devices> <path> <size>");
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 3) throw new ArgumentException("usage: truncate [-part N] <devices> <path> <size>");
         ulong size = ulong.Parse(args[2], CultureInfo.InvariantCulture);
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         fs.Truncate(args[1], size);
         return 0;
@@ -393,9 +461,9 @@ internal static class Program
 
     private static int CmdSymlink(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 3) throw new ArgumentException("usage: symlink <devices> <target> <linkpath>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 3) throw new ArgumentException("usage: symlink [-part N] <devices> <target> <linkpath>");
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         fs.Symlink(args[1], args[2]);
         return 0;
@@ -584,7 +652,7 @@ internal static class Program
 
     private static int CmdScrub(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool repair = false;
         var pos = new List<string>();
         for (int i = 0; i < args.Length; i++)
@@ -602,9 +670,9 @@ internal static class Program
                 pos.Add(a);
         }
         if (pos.Count != 1)
-            throw new ArgumentException("usage: scrub [-repair] <devices>");
+            throw new ArgumentException("usage: scrub [-repair] [-part N] <devices>");
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir);
+        using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
         var rep = fs.Scrub(repair: repair);
         Console.WriteLine(
@@ -619,7 +687,7 @@ internal static class Program
 
     private static int CmdBalance(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         ulong? dConvert = null;
         ulong? mConvert = null;
         int dUsage = 100;
@@ -645,9 +713,9 @@ internal static class Program
                 pos.Add(a);
         }
         if (pos.Count != 1)
-            throw new ArgumentException("usage: balance [-dconvert PROFILE] [-mconvert PROFILE] [-dusage PCT] <devices>");
+            throw new ArgumentException("usage: balance [-dconvert PROFILE] [-mconvert PROFILE] [-dusage PCT] [-part N] <devices>");
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir);
+        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         var rep = fs.Balance(new BalanceOptions
         {
@@ -664,9 +732,9 @@ internal static class Program
 
     private static int CmdDiscard(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
-        if (args.Length != 1) throw new ArgumentException("usage: discard <devices>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        if (args.Length != 1) throw new ArgumentException("usage: discard [-part N] <devices>");
+        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         var rep = fs.DiscardFreeSpace();
         Console.WriteLine($"Discard OK: ranges_discarded={rep.RangesDiscarded} bytes_discarded={rep.BytesDiscarded} ranges_skipped={rep.RangesSkipped}");
@@ -717,9 +785,31 @@ internal static class Program
         }
         else
         {
-            using var fout = File.Create(pos[2]);
-            var rep = fs.Send(pos[1], fout, opts);
-            Console.WriteLine($"Send OK: proto={opts.ProtocolVersion} commands={rep.CommandsWritten} bytes={rep.BytesWritten} encoded_writes={rep.EncodedWrites} clones={rep.ClonesEmitted}");
+            string fullOut = Path.GetFullPath(pos[2]);
+            foreach (var m in devs.Members)
+            {
+                if (!BlockDeviceFactory.IsRawDevicePath(m.Path) &&
+                    string.Equals(Path.GetFullPath(m.Path), fullOut, StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ArgumentException($"btrfs send: refusing to overwrite source volume device '{fullOut}'");
+                }
+            }
+            string? outDir = Path.GetDirectoryName(fullOut);
+            if (!string.IsNullOrEmpty(outDir))
+                Directory.CreateDirectory(outDir);
+            string tmpOut = fullOut + ".send.tmp." + Guid.NewGuid().ToString("N")[..8];
+            try
+            {
+                SendReport rep;
+                using (var fout = File.Create(tmpOut))
+                    rep = fs.Send(pos[1], fout, opts);
+                File.Move(tmpOut, fullOut, overwrite: true);
+                Console.WriteLine($"Send OK: proto={opts.ProtocolVersion} commands={rep.CommandsWritten} bytes={rep.BytesWritten} encoded_writes={rep.EncodedWrites} clones={rep.ClonesEmitted}");
+            }
+            finally
+            {
+                try { if (File.Exists(tmpOut)) File.Delete(tmpOut); } catch { }
+            }
         }
         return 0;
     }
@@ -859,14 +949,20 @@ internal static class Program
 
     private static int CmdMount(string[] rawArgs)
     {
-        string[] args = ExtractScanDir(rawArgs, out string? scanDir);
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool ro = false;
         bool syncMode = false;
         bool discard = false;
         bool vhdxLog = false;
+        bool hideDotFiles = false;
+        bool caseSensitive = false;
+        bool enableStreams = false;
+        bool enableAcl = false;
         bool debug = false;
         byte compression = BtrfsConstants.CompressNone;
         string volName = string.Empty;
+        string uncPrefix = string.Empty;
+        string subvol = string.Empty;
         string readyFile = string.Empty;
         string stopFile = string.Empty;
         var pos = new List<string>();
@@ -878,9 +974,15 @@ internal static class Program
             else if (a is "-sync" or "--sync") syncMode = true;
             else if (a is "-discard" or "--discard") discard = true;
             else if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
+            else if (a is "-hide-dot-files" or "--hide-dot-files") hideDotFiles = true;
+            else if (a is "-case-sensitive" or "--case-sensitive") caseSensitive = true;
+            else if (a is "-streams" or "--streams") enableStreams = true;
+            else if (a is "-acl" or "--acl") enableAcl = true;
             else if (a is "-debug" or "--debug") debug = true;
             else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp)) compression = BtrfsOptions.ParseCompression(comp);
             else if (TryFlagVal(args, ref i, "-volname", "--volname", out string v)) volName = v;
+            else if (TryFlagVal(args, ref i, "-unc", "--unc", out string u)) uncPrefix = u;
+            else if (TryFlagVal(args, ref i, "-subvol", "--subvol", out string sv)) subvol = sv;
             else if (TryFlagVal(args, ref i, "-ready-file", "--ready-file", out string rf)) readyFile = rf;
             else if (TryFlagVal(args, ref i, "-stop-file", "--stop-file", out string sf)) stopFile = sf;
             else if (a == "--")
@@ -895,37 +997,51 @@ internal static class Program
         }
 
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
 
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
 
         var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !ro && vhdxLog };
-        using var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts);
+        using var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions
         {
             SyncMode = syncMode,
             Compression = compression,
             DiscardOnFree = !ro && discard,
         });
+        if (fs.ReadOnlyForced)
+            Console.Error.WriteLine($"warning: forcing read-only mount ({fs.ReadOnlyReason})");
+
         using var host = WinFspHost.Mount(fs, devs, new WinFspMountOptions
         {
             MountPoint = mountPoint,
             VolumeName = volName,
-            ReadOnly = ro,
+            UncPrefix = uncPrefix,
+            Subvol = subvol,
+            ReadOnly = ro || fs.ReadOnlyForced,
             SyncMode = syncMode,
+            HideDotFiles = hideDotFiles,
+            CaseSensitive = caseSensitive,
+            EnableStreams = enableStreams,
+            EnableAcl = enableAcl,
             DebugLog = debug,
         });
 
         string effectiveMp = string.IsNullOrEmpty(host.MountPoint) ? mountPoint : host.MountPoint;
+        bool effectiveRo = host.EffectiveReadOnly;
+        string effectiveRoReason = host.EffectiveReadOnlyReason;
         if (!string.IsNullOrEmpty(readyFile))
         {
             string tmpReady = readyFile + ".tmp";
-            File.WriteAllText(tmpReady, effectiveMp + "\n");
+            string readyPayload = MountManager.FormatReadyFilePayload(effectiveMp, effectiveRo, ro, effectiveRoReason);
+            File.WriteAllText(tmpReady, readyPayload + "\n");
             File.Move(tmpReady, readyFile, overwrite: true);
         }
 
-        string modeLabel = ro ? "read-only" : (syncMode ? "read-write, sync" : "read-write, writeback");
+        string modeLabel = effectiveRo
+            ? (!string.IsNullOrEmpty(effectiveRoReason) ? $"read-only (forced: {effectiveRoReason})" : "read-only")
+            : (syncMode ? "read-write, sync" : "read-write, writeback");
         Console.WriteLine($"Mounted {src} at {effectiveMp} ({modeLabel}). Press Ctrl+C to unmount.");
         Console.Out.Flush();
 
@@ -934,7 +1050,6 @@ internal static class Program
         {
             e.Cancel = true;
             Console.WriteLine("Unmounting...");
-            host.Stop();
             exitSignal.Set();
         };
         Console.CancelKeyPress += cancelHandler;
@@ -956,7 +1071,6 @@ internal static class Program
                     if (File.Exists(stopFile))
                     {
                         Console.WriteLine("Stop signal received, unmounting...");
-                        host.Stop();
                         exitSignal.Set();
                         return;
                     }
@@ -965,10 +1079,11 @@ internal static class Program
             });
         }
 
+        Exception? unmountError = null;
         try
         {
             exitSignal.Wait();
-            host.Stop();
+            unmountError = host.StopAndFlush();
         }
         finally
         {
@@ -976,6 +1091,12 @@ internal static class Program
             Console.CancelKeyPress -= cancelHandler;
             try { waitTask.Wait(TimeSpan.FromSeconds(5)); } catch { }
             try { stopPollTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+        }
+
+        if (unmountError is not null)
+        {
+            Console.Error.WriteLine($"error: unclean unmount / flush failed: {unmountError.Message}");
+            return 1;
         }
         return 0;
     }
@@ -1010,7 +1131,10 @@ internal static class Program
             else if (TryFlagVal(args, ref i, "-sectorsize", "--sectorsize", out string ss))
                 opts.SectorSize = uint.Parse(ss, CultureInfo.InvariantCulture);
             else if (TryFlagVal(args, ref i, "-nodesize", "--nodesize", out string ns))
+            {
                 opts.NodeSize = uint.Parse(ns, CultureInfo.InvariantCulture);
+                opts.HasNodeSize = true;
+            }
             else if (TryFlagVal(args, ref i, "-size", "--size", out string sz))
                 sizeBytes = BtrfsMkfs.ParseByteSize(sz);
             else if (a is "-vhdx" or "--vhdx") useVhdx = true;
@@ -1102,9 +1226,12 @@ internal static class Program
                     throw new ArgumentException("usage: vhdx compact [-vhdx-log] <file.vhdx>");
 
                 var rep = VhdxBlockDevice.Compact(pos[0], new VhdxOpenOptions { EnableWriteLog = vhdxLog });
+                string sparseState = !rep.WasSparse ? "none" : (rep.SparseCleared ? "cleared" : "still_sparse");
                 Console.WriteLine(
                     $"vhdx compact: old_bytes={rep.OldFileBytes} new_bytes={rep.NewFileBytes} " +
-                    $"reclaimed={rep.BytesReclaimed} zero_blocks_freed={rep.ZeroBlocksFreed} blocks_relocated={rep.BlocksRelocated}");
+                    $"reclaimed={rep.BytesReclaimed} zero_blocks_freed={rep.ZeroBlocksFreed} blocks_relocated={rep.BlocksRelocated} sparse={sparseState}");
+                if (rep.StillSparse)
+                    Console.Error.WriteLine("warning: FILE_ATTRIBUTE_SPARSE_FILE could not be cleared; native Windows Mount-DiskImage may reject this VHDX");
                 return 0;
             }
             default:

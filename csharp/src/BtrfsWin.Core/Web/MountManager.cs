@@ -17,12 +17,21 @@ public sealed class MountManager : IDisposable
         public required string Engine { get; init; }
         public required List<string> Devices { get; init; }
         public required HashSet<string> NormalizedDevices { get; init; }
-        public required string MountPoint { get; set; }
-        public bool ReadOnly { get; init; }
+        public string MountPoint { get; set; } = string.Empty;
+        public bool ReadOnly { get; set; }
+        public bool RequestedReadOnly { get; init; }
+        public string? ReadOnlyReason { get; set; }
         public bool Sync { get; init; }
         public bool Discard { get; init; }
         public string Compress { get; init; } = "none";
         public string VolumeName { get; init; } = string.Empty;
+        public string? UncPrefix { get; init; }
+        public string? Subvol { get; init; }
+        public int Part { get; init; }
+        public bool HideDotFiles { get; init; }
+        public bool CaseSensitive { get; init; }
+        public bool EnableStreams { get; init; }
+        public bool EnableAcl { get; init; }
         public string Status { get; set; } = "starting";
         public int Pid { get; set; }
         public DateTime StartedAt { get; init; }
@@ -57,10 +66,19 @@ public sealed class MountManager : IDisposable
             Devices = [.. Devices],
             MountPoint = MountPoint,
             ReadOnly = ReadOnly,
+            RequestedReadOnly = RequestedReadOnly,
+            ReadOnlyReason = ReadOnlyReason,
             Sync = Sync,
             Discard = Discard,
             Compress = Compress,
             VolName = VolumeName,
+            UncPrefix = UncPrefix,
+            Subvol = Subvol,
+            Part = Part,
+            HideDotFiles = HideDotFiles,
+            CaseSensitive = CaseSensitive,
+            EnableStreams = EnableStreams,
+            EnableAcl = EnableAcl,
             Status = Status,
             Pid = Pid,
             StartedAt = StartedAt.ToString("O"),
@@ -139,19 +157,154 @@ public sealed class MountManager : IDisposable
         return id;
     }
 
+    internal static List<string> BuildMountCliArgs(
+        CreateMountRequest req,
+        IReadOnlyList<string> devices,
+        string mountPoint,
+        string compress,
+        string volName,
+        string? uncPrefix,
+        string? subvol,
+        string readyFile,
+        string stopFile)
+    {
+        var args = new List<string> { "mount" };
+        if (req.ReadOnly) args.Add("-ro");
+        if (req.Sync) args.Add("-sync");
+        if (req.Discard) args.Add("-discard");
+        if (req.HideDotFiles) args.Add("-hide-dot-files");
+        if (req.CaseSensitive) args.Add("-case-sensitive");
+        if (req.EnableStreams) args.Add("-streams");
+        if (req.EnableAcl) args.Add("-acl");
+        if (req.Part > 0)
+        {
+            args.Add("-part");
+            args.Add(req.Part.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+        if (!string.IsNullOrEmpty(uncPrefix))
+        {
+            args.Add("-unc");
+            args.Add(uncPrefix);
+        }
+        if (!string.IsNullOrEmpty(subvol))
+        {
+            args.Add("-subvol");
+            args.Add(subvol);
+        }
+        if (compress != "none")
+        {
+            args.Add("-compress");
+            args.Add(compress);
+        }
+        if (!string.IsNullOrEmpty(volName))
+        {
+            args.Add("-volname");
+            args.Add(volName);
+        }
+        args.Add("-ready-file");
+        args.Add(readyFile);
+        args.Add("-stop-file");
+        args.Add(stopFile);
+        args.Add(string.Join(',', devices));
+        if (!string.IsNullOrEmpty(mountPoint))
+            args.Add(mountPoint);
+        return args;
+    }
+
+    /// <summary>
+    /// Serializes the structured mount-ready IPC payload carrying effective access mode and read-only degradation reason
+    /// (mount-effective-mode).
+    /// </summary>
+    public static string FormatReadyFilePayload(string mountPoint, bool effectiveReadOnly, bool requestedReadOnly, string? readOnlyReason)
+    {
+        var payload = new MountReadyPayload
+        {
+            MountPoint = mountPoint,
+            ReadOnly = effectiveReadOnly,
+            RequestedReadOnly = requestedReadOnly,
+            ReadOnlyReason = string.IsNullOrWhiteSpace(readOnlyReason) ? null : readOnlyReason,
+        };
+        return System.Text.Json.JsonSerializer.Serialize(payload, BtrfsWebJsonContext.Default.MountReadyPayload);
+    }
+
+    public static bool TryParseReadyFilePayload(
+        string raw,
+        bool requestedReadOnly,
+        out string mountPoint,
+        out bool effectiveReadOnly,
+        out string? readOnlyReason)
+    {
+        mountPoint = string.Empty;
+        effectiveReadOnly = requestedReadOnly;
+        readOnlyReason = null;
+
+        string trimmed = (raw ?? string.Empty).Trim();
+        if (trimmed.Length == 0)
+            return false;
+
+        if (trimmed.StartsWith('{'))
+        {
+            try
+            {
+                var parsed = System.Text.Json.JsonSerializer.Deserialize(trimmed, BtrfsWebJsonContext.Default.MountReadyPayload);
+                if (parsed is null || string.IsNullOrWhiteSpace(parsed.MountPoint))
+                    return false;
+                mountPoint = parsed.MountPoint.Trim();
+                effectiveReadOnly = parsed.ReadOnly;
+                readOnlyReason = parsed.ReadOnlyReason;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Backward compatibility with legacy plain-text ready files from external Go/Zig engines.
+        string[] lines = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0)
+            return false;
+        mountPoint = lines[0].Trim();
+        for (int i = 1; i < lines.Length; i++)
+        {
+            string l = lines[i].Trim();
+            if (l.StartsWith("readOnly=", StringComparison.OrdinalIgnoreCase) &&
+                bool.TryParse(l["readOnly=".Length..].Trim(), out bool roVal))
+            {
+                effectiveReadOnly = roVal;
+            }
+            else if (l.StartsWith("readOnlyReason=", StringComparison.OrdinalIgnoreCase))
+            {
+                readOnlyReason = l["readOnlyReason=".Length..].Trim();
+            }
+        }
+        return !string.IsNullOrEmpty(mountPoint);
+    }
+
     public MountDto MountVolume(VolumeRecord vol, CreateMountRequest req)
     {
-        if (IsVolumeMounted(vol.Id, vol.Devices))
-            throw new HttpBadRequestException(409, $"Volume '{vol.Name}' is already mounted", "VOLUME_MOUNTED");
-
         string engine = string.IsNullOrWhiteSpace(req.Engine) ? "csharp" : req.Engine.Trim().ToLowerInvariant();
         string? exePath = _discovery.FindEngineExecutable(engine);
         if (string.IsNullOrEmpty(exePath) || !File.Exists(exePath))
             throw new HttpBadRequestException(400, $"Engine '{engine}' executable not found on this machine", "ENGINE_UNAVAILABLE");
 
-        string mountPoint = string.IsNullOrWhiteSpace(req.MountPoint)
-            ? (SystemDiscovery.GetFreeDriveLetters().FirstOrDefault() ?? throw new HttpBadRequestException(400, "No free drive letters available"))
-            : req.MountPoint.Trim();
+        string? uncPrefix = string.IsNullOrWhiteSpace(req.UncPrefix) ? null : req.UncPrefix.Trim();
+        string? subvol = string.IsNullOrWhiteSpace(req.Subvol) ? null : req.Subvol.Trim();
+
+        string mountPoint;
+        if (!string.IsNullOrWhiteSpace(req.MountPoint))
+        {
+            mountPoint = req.MountPoint.Trim();
+        }
+        else if (uncPrefix is not null)
+        {
+            mountPoint = string.Empty; // UNC-only mount without allocating a drive letter
+        }
+        else
+        {
+            mountPoint = SystemDiscovery.GetFreeDriveLetters().FirstOrDefault()
+                ?? throw new HttpBadRequestException(400, "No free drive letters available");
+        }
 
         string id = Guid.NewGuid().ToString("N")[..12];
         string readyFile = Path.Combine(_ipcDir, $"{id}.ready");
@@ -164,6 +317,56 @@ public sealed class MountManager : IDisposable
             ? req.VolName.Trim()
             : (!string.IsNullOrWhiteSpace(req.VolumeName) ? req.VolumeName.Trim() : vol.Name);
 
+        var normSet = new HashSet<string>(vol.Devices.Select(StateAndJobStore.NormalizeDevicePath), StringComparer.Ordinal);
+        var active = new ActiveMount
+        {
+            Id = id,
+            VolumeId = vol.Id,
+            Engine = engine,
+            Devices = [.. vol.Devices],
+            NormalizedDevices = normSet,
+            MountPoint = string.IsNullOrEmpty(mountPoint) && uncPrefix is not null ? @"\\" + uncPrefix.TrimStart('\\') : mountPoint,
+            ReadOnly = req.ReadOnly,
+            RequestedReadOnly = req.ReadOnly,
+            Sync = req.Sync,
+            Discard = req.Discard,
+            Compress = compress,
+            VolumeName = volName,
+            UncPrefix = uncPrefix,
+            Subvol = subvol,
+            Part = req.Part,
+            HideDotFiles = req.HideDotFiles,
+            CaseSensitive = req.CaseSensitive,
+            EnableStreams = req.EnableStreams,
+            EnableAcl = req.EnableAcl,
+            Status = "starting",
+            StartedAt = DateTime.UtcNow,
+            ReadyFile = readyFile,
+            StopFile = stopFile,
+        };
+
+        // Atomically reserve mount slot BEFORE spawning subprocess (prevents concurrent mount/offline-write races!).
+        lock (_lock)
+        {
+            RefreshExitedLocked();
+            foreach (var existing in _mounts)
+            {
+                if (existing.Status is not ("starting" or "mounted" or "stopping"))
+                    continue;
+                if (string.Equals(existing.VolumeId, vol.Id, StringComparison.OrdinalIgnoreCase) ||
+                    existing.NormalizedDevices.Overlaps(normSet))
+                {
+                    throw new HttpBadRequestException(
+                        409,
+                        $"Volume '{vol.Name}' is already mounted at {existing.MountPoint} (mountId={existing.Id})",
+                        "VOLUME_MOUNTED",
+                        mountId: existing.Id,
+                        canUnmount: existing.Status is "mounted" or "starting");
+                }
+            }
+            _mounts.Add(active);
+        }
+
         var psi = new ProcessStartInfo
         {
             FileName = exePath,
@@ -172,48 +375,25 @@ public sealed class MountManager : IDisposable
             UseShellExecute = false,
             CreateNoWindow = true,
         };
-        psi.ArgumentList.Add("mount");
-        if (req.ReadOnly) psi.ArgumentList.Add("-ro");
-        if (req.Sync) psi.ArgumentList.Add("-sync");
-        if (req.Discard) psi.ArgumentList.Add("-discard");
-        if (compress != "none")
-        {
-            psi.ArgumentList.Add("-compress");
-            psi.ArgumentList.Add(compress);
-        }
-        if (!string.IsNullOrEmpty(volName))
-        {
-            psi.ArgumentList.Add("-volname");
-            psi.ArgumentList.Add(volName);
-        }
-        psi.ArgumentList.Add("-ready-file");
-        psi.ArgumentList.Add(readyFile);
-        psi.ArgumentList.Add("-stop-file");
-        psi.ArgumentList.Add(stopFile);
-        psi.ArgumentList.Add(string.Join(',', vol.Devices));
-        psi.ArgumentList.Add(mountPoint);
+        foreach (string arg in BuildMountCliArgs(req, vol.Devices, mountPoint, compress, volName, uncPrefix, subvol, readyFile, stopFile))
+            psi.ArgumentList.Add(arg);
 
-        var active = new ActiveMount
+        Process proc;
+        try
         {
-            Id = id,
-            VolumeId = vol.Id,
-            Engine = engine,
-            Devices = [.. vol.Devices],
-            NormalizedDevices = new HashSet<string>(vol.Devices.Select(StateAndJobStore.NormalizeDevicePath), StringComparer.Ordinal),
-            MountPoint = mountPoint,
-            ReadOnly = req.ReadOnly,
-            Sync = req.Sync,
-            Discard = req.Discard,
-            Compress = compress,
-            VolumeName = volName,
-            Status = "starting",
-            StartedAt = DateTime.UtcNow,
-            ReadyFile = readyFile,
-            StopFile = stopFile,
-        };
+            proc = Process.Start(psi)
+                ?? throw new InvalidOperationException($"Failed to start mount process '{exePath}'");
+        }
+        catch (Exception ex)
+        {
+            lock (_lock)
+            {
+                active.Status = "error";
+                active.Error = ex.Message;
+            }
+            throw;
+        }
 
-        var proc = Process.Start(psi)
-            ?? throw new InvalidOperationException($"Failed to start mount process '{exePath}'");
         active.Process = proc;
         active.Pid = proc.Id;
 
@@ -222,20 +402,24 @@ public sealed class MountManager : IDisposable
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
 
-        lock (_lock)
-            _mounts.Add(active);
-
         // Wait up to 15s for -ready-file or early process termination.
         var deadline = DateTime.UtcNow.AddSeconds(15);
         while (DateTime.UtcNow < deadline)
         {
             if (File.Exists(readyFile))
             {
-                string effectiveMp = File.ReadAllText(readyFile).Trim();
+                string rawReady = File.ReadAllText(readyFile);
+                if (!TryParseReadyFilePayload(rawReady, req.ReadOnly, out string effectiveMp, out bool effectiveRo, out string? roReason))
+                {
+                    StopActiveMount(active, throwOnFailure: false, forceKillOnTimeout: true);
+                    throw new InvalidOperationException($"Mount process wrote malformed ready payload: '{rawReady.Trim()}'");
+                }
                 lock (_lock)
                 {
                     if (!string.IsNullOrEmpty(effectiveMp))
                         active.MountPoint = effectiveMp;
+                    active.ReadOnly = effectiveRo;
+                    active.ReadOnlyReason = roReason;
                     active.Status = "mounted";
                 }
                 return active.ToDto();
@@ -256,12 +440,12 @@ public sealed class MountManager : IDisposable
             Thread.Sleep(40);
         }
 
-        // Timed out waiting for ready file -> stop process cleanly.
-        StopActiveMount(active);
+        // Timed out waiting for ready file -> stop process and report timeout.
+        StopActiveMount(active, throwOnFailure: false, forceKillOnTimeout: true);
         throw new TimeoutException($"Timed out waiting for '{engine}' mount at '{mountPoint}' to become ready");
     }
 
-    public MountDto Unmount(string mountId)
+    public MountDto Unmount(string mountId, bool force = false)
     {
         ActiveMount? target;
         lock (_lock)
@@ -271,7 +455,7 @@ public sealed class MountManager : IDisposable
         if (target is null)
             throw new HttpBadRequestException(404, $"Mount '{mountId}' not found", "MOUNT_NOT_FOUND");
 
-        StopActiveMount(target);
+        StopActiveMount(target, throwOnFailure: true, forceKillOnTimeout: force);
         return target.ToDto();
     }
 
@@ -283,11 +467,18 @@ public sealed class MountManager : IDisposable
         foreach (var m in snapshot)
         {
             if (m.Status is "starting" or "mounted" or "stopping")
-                StopActiveMount(m);
+            {
+                try { StopActiveMount(m, throwOnFailure: false, forceKillOnTimeout: true); }
+                catch { }
+            }
         }
     }
 
-    private void StopActiveMount(ActiveMount m)
+    /// <summary>
+    /// Stops an active mount cleanly and verifies subprocess exit code == 0 (unmount-durability).
+    /// Never marks a mount "stopped" after a flush failure, non-zero exit, or forced kill!
+    /// </summary>
+    private void StopActiveMount(ActiveMount m, bool throwOnFailure, bool forceKillOnTimeout)
     {
         lock (_lock)
         {
@@ -303,26 +494,76 @@ public sealed class MountManager : IDisposable
             return;
         }
 
-        try
+        if (!m.Process.HasExited)
         {
-            if (!m.Process.HasExited)
+            try
             {
                 if (!string.IsNullOrEmpty(m.StopFile))
                     File.WriteAllText(m.StopFile, "stop\n");
-                if (!m.Process.WaitForExit(8000))
+            }
+            catch (Exception ex)
+            {
+                lock (_lock)
                 {
-                    try { m.Process.Kill(entireProcessTree: true); } catch { }
-                    m.Process.WaitForExit(2000);
+                    m.Status = "error";
+                    m.Error = $"Failed to signal unmount stop-file: {ex.Message}";
                 }
+                if (throwOnFailure)
+                    throw new HttpBadRequestException(500, m.Error, "UNMOUNT_SIGNAL_FAILED");
+                return;
+            }
+
+            if (!m.Process.WaitForExit(15_000))
+            {
+                if (!forceKillOnTimeout)
+                {
+                    lock (_lock)
+                    {
+                        m.Error = "Mount process did not exit cleanly within 15s; volume lease retained. Pass force=true only for unsafe forced termination.";
+                    }
+                    if (throwOnFailure)
+                        throw new HttpBadRequestException(504, m.Error, "UNMOUNT_TIMEOUT");
+                    return;
+                }
+
+                try { m.Process.Kill(entireProcessTree: true); } catch { }
+                bool exitedAfterKill = m.Process.WaitForExit(3000);
+                TryDeleteFile(m.ReadyFile);
+                TryDeleteFile(m.StopFile);
+                lock (_lock)
+                {
+                    m.Status = exitedAfterKill ? "unclean" : "error";
+                    m.Error = exitedAfterKill
+                        ? "Mount process was forcibly terminated after unmount timeout; data durability is NOT guaranteed."
+                        : "Mount process could not be terminated after unmount timeout.";
+                }
+                if (throwOnFailure)
+                    throw new HttpBadRequestException(500, m.Error, "UNMOUNT_FORCED_UNCLEAN");
+                return;
             }
         }
-        catch { }
-        finally
+
+        int exitCode = m.Process.ExitCode;
+        TryDeleteFile(m.ReadyFile);
+        TryDeleteFile(m.StopFile);
+
+        if (exitCode != 0)
         {
-            TryDeleteFile(m.ReadyFile);
-            TryDeleteFile(m.StopFile);
+            string logs = string.Join('\n', m.SnapshotLogs());
             lock (_lock)
-                m.Status = "stopped";
+            {
+                m.Status = "error";
+                m.Error = $"Mount process exited uncleanly during unmount with code {exitCode}: {logs}";
+            }
+            if (throwOnFailure)
+                throw new HttpBadRequestException(500, m.Error, "UNMOUNT_FAILED");
+            return;
+        }
+
+        lock (_lock)
+        {
+            m.Status = "stopped";
+            m.Error = null;
         }
     }
 

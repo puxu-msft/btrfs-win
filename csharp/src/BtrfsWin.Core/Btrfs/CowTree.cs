@@ -44,11 +44,52 @@ internal sealed class CowTree
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal TreeNode ReadNode(ulong bytenr)
+    internal TreeNode ReadNode(ulong bytenr, ulong expectedGen = 0)
     {
         if (Tx.DirtyNodes.TryGetValue(bytenr, out var dirty))
+        {
+            if (expectedGen != 0 && dirty.Header.Generation != expectedGen)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: dirty node 0x{bytenr:x} generation mismatch (got {dirty.Header.Generation}, want {expectedGen})");
             return dirty;
-        return Tx.Fs.ReadNodeSnap(Tx.BaseSnap, bytenr);
+        }
+        return Tx.Fs.ReadNodeSnap(Tx.BaseSnap, bytenr, expectedGen);
+    }
+
+    /// <summary>
+    /// Verifies that the entire root-to-leaf path for <paramref name="target"/> in this subvolume tree is
+    /// exclusively owned (not shared with any snapshot at any level) before permitting in-place NOCOW overwrite.
+    /// </summary>
+    public bool IsLeafPathExclusive(DiskKey target)
+    {
+        ulong cur = Root;
+        ulong expectedGen = 0;
+        while (true)
+        {
+            var node = ReadNode(cur, expectedGen);
+            if (node.Header.Owner != Owner)
+                return false;
+
+            if (node.Header.Generation != Tx.Gen)
+            {
+                if (node.Header.Generation <= RootLastSnapshot)
+                    return false;
+                var (refs, fullBackref, _) = Tx.InspectTreeExtent(node.Header.Bytenr);
+                if (refs != 1 || fullBackref)
+                    return false;
+            }
+
+            if (node.Header.Level == 0)
+                return true;
+
+            var ptrs = CollectionsMarshal.AsSpan(node.KeyPtrs);
+            if (ptrs.Length == 0)
+                return false;
+            int childIdx = BtrfsFileSystem.UpperBoundKeyPtrs(ptrs, target) - 1;
+            if (childIdx < 0)
+                return false;
+            cur = ptrs[childIdx].BlockPtr;
+            expectedGen = ptrs[childIdx].Generation;
+        }
     }
 
     private TreeNode CowNode(ulong bytenr)
@@ -233,9 +274,10 @@ internal sealed class CowTree
     public bool TryGet(DiskKey target, out LeafItem result)
     {
         ulong cur = Root;
+        ulong expectedGen = 0;
         while (true)
         {
-            var node = ReadNode(cur);
+            var node = ReadNode(cur, expectedGen);
             if (node.Header.Level == 0)
             {
                 var items = CollectionsMarshal.AsSpan(node.Items);
@@ -261,17 +303,18 @@ internal sealed class CowTree
                 return false;
             }
             cur = ptrs[childIdx].BlockPtr;
+            expectedGen = ptrs[childIdx].Generation;
         }
     }
 
     public bool TrySearchLower(DiskKey target, out LeafItem result)
     {
-        return SearchLowerNode(Root, target, out result);
+        return SearchLowerNode(Root, 0, target, out result);
     }
 
-    private bool SearchLowerNode(ulong bytenr, DiskKey target, out LeafItem result)
+    private bool SearchLowerNode(ulong bytenr, ulong expectedGen, DiskKey target, out LeafItem result)
     {
-        var node = ReadNode(bytenr);
+        var node = ReadNode(bytenr, expectedGen);
         if (node.Header.Level == 0)
         {
             var items = CollectionsMarshal.AsSpan(node.Items);
@@ -298,7 +341,7 @@ internal sealed class CowTree
         }
         for (int i = childIdx; i >= 0; i--)
         {
-            if (SearchLowerNode(ptrs[i].BlockPtr, target, out result))
+            if (SearchLowerNode(ptrs[i].BlockPtr, ptrs[i].Generation, target, out result))
                 return true;
         }
         result = default;
@@ -307,12 +350,12 @@ internal sealed class CowTree
 
     public void ScanRange(DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor)
     {
-        ScanRangeNode(Root, minKey, maxKey, visitor);
+        ScanRangeNode(Root, 0, minKey, maxKey, visitor);
     }
 
-    private bool ScanRangeNode(ulong bytenr, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor)
+    private bool ScanRangeNode(ulong bytenr, ulong expectedGen, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor)
     {
-        var node = ReadNode(bytenr);
+        var node = ReadNode(bytenr, expectedGen);
         if (node.Header.Level == 0)
         {
             var items = node.Items;
@@ -338,7 +381,7 @@ internal sealed class CowTree
         {
             if (ptrs[i].Key.CompareTo(maxKey) > 0)
                 return false;
-            if (!ScanRangeNode(ptrs[i].BlockPtr, minKey, maxKey, visitor))
+            if (!ScanRangeNode(ptrs[i].BlockPtr, ptrs[i].Generation, minKey, maxKey, visitor))
                 return false;
         }
         return true;
@@ -455,9 +498,9 @@ internal sealed class CowTree
         while (rootNode.Header.Level > 0 && rootNode.KeyPtrs.Count == 1)
         {
             ulong childBytenr = rootNode.KeyPtrs[0].BlockPtr;
-            var childNode = ReadNode(childBytenr);
-            // Subvolume root blocks must ALWAYS be exclusive (Refs == 1, Owner == Owner, !FULL_BACKREF).
-            if (MightNodeBeShared(childNode))
+            var childNode = ReadNode(childBytenr, rootNode.KeyPtrs[0].Generation);
+            // Promoted root MUST match Tx.Gen (COW-ROOT-GENERATION) and be exclusively owned.
+            if (childNode.Header.Generation != Tx.Gen || MightNodeBeShared(childNode))
                 childNode = CowNode(childBytenr);
             FreeNode(rootNode);
             rootNode = childNode;

@@ -32,6 +32,32 @@ internal readonly record struct DelayedRef(
 internal readonly record struct CsumWrite(ulong Logical, byte[] Csums);
 internal readonly record struct RstWrite(ulong Logical, ulong Length, byte[] Raw);
 
+internal sealed class TxSavepoint
+{
+    public required ChunkMap ActiveChunks { get; init; }
+    public required Dictionary<ulong, TreeNode> DirtyNodes { get; init; }
+    public required Dictionary<ulong, (ulong Root, byte Level, ulong BytesUsed, ulong LastSnap, bool Dirty)> TreeStates { get; init; }
+    public required int DelayedRefsCount { get; init; }
+    public required int CsumWritesCount { get; init; }
+    public required int CsumRemovesCount { get; init; }
+    public required int RstWritesCount { get; init; }
+    public required int RstRemovesCount { get; init; }
+    public required int FreedDiscardCount { get; init; }
+    public required bool ChunkTreeDirty { get; init; }
+    public required ulong ExtraIncompatFlags { get; init; }
+    public required ulong ExtraCompatRoFlags { get; init; }
+    public required ulong? UpdatedDefaultSubvol { get; init; }
+    public required bool ClearLogRoot { get; init; }
+    public required bool UuidTreeDirty { get; init; }
+    public required Dictionary<ulong, long>? QuotaDeltas { get; init; }
+    public required Dictionary<ulong, DevItem> DevItems { get; init; }
+    public required Dictionary<ulong, RootItem> UpdatedRoots { get; init; }
+    public required HashSet<ulong> RemovedSubvols { get; init; }
+    public required int AddedSubvolLinksCount { get; init; }
+    public required int RemovedSubvolLinksCount { get; init; }
+    public required SpaceAllocatorSnapshot AllocSnap { get; init; }
+}
+
 [SkipLocalsInit]
 internal sealed class BtrfsTransaction
 {
@@ -40,6 +66,7 @@ internal sealed class BtrfsTransaction
     public ulong Gen { get; }
     public SpaceAllocator Alloc { get; }
     public ChunkMap ActiveChunks { get; private set; }
+    public bool SuperblockPublishStarted { get; private set; }
     public Dictionary<ulong, TreeNode> DirtyNodes { get; } = [];
     public HashSet<ulong> LastOpTouchedNodes { get; } = [];
     public Dictionary<ulong, CowTree> Trees { get; } = [];
@@ -110,6 +137,118 @@ internal sealed class BtrfsTransaction
 
     public void RecordSubvolLinkRemoved(BtrfsFileSystem.SubvolLinkKey key) =>
         _removedSubvolLinks.Add(key);
+
+    /// <summary>
+    /// Captures a complete per-operation savepoint of this transaction and its space allocator so a failing
+    /// operation can be rolled back cleanly without losing previously confirmed operations in a shared batch.
+    /// </summary>
+    public TxSavepoint CreateSavepoint()
+    {
+        var dirtyCopy = new Dictionary<ulong, TreeNode>(DirtyNodes.Count);
+        foreach (var (k, v) in DirtyNodes)
+            dirtyCopy[k] = v.Clone();
+
+        var treeStates = new Dictionary<ulong, (ulong, byte, ulong, ulong, bool)>(Trees.Count);
+        foreach (var (owner, ct) in Trees)
+            treeStates[owner] = (ct.Root, ct.Level, ct.BytesUsed, ct.RootLastSnapshot, ct.Dirty);
+
+        var devCopy = new Dictionary<ulong, DevItem>(_devItems.Count);
+        foreach (var (id, di) in _devItems)
+            devCopy[id] = di.Clone();
+
+        return new TxSavepoint
+        {
+            ActiveChunks = ReferenceEquals(ActiveChunks, BaseSnap.ChunksMap) ? ActiveChunks : ActiveChunks.Clone(),
+            DirtyNodes = dirtyCopy,
+            TreeStates = treeStates,
+            DelayedRefsCount = DelayedRefs.Count,
+            CsumWritesCount = CsumWrites.Count,
+            CsumRemovesCount = CsumRemoves.Count,
+            RstWritesCount = RstWrites.Count,
+            RstRemovesCount = RstRemoves.Count,
+            FreedDiscardCount = FreedDataForDiscard.Count,
+            ChunkTreeDirty = ChunkTreeDirty,
+            ExtraIncompatFlags = ExtraIncompatFlags,
+            ExtraCompatRoFlags = ExtraCompatRoFlags,
+            UpdatedDefaultSubvol = UpdatedDefaultSubvol,
+            ClearLogRoot = ClearLogRoot,
+            UuidTreeDirty = UuidTreeDirty,
+            QuotaDeltas = QuotaDeltas is not null ? new Dictionary<ulong, long>(QuotaDeltas) : null,
+            DevItems = devCopy,
+            UpdatedRoots = new Dictionary<ulong, RootItem>(_updatedRoots),
+            RemovedSubvols = [.. _removedSubvols],
+            AddedSubvolLinksCount = _addedSubvolLinks.Count,
+            RemovedSubvolLinksCount = _removedSubvolLinks.Count,
+            AllocSnap = Alloc.CreateSnapshot(),
+        };
+    }
+
+    public void RestoreSavepoint(TxSavepoint sp)
+    {
+        ActiveChunks = sp.ActiveChunks;
+        DirtyNodes.Clear();
+        foreach (var (k, v) in sp.DirtyNodes)
+            DirtyNodes[k] = v;
+        LastOpTouchedNodes.Clear();
+
+        foreach (ulong owner in Trees.Keys.ToArray())
+        {
+            if (!sp.TreeStates.ContainsKey(owner))
+                Trees.Remove(owner);
+        }
+        foreach (var (owner, st) in sp.TreeStates)
+        {
+            if (Trees.TryGetValue(owner, out var ct))
+            {
+                ct.Root = st.Root;
+                ct.Level = st.Level;
+                ct.BytesUsed = st.BytesUsed;
+                ct.RootLastSnapshot = st.LastSnap;
+                ct.Dirty = st.Dirty;
+            }
+            else
+            {
+                Trees[owner] = new CowTree(this, owner, st.Root, st.Level, st.BytesUsed, st.LastSnap) { Dirty = st.Dirty };
+            }
+        }
+
+        if (DelayedRefs.Count > sp.DelayedRefsCount)
+            DelayedRefs.RemoveRange(sp.DelayedRefsCount, DelayedRefs.Count - sp.DelayedRefsCount);
+        if (CsumWrites.Count > sp.CsumWritesCount)
+            CsumWrites.RemoveRange(sp.CsumWritesCount, CsumWrites.Count - sp.CsumWritesCount);
+        if (CsumRemoves.Count > sp.CsumRemovesCount)
+            CsumRemoves.RemoveRange(sp.CsumRemovesCount, CsumRemoves.Count - sp.CsumRemovesCount);
+        if (RstWrites.Count > sp.RstWritesCount)
+            RstWrites.RemoveRange(sp.RstWritesCount, RstWrites.Count - sp.RstWritesCount);
+        if (RstRemoves.Count > sp.RstRemovesCount)
+            RstRemoves.RemoveRange(sp.RstRemovesCount, RstRemoves.Count - sp.RstRemovesCount);
+        if (FreedDataForDiscard.Count > sp.FreedDiscardCount)
+            FreedDataForDiscard.RemoveRange(sp.FreedDiscardCount, FreedDataForDiscard.Count - sp.FreedDiscardCount);
+
+        ChunkTreeDirty = sp.ChunkTreeDirty;
+        ExtraIncompatFlags = sp.ExtraIncompatFlags;
+        ExtraCompatRoFlags = sp.ExtraCompatRoFlags;
+        UpdatedDefaultSubvol = sp.UpdatedDefaultSubvol;
+        ClearLogRoot = sp.ClearLogRoot;
+        UuidTreeDirty = sp.UuidTreeDirty;
+        QuotaDeltas = sp.QuotaDeltas is not null ? new Dictionary<ulong, long>(sp.QuotaDeltas) : null;
+
+        _devItems.Clear();
+        foreach (var (id, di) in sp.DevItems)
+            _devItems[id] = di;
+        _updatedRoots.Clear();
+        foreach (var (id, ri) in sp.UpdatedRoots)
+            _updatedRoots[id] = ri;
+        _removedSubvols.Clear();
+        foreach (ulong id in sp.RemovedSubvols)
+            _removedSubvols.Add(id);
+        if (_addedSubvolLinks.Count > sp.AddedSubvolLinksCount)
+            _addedSubvolLinks.RemoveRange(sp.AddedSubvolLinksCount, _addedSubvolLinks.Count - sp.AddedSubvolLinksCount);
+        if (_removedSubvolLinks.Count > sp.RemovedSubvolLinksCount)
+            _removedSubvolLinks.RemoveRange(sp.RemovedSubvolLinksCount, _removedSubvolLinks.Count - sp.RemovedSubvolLinksCount);
+
+        Alloc.RestoreSnapshot(sp.AllocSnap);
+    }
 
     public BtrfsTransaction(BtrfsFileSystem fs, FsSnapshot baseSnap, SpaceAllocator alloc)
     {
@@ -422,14 +561,12 @@ internal sealed class BtrfsTransaction
         if (!BaseSnap.HasRaidStripeTree)
             return;
         var chunk = ActiveChunks.FindChunk(logical, length);
-        if ((chunk.Type & BtrfsConstants.BlockGroupData) == 0)
+        // RST-WIRE-LAYOUT: Linux RAID_STRIPE_TREE applies only to non-mixed DATA chunks with a RAID/DUP profile.
+        if ((chunk.Type & BtrfsConstants.BlockGroupData) == 0 ||
+            (chunk.Type & BtrfsConstants.BlockGroupMetadata) != 0)
             return;
         ulong profile = chunk.Type & BtrfsConstants.BlockGroupProfileMask;
-        if (profile == 0) // SINGLE has no RAID_STRIPE_TREE encoding
-            return;
-
-        byte enc = BtrfsOptions.ProfileToStripeEncoding(profile);
-        if (enc == 0)
+        if (profile == 0) // SINGLE has no RAID_STRIPE_TREE entries
             return;
 
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
@@ -440,7 +577,7 @@ internal sealed class BtrfsTransaction
             var strides = new RaidStride[count];
             for (int i = 0; i < count; i++)
                 strides[i] = new RaidStride(reps[i].DevId, (ulong)reps[i].PhysOffset);
-            var se = new StripeExtent { Encoding = enc, Strides = strides };
+            var se = new StripeExtent { Strides = strides };
             RstWrites.Add(new RstWrite(logical + pos, segLen, se.Marshal()));
             pos += segLen;
         }
@@ -867,6 +1004,21 @@ internal sealed class BtrfsTransaction
     }
 
     /// <summary>
+    /// Updates a member device's DEV_ITEM.BytesUsed in CHUNK_TREE (and consequently all member superblocks on commit).
+    /// </summary>
+    public void RepairDevItemBytesUsed(ulong devId, ulong expectedBytesUsed)
+    {
+        if (!_devItems.TryGetValue(devId, out var devItem))
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: missing DEV_ITEM for devid={devId}");
+        devItem.BytesUsed = expectedBytesUsed;
+        var devBuf = new byte[BtrfsConstants.DevItemSize];
+        devItem.WriteTo(devBuf);
+        Tree(BtrfsConstants.ChunkTreeObjectId).Put(
+            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, devId),
+            devBuf);
+    }
+
+    /// <summary>
     /// Removes a completely empty block group and its underlying CHUNK_ITEM, DEV_EXTENTs, FREE_SPACE_* items,
     /// and updates every affected member device's DEV_ITEM.BytesUsed (used by online balance).
     /// </summary>
@@ -1087,9 +1239,9 @@ internal sealed class BtrfsTransaction
             Fs.NodeCache.Put(bytenr, node, 1);
         }
 
-        // 4. Optional pre-superblock barrier sync across ALL member devices.
-        if (syncToDisk)
-            Fs.Devices.SyncAll();
+        // 4. Mandatory COW pre-superblock durability barrier across ALL member devices.
+        // Never publish superblock roots before all referenced data extents and tree blocks are durable.
+        Fs.Devices.SyncAll();
 
         // 5. Prepare and write updated superblock mirrors for EVERY member device (each with its own DevItem!).
         var newSb = BaseSnap.Sb.Clone();
@@ -1123,6 +1275,7 @@ internal sealed class BtrfsTransaction
 
         UpdateSuperRoots(newSb);
 
+        SuperblockPublishStarted = true;
         foreach (var member in Fs.Devices.Members)
         {
             var devSb = newSb.Clone();
@@ -1137,15 +1290,13 @@ internal sealed class BtrfsTransaction
             }
         }
 
-        // 6. Optional post-superblock barrier sync across ALL member devices.
-        if (syncToDisk)
-            Fs.Devices.SyncAll();
+        // 6. Mandatory post-superblock durability barrier across ALL member devices before releasing pinned ranges or discarding!
+        Fs.Devices.SyncAll();
 
-        // 6b. Optional post-commit safe discard/TRIM of freed data ranges when mounted with -discard.
+        // 6b. Enqueue freed data ranges for safe post-commit discard ONLY once no older reader holds a snapshot lease.
         if (Fs.Options.DiscardOnFree && FreedDataForDiscard.Count > 0)
         {
-            foreach (var (logOff, logLen) in FreedDataForDiscard)
-                Fs.TryDiscardLogicalRangeSafe(ActiveChunks, logOff, logLen);
+            Fs.EnqueueDeferredDiscards(Gen, ActiveChunks, FreedDataForDiscard);
             FreedDataForDiscard.Clear();
         }
 
@@ -1230,7 +1381,9 @@ internal sealed class BtrfsTransaction
         foreach (var (id, di) in _devItems)
             nextDevItems[id] = di.Clone();
 
-        Alloc.OnCommitSucceeded();
+        ulong minReaderGen = Fs.MinActiveReaderGeneration();
+        Alloc.OnCommitSucceeded(minReaderGen);
+        Fs.FlushEligibleDiscardsLocked(minReaderGen);
 
         return new FsSnapshot
         {
@@ -1467,7 +1620,7 @@ internal sealed class BtrfsTransaction
                     {
                         extTree.Delete(key);
                         writtenFirstKey.Remove(r.Bytenr);
-                        Alloc.FreeRange(r.Bytenr, nodeSize, pin: r.OrigGen < Gen);
+                        Alloc.FreeRange(r.Bytenr, nodeSize, pin: r.OrigGen < Gen, freedAtGen: Gen);
                         if (squota && ei.Generation >= squotaEnableGen)
                         {
                             ulong treeOwner = DirtyNodes.TryGetValue(r.Bytenr, out var dn)
@@ -1693,7 +1846,7 @@ internal sealed class BtrfsTransaction
                     else
                     {
                         extTree.Delete(key);
-                        Alloc.FreeRange(r.Bytenr, r.Length, pin: ei.Generation < Gen);
+                        Alloc.FreeRange(r.Bytenr, r.Length, pin: ei.Generation < Gen, freedAtGen: Gen);
                         CsumRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));
                         if (BaseSnap.HasRaidStripeTree)
                             RstRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));
@@ -1764,7 +1917,7 @@ internal sealed class BtrfsTransaction
                     else
                     {
                         extTree.Delete(key);
-                        Alloc.FreeRange(r.Bytenr, r.Length, pin: ei.Generation < Gen);
+                        Alloc.FreeRange(r.Bytenr, r.Length, pin: ei.Generation < Gen, freedAtGen: Gen);
                         CsumRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));
                         if (BaseSnap.HasRaidStripeTree)
                             RstRemoves.Add(new ByteInterval(r.Bytenr, r.Bytenr + r.Length));

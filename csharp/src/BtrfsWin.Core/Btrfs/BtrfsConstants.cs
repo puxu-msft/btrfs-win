@@ -31,6 +31,7 @@ public static class BtrfsConstants
     public const ulong FirstFreeObjectId = 256;
     public const ulong LastFreeObjectId = unchecked((ulong)-256L); // 0xffffffffffffff00
 
+    public const ulong OrphanObjectId = unchecked((ulong)-5L); // 0xfffffffffffffffb
     public const ulong ExtentCsumObjectId = unchecked((ulong)-10L);
     public const ulong FreeSpaceObjectId = unchecked((ulong)-11L);
 
@@ -145,6 +146,12 @@ public static class BtrfsConstants
     public const ulong CompatRoVerity = 1UL << 2;
     public const ulong CompatRoBlockGroupTree = 1UL << 3;
 
+    public const ulong SupportedCompatRoFlags =
+        CompatRoFreeSpaceTree |
+        CompatRoFreeSpaceTreeValid |
+        CompatRoVerity |
+        CompatRoBlockGroupTree;
+
     // Superblock incompat_flags
     public const ulong IncompatMixedBackref = 1UL << 0;
     public const ulong IncompatDefaultSubvol = 1UL << 1;
@@ -162,6 +169,21 @@ public static class BtrfsConstants
     public const ulong IncompatExtentTreeV2 = 1UL << 13;
     public const ulong IncompatRaidStripeTree = 1UL << 14;
     public const ulong IncompatSimpleQuota = 1UL << 16;
+
+    public const ulong SupportedIncompatFlags =
+        IncompatMixedBackref |
+        IncompatDefaultSubvol |
+        IncompatMixedGroups |
+        IncompatCompressLzo |
+        IncompatCompressZstd |
+        IncompatBigMetadata |
+        IncompatExtendedIref |
+        IncompatSkinnyMetadata |
+        IncompatNoHoles |
+        IncompatMetadataUuid |
+        IncompatRaid1C34 |
+        IncompatRaidStripeTree |
+        IncompatSimpleQuota;
 
     // Header / superblock flags
     public const ulong HeaderFlagWritten = 1UL << 0;
