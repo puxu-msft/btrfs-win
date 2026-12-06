@@ -80,6 +80,25 @@ type RegisterVolumeRequest struct {
 	ScanDir string   `json:"scanDir"`
 }
 
+type ProbeVolumeRequest struct {
+	Path string `json:"path"`
+}
+
+type ProbePartitionInfo struct {
+	Index       int    `json:"index"`
+	StartOffset int64  `json:"startOffset"`
+	Length      int64  `json:"length"`
+	IsBtrfs     bool   `json:"isBtrfs"`
+	Name        string `json:"name"`
+	Label       string `json:"label"`
+	FSID        string `json:"fsid"`
+}
+
+type ProbeVolumeResponse struct {
+	Scheme     string               `json:"scheme"`
+	Partitions []ProbePartitionInfo `json:"partitions"`
+}
+
 type CreateVolumeRequest struct {
 	Name        string   `json:"name"`
 	Kind        string   `json:"kind"` // image | vhdx | physical
@@ -101,8 +120,9 @@ type CreateVolumeRequest struct {
 }
 
 type CreateVolumeResponse struct {
-	Volume VolumeSummary `json:"volume"`
-	Mount  *MountInfo    `json:"mount,omitempty"`
+	Volume     VolumeSummary `json:"volume"`
+	Mount      *MountInfo    `json:"mount,omitempty"`
+	MountError string        `json:"mountError,omitempty"`
 }
 
 type SuperblockInfo struct {
@@ -188,32 +208,48 @@ type VolumeInspect struct {
 // --- Mounts, Files, Operations, Send/Receive, Jobs ---
 
 type MountInfo struct {
-	ID         string   `json:"id"`
-	VolumeID   string   `json:"volumeId"`
-	Devices    []string `json:"devices"`
-	MountPoint string   `json:"mountPoint"`
-	Engine     string   `json:"engine"`
-	ReadOnly   bool     `json:"readOnly"`
-	Sync       bool     `json:"sync"`
-	Compress   string   `json:"compress"`
-	Discard    bool     `json:"discard"`
-	VolName    string   `json:"volName"`
-	PID        int      `json:"pid"`
-	StartedAt  string   `json:"startedAt"`
-	Status     string   `json:"status"` // mounting | mounted | stopping | stopped | error
-	Logs       []string `json:"logs"`
+	ID            string   `json:"id"`
+	VolumeID      string   `json:"volumeId"`
+	Devices       []string `json:"devices"`
+	MountPoint    string   `json:"mountPoint"`
+	UncPrefix     string   `json:"uncPrefix,omitempty"`
+	Subvol        string   `json:"subvol,omitempty"`
+	Part           int      `json:"part,omitempty"`
+	Engine         string   `json:"engine"`
+	ReadOnly       bool     `json:"readOnly"`
+	ReadOnlyForced bool     `json:"readOnlyForced,omitempty"`
+	ReadOnlyReason string   `json:"readOnlyReason,omitempty"`
+	Sync           bool     `json:"sync"`
+	Compress       string   `json:"compress"`
+	Discard        bool     `json:"discard"`
+	HideDotFiles   bool     `json:"hideDotFiles,omitempty"`
+	CaseSensitive  bool     `json:"caseSensitive,omitempty"`
+	EnableStreams  bool     `json:"enableStreams,omitempty"`
+	EnableAcl      bool     `json:"enableAcl,omitempty"`
+	VolName        string   `json:"volName"`
+	PID            int      `json:"pid"`
+	StartedAt     string   `json:"startedAt"`
+	Status        string   `json:"status"` // mounting | mounted | stopping | stopped | error
+	Logs          []string `json:"logs"`
 }
 
 type MountRequest struct {
-	VolumeID   string   `json:"volumeId"`
-	Devices    []string `json:"devices"`
-	MountPoint string   `json:"mountPoint"`
-	Engine     string   `json:"engine"`
-	ReadOnly   bool     `json:"readOnly"`
-	Sync       bool     `json:"sync"`
-	Compress   string   `json:"compress"`
-	Discard    bool     `json:"discard"`
-	VolName    string   `json:"volName"`
+	VolumeID      string   `json:"volumeId"`
+	Devices       []string `json:"devices"`
+	MountPoint    string   `json:"mountPoint"`
+	UncPrefix     string   `json:"uncPrefix,omitempty"`
+	Subvol        string   `json:"subvol,omitempty"`
+	Part          int      `json:"part,omitempty"`
+	Engine        string   `json:"engine"`
+	ReadOnly      bool     `json:"readOnly"`
+	Sync          bool     `json:"sync"`
+	Compress      string   `json:"compress"`
+	Discard       bool     `json:"discard"`
+	HideDotFiles  bool     `json:"hideDotFiles,omitempty"`
+	CaseSensitive bool     `json:"caseSensitive,omitempty"`
+	EnableStreams bool     `json:"enableStreams,omitempty"`
+	EnableAcl     bool     `json:"enableAcl,omitempty"`
+	VolName       string   `json:"volName"`
 }
 
 type OpResult struct {
@@ -281,6 +317,24 @@ type JobRecord struct {
 }
 
 type APIErrorPayload struct {
+	Error      string `json:"error"`
+	Code       string `json:"code,omitempty"`
+	MountID    string `json:"mountId,omitempty"`
+	CanUnmount bool   `json:"canUnmount,omitempty"`
+}
+
+type DeleteVolumeFileFailure struct {
+	Path  string `json:"path"`
 	Error string `json:"error"`
-	Code  string `json:"code,omitempty"`
+}
+
+type DeleteVolumeResponse struct {
+	OK           bool                      `json:"ok"`
+	Deleted      bool                      `json:"deleted"`
+	ID           string                    `json:"id"`
+	FilesDeleted bool                      `json:"filesDeleted"`
+	DeletedFiles []string                  `json:"deletedFiles"`
+	FailedFiles  []DeleteVolumeFileFailure `json:"failedFiles"`
+	Error        string                    `json:"error,omitempty"`
+	Code         string                    `json:"code,omitempty"`
 }

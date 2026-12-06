@@ -10,11 +10,16 @@ import (
 )
 
 type MountOptions struct {
-	MountPoint string
-	VolumeName string
-	ReadOnly   bool
-	SyncMode   bool
-	DebugLog   bool
+	MountPoint    string
+	UncPrefix     string
+	VolumeName    string
+	ReadOnly      bool
+	SyncMode      bool
+	HideDotFiles  bool
+	CaseSensitive bool
+	EnableStreams bool
+	EnableACL     bool
+	DebugLog      bool
 }
 
 type Host struct{}
@@ -25,4 +30,4 @@ func Mount(_ *btrfs.FS, _ blockdev.Device, _ MountOptions) (*Host, error) {
 
 func (h *Host) MountPoint() string { return "" }
 func (h *Host) Wait()              {}
-func (h *Host) Stop()              {}
+func (h *Host) Stop() error { return nil }

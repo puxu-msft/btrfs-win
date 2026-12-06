@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -29,14 +30,17 @@ func (b *windowsBackend) IsAdmin() bool {
 	return token.IsElevated()
 }
 
-func runEncodedPowerShell(ctx context.Context, script string) ([]byte, error) {
+func runEncodedPowerShell(ctx context.Context, script string, extraEnv ...string) ([]byte, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
+		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
 		defer cancel()
 	}
 	encoded := EncodePowerShellCommand(script)
 	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -86,7 +90,7 @@ func (b *windowsBackend) ApplyExclusion(ctx context.Context, action, kind, targe
 			Err:        err,
 		}
 	}
-	if _, err := runEncodedPowerShell(ctx, script); err != nil {
+	if _, err := runEncodedPowerShell(ctx, script, DefenderTargetEnvVar+"="+target); err != nil {
 		return &Error{
 			Code:       CodeDefenderFailed,
 			HTTPStatus: http.StatusInternalServerError,

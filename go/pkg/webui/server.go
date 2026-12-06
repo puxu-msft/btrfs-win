@@ -1,10 +1,11 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -31,6 +32,7 @@ type Config struct {
 type Server struct {
 	cfg       Config
 	store     *Store
+	leases    *VolumeLeaseManager
 	mounts    *MountManager
 	defender  *defender.Manager
 	mux       *http.ServeMux
@@ -51,10 +53,12 @@ func NewServer(cfg Config) (*Server, error) {
 	if defMgr == nil {
 		defMgr = defender.DefaultManager()
 	}
+	leases := NewVolumeLeaseManager()
 	s := &Server{
 		cfg:      cfg,
 		store:    store,
-		mounts:   NewMountManager(),
+		leases:   leases,
+		mounts:   NewMountManager(leases),
 		defender: defMgr,
 		mux:      http.NewServeMux(),
 	}
@@ -96,6 +100,7 @@ func (s *Server) registerRoutes() {
 
 	// Volumes registry & creation & inspection
 	s.mux.HandleFunc("GET /api/v1/volumes", s.handleListVolumes)
+	s.mux.HandleFunc("POST /api/v1/volumes/probe", s.handleProbeVolume)
 	s.mux.HandleFunc("POST /api/v1/volumes/register", s.handleRegisterVolumes)
 	s.mux.HandleFunc("POST /api/v1/volumes/create", s.handleCreateVolume)
 	s.mux.HandleFunc("DELETE /api/v1/volumes/{id}", s.handleDeleteVolume)
@@ -119,6 +124,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/balance", s.handleOpBalance)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/discard", s.handleOpDiscard)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/verify", s.handleOpVerify)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/check", s.handleOpCheck)
 
 	// Quota (squota)
 	s.mux.HandleFunc("GET /api/v1/volumes/{id}/quota", s.handleGetQuota)
@@ -166,16 +172,48 @@ func writeAPIError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, APIErrorPayload{Error: msg, Code: code})
 }
 
+const maxJSONBodyBytes int64 = 4 << 20 // 4 MiB cap on control-plane JSON payloads
+
 func decodeJSON(r *http.Request, dst any) error {
+	return decodeJSONImpl(r, dst, false)
+}
+
+// decodeOptionalJSONStrict allows an empty request body (keeping zero defaults) while strictly
+// rejecting malformed JSON or wrong field types (WEB-CHECK-BODY).
+func decodeOptionalJSONStrict(r *http.Request, dst any) error {
+	return decodeJSONImpl(r, dst, true)
+}
+
+func decodeJSONImpl(r *http.Request, dst any, allowEmpty bool) error {
 	if r.Body == nil {
-		return nil
-	}
-	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, context.Canceled) {
-			return err
+		if allowEmpty {
+			return nil
 		}
+		return fmt.Errorf("empty request body")
+	}
+	limited := io.LimitReader(r.Body, maxJSONBodyBytes+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > maxJSONBodyBytes {
+		return fmt.Errorf("JSON request body exceeds %d bytes", maxJSONBodyBytes)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if allowEmpty {
+			return nil
+		}
+		return fmt.Errorf("empty request body")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	// Reject trailing garbage after the first JSON value.
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return fmt.Errorf("unexpected trailing tokens in JSON body")
 	}
 	return nil
 }
@@ -191,12 +229,56 @@ func (s *Server) requireVolume(w http.ResponseWriter, r *http.Request) (VolumeRe
 	return rec, true
 }
 
-// requireNotMounted enforces double-write protection: returns HTTP 409 Conflict with code VOLUME_MOUNTED.
+// writeMountConflict writes HTTP 409 Conflict with live mountId and canUnmount metadata (mounted-retry-stale-id).
+func writeMountConflict(w http.ResponseWriter, volName, mountID, mountPoint, engine string, canUnmount bool) {
+	msg := fmt.Sprintf("volume %q is currently mounted (mountId=%s); unmount first before offline write operations", volName, mountID)
+	if mountPoint != "" {
+		msg = fmt.Sprintf("volume %q is currently mounted at %s (engine=%s, mountId=%s); unmount first before offline write operations",
+			volName, mountPoint, engine, mountID)
+	}
+	writeJSON(w, http.StatusConflict, struct {
+		Error      string `json:"error"`
+		Code       string `json:"code"`
+		MountID    string `json:"mountId"`
+		CanUnmount bool   `json:"canUnmount"`
+	}{
+		Error:      msg,
+		Code:       "VOLUME_MOUNTED",
+		MountID:    mountID,
+		CanUnmount: canUnmount,
+	})
+}
+
+// acquireVolumeWriteLease atomically enforces mutual exclusion against active mounts AND
+// concurrent offline RW operations (WEB-VOLUME-LEASE + mounted-retry-stale-id).
+func (s *Server) acquireVolumeWriteLease(w http.ResponseWriter, vol VolumeRecord, opName string) (func(), bool) {
+	if m, active := s.mounts.ActiveForVolume(vol.ID, vol.Devices); active {
+		canUnmount := m.Status == "mounted" || m.Status == "mounting"
+		writeMountConflict(w, vol.Name, m.ID, m.MountPoint, m.Engine, canUnmount)
+		return nil, false
+	}
+	release, conflict, ok := s.leases.AcquireOp(opName, vol.Devices, 0)
+	if !ok {
+		if conflict != nil && conflict.IsMount {
+			writeMountConflict(w, vol.Name, conflict.MountID, "", "", conflict.CanUnmount)
+			return nil, false
+		}
+		holder := "another operation"
+		if conflict != nil && conflict.Holder != "" {
+			holder = conflict.Holder
+		}
+		writeAPIError(w, http.StatusConflict, "VOLUME_BUSY",
+			fmt.Sprintf("volume %q is currently busy (%s); retry after completion", vol.Name, holder))
+		return nil, false
+	}
+	return release, true
+}
+
+// requireNotMounted checks whether vol is currently mounted (legacy wrapper used where lease is acquired in callee).
 func (s *Server) requireNotMounted(w http.ResponseWriter, vol VolumeRecord) bool {
 	if m, active := s.mounts.ActiveForVolume(vol.ID, vol.Devices); active {
-		writeAPIError(w, http.StatusConflict, "VOLUME_MOUNTED",
-			fmt.Sprintf("volume %q is currently mounted at %s (engine=%s, mountId=%s); unmount first before offline write operations",
-				vol.Name, m.MountPoint, m.Engine, m.ID))
+		canUnmount := m.Status == "mounted" || m.Status == "mounting"
+		writeMountConflict(w, vol.Name, m.ID, m.MountPoint, m.Engine, canUnmount)
 		return false
 	}
 	return true

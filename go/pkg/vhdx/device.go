@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 
@@ -137,20 +139,25 @@ type Device struct {
 	leaveAlloc  bool
 
 	// Header state for GUID rotation and metadata log management.
-	headerBuf        [4096]byte
-	headerSeq        uint64
+	headerBuf       [4096]byte
+	headerSeq       uint64
 	activeHeaderSlot int // 0 -> 0x10000, 1 -> 0x20000
-	fileWriteGUID    [16]byte
-	dataWriteGUID    [16]byte
-	logGUID          [16]byte
-	logVersion       uint16
-	logOffset        uint64
-	logLength        uint32
-	writeGUIDRotated bool
-	logReplayed      bool
+	fileWriteGUID   [16]byte
+	dataWriteGUID   [16]byte
+	logGUID         [16]byte
+	logVersion      uint16
+	logOffset       uint64
+	logLength       uint32
+	fileGUIDRotated bool
+	dataGUIDRotated bool
+	logReplayed     bool
+	ioBroken        bool
+	ioBrokenErr     error
 
 	// Read-only dirty log sector overlay (nil in common clean case -> zero hot-path overhead).
-	logOverlay map[int64][]byte
+	logOverlay       map[int64][]byte
+	logOverlayMaxEnd int64
+	actualFileSize   int64
 
 	// Opt-in [MS-VHDX] metadata write log journaling (default false).
 	enableWriteLog bool
@@ -166,6 +173,17 @@ type Device struct {
 	// Sparse punch state (Windows FSCTL_SET_SPARSE / FSCTL_SET_ZERO_DATA).
 	sparseTried bool
 	sparseOK    bool
+}
+
+// ChainPaths returns the file paths of this VHDX and every opened parent VHDX in its differencing chain.
+func (d *Device) ChainPaths() []string {
+	var paths []string
+	for cur := d; cur != nil; cur = cur.parent {
+		if cur.file != nil {
+			paths = append(paths, cur.file.Name())
+		}
+	}
+	return paths
 }
 
 // OpenDevice opens a VHDX 1.0 container file as a blockdev.Device using default options.
@@ -212,12 +230,15 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		return nil, fmt.Errorf("vhdx: invalid signature in %q", path)
 	}
 
-	// 1. Parse both VHDX headers (0x10000 & 0x20000), validate CRC32C and Version == 1.
-	var bestSeq uint64
-	var hasHeader bool
-	var bestSlot int
-	var bestHdr [4096]byte
-	var badVersionErr error
+	// 1. Parse both VHDX headers (0x10000 & 0x20000) per [MS-VHDX] §2.2.2:
+	// First select the unique active header strictly by signature, CRC32C, and highest SequenceNumber
+	// (rejecting equal SequenceNumbers when both slots are CRC-valid), THEN validate Version == 1!
+	type parsedHdrSlot struct {
+		slot int
+		seq  uint64
+		buf  [4096]byte
+	}
+	var validSlots []parsedHdrSlot
 
 	for slot := 0; slot < 2; slot++ {
 		off := headerSlotOffset(slot)
@@ -234,27 +255,37 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 			continue
 		}
 		binary.LittleEndian.PutUint32(hdrBuf[4:8], storedCRC)
-		ver := binary.LittleEndian.Uint16(hdrBuf[66:68])
-		if ver != 1 {
-			badVersionErr = fmt.Errorf("vhdx: unsupported header version %d in %q (expected 1)", ver, path)
-			continue
-		}
 		seq := binary.LittleEndian.Uint64(hdrBuf[8:16])
-		if !hasHeader || seq > bestSeq {
-			bestSeq = seq
-			bestSlot = slot
-			bestHdr = hdrBuf
-			hasHeader = true
-		}
+		validSlots = append(validSlots, parsedHdrSlot{slot: slot, seq: seq, buf: hdrBuf})
 	}
-	if !hasHeader {
+	if len(validSlots) == 0 {
 		closeOnErr()
-		if badVersionErr != nil {
-			return nil, badVersionErr
-		}
 		return nil, fmt.Errorf("vhdx: no valid VHDX header found in %q", path)
 	}
+	var chosen parsedHdrSlot
+	if len(validSlots) == 1 {
+		chosen = validSlots[0]
+	} else {
+		if validSlots[0].seq == validSlots[1].seq {
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: both VHDX headers in %q have identical SequenceNumber %d (ambiguous active header)", path, validSlots[0].seq)
+		}
+		if validSlots[0].seq > validSlots[1].seq {
+			chosen = validSlots[0]
+		} else {
+			chosen = validSlots[1]
+		}
+	}
+	activeVer := binary.LittleEndian.Uint16(chosen.buf[66:68])
+	if activeVer != 1 {
+		closeOnErr()
+		return nil, fmt.Errorf("vhdx: unsupported active header version %d in %q (expected 1)", activeVer, path)
+	}
+	bestSlot := chosen.slot
+	bestSeq := chosen.seq
+	bestHdr := chosen.buf
 
+	fileSize := st.Size()
 	d := &Device{
 		file:             f,
 		readOnly:         readOnly,
@@ -265,15 +296,17 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		logLength:        binary.LittleEndian.Uint32(bestHdr[68:72]),
 		logOffset:        binary.LittleEndian.Uint64(bestHdr[72:80]),
 		enableWriteLog:   !readOnly && opts.EnableWriteLog,
+		actualFileSize:   fileSize,
 	}
 	copy(d.fileWriteGUID[:], bestHdr[16:32])
 	copy(d.dataWriteGUID[:], bestHdr[32:48])
 	copy(d.logGUID[:], bestHdr[48:64])
 
-	fileSize := st.Size()
-
-	// 2. [MS-VHDX] §4.3 Log Replay when LogGuid != 0.
+	// 2. [MS-VHDX] §4.3 Log validation & overlay preparation when LogGuid != 0.
+	// Validate the active sequence, FlushedFileOffset, and target geometry BEFORE mutating disk!
 	var zeroGUID [16]byte
+	var pendingReplaySeq []*parsedLogEntry
+	effectiveFileSize := fileSize
 	if d.logGUID != zeroGUID {
 		if d.logVersion != 0 {
 			closeOnErr()
@@ -283,7 +316,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 			closeOnErr()
 			return nil, fmt.Errorf("vhdx: invalid log region (offset=0x%x length=%d) in %q", d.logOffset, d.logLength, path)
 		}
-		if int64(d.logOffset)+int64(d.logLength) > fileSize {
+		if d.logOffset > uint64(fileSize) || uint64(d.logLength) > uint64(fileSize)-d.logOffset {
 			closeOnErr()
 			return nil, fmt.Errorf("vhdx: log region exceeds file size in %q", path)
 		}
@@ -292,34 +325,40 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 			closeOnErr()
 			return nil, fmt.Errorf("vhdx: read log region: %w", err)
 		}
-		seq, err := findActiveLogSequence(logBuf, d.logGUID)
+		seq, maxEnd, err := findActiveLogSequence(logBuf, d.logGUID, fileSize)
 		if err != nil {
 			closeOnErr()
 			return nil, err
 		}
-		if readOnly {
-			if len(seq) > 0 {
-				d.logOverlay = buildReadOnlyLogOverlay(seq)
-				d.logReplayed = true
-			}
-		} else {
-			if len(seq) > 0 {
-				fileSize, err = replayLogToDisk(f, seq, fileSize)
-				if err != nil {
-					closeOnErr()
-					return nil, err
-				}
-				d.logReplayed = true
-			}
-			// Clear LogGuid in both headers and sync per [MS-VHDX] §4.3.3.
-			if err := d.writeHeadersWithLogGUIDLocked(zeroGUID); err != nil {
-				closeOnErr()
-				return nil, fmt.Errorf("vhdx: clear LogGuid after replay: %w", err)
-			}
+		// Build candidate in-memory overlay first (shared validation for BOTH RO and RW!)
+		d.logOverlay = buildReadOnlyLogOverlay(seq)
+		d.logOverlayMaxEnd = maxEnd
+		if maxEnd > effectiveFileSize {
+			effectiveFileSize = maxEnd
+		}
+		d.logReplayed = true
+		if !readOnly {
+			pendingReplaySeq = seq
 		}
 	}
 
-	// 3. Parse Region Table (0x30000 / 0x40000) with strict IsRequired enforcement.
+	// 3. Parse Region Table (0x30000 / 0x40000) with strict alignment, bounds, non-overlap & IsRequired enforcement.
+	type fileExtent struct {
+		start int64
+		end   int64
+		name  string
+	}
+	var metaExtents []fileExtent
+	metaExtents = append(metaExtents, fileExtent{start: 0, end: vhdxMiB, name: "header/region"})
+	if d.logLength > 0 {
+		if d.logLength < vhdxMiB || d.logLength%vhdxMiB != 0 || d.logOffset < vhdxMiB || d.logOffset%vhdxMiB != 0 ||
+			d.logOffset > uint64(effectiveFileSize) || uint64(d.logLength) > uint64(effectiveFileSize)-d.logOffset {
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: invalid log region geometry (off=0x%x len=%d file=%d)", d.logOffset, d.logLength, effectiveFileSize)
+		}
+		metaExtents = append(metaExtents, fileExtent{start: int64(d.logOffset), end: int64(d.logOffset) + int64(d.logLength), name: "log"})
+	}
+
 	var batOff, metaOff int64
 	var batLen, metaLen uint32
 	minDataOff := int64(vhdxMiB)
@@ -352,18 +391,34 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 			base := 16 + i*32
 			var g [16]byte
 			copy(g[:], regBuf[base:base+16])
-			rOff := int64(binary.LittleEndian.Uint64(regBuf[base+16 : base+24]))
+			rOffU64 := binary.LittleEndian.Uint64(regBuf[base+16 : base+24])
 			rLen := binary.LittleEndian.Uint32(regBuf[base+24 : base+28])
 			rReq := binary.LittleEndian.Uint32(regBuf[base+28 : base+32])
 
-			if end := rOff + int64(rLen); end > minDataOff {
-				minDataOff = end
+			if rOffU64 < vhdxMiB || rOffU64%vhdxMiB != 0 || rLen == 0 || rLen%vhdxMiB != 0 ||
+				rOffU64 > uint64(effectiveFileSize) || uint64(rLen) > uint64(effectiveFileSize)-rOffU64 {
+				closeOnErr()
+				return nil, fmt.Errorf("vhdx: region[%d] invalid bounds/alignment (off=0x%x len=%d file=%d)", i, rOffU64, rLen, effectiveFileSize)
+			}
+			rOff := int64(rOffU64)
+			rEnd := rOff + int64(rLen)
+			metaExtents = append(metaExtents, fileExtent{start: rOff, end: rEnd, name: fmt.Sprintf("region[%d]", i)})
+			if rEnd > minDataOff {
+				minDataOff = rEnd
 			}
 			switch g {
 			case guidRegionBAT:
+				if batOff != 0 {
+					closeOnErr()
+					return nil, fmt.Errorf("vhdx: duplicate BAT region in %q", path)
+				}
 				batOff = rOff
 				batLen = rLen
 			case guidRegionMetadata:
+				if metaOff != 0 {
+					closeOnErr()
+					return nil, fmt.Errorf("vhdx: duplicate Metadata region in %q", path)
+				}
 				metaOff = rOff
 				metaLen = rLen
 			default:
@@ -380,10 +435,21 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		closeOnErr()
 		return nil, fmt.Errorf("vhdx: missing BAT or Metadata region in %q", path)
 	}
+	// Verify all container metadata/log/BAT regions are pairwise disjoint.
+	sort.Slice(metaExtents, func(i, j int) bool { return metaExtents[i].start < metaExtents[j].start })
+	for i := 1; i < len(metaExtents); i++ {
+		if metaExtents[i].start < metaExtents[i-1].end {
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: overlapping container regions %s [0x%x,0x%x) and %s [0x%x,0x%x)",
+				metaExtents[i-1].name, metaExtents[i-1].start, metaExtents[i-1].end,
+				metaExtents[i].name, metaExtents[i].start, metaExtents[i].end)
+		}
+	}
 
 	// 4. Parse Metadata Table with strict IsRequired enforcement on unknown items.
 	if metaLen < 65536 {
-		metaLen = 65536
+		closeOnErr()
+		return nil, fmt.Errorf("vhdx: metadata region too small (%d)", metaLen)
 	}
 	metaBuf := make([]byte, metaLen)
 	if _, err := d.readRawAtLocked(metaBuf, metaOff); err != nil {
@@ -417,7 +483,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 
 		var val []byte
 		if itemLen > 0 {
-			if uint64(itemOff)+uint64(itemLen) > uint64(len(metaBuf)) {
+			if uint64(itemOff) < 65536 || uint64(itemOff)+uint64(itemLen) > uint64(len(metaBuf)) {
 				closeOnErr()
 				return nil, fmt.Errorf("vhdx: metadata item[%d] out of region bounds", i)
 			}
@@ -452,10 +518,25 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		}
 	}
 
-	if blockSize == 0 || virtualSize == 0 || logicalSectorSize == 0 {
+	// Strict [MS-VHDX] §2.6 geometry validation before deriving chunkRatio or reading BAT!
+	const maxVhdxBlockSize uint64 = 256 * vhdxMiB
+	const maxVhdxVirtualSize uint64 = 64 << 40 // 64 TiB per [MS-VHDX]
+	if blockSize < vhdxMiB || blockSize > maxVhdxBlockSize || (blockSize&(blockSize-1)) != 0 {
 		closeOnErr()
-		return nil, fmt.Errorf("vhdx: incomplete metadata (blockSize=%d virtualSize=%d sectorSize=%d)",
-			blockSize, virtualSize, logicalSectorSize)
+		return nil, fmt.Errorf("vhdx: invalid BlockSize %d (must be power of 2 in 1 MiB..256 MiB)", blockSize)
+	}
+	if logicalSectorSize != 512 && logicalSectorSize != 4096 {
+		closeOnErr()
+		return nil, fmt.Errorf("vhdx: invalid LogicalSectorSize %d (must be 512 or 4096)", logicalSectorSize)
+	}
+	if virtualSize == 0 || virtualSize > maxVhdxVirtualSize || virtualSize%uint64(logicalSectorSize) != 0 {
+		closeOnErr()
+		return nil, fmt.Errorf("vhdx: invalid VirtualDiskSize %d (sectorSize=%d)", virtualSize, logicalSectorSize)
+	}
+	chunkRatio := (uint64(1<<23) * uint64(logicalSectorSize)) / blockSize
+	if chunkRatio == 0 {
+		closeOnErr()
+		return nil, fmt.Errorf("vhdx: derived ChunkRatio is 0 (blockSize=%d sectorSize=%d)", blockSize, logicalSectorSize)
 	}
 
 	// 5. Open parent disk chain if HasParent == true.
@@ -477,7 +558,6 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		}
 	}
 
-	chunkRatio := (uint64(1<<23) * uint64(logicalSectorSize)) / blockSize
 	totalPayloadBlocks := (virtualSize + blockSize - 1) / blockSize
 	var totalBATEntries uint64
 	if hasParent {
@@ -510,10 +590,137 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		batEntries[i] = binary.LittleEndian.Uint64(batRaw[i*8 : (i+1)*8])
 	}
 
+	// 6. Validate EVERY BAT entry state, file offset alignment/bounds, and full extent non-overlap map!
+	allExtents := make([]fileExtent, 0, len(metaExtents)+int(totalBATEntries))
+	allExtents = append(allExtents, metaExtents...)
+	isSectorBitmapIdx := func(idx uint64) bool {
+		return (idx % (chunkRatio + 1)) == chunkRatio
+	}
+	for i := uint64(0); i < totalBATEntries; i++ {
+		entry := batEntries[i]
+		state := entry & 0x7
+		physMiB := entry >> 20
+		if physMiB > uint64(effectiveFileSize)/vhdxMiB {
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: BAT[%d] FileOffsetMB %d overflows file size %d", i, physMiB, effectiveFileSize)
+		}
+		physOff := int64(physMiB * vhdxMiB)
+
+		if isSectorBitmapIdx(i) {
+			switch state {
+			case sbStateNotPresent:
+				// valid
+			case sbStatePresent:
+				if physOff < vhdxMiB || vhdxMiB > effectiveFileSize-physOff {
+					if parentDev != nil {
+						_ = parentDev.Close()
+					}
+					closeOnErr()
+					return nil, fmt.Errorf("vhdx: sector bitmap BAT[%d] out of file bounds (off=0x%x file=%d)", i, physOff, effectiveFileSize)
+				}
+				allExtents = append(allExtents, fileExtent{start: physOff, end: physOff + vhdxMiB, name: fmt.Sprintf("sb[%d]", i)})
+			default:
+				if parentDev != nil {
+					_ = parentDev.Close()
+				}
+				closeOnErr()
+				return nil, fmt.Errorf("vhdx: invalid sector bitmap BAT[%d] state %d", i, state)
+			}
+			continue
+		}
+
+		switch state {
+		case batStateNotPresent, batStateUndefined, batStateZero, batStateUnmapped:
+			// No allocated file extent required.
+		case batStateFullyPresent, batStatePartiallyPresent:
+			if state == batStatePartiallyPresent {
+				if !hasParent {
+					if parentDev != nil {
+						_ = parentDev.Close()
+					}
+					closeOnErr()
+					return nil, fmt.Errorf("vhdx: BAT[%d] PARTIALLY_PRESENT on non-differencing VHDX", i)
+				}
+				chunkIdx := i / (chunkRatio + 1)
+				sbIdx := chunkIdx*(chunkRatio+1) + chunkRatio
+				if sbIdx >= totalBATEntries || (batEntries[sbIdx]&0x7) != sbStatePresent {
+					if parentDev != nil {
+						_ = parentDev.Close()
+					}
+					closeOnErr()
+					return nil, fmt.Errorf("vhdx: BAT[%d] PARTIALLY_PRESENT missing present sector bitmap BAT[%d]", i, sbIdx)
+				}
+			}
+			if physOff < vhdxMiB || int64(blockSize) > effectiveFileSize-physOff {
+				if parentDev != nil {
+					_ = parentDev.Close()
+				}
+				closeOnErr()
+				return nil, fmt.Errorf("vhdx: payload BAT[%d] out of file bounds (off=0x%x block=%d file=%d)", i, physOff, blockSize, effectiveFileSize)
+			}
+			allExtents = append(allExtents, fileExtent{start: physOff, end: physOff + int64(blockSize), name: fmt.Sprintf("blk[%d]", i)})
+		default:
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: unsupported payload BAT[%d] state %d", i, state)
+		}
+	}
+	sort.Slice(allExtents, func(i, j int) bool { return allExtents[i].start < allExtents[j].start })
+	for i := 1; i < len(allExtents); i++ {
+		if allExtents[i].start < allExtents[i-1].end {
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: overlapping VHDX extents %s [0x%x,0x%x) and %s [0x%x,0x%x)",
+				allExtents[i-1].name, allExtents[i-1].start, allExtents[i-1].end,
+				allExtents[i].name, allExtents[i].start, allExtents[i].end)
+		}
+	}
+
+	// 7. Only AFTER the candidate overlay/geometry/extent map passed 100% validation do we replay
+	// the dirty log to disk on RW open (rotating FileWriteGuid first, never corrupting DataWriteGuid).
+	if len(pendingReplaySeq) > 0 {
+		if err := d.ensureFileWriteGUIDRotatedLocked(); err != nil {
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, err
+		}
+		newSize, err := replayLogToDisk(f, pendingReplaySeq, fileSize)
+		if err != nil {
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, err
+		}
+		fileSize = newSize
+		d.actualFileSize = fileSize
+		d.logOverlay = nil
+		d.logOverlayMaxEnd = 0
+		if err := d.writeHeadersWithLogGUIDLocked(zeroGUID); err != nil {
+			if parentDev != nil {
+				_ = parentDev.Close()
+			}
+			closeOnErr()
+			return nil, fmt.Errorf("vhdx: clear LogGuid after replay: %w", err)
+		}
+	}
+
 	if rem := minDataOff % vhdxMiB; rem != 0 {
 		minDataOff += vhdxMiB - rem
 	}
-	fileEnd := fileSize
+	fileEnd := effectiveFileSize
+	if fileSize > fileEnd {
+		fileEnd = fileSize
+	}
 	if rem := fileEnd % vhdxMiB; rem != 0 {
 		fileEnd += vhdxMiB - rem
 	}
@@ -565,9 +772,13 @@ func (d *Device) readRawAtLocked(p []byte, off int64) (int, error) {
 		return d.file.ReadAt(p, off)
 	}
 	n, err := d.file.ReadAt(p, off)
-	if err != nil && n < len(p) {
-		// Allow reads into log-extended regions that were not yet truncated on disk during RO overlay.
-		clear(p[n:])
+	if err != nil {
+		// Only permit io.EOF beyond current on-disk file size when within the log-extended LastFileOffset.
+		if errors.Is(err, io.EOF) && off >= 0 && off+int64(len(p)) <= d.logOverlayMaxEnd {
+			clear(p[n:])
+		} else {
+			return n, err
+		}
 	}
 	secStart := off &^ int64(vhdxLogSectorSize-1)
 	endOff := off + int64(len(p))
@@ -617,28 +828,50 @@ func (d *Device) writeHeadersWithLogGUIDLocked(logGUID [16]byte) error {
 	return d.writeHeadersLocked()
 }
 
-// ensureWriteGUIDRotatedLocked rotates FileWriteGuid and DataWriteGuid once before the first
-// user-visible modification after RW open ([MS-VHDX] §3.1.1). Subsequent writes pay zero cost.
-func (d *Device) ensureWriteGUIDRotatedLocked() error {
-	if d.writeGUIDRotated {
+// ensureFileWriteGUIDRotatedLocked rotates FileWriteGuid ONLY (preserving DataWriteGuid) before
+// non-data physical file modifications such as RW log replay or Compact ([MS-VHDX] §3.1.1).
+func (d *Device) ensureFileWriteGUIDRotatedLocked() error {
+	if d.fileGUIDRotated {
 		return nil
 	}
 	fg, err := randomGUID()
 	if err != nil {
 		return err
 	}
+	copy(d.headerBuf[16:32], fg[:])
+	d.fileWriteGUID = fg
+	if err := d.writeHeadersLocked(); err != nil {
+		return err
+	}
+	d.fileGUIDRotated = true
+	return nil
+}
+
+// ensureDataWriteGUIDRotatedLocked rotates FileWriteGuid (if not yet rotated) and DataWriteGuid
+// once before the first user-visible virtual disk data modification ([MS-VHDX] §3.1.1).
+func (d *Device) ensureDataWriteGUIDRotatedLocked() error {
+	if d.dataGUIDRotated {
+		return nil
+	}
+	if !d.fileGUIDRotated {
+		fg, err := randomGUID()
+		if err != nil {
+			return err
+		}
+		copy(d.headerBuf[16:32], fg[:])
+		d.fileWriteGUID = fg
+	}
 	dg, err := randomGUID()
 	if err != nil {
 		return err
 	}
-	copy(d.headerBuf[16:32], fg[:])
 	copy(d.headerBuf[32:48], dg[:])
-	d.fileWriteGUID = fg
 	d.dataWriteGUID = dg
 	if err := d.writeHeadersLocked(); err != nil {
 		return err
 	}
-	d.writeGUIDRotated = true
+	d.fileGUIDRotated = true
+	d.dataGUIDRotated = true
 	return nil
 }
 
@@ -650,7 +883,8 @@ func (d *Device) ReadAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if off < 0 || off+int64(len(p)) > d.virtualSize {
+	nReq := int64(len(p))
+	if off < 0 || off > d.virtualSize || nReq > d.virtualSize-off {
 		return 0, fmt.Errorf("%w: vhdx read off=%d len=%d size=%d", blockdev.ErrOutOfBounds, off, len(p), d.virtualSize)
 	}
 
@@ -672,9 +906,10 @@ func (d *Device) ReadAt(p []byte, off int64) (int, error) {
 			if _, err := d.readRawAtLocked(p[done:done+int(n)], physBlkOff+int64(inBlk)); err != nil {
 				return done, err
 			}
-		case batStateZero:
+		case batStateZero, batStateUnmapped:
+			// Per [MS-VHDX] §2.5.1.1: PAYLOAD_BLOCK_UNMAPPED returns zeros (never falls back to parent!).
 			clear(p[done : done+int(n)])
-		case batStateNotPresent, batStateUndefined, batStateUnmapped:
+		case batStateNotPresent, batStateUndefined:
 			if d.hasParent {
 				if _, err := d.parent.ReadAt(p[done:done+int(n)], int64(curOff)); err != nil {
 					return done, err
@@ -705,14 +940,18 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if off < 0 || off+int64(len(p)) > d.virtualSize {
+	nReq := int64(len(p))
+	if off < 0 || off > d.virtualSize || nReq > d.virtualSize-off {
 		return 0, fmt.Errorf("%w: vhdx write off=%d len=%d size=%d", blockdev.ErrOutOfBounds, off, len(p), d.virtualSize)
 	}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ioBroken {
+		return 0, d.ioBrokenErr
+	}
 
-	if err := d.ensureWriteGUIDRotatedLocked(); err != nil {
+	if err := d.ensureDataWriteGUIDRotatedLocked(); err != nil {
 		return 0, err
 	}
 
@@ -793,11 +1032,14 @@ func (d *Device) Discard(off, length int64) error {
 	if length <= 0 {
 		return nil
 	}
-	if off < 0 || off+length > d.virtualSize {
+	if off < 0 || off > d.virtualSize || length > d.virtualSize-off {
 		return fmt.Errorf("%w: vhdx discard off=%d len=%d size=%d", blockdev.ErrOutOfBounds, off, length, d.virtualSize)
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ioBroken {
+		return d.ioBrokenErr
+	}
 	if d.leaveAlloc {
 		return nil
 	}
@@ -811,7 +1053,7 @@ func (d *Device) Discard(off, length int64) error {
 		state := entry & 0x7
 		hasAlloc := state == batStateFullyPresent || state == batStatePartiallyPresent
 		if hasAlloc || (d.hasParent && state != batStateZero) {
-			if err := d.ensureWriteGUIDRotatedLocked(); err != nil {
+			if err := d.ensureDataWriteGUIDRotatedLocked(); err != nil {
 				return err
 			}
 			physBlkOff := int64((entry >> 20) << 20)

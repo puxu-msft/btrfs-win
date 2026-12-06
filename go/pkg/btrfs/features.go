@@ -554,68 +554,7 @@ func (fs *FS) SetXattr(p, name string, value []byte) error {
 	if r.isEmptySubvolStub {
 		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
 	}
-	fsTree, err := t.tree(r.subvolID)
-	if err != nil {
-		return err
-	}
-	key := DiskKey{ObjectID: r.ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
-	var dis []DirItem
-	if item, found, err := fsTree.Get(key); err != nil {
-		return err
-	} else if found {
-		dis, err = ParseDirItems(item.Data)
-		if err != nil {
-			return err
-		}
-	}
-
-	valCopy := append([]byte(nil), value...)
-	entry := DirItem{
-		Location: DiskKey{},
-		TransID:  t.gen,
-		DataLen:  uint16(len(valCopy)),
-		NameLen:  uint16(len(name)),
-		Type:     FTXattr,
-		Name:     name,
-		Data:     valCopy,
-	}
-	replaced := false
-	for i := range dis {
-		if dis[i].Name == name {
-			dis[i] = entry
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		dis = append(dis, entry)
-	}
-	payload := MarshalDirItems(dis)
-	if ItemSize+len(payload) > fsTree.maxLeafPayload() {
-		return fmt.Errorf("%w: xattr payload too large", ErrNoSpace)
-	}
-	if err := fsTree.Put(key, payload); err != nil {
-		return err
-	}
-
-	now := TimespecFromTime(time.Now().UTC())
-	in, err := t.getInodeTx(fsTree, r.ino)
-	if err != nil {
-		return err
-	}
-	in.CTime = now
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
-		df.ctime = now
-		df.baseInode.CTime = now
-		df.hasTimes = true
-	}
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.setXattrByInoLocked(r.subvolID, r.ino, name, value)
 }
 
 // RemoveXattr deletes extended attribute name from path p (returns ErrNotFound if absent).
@@ -639,62 +578,7 @@ func (fs *FS) RemoveXattr(p, name string) error {
 	if r.isEmptySubvolStub {
 		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
 	}
-	fsTree, err := t.tree(r.subvolID)
-	if err != nil {
-		return err
-	}
-	key := DiskKey{ObjectID: r.ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
-	item, found, err := fsTree.Get(key)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return fmt.Errorf("%w: xattr %s", ErrNotFound, name)
-	}
-	dis, err := ParseDirItems(item.Data)
-	if err != nil {
-		return err
-	}
-	var rem []DirItem
-	removed := false
-	for _, di := range dis {
-		if di.Name == name && !removed {
-			removed = true
-		} else {
-			rem = append(rem, di)
-		}
-	}
-	if !removed {
-		return fmt.Errorf("%w: xattr %s", ErrNotFound, name)
-	}
-	if len(rem) == 0 {
-		if _, err := fsTree.Delete(key); err != nil {
-			return err
-		}
-	} else {
-		if err := fsTree.Put(key, MarshalDirItems(rem)); err != nil {
-			return err
-		}
-	}
-
-	now := TimespecFromTime(time.Now().UTC())
-	in, err := t.getInodeTx(fsTree, r.ino)
-	if err != nil {
-		return err
-	}
-	in.CTime = now
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
-		df.ctime = now
-		df.baseInode.CTime = now
-		df.hasTimes = true
-	}
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.removeXattrByInoLocked(r.subvolID, r.ino, name)
 }
 
 // --- Inode Flags (NODATACOW / NODATASUM / NOCOMPRESS) ---
@@ -745,84 +629,15 @@ func (fs *FS) SetInodeFlags(p string, addFlags, clearFlags uint64) error {
 
 // --- Dirty Log Tree (log_root) Recovery & Cleanup ---
 
-// recoverLogRootLocked inspects sb.LogRoot when non-zero on a writable filesystem.
-// It replays valid fsync inode/xattr items from the log tree if readable, and clears sb.LogRoot
-// cleanly on disk via an atomic COW commit so Linux btrfs check passes with 0 errors.
-func (fs *FS) recoverLogRootLocked() error {
-	if fs.readOnly || fs.sb.LogRoot == 0 {
+// inspectLogRootLocked inspects sb.LogRoot without clearing or modifying it on disk.
+// Until full Linux tree-log replay (extents, dir entries, new inodes, unlinks) is implemented,
+// any non-zero log_root forces read-only mode so fsynced Linux updates are never discarded.
+func (fs *FS) inspectLogRootLocked() error {
+	if fs.sb.LogRoot == 0 {
 		return nil
 	}
-
-	// Best-effort read of the log root tree (which maps subvolID -> log tree RootItem).
-	type logReplayItem struct {
-		subvolID uint64
-		key      DiskKey
-		data     []byte
+	if _, err := fs.readNode(fs.sb.LogRoot); err != nil {
+		return fmt.Errorf("corrupt/unreplayable log_root 0x%x: %w", fs.sb.LogRoot, err)
 	}
-	var toReplay []logReplayItem
-
-	minAll := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
-	maxAll := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
-	_ = fs.ScanRange(fs.sb.LogRoot, minAll, maxAll, func(item LeafItem) error {
-		if item.Key.Type != RootItemKey {
-			return nil
-		}
-		subvolID := item.Key.Offset
-		if _, ok := fs.subvols[subvolID]; !ok {
-			return nil
-		}
-		logRI, err := ParseRootItem(item.Data)
-		if err != nil || logRI.Bytenr == 0 {
-			return nil
-		}
-		_ = fs.ScanRange(logRI.Bytenr, minAll, maxAll, func(li LeafItem) error {
-			switch li.Key.Type {
-			case InodeItemKey, XattrItemKey:
-				cp := append([]byte(nil), li.Data...)
-				toReplay = append(toReplay, logReplayItem{subvolID: subvolID, key: li.Key, data: cp})
-			}
-			return nil
-		})
-		return nil
-	})
-
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	// Replay any safe metadata items (only for existing inodes whose generation in log is newer).
-	for _, rep := range toReplay {
-		svTree, err := t.tree(rep.subvolID)
-		if err != nil {
-			continue
-		}
-		if rep.key.Type == InodeItemKey {
-			logIn, err := ParseInodeItem(rep.data)
-			if err != nil {
-				continue
-			}
-			curIn, err := t.getInodeTx(svTree, rep.key.ObjectID)
-			if err != nil {
-				continue
-			}
-			// Preserve on-disk extent-backed Size/NBytes unless only timestamps/mode changed.
-			if logIn.TransID >= curIn.TransID {
-				curIn.Mode = logIn.Mode
-				curIn.UID = logIn.UID
-				curIn.GID = logIn.GID
-				curIn.Flags = logIn.Flags
-				curIn.ATime = logIn.ATime
-				curIn.MTime = logIn.MTime
-				curIn.CTime = logIn.CTime
-				curIn.TransID = t.gen
-				_ = svTree.Put(rep.key, MarshalInodeItem(curIn))
-			}
-		} else if rep.key.Type == XattrItemKey {
-			if _, err := t.getInodeTx(svTree, rep.key.ObjectID); err == nil {
-				_ = svTree.Put(rep.key, rep.data)
-			}
-		}
-	}
-	t.clearLogRoot = true
-	return fs.commitLocked()
+	return fmt.Errorf("non-empty Linux tree log (log_root 0x%x) preserved; mounted read-only until full log replay", fs.sb.LogRoot)
 }

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -724,5 +725,103 @@ func (fs *FS) SubvolSetRO(p string, readOnly bool) error {
 	if err := fs.loadRootTree(); err != nil {
 		return err
 	}
+	return nil
+}
+
+// renameSubvolInSameDir atomically renames subvolume targetID within its current parent directory
+// (updating DIR_ITEM, DIR_INDEX, ROOT_REF, and ROOT_BACKREF in one COW transaction).
+func (fs *FS) renameSubvolInSameDir(targetID uint64, newName string) error {
+	if newName == "" || newName == "." || newName == ".." || strings.ContainsAny(newName, "/\\") {
+		return fmt.Errorf("%w: invalid subvolume name %q", ErrInvalidPath, newName)
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	if fs.hasDirtyLocked() {
+		if err := fs.commitLocked(); err != nil {
+			return err
+		}
+	}
+
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return err
+	}
+	rootTree, err := t.tree(RootTreeObjectID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	var parentSubvolID uint64
+	var backref RootRef
+	var foundBR bool
+	if err := rootTree.ScanRange(
+		DiskKey{ObjectID: targetID, Type: RootBackrefKey, Offset: 0},
+		DiskKey{ObjectID: targetID, Type: RootBackrefKey, Offset: math.MaxUint64},
+		func(item LeafItem) error {
+			rr, err := ParseRootRef(item.Data)
+			if err != nil {
+				return err
+			}
+			parentSubvolID = item.Key.Offset
+			backref = rr
+			foundBR = true
+			return errStopScan
+		},
+	); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	if !foundBR {
+		fs.rollbackFailedCommitLocked()
+		return fmt.Errorf("btrfs: ROOT_BACKREF for subvolume %d not found", targetID)
+	}
+	if backref.Name == newName {
+		fs.activeTx = nil
+		return nil
+	}
+
+	parentTree, err := t.tree(parentSubvolID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	if _, exists, err := t.lookupInDirTx(parentTree, backref.DirID, newName); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	} else if exists {
+		fs.rollbackFailedCommitLocked()
+		return fmt.Errorf("%w: %s", ErrExist, newName)
+	}
+
+	now := TimespecFromTime(time.Now().UTC())
+	if err := t.detachSubvolDirEntry(parentTree, backref.DirID, backref.Name, backref.Sequence, now); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	newSeq, err := t.attachSubvolDirEntry(parentTree, backref.DirID, newName, targetID, now)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	rr := MarshalRootRef(RootRef{DirID: backref.DirID, Sequence: newSeq, Name: newName})
+	if err := rootTree.Put(DiskKey{ObjectID: parentSubvolID, Type: RootRefKey, Offset: targetID}, rr); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+	if err := rootTree.Put(DiskKey{ObjectID: targetID, Type: RootBackrefKey, Offset: parentSubvolID}, rr); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return err
+	}
+
+	if err := fs.commitLocked(); err != nil {
+		return err
+	}
+	if err := fs.loadRootTree(); err != nil {
+		return err
+	}
+	fs.dirLowerClear()
 	return nil
 }

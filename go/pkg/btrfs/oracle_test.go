@@ -85,6 +85,29 @@ func canRunLinuxBtrfsCheck() bool {
 	return hasNativeLinuxBtrfs() || hasWSLOracle()
 }
 
+// mkfsSupportsFeature reports whether the host's mkfs.btrfs (native Linux or WSL2)
+// advertises feature in `mkfs.btrfs -O list-all` (e.g. experimental features like raid-stripe-tree).
+func mkfsSupportsFeature(feature string) bool {
+	if runtime.GOOS == "linux" {
+		if !hasNativeLinuxBtrfs() {
+			return false
+		}
+		out, err := exec.Command("mkfs.btrfs", "-O", "list-all").CombinedOutput()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), feature)
+	}
+	if runtime.GOOS == "windows" && hasWSLOracle() {
+		out, err := exec.Command("wsl", "-d", "Ubuntu-24.04", "-u", "root", "--", "mkfs.btrfs", "-O", "list-all").CombinedOutput()
+		if err != nil {
+			return false
+		}
+		return strings.Contains(string(out), feature)
+	}
+	return false
+}
+
 func winToWSLPath(t *testing.T, p string) string {
 	t.Helper()
 	abs, err := filepath.Abs(p)

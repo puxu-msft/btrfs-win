@@ -39,10 +39,11 @@ func TestBuildDefaultSDAndCallbacksInit(t *testing.T) {
 
 	iface := initCallbacks()
 	if iface.GetVolumeInfo == 0 || iface.Open == 0 || iface.Create == 0 ||
+		iface.CreateEx == 0 || iface.GetEa == 0 || iface.SetEa == 0 ||
 		iface.Read == 0 || iface.Write == 0 || iface.ReadDirectory == 0 ||
 		iface.Rename == 0 || iface.CanDelete == 0 || iface.Cleanup == 0 ||
 		iface.Control == 0 || iface.DispatcherStopped == 0 {
-		t.Fatalf("expected all core WinFsp callback slots (including Control) to be initialized")
+		t.Fatalf("expected all core WinFsp callback slots (including CreateEx, GetEa, SetEa, Control) to be initialized")
 	}
 }
 
@@ -117,9 +118,9 @@ func TestControlReflinkIoctls(t *testing.T) {
 	activeHosts.Store(fakeFsPtr, h)
 	defer activeHosts.Delete(fakeFsPtr)
 
-	srcCtx := h.allocHandle("/src.bin", srcFI)
-	dstCtx := h.allocHandle("/dst.bin", dstFI)
-	dstDupCtx := h.allocHandle("/dst_dup.bin", dstDupFI)
+	srcCtx := h.allocHandle("/src.bin", srcFI, "", winAccessReadMask)
+	dstCtx := h.allocHandle("/dst.bin", dstFI, "", winAccessReadMask|winAccessWriteMask)
+	dstDupCtx := h.allocHandle("/dst_dup.bin", dstDupFI, "", winAccessReadMask|winAccessWriteMask)
 
 	// 1. Test IoctlBtrfsCloneRange (path-based WinFsp-forwardable IOCTL)
 	srcU16 := utf16.Encode([]rune(`\src.bin`))
@@ -182,7 +183,7 @@ func TestResolveCaseInsensitiveAndPathStatus(t *testing.T) {
 
 	h := &Host{fs: fs, dev: dev, sectorSize: 4096}
 
-	resolved, fi, err := h.resolveCaseInsensitive(`\DIR1\DIR2\DIR3\DEEP.TXT`)
+	resolved, fi, err := h.resolvePath(`\DIR1\DIR2\DIR3\DEEP.TXT`)
 	if err != nil {
 		t.Fatalf("case-insensitive lookup failed: %v", err)
 	}
@@ -191,13 +192,13 @@ func TestResolveCaseInsensitiveAndPathStatus(t *testing.T) {
 	}
 
 	// Missing leaf inside existing parent -> STATUS_OBJECT_NAME_NOT_FOUND
-	_, _, err = h.resolveCaseInsensitive(`\dir1\no_such_file.txt`)
+	_, _, err = h.resolvePath(`\dir1\no_such_file.txt`)
 	if got := mapWinFspErr(err); got != StatusObjectNameNotFound {
 		t.Fatalf("missing leaf status = 0x%08x, want STATUS_OBJECT_NAME_NOT_FOUND (0x%08x)", got, StatusObjectNameNotFound)
 	}
 
 	// Missing intermediate parent -> STATUS_OBJECT_PATH_NOT_FOUND
-	_, _, err = h.resolveCaseInsensitive(`\no_such_dir\file.txt`)
+	_, _, err = h.resolvePath(`\no_such_dir\file.txt`)
 	if got := mapWinFspErr(err); got != StatusObjectPathNotFound {
 		t.Fatalf("missing parent status = 0x%08x, want STATUS_OBJECT_PATH_NOT_FOUND (0x%08x)", got, StatusObjectPathNotFound)
 	}

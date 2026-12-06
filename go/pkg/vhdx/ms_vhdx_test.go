@@ -105,6 +105,10 @@ func TestStrictHeaderVersionAndIsRequiredValidation(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Ensure the optional test region at [5 MiB, 6 MiB) lies within the physical file size.
+			if err := f.Truncate(6 * vhdxMiB); err != nil {
+				t.Fatal(err)
+			}
 			_ = f.Close()
 
 			dev, err := OpenDevice(p, true)

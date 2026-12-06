@@ -174,12 +174,13 @@ func parseLogEntryAt(logBuf []byte, off uint32, wantGUID [16]byte) (*parsedLogEn
 	}, true
 }
 
-// findActiveLogSequence discovers the authoritative active log sequence per [MS-VHDX] §4.3.2.
-// Returns entries ordered from tail to head, or nil if the log has no valid active entries.
-func findActiveLogSequence(logBuf []byte, logGUID [16]byte) ([]*parsedLogEntry, error) {
+// findActiveLogSequence discovers and validates the authoritative active log sequence per [MS-VHDX] §4.3.2.
+// Fails closed if LogGuid != 0 has no valid active sequence, if curFileSize < head.FlushedFileOffset
+// (truncated file), or if any descriptor targets an invalid/unaligned offset.
+func findActiveLogSequence(logBuf []byte, logGUID [16]byte, curFileSize int64) ([]*parsedLogEntry, int64, error) {
 	logLen := uint32(len(logBuf))
 	if logLen < vhdxLogSectorSize || logLen%vhdxMiB != 0 {
-		return nil, fmt.Errorf("vhdx: invalid log length %d", logLen)
+		return nil, 0, fmt.Errorf("vhdx: invalid log length %d", logLen)
 	}
 
 	entriesByOff := make(map[uint32]*parsedLogEntry)
@@ -189,7 +190,7 @@ func findActiveLogSequence(logBuf []byte, logGUID [16]byte) ([]*parsedLogEntry, 
 		}
 	}
 	if len(entriesByOff) == 0 {
-		return nil, nil
+		return nil, 0, fmt.Errorf("vhdx: non-zero LogGuid %s has no valid active log entries (corrupt/missing log)", formatWindowsGUID(logGUID))
 	}
 
 	var bestSeq []*parsedLogEntry
@@ -236,7 +237,47 @@ func findActiveLogSequence(logBuf []byte, logGUID [16]byte) ([]*parsedLogEntry, 
 		}
 	}
 
-	return bestSeq, nil
+	if len(bestSeq) == 0 {
+		return nil, 0, fmt.Errorf("vhdx: non-zero LogGuid %s has no valid active tail-to-head log sequence", formatWindowsGUID(logGUID))
+	}
+
+	// [MS-VHDX] §4.3.2: file MUST NOT be shorter than head.FlushedFileOffset (file truncation),
+	// whereas head.LastFileOffset > curFileSize represents valid pending log growth.
+	head := bestSeq[len(bestSeq)-1]
+	if head.flushedFileOffset > uint64(curFileSize) {
+		return nil, 0, fmt.Errorf("vhdx: file truncated below log FlushedFileOffset (file=%d < flushed=%d)", curFileSize, head.flushedFileOffset)
+	}
+	if head.lastFileOffset < head.flushedFileOffset {
+		return nil, 0, fmt.Errorf("vhdx: invalid log LastFileOffset (%d) < FlushedFileOffset (%d)", head.lastFileOffset, head.flushedFileOffset)
+	}
+	maxEnd := curFileSize
+	if int64(head.lastFileOffset) > maxEnd {
+		maxEnd = int64(head.lastFileOffset)
+	}
+	for _, e := range bestSeq {
+		for _, act := range e.actions {
+			if act.fileOffset < 0 || act.fileOffset%vhdxLogSectorSize != 0 {
+				return nil, 0, fmt.Errorf("vhdx: invalid log descriptor offset 0x%x", act.fileOffset)
+			}
+			var end int64
+			if act.isZero {
+				if act.zeroLength%vhdxLogSectorSize != 0 {
+					return nil, 0, fmt.Errorf("vhdx: unaligned log zero length %d", act.zeroLength)
+				}
+				end = act.fileOffset + int64(act.zeroLength)
+			} else {
+				end = act.fileOffset + vhdxLogSectorSize
+			}
+			if end > maxEnd {
+				maxEnd = end
+			}
+		}
+	}
+	if rem := maxEnd % vhdxMiB; rem != 0 {
+		maxEnd += vhdxMiB - rem
+	}
+
+	return bestSeq, maxEnd, nil
 }
 
 // buildReadOnlyLogOverlay constructs an in-memory 4 KiB sector overlay for read-only log replay.
@@ -392,12 +433,99 @@ func randomGUID() ([16]byte, error) {
 	return g, nil
 }
 
+// writeJournaledSectorsLocked commits one or more 4 KiB metadata sectors atomically via the
+// [MS-VHDX] metadata log when EnableWriteLog is true (writing and syncing the log entry BEFORE
+// publishing the non-zero LogGuid into headers so a crash never leaves a header with an empty log!).
+func (d *Device) writeJournaledSectorsLocked(updates []logDataUpdate) error {
+	if d.ioBroken {
+		return d.ioBrokenErr
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	if !d.enableWriteLog {
+		for _, u := range updates {
+			if _, err := d.file.WriteAt(u.sectorData[:], u.fileOffset); err != nil {
+				return fmt.Errorf("vhdx: write metadata sector 0x%x: %w", u.fileOffset, err)
+			}
+		}
+		return nil
+	}
+
+	if d.logOffset < vhdxMiB || d.logLength < vhdxMiB {
+		return fmt.Errorf("vhdx: write log enabled but VHDX has no valid log region (off=0x%x len=%d)", d.logOffset, d.logLength)
+	}
+
+	logGUID, err := randomGUID()
+	if err != nil {
+		return err
+	}
+	d.logSeq++
+	if d.logSeq == 0 {
+		d.logSeq = 1
+	}
+
+	// 1. Write and SYNC the complete [MS-VHDX] log entry into the log region FIRST (before setting LogGuid in headers!).
+	entryPos := d.logWritePos
+	entryBytes := buildLogEntryBytes(logGUID, d.logSeq, entryPos, uint64(d.fileEndOff), uint64(d.fileEndOff), updates)
+	if err := writeCircularLog(d.file, int64(d.logOffset), d.logLength, entryPos, entryBytes); err != nil {
+		return fmt.Errorf("vhdx: write metadata log entry: %w", err)
+	}
+	if err := d.file.Sync(); err != nil {
+		return fmt.Errorf("vhdx: sync metadata log entry: %w", err)
+	}
+	d.logWritePos = (entryPos + uint32(len(entryBytes))) % d.logLength
+
+	// 2. Publish LogGuid in both headers (guaranteed valid active sequence already synced on disk).
+	if err := d.writeHeadersWithLogGUIDLocked(logGUID); err != nil {
+		d.ioBroken = true
+		d.ioBrokenErr = fmt.Errorf("vhdx: journaled header publication failed: %w", err)
+		return d.ioBrokenErr
+	}
+
+	// 3. Apply all metadata sectors to their final on-disk offsets and sync.
+	for _, u := range updates {
+		if _, err := d.file.WriteAt(u.sectorData[:], u.fileOffset); err != nil {
+			d.ioBroken = true
+			d.ioBrokenErr = fmt.Errorf("vhdx: apply journaled sector 0x%x: %w", u.fileOffset, err)
+			return d.ioBrokenErr
+		}
+	}
+	if err := d.file.Sync(); err != nil {
+		d.ioBroken = true
+		d.ioBrokenErr = fmt.Errorf("vhdx: sync journaled metadata sectors: %w", err)
+		return d.ioBrokenErr
+	}
+
+	// 4. Clear LogGuid in both headers to mark the log clean.
+	var zeroGUID [16]byte
+	if err := d.writeHeadersWithLogGUIDLocked(zeroGUID); err != nil {
+		d.ioBroken = true
+		d.ioBrokenErr = fmt.Errorf("vhdx: clear journal LogGuid failed: %w", err)
+		return d.ioBrokenErr
+	}
+	return nil
+}
+
+// buildBATSectorUpdate builds the 4 KiB sector image for updating BAT[batIdx] = newEntry.
+func (d *Device) buildBATSectorUpdateLocked(batIdx uint64, newEntry uint64) (logDataUpdate, error) {
+	entryOff := d.batFileOff + int64(batIdx)*8
+	secOff := entryOff &^ int64(vhdxLogSectorSize-1)
+	var sec [vhdxLogSectorSize]byte
+	if _, err := d.file.ReadAt(sec[:], secOff); err != nil {
+		return logDataUpdate{}, fmt.Errorf("vhdx: read BAT sector 0x%x: %w", secOff, err)
+	}
+	inSec := entryOff - secOff
+	binary.LittleEndian.PutUint64(sec[inSec:inSec+8], newEntry)
+	return logDataUpdate{fileOffset: secOff, sectorData: sec}, nil
+}
+
 // writeBATEntryLocked updates BAT[batIdx] = newEntry.
 // When EnableWriteLog is false (default), writes the 8-byte BAT entry directly (zero overhead).
 // When EnableWriteLog is true, journals the 4 KiB BAT sector through the [MS-VHDX] metadata log first.
 func (d *Device) writeBATEntryLocked(batIdx uint64, newEntry uint64) error {
-	entryOff := d.batFileOff + int64(batIdx)*8
 	if !d.enableWriteLog {
+		entryOff := d.batFileOff + int64(batIdx)*8
 		var eb [8]byte
 		binary.LittleEndian.PutUint64(eb[:], newEntry)
 		if _, err := d.file.WriteAt(eb[:], entryOff); err != nil {
@@ -406,55 +534,13 @@ func (d *Device) writeBATEntryLocked(batIdx uint64, newEntry uint64) error {
 		d.batEntries[batIdx] = newEntry
 		return nil
 	}
-
-	if d.logOffset < vhdxMiB || d.logLength < vhdxMiB {
-		return fmt.Errorf("vhdx: write log enabled but VHDX has no valid log region (off=0x%x len=%d)", d.logOffset, d.logLength)
-	}
-
-	// Build the complete 4 KiB BAT sector containing the updated entry.
-	secOff := entryOff &^ int64(vhdxLogSectorSize-1)
-	var sec [vhdxLogSectorSize]byte
-	if _, err := d.file.ReadAt(sec[:], secOff); err != nil {
-		return fmt.Errorf("vhdx: read BAT sector 0x%x for log: %w", secOff, err)
-	}
-	inSec := entryOff - secOff
-	binary.LittleEndian.PutUint64(sec[inSec:inSec+8], newEntry)
-
-	// 1. Activate a fresh non-zero LogGuid in both headers and sync.
-	logGUID, err := randomGUID()
+	upd, err := d.buildBATSectorUpdateLocked(batIdx, newEntry)
 	if err != nil {
 		return err
 	}
-	if err := d.writeHeadersWithLogGUIDLocked(logGUID); err != nil {
+	if err := d.writeJournaledSectorsLocked([]logDataUpdate{upd}); err != nil {
 		return err
 	}
-
-	// 2. Write the [MS-VHDX] log entry into the circular log region and sync.
-	d.logSeq++
-	if d.logSeq == 0 {
-		d.logSeq = 1
-	}
-	entryBytes := buildLogEntryBytes(logGUID, d.logSeq, d.logWritePos, uint64(d.fileEndOff), uint64(d.fileEndOff), []logDataUpdate{
-		{fileOffset: secOff, sectorData: sec},
-	})
-	if err := writeCircularLog(d.file, int64(d.logOffset), d.logLength, d.logWritePos, entryBytes); err != nil {
-		return fmt.Errorf("vhdx: write metadata log entry: %w", err)
-	}
-	d.logWritePos = (d.logWritePos + uint32(len(entryBytes))) % d.logLength
-	if err := d.file.Sync(); err != nil {
-		return fmt.Errorf("vhdx: sync metadata log entry: %w", err)
-	}
-
-	// 3. Apply the BAT sector update on disk and sync.
-	if _, err := d.file.WriteAt(sec[:], secOff); err != nil {
-		return fmt.Errorf("vhdx: apply journaled BAT[%d]: %w", batIdx, err)
-	}
-	if err := d.file.Sync(); err != nil {
-		return fmt.Errorf("vhdx: sync journaled BAT[%d]: %w", batIdx, err)
-	}
 	d.batEntries[batIdx] = newEntry
-
-	// 4. Clear LogGuid in both headers to mark the log clean.
-	var zeroGUID [16]byte
-	return d.writeHeadersWithLogGUIDLocked(zeroGUID)
+	return nil
 }

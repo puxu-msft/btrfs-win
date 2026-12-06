@@ -112,9 +112,11 @@ const (
 
 // FS represents an opened Btrfs filesystem (single- or multi-device).
 type FS struct {
-	mu       sync.RWMutex
-	devices  *DeviceSet
-	readOnly bool
+	mu             sync.RWMutex
+	devices        *DeviceSet
+	readOnly       bool
+	readOnlyForced bool
+	readOnlyReason string
 
 	sb            *Superblock
 	chunks        *ChunkMap
@@ -162,6 +164,11 @@ type FS struct {
 	dirLowerMu sync.RWMutex
 	dirLower   map[inodeKey]map[string]string
 
+	// Concurrent per-inode xattr cache for zero-overhead WinFsp EA/DOSATTRIB lookups
+	xattrCacheMu  sync.RWMutex
+	xattrCache    map[inodeKey][]XattrPair
+	xattrCacheGen uint64 // bumped on every mutation/invalidation to prevent stale concurrent readers from publishing old values
+
 	// Persistent writeback & group-commit state (guarded by mu.Lock)
 	alloc           *spaceAllocator
 	activeTx        *tx
@@ -172,6 +179,9 @@ type FS struct {
 	dirtyByteLimit  uint64
 	dirtyMetaLimit  int
 	lastDirtyTime   time.Time
+	wbErr           error // sticky writeback/async flush failure returned by Sync/Close/writes
+	commitBroken    bool  // latched when superblock publication outcome is ambiguous; permanently blocks writes
+	commitBrokenErr error
 
 	bgStop    chan struct{}
 	bgDone    chan struct{}
@@ -209,14 +219,22 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 	if uint64(ds.Count()) < sb.NumDevices {
 		return nil, fmt.Errorf("btrfs: incomplete multi-device volume (provided %d of %d devices)", ds.Count(), sb.NumDevices)
 	}
-	unsupportedIncompat := IncompatRAID56 | IncompatZoned | IncompatExtentTreeV2
-	if sb.IncompatFlags&unsupportedIncompat != 0 {
-		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, sb.IncompatFlags&unsupportedIncompat)
+	if unknownIncompat := sb.IncompatFlags &^ IncompatSupportedMask; unknownIncompat != 0 {
+		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, unknownIncompat)
+	}
+
+	readOnlyForced := false
+	readOnlyReason := ""
+	if unknownCompatRO := sb.CompatROFlags &^ CompatROSupportedMask; unknownCompatRO != 0 {
+		readOnlyForced = true
+		readOnlyReason = fmt.Sprintf("unknown compat_ro_flags 0x%x", unknownCompatRO)
 	}
 
 	fs := &FS{
 		devices:          ds,
-		readOnly:         ds.AnyReadOnly(),
+		readOnly:         ds.AnyReadOnly() || readOnlyForced,
+		readOnlyForced:   readOnlyForced,
+		readOnlyReason:   readOnlyReason,
 		sb:               sb,
 		chunks:           NewChunkMap(0),
 		subvols:          make(map[uint64]RootItem),
@@ -224,6 +242,7 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 		nodeCache:        newShardedNodeCache(defaultNodeCacheCap),
 		compCache:        newShardedCompCache(defaultCompCacheMaxByte),
 		dirLower:         make(map[inodeKey]map[string]string),
+		xattrCache:       make(map[inodeKey][]XattrPair),
 		dirtyFiles:       make(map[inodeKey]*dirtyFile),
 		dirtyByteLimit:   defaultDirtyByteLimit,
 		dirtyMetaLimit:   defaultDirtyMetaLimit,
@@ -243,12 +262,29 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 		return nil, err
 	}
 
-	if !fs.readOnly {
-		if fs.sb.LogRoot != 0 {
-			if err := fs.recoverLogRootLocked(); err != nil {
-				return nil, fmt.Errorf("btrfs: recover dirty log_root: %w", err)
+	if fs.sb.LogRoot != 0 {
+		// Never discard or partially replay a non-zero Linux tree log: preserve log_root on disk
+		// and degrade gracefully to read-only so fsynced Linux updates are never lost.
+		if lerr := fs.inspectLogRootLocked(); lerr != nil {
+			fs.readOnly = true
+			if !fs.readOnlyForced {
+				fs.readOnlyForced = true
+				fs.readOnlyReason = lerr.Error()
 			}
 		}
+	}
+
+	if fs.hasRaidStripe && fs.raidStripeRoot.Bytenr != 0 {
+		if rerr := fs.probeRaidStripeCompatLocked(); rerr != nil {
+			fs.readOnly = true
+			if !fs.readOnlyForced {
+				fs.readOnlyForced = true
+				fs.readOnlyReason = rerr.Error()
+			}
+		}
+	}
+
+	if !fs.readOnly {
 		fs.bgStop = make(chan struct{})
 		fs.bgDone = make(chan struct{})
 		go fs.bgFlusher()
@@ -256,8 +292,15 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 	return fs, nil
 }
 
-// ReadOnly reports whether the filesystem is mounted read-only.
+// ReadOnly reports whether the filesystem is mounted read-only (including forced read-only fallback).
 func (fs *FS) ReadOnly() bool { return fs.readOnly }
+
+// ReadOnlyForced reports whether the engine degraded the volume to read-only due to unknown
+// CompatROFlags or an unreplayable log_root.
+func (fs *FS) ReadOnlyForced() bool { return fs.readOnlyForced }
+
+// ReadOnlyReason returns the human-readable reason when ReadOnlyForced() is true.
+func (fs *FS) ReadOnlyReason() string { return fs.readOnlyReason }
 
 // Devices returns a snapshot of all member DevItems sorted by ascending DevID.
 func (fs *FS) Devices() []DevItem {
@@ -288,8 +331,10 @@ func (fs *FS) bgFlusher() {
 			return
 		case <-ticker.C:
 			fs.mu.Lock()
-			if fs.hasDirtyLocked() && !fs.syncMode {
-				_ = fs.commitLocked()
+			if !fs.commitBroken && fs.wbErr == nil && fs.hasDirtyLocked() && !fs.syncMode {
+				if err := fs.commitLocked(); err != nil && fs.wbErr == nil {
+					fs.wbErr = err
+				}
 			}
 			fs.mu.Unlock()
 		}
@@ -332,6 +377,12 @@ func (fs *FS) SetSyncMode(syncMode bool) error {
 func (fs *FS) Sync() error {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.commitBroken {
+		return fs.commitBrokenErr
+	}
+	if fs.wbErr != nil {
+		return fs.wbErr
+	}
 	if fs.readOnly || !fs.hasDirtyLocked() {
 		return nil
 	}
@@ -562,7 +613,11 @@ func (fs *FS) Close() error {
 		}
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		if !fs.readOnly && fs.hasDirtyLocked() {
+		if fs.commitBroken {
+			commitErr = fs.commitBrokenErr
+		} else if fs.wbErr != nil {
+			commitErr = fs.wbErr
+		} else if !fs.readOnly && fs.hasDirtyLocked() {
 			commitErr = fs.commitLocked()
 		}
 		if fs.nodeCache != nil {

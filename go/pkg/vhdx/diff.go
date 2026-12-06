@@ -91,6 +91,8 @@ func parseParentLocator(data []byte) (*parentLocator, error) {
 	return pl, nil
 }
 
+// resolveParentCandidates returns candidate parent paths in [MS-VHDX] §2.6.3.4 order:
+// relative_path -> volume_path -> absolute_win32_path, preserving \\?\Volume{...} namespace intact.
 func resolveParentCandidates(childPath string, pl *parentLocator) []string {
 	childDir := filepath.Dir(childPath)
 	seen := make(map[string]bool)
@@ -100,11 +102,9 @@ func resolveParentCandidates(childPath string, pl *parentLocator) []string {
 		if p == "" {
 			return
 		}
-		if strings.HasPrefix(p, `\\?\`) {
-			p = p[4:]
-		}
-		if !seen[strings.ToLower(p)] {
-			seen[strings.ToLower(p)] = true
+		key := strings.ToLower(p)
+		if !seen[key] {
+			seen[key] = true
 			out = append(out, p)
 		}
 	}
@@ -112,11 +112,11 @@ func resolveParentCandidates(childPath string, pl *parentLocator) []string {
 		rel := strings.ReplaceAll(pl.relativePath, `\`, string(filepath.Separator))
 		add(filepath.Clean(filepath.Join(childDir, rel)))
 	}
-	if pl.absoluteWin32 != "" {
-		add(pl.absoluteWin32)
-	}
 	if pl.volumePath != "" {
 		add(pl.volumePath)
+	}
+	if pl.absoluteWin32 != "" {
+		add(pl.absoluteWin32)
 	}
 	return out
 }
@@ -138,18 +138,20 @@ func openParentVHDX(childPath string, pl *parentLocator, depth int) (*Device, er
 		}
 		parent, err := openDeviceInternal(cand, true, OpenOptions{}, depth+1)
 		if err != nil {
-			return nil, fmt.Errorf("vhdx: open parent %q: %w", cand, err)
+			tried = append(tried, fmt.Sprintf("%s (open failed: %v)", cand, err))
+			continue
 		}
 		parentGUID := formatWindowsGUID(parent.dataWriteGUID)
+		// Strict [MS-VHDX] 1.0 parent linkage: match required parent_linkage (or optional parent_linkage2).
 		if !strings.EqualFold(parentGUID, pl.parentLinkage) &&
 			(pl.parentLinkage2 == "" || !strings.EqualFold(parentGUID, pl.parentLinkage2)) {
 			_ = parent.Close()
-			return nil, fmt.Errorf("vhdx: parent linkage mismatch for %q: parent DataWriteGuid=%s, child expects %s",
-				cand, parentGUID, pl.parentLinkage)
+			tried = append(tried, fmt.Sprintf("%s (parent linkage mismatch: DataWriteGuid=%s, child expects %s)", cand, parentGUID, pl.parentLinkage))
+			continue
 		}
 		return parent, nil
 	}
-	return nil, fmt.Errorf("vhdx: unable to locate parent disk for %q (tried: %s)", childPath, strings.Join(tried, "; "))
+	return nil, fmt.Errorf("vhdx: unable to locate matching parent disk for %q (tried: %s)", childPath, strings.Join(tried, "; "))
 }
 
 func (d *Device) sectorBitmapBATIndex(chunkIdx uint64) uint64 {
@@ -305,7 +307,7 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		}
 
 		// Partial write: ensure chunk's Sector Bitmap block exists, allocate payload block,
-		// write sector-aligned payload + update bitmap, then mark PARTIALLY_PRESENT.
+		// write & barrier-sync payload first, then atomically publish clean Sector Bitmap + BAT together!
 		chunkIdx := blkIdx / d.chunkRatio
 		bm, sbOff, err := d.loadSectorBitmapLocked(chunkIdx, true)
 		if err != nil {
@@ -318,11 +320,8 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		}
 		d.fileEndOff = newEnd
 
-		if err := d.writePartialSectorsLocked(slice, curOff, inBlk, physBlkOff, bm, sbOff, true); err != nil {
-			return err
-		}
 		newEntry := (uint64(physBlkOff/vhdxMiB) << 20) | batStatePartiallyPresent
-		return d.writeBATEntryLocked(batIdx, newEntry)
+		return d.writePartialSectorsLocked(slice, curOff, blkIdx, inBlk, physBlkOff, bm, sbOff, true, batIdx, newEntry)
 
 	case batStatePartiallyPresent:
 		physBlkOff := int64((entry >> 20) << 20)
@@ -331,14 +330,14 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		if err != nil {
 			return err
 		}
-		return d.writePartialSectorsLocked(slice, curOff, inBlk, physBlkOff, bm, sbOff, false)
+		return d.writePartialSectorsLocked(slice, curOff, blkIdx, inBlk, physBlkOff, bm, sbOff, false, batIdx, 0)
 
 	default:
 		return fmt.Errorf("vhdx: unsupported differencing BAT state %d for block %d", state, blkIdx)
 	}
 }
 
-func (d *Device) writePartialSectorsLocked(slice []byte, curOff, inBlk uint64, physBlkOff int64, bm []byte, sbOff int64, brandNewBlock bool) error {
+func (d *Device) writePartialSectorsLocked(slice []byte, curOff, blkIdx, inBlk uint64, physBlkOff int64, bm []byte, sbOff int64, brandNewBlock bool, batIdx, newBATEntry uint64) error {
 	secSize := uint64(d.sectorSize)
 	startSec := curOff / secSize
 	endSec := (curOff + uint64(len(slice)) - 1) / secSize
@@ -385,22 +384,96 @@ func (d *Device) writePartialSectorsLocked(slice []byte, curOff, inBlk uint64, p
 		return err
 	}
 
-	// Mark written sectors in the chunk's Sector Bitmap and flush only the touched byte span.
+	// Determine whether any sector bitmap bit changes (0 -> 1 or clearing stale bits on brandNewBlock).
+	blkFirstSec := (blkIdx * d.blockSize) / secSize
+	blkSecCount := d.blockSize / secSize
+	blkFirstByte := (blkFirstSec & ((1 << 23) - 1)) >> 3
+	blkLastByte := ((blkFirstSec + blkSecCount - 1) & ((1 << 23) - 1)) >> 3
+
 	firstByte := (startSec & ((1 << 23) - 1)) >> 3
 	lastByte := (endSec & ((1 << 23) - 1)) >> 3
-	dirty := false
-	for s := startSec; s <= endSec; s++ {
-		bitIdx := s & ((1 << 23) - 1)
-		mask := byte(1 << (bitIdx & 7))
-		if (bm[bitIdx>>3] & mask) == 0 {
-			bm[bitIdx>>3] |= mask
-			dirty = true
+	needBitmapSync := false
+	if brandNewBlock {
+		needBitmapSync = true
+		firstByte = blkFirstByte
+		lastByte = blkLastByte
+	} else {
+		for s := startSec; s <= endSec; s++ {
+			bitIdx := s & ((1 << 23) - 1)
+			if (bm[bitIdx>>3] & (1 << (bitIdx & 7))) == 0 {
+				needBitmapSync = true
+				break
+			}
 		}
 	}
-	if dirty {
-		if _, err := d.file.WriteAt(bm[firstByte:lastByte+1], sbOff+int64(firstByte)); err != nil {
+
+	// Barrier-sync payload BEFORE publishing any new sector bitmap bit or BAT entry so a crash
+	// never exposes uninitialized payload bytes with bit=1 ([MS-VHDX] §4.2).
+	if needBitmapSync {
+		if err := d.file.Sync(); err != nil {
+			return fmt.Errorf("vhdx: sync differencing payload before bitmap/BAT update: %w", err)
+		}
+	}
+
+	// Stage modified bitmap bytes on a temporary slice before committing to disk/cache so a write error
+	// does not poison in-memory sbCache.
+	pageStart := firstByte &^ (vhdxLogSectorSize - 1)
+	pageEnd := ((lastByte + vhdxLogSectorSize) / vhdxLogSectorSize) * vhdxLogSectorSize
+	if pageEnd > vhdxMiB {
+		pageEnd = vhdxMiB
+	}
+	staged := make([]byte, pageEnd-pageStart)
+	copy(staged, bm[pageStart:pageEnd])
+
+	if brandNewBlock {
+		// Always start a newly allocated PARTIALLY_PRESENT block from an all-zero bitmap span so
+		// no stale bits from a prior abandoned block are ever inherited!
+		for b := blkFirstByte; b <= blkLastByte; b++ {
+			staged[b-pageStart] = 0
+		}
+	}
+	for s := startSec; s <= endSec; s++ {
+		bitIdx := s & ((1 << 23) - 1)
+		staged[(bitIdx>>3)-pageStart] |= byte(1 << (bitIdx & 7))
+	}
+
+	if d.enableWriteLog && (needBitmapSync || brandNewBlock) {
+		var updates []logDataUpdate
+		for pOff := pageStart; pOff < pageEnd; pOff += vhdxLogSectorSize {
+			var sec [vhdxLogSectorSize]byte
+			copy(sec[:], staged[pOff-pageStart:pOff-pageStart+vhdxLogSectorSize])
+			updates = append(updates, logDataUpdate{fileOffset: sbOff + int64(pOff), sectorData: sec})
+		}
+		if brandNewBlock {
+			batUpd, err := d.buildBATSectorUpdateLocked(batIdx, newBATEntry)
+			if err != nil {
+				return err
+			}
+			updates = append(updates, batUpd)
+		}
+		if err := d.writeJournaledSectorsLocked(updates); err != nil {
+			return err
+		}
+		copy(bm[pageStart:pageEnd], staged)
+		if brandNewBlock {
+			d.batEntries[batIdx] = newBATEntry
+		}
+		return nil
+	}
+
+	if needBitmapSync {
+		if _, err := d.file.WriteAt(staged[firstByte-pageStart:lastByte-pageStart+1], sbOff+int64(firstByte)); err != nil {
 			return fmt.Errorf("vhdx: update sector bitmap at 0x%x: %w", sbOff+int64(firstByte), err)
 		}
+		copy(bm[pageStart:pageEnd], staged)
+		if brandNewBlock {
+			if err := d.file.Sync(); err != nil {
+				return fmt.Errorf("vhdx: sync sector bitmap before BAT update: %w", err)
+			}
+		}
+	}
+	if brandNewBlock {
+		return d.writeBATEntryLocked(batIdx, newBATEntry)
 	}
 	return nil
 }

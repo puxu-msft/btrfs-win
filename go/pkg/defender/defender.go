@@ -543,27 +543,39 @@ if ($res.available) {
 ConvertTo-Json -InputObject $res -Depth 4 -Compress`
 }
 
-// BuildExclusionScript constructs the PowerShell Add-/Remove-MpPreference command using strict single-quote escaping.
+// DefenderTargetEnvVar is the child-process environment variable carrying the exclusion target
+// into the fixed constant PowerShell script (preventing ASCII/Unicode quote injection).
+const DefenderTargetEnvVar = "BTRFS_DEFENDER_TARGET"
+
+// BuildExclusionScript returns a fixed constant PowerShell Add-/Remove-MpPreference command
+// that reads the exclusion target strictly from $env:BTRFS_DEFENDER_TARGET without interpolating
+// any user-supplied text into PowerShell source (eliminating Unicode typographic quote breaks).
 func BuildExclusionScript(action, kind, target string) (string, error) {
-	var cmdlet string
+	if strings.TrimSpace(target) == "" {
+		return "", fmt.Errorf("exclusion target is required")
+	}
 	switch action {
 	case "add":
-		cmdlet = "Add-MpPreference"
+		switch kind {
+		case "path":
+			return `$ErrorActionPreference = 'Stop'; $t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET'); if ([string]::IsNullOrEmpty($t)) { throw 'missing target' }; Add-MpPreference -ExclusionPath $t`, nil
+		case "process":
+			return `$ErrorActionPreference = 'Stop'; $t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET'); if ([string]::IsNullOrEmpty($t)) { throw 'missing target' }; Add-MpPreference -ExclusionProcess $t`, nil
+		default:
+			return "", fmt.Errorf("unsupported kind %q", kind)
+		}
 	case "remove":
-		cmdlet = "Remove-MpPreference"
+		switch kind {
+		case "path":
+			return `$ErrorActionPreference = 'Stop'; $t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET'); if ([string]::IsNullOrEmpty($t)) { throw 'missing target' }; Remove-MpPreference -ExclusionPath $t`, nil
+		case "process":
+			return `$ErrorActionPreference = 'Stop'; $t = [System.Environment]::GetEnvironmentVariable('BTRFS_DEFENDER_TARGET'); if ([string]::IsNullOrEmpty($t)) { throw 'missing target' }; Remove-MpPreference -ExclusionProcess $t`, nil
+		default:
+			return "", fmt.Errorf("unsupported kind %q", kind)
+		}
 	default:
 		return "", fmt.Errorf("unsupported action %q", action)
 	}
-	var param string
-	switch kind {
-	case "path":
-		param = "-ExclusionPath"
-	case "process":
-		param = "-ExclusionProcess"
-	default:
-		return "", fmt.Errorf("unsupported kind %q", kind)
-	}
-	return fmt.Sprintf("$ErrorActionPreference = 'Stop'; %s %s %s", cmdlet, param, EscapePowerShellSingleQuoted(target)), nil
 }
 
 // flexibleStringSlice tolerates PowerShell 5.1 ConvertTo-Json returning null, a single string, or a JSON array.

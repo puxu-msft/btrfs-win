@@ -180,12 +180,232 @@ func ComputeFsVerityDigest(data []byte) string {
 	return "sha256:" + hex.EncodeToString(fileDigest[:])
 }
 
+// maxVerityMerkleBytes caps in-memory Merkle tree materialization so huge sparse files
+// cannot cause OOM or panics on 64-bit hosts (64 MiB Merkle tree covers up to ~8 GiB files).
+const maxVerityMerkleBytes uint64 = 64 * 1024 * 1024
+
+var zeroVerityBlockDigest = fastSHA256(make([]byte, fsVerityBlockSize))
+
+// buildFsVerityMerkleFromInode constructs the SHA-256 4 KiB Merkle tree in bounded 64 KiB
+// streaming windows (never allocating a full-file buffer) while skipping sparse holes in O(1)
+// using the precomputed zero-block SHA-256 digest.
+func (fs *FS) buildFsVerityMerkleFromInodeRLocked(subvolID, ino uint64, in InodeItem) (rootHash [32]byte, merkleBytes []byte, err error) {
+	dataSize := in.Size
+	if dataSize == 0 {
+		return [32]byte{}, nil, nil
+	}
+	levels := computeVerityLayout(dataSize)
+	var totalMerkleBytes uint64
+	for _, lv := range levels {
+		if lv.blockCount > (math.MaxUint64/fsVerityBlockSize) || totalMerkleBytes+lv.blockCount*fsVerityBlockSize < totalMerkleBytes {
+			return [32]byte{}, nil, fmt.Errorf("%w: file size %d exceeds representable fs-verity Merkle tree", ErrNoSpace, dataSize)
+		}
+		totalMerkleBytes += lv.blockCount * fsVerityBlockSize
+	}
+	if totalMerkleBytes > maxVerityMerkleBytes {
+		return [32]byte{}, nil, fmt.Errorf("%w: fs-verity Merkle tree size (%d bytes) for file size %d exceeds bounded limit (%d bytes)",
+			ErrNoSpace, totalMerkleBytes, dataSize, maxVerityMerkleBytes)
+	}
+	// Check free space on volume before materializing the Merkle tree.
+	if fs.sb.TotalBytes > fs.sb.BytesUsed {
+		if avail := fs.sb.TotalBytes - fs.sb.BytesUsed; totalMerkleBytes+uint64(fs.sb.NodeSize)*4 > avail {
+			return [32]byte{}, nil, fmt.Errorf("%w: insufficient filesystem space for fs-verity Merkle tree (%d bytes needed)", ErrNoSpace, totalMerkleBytes)
+		}
+	}
+
+	numDataBlocks := (dataSize + fsVerityBlockSize - 1) / fsVerityBlockSize
+	// Collect existing non-hole extent intervals so sparse holes avoid disk I/O and buffer fills.
+	type dataSpan struct{ start, end uint64 }
+	var spans []dataSpan
+	if rootBytenr, ok := fs.liveSubvolRootLocked(subvolID); ok {
+		minK := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}
+		maxK := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: math.MaxUint64}
+		_ = fs.ScanRange(rootBytenr, minK, maxK, func(item LeafItem) error {
+			fe, perr := ParseFileExtent(item.Key.Offset, item.Data)
+			if perr != nil {
+				return perr
+			}
+			switch fe.Type {
+			case FileExtentInline:
+				if fe.RamBytes > 0 {
+					spans = append(spans, dataSpan{fe.FileOffset, fe.FileOffset + fe.RamBytes})
+				}
+			case FileExtentReg:
+				if fe.DiskBytenr != 0 && fe.NumBytes > 0 {
+					spans = append(spans, dataSpan{fe.FileOffset, fe.FileOffset + fe.NumBytes})
+				}
+			}
+			return nil
+		})
+	}
+	spanIdx := 0
+	blockHasData := func(blkStart, blkEnd uint64) bool {
+		for spanIdx < len(spans) && spans[spanIdx].end <= blkStart {
+			spanIdx++
+		}
+		return spanIdx < len(spans) && spans[spanIdx].start < blkEnd
+	}
+
+	// Stream file data in bounded 64 KiB windows (16 x 4 KiB blocks) directly into bottom-most Merkle level.
+	const windowBlocks = 16
+	winBuf := make([]byte, windowBlocks*fsVerityBlockSize)
+	batchPtrs := make([][]byte, 0, windowBlocks)
+	batchIdxs := make([]uint64, 0, windowBlocks)
+	batchDigests := make([][32]byte, windowBlocks)
+
+	if numDataBlocks == 1 {
+		clear(winBuf[:fsVerityBlockSize])
+		if blockHasData(0, dataSize) {
+			if _, rerr := fs.readInodeDataRaw(subvolID, ino, in, winBuf[:dataSize], 0); rerr != nil {
+				return [32]byte{}, nil, rerr
+			}
+		}
+		return fastSHA256(winBuf[:fsVerityBlockSize]), nil, nil
+	}
+
+	// Allocate single contiguous top-down Merkle buffer of exact size totalMerkleBytes (checked <= maxVerityMerkleBytes).
+	merkleBytes = make([]byte, totalMerkleBytes)
+	// Bottom-most hash level is levels[len(levels)-1].
+	bottomLv := levels[len(levels)-1]
+	bottomSlice := merkleBytes[bottomLv.byteOffset : bottomLv.byteOffset+bottomLv.blockCount*fsVerityBlockSize]
+
+	for blk := uint64(0); blk < numDataBlocks; blk += windowBlocks {
+		cnt := min(uint64(windowBlocks), numDataBlocks-blk)
+		winStart := blk * fsVerityBlockSize
+		winEnd := min(dataSize, (blk+cnt)*fsVerityBlockSize)
+
+		// Fast path: entire 64 KiB window is inside a sparse hole.
+		if !blockHasData(winStart, winEnd) {
+			for j := uint64(0); j < cnt; j++ {
+				bIdx := blk + j
+				copy(bottomSlice[bIdx*fsVerityDigestSize:(bIdx+1)*fsVerityDigestSize], zeroVerityBlockDigest[:])
+			}
+			continue
+		}
+
+		readLen := winEnd - winStart
+		clear(winBuf[:cnt*fsVerityBlockSize])
+		if _, rerr := fs.readInodeDataRaw(subvolID, ino, in, winBuf[:readLen], winStart); rerr != nil {
+			return [32]byte{}, nil, rerr
+		}
+		batchPtrs = batchPtrs[:0]
+		batchIdxs = batchIdxs[:0]
+		for j := uint64(0); j < cnt; j++ {
+			bStart := (blk + j) * fsVerityBlockSize
+			bEnd := min(dataSize, bStart+fsVerityBlockSize)
+			if !blockHasData(bStart, bEnd) {
+				bIdx := blk + j
+				copy(bottomSlice[bIdx*fsVerityDigestSize:(bIdx+1)*fsVerityDigestSize], zeroVerityBlockDigest[:])
+				continue
+			}
+			batchPtrs = append(batchPtrs, winBuf[j*fsVerityBlockSize:(j+1)*fsVerityBlockSize])
+			batchIdxs = append(batchIdxs, blk+j)
+		}
+		if len(batchPtrs) > 0 {
+			fastBatchSHA256(batchPtrs, batchDigests[:len(batchPtrs)])
+			for k, bIdx := range batchIdxs {
+				copy(bottomSlice[bIdx*fsVerityDigestSize:(bIdx+1)*fsVerityDigestSize], batchDigests[k][:])
+			}
+		}
+	}
+
+	// Build upper levels strictly in bounded batches directly into merkleBytes (top-down order).
+	for lvIdx := len(levels) - 1; lvIdx > 0; lvIdx-- {
+		childLv := levels[lvIdx]
+		parentLv := levels[lvIdx-1]
+		childSlice := merkleBytes[childLv.byteOffset : childLv.byteOffset+childLv.blockCount*fsVerityBlockSize]
+		parentSlice := merkleBytes[parentLv.byteOffset : parentLv.byteOffset+parentLv.blockCount*fsVerityBlockSize]
+		for blk := uint64(0); blk < childLv.blockCount; blk += windowBlocks {
+			cnt := min(uint64(windowBlocks), childLv.blockCount-blk)
+			batchPtrs = batchPtrs[:0]
+			for j := uint64(0); j < cnt; j++ {
+				off := (blk + j) * fsVerityBlockSize
+				batchPtrs = append(batchPtrs, childSlice[off:off+fsVerityBlockSize])
+			}
+			fastBatchSHA256(batchPtrs, batchDigests[:cnt])
+			for j := uint64(0); j < cnt; j++ {
+				pIdx := blk + j
+				copy(parentSlice[pIdx*fsVerityDigestSize:(pIdx+1)*fsVerityDigestSize], batchDigests[j][:])
+			}
+		}
+	}
+
+	rootHash = fastSHA256(merkleBytes[:fsVerityBlockSize])
+	return rootHash, merkleBytes, nil
+}
+
 // EnableVerity builds the SHA-256 4 KiB Merkle tree and 256-byte fsverity_descriptor for regular file p,
 // writes VERITY_DESC_ITEM (36) / VERITY_MERKLE_ITEM (37), sets InodeROVerity and CompatROVerity,
 // and returns the standard "sha256:<64-hex>" file measurement.
 func (fs *FS) EnableVerity(p string) (string, error) {
+	// Phase 1: flush any pending dirty data and snapshot inode identity under write lock.
+	fs.mu.Lock()
+	if fs.commitBroken {
+		err := fs.commitBrokenErr
+		fs.mu.Unlock()
+		return "", err
+	}
+	if fs.wbErr != nil {
+		err := fs.wbErr
+		fs.mu.Unlock()
+		return "", err
+	}
+	if fs.readOnly {
+		fs.mu.Unlock()
+		return "", ErrReadOnlyFS
+	}
+	if fs.hasDirtyLocked() {
+		if err := fs.commitLocked(); err != nil {
+			fs.mu.Unlock()
+			return "", err
+		}
+	}
+	res, err := fs.resolvePath(fs.defaultSubvol, p)
+	if err != nil {
+		fs.mu.Unlock()
+		return "", err
+	}
+	if !res.item.IsRegular() {
+		fs.mu.Unlock()
+		return "", fmt.Errorf("btrfs: verity only supported on regular files: %s", p)
+	}
+	if res.item.Flags&InodeROVerity != 0 {
+		digest, merr := fs.measureVerityLocked(res.subvolID, res.ino, res.item)
+		fs.mu.Unlock()
+		return digest, merr
+	}
+	snapSubvol, snapIno, snapSize, snapGen, snapSeq := res.subvolID, res.ino, res.item.Size, res.item.Generation, res.item.Sequence
+	fs.mu.Unlock()
+
+	// Phase 2: stream-read and compute bounded Merkle tree under RLock (does not block concurrent readers).
+	fs.mu.RLock()
+	curIn, gerr := fs.getInode(snapSubvol, snapIno)
+	if gerr != nil {
+		fs.mu.RUnlock()
+		return "", gerr
+	}
+	if curIn.Size != snapSize || curIn.Generation != snapGen || curIn.Sequence != snapSeq {
+		fs.mu.RUnlock()
+		return "", fmt.Errorf("btrfs: file %s changed concurrently during verity computation", p)
+	}
+	rootHash, merkleBytes, err := fs.buildFsVerityMerkleFromInodeRLocked(snapSubvol, snapIno, curIn)
+	fs.mu.RUnlock()
+	if err != nil {
+		return "", err
+	}
+
+	descRaw := MarshalFsVerityDescriptor(snapSize, rootHash)
+	fileDigest := fastSHA256(descRaw[:])
+
+	// Phase 3: re-acquire write lock, verify file is unchanged, and publish verity metadata atomically.
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.commitBroken {
+		return "", fs.commitBrokenErr
+	}
+	if fs.wbErr != nil {
+		return "", fs.wbErr
+	}
 	if fs.readOnly {
 		return "", ErrReadOnlyFS
 	}
@@ -194,36 +414,23 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 			return "", err
 		}
 	}
-
-	res, err := fs.resolvePath(fs.defaultSubvol, p)
+	res2, err := fs.resolvePath(fs.defaultSubvol, p)
 	if err != nil {
 		return "", err
 	}
-	if !res.item.IsRegular() {
-		return "", fmt.Errorf("btrfs: verity only supported on regular files: %s", p)
+	if res2.subvolID != snapSubvol || res2.ino != snapIno ||
+		res2.item.Size != snapSize || res2.item.Generation != snapGen || res2.item.Sequence != snapSeq {
+		return "", fmt.Errorf("btrfs: file %s modified concurrently before verity publish", p)
 	}
-	if res.item.Flags&InodeROVerity != 0 {
-		return fs.measureVerityLocked(res.subvolID, res.ino, res.item)
+	if res2.item.Flags&InodeROVerity != 0 {
+		return fs.measureVerityLocked(res2.subvolID, res2.ino, res2.item)
 	}
-
-	// Read full file contents (verifying Btrfs data CSUMs if present).
-	var fileData []byte
-	if res.item.Size > 0 {
-		fileData = make([]byte, res.item.Size)
-		if _, err := fs.readInodeDataRaw(res.subvolID, res.ino, res.item, fileData, 0); err != nil {
-			return "", err
-		}
-	}
-
-	rootHash, merkleBytes := buildFsVerityMerkle(fileData)
-	descRaw := MarshalFsVerityDescriptor(res.item.Size, rootHash)
-	fileDigest := fastSHA256(descRaw[:])
 
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
 		return "", err
 	}
-	fsTree, err := t.tree(res.subvolID)
+	fsTree, err := t.tree(snapSubvol)
 	if err != nil {
 		fs.rollbackFailedCommitLocked()
 		return "", err
@@ -232,11 +439,11 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 	// Write VERITY_DESC_ITEM offset 0 (24B header: size=256, reserved[2]=0) and offset 1 (256B descriptor).
 	var descHdr [verityDescItemSize]byte
 	binary.LittleEndian.PutUint64(descHdr[0:8], fsVerityDescriptorSize)
-	if err := fsTree.Put(DiskKey{ObjectID: res.ino, Type: VerityDescItemKey, Offset: 0}, descHdr[:]); err != nil {
+	if err := fsTree.Put(DiskKey{ObjectID: snapIno, Type: VerityDescItemKey, Offset: 0}, descHdr[:]); err != nil {
 		fs.rollbackFailedCommitLocked()
 		return "", err
 	}
-	if err := fsTree.Put(DiskKey{ObjectID: res.ino, Type: VerityDescItemKey, Offset: 1}, descRaw[:]); err != nil {
+	if err := fsTree.Put(DiskKey{ObjectID: snapIno, Type: VerityDescItemKey, Offset: 1}, descRaw[:]); err != nil {
 		fs.rollbackFailedCommitLocked()
 		return "", err
 	}
@@ -249,14 +456,14 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 	}
 	for off := uint64(0); off < uint64(len(merkleBytes)); off += chunkSz {
 		end := min(off+chunkSz, uint64(len(merkleBytes)))
-		if err := fsTree.Put(DiskKey{ObjectID: res.ino, Type: VerityMerkleItemKey, Offset: off}, merkleBytes[off:end]); err != nil {
+		if err := fsTree.Put(DiskKey{ObjectID: snapIno, Type: VerityMerkleItemKey, Offset: off}, merkleBytes[off:end]); err != nil {
 			fs.rollbackFailedCommitLocked()
 			return "", err
 		}
 	}
 
 	// Set InodeROVerity on inode and CompatROVerity on superblock.
-	inode, err := t.getInodeTx(fsTree, res.ino)
+	inode, err := t.getInodeTx(fsTree, snapIno)
 	if err != nil {
 		fs.rollbackFailedCommitLocked()
 		return "", err
@@ -264,7 +471,7 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 	inode.Flags |= InodeROVerity
 	inode.TransID = t.gen
 	inode.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: res.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
+	if err := fsTree.Put(DiskKey{ObjectID: snapIno, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
 		fs.rollbackFailedCommitLocked()
 		return "", err
 	}

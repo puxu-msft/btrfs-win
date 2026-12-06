@@ -352,16 +352,16 @@ cp "$WORK/sq.img" '%s'
 		}
 		_ = dev.Close()
 
-		// On non-root Linux runners, run unprivileged native btrfs check [7/7] checking quota groups.
+		// On non-root Linux runners, run unprivileged native btrfs check (step number is [7/7] in <=6.9 and [8/8] in 6.10+).
 		if runtime.GOOS == "linux" && !hasLinuxKernelMount() {
 			out := runBtrfsCheckNative(t, imgPath)
-			if !strings.Contains(out, "[7/7] checking quota groups") || strings.Contains(out, "skipped") {
-				t.Fatalf("expected btrfs check [7/7] checking quota groups to run, got:\n%s", out)
+			if !strings.Contains(out, "checking quota groups") || strings.Contains(out, "checking quota groups skipped") {
+				t.Fatalf("expected btrfs check checking quota groups to run, got:\n%s", out)
 			}
 			return
 		}
 
-		// Verify with Linux 6.18 btrfs check [7/7] checking quota groups == 0 errors + qgroup show!
+		// Verify with Linux btrfs check checking quota groups == 0 errors + qgroup show!
 		out := runWSLBash(t, fmt.Sprintf(`set -euo pipefail
 WORK=/tmp/go-p6-sqchk-$$
 mkdir -p "$WORK/mnt"
@@ -373,8 +373,8 @@ mount -o loop,ro "$WORK/sq.img" "$WORK/mnt"
 btrfs qgroup show -re "$WORK/mnt"
 umount "$WORK/mnt"
 `, wslImg))
-		if !strings.Contains(out, "[7/7] checking quota groups") || strings.Contains(out, "skipped") {
-			t.Fatalf("expected btrfs check [7/7] checking quota groups to run, got:\n%s", out)
+		if !strings.Contains(out, "checking quota groups") || strings.Contains(out, "checking quota groups skipped") {
+			t.Fatalf("expected btrfs check checking quota groups to run, got:\n%s", out)
 		}
 	})
 
@@ -415,8 +415,8 @@ cp '%s' /tmp/go-p6-sqlate-$$.img
 trap 'rm -f /tmp/go-p6-sqlate-$$.img' EXIT
 btrfs check --readonly --check-data-csum /tmp/go-p6-sqlate-$$.img
 `, winToWSLPath(t, imgPath)))
-		if !strings.Contains(out, "[7/7] checking quota groups") || strings.Contains(out, "skipped") {
-			t.Fatalf("expected [7/7] checking quota groups on late-enabled squota image, got:\n%s", out)
+		if !strings.Contains(out, "checking quota groups") || strings.Contains(out, "checking quota groups skipped") {
+			t.Fatalf("expected checking quota groups on late-enabled squota image, got:\n%s", out)
 		}
 	})
 }

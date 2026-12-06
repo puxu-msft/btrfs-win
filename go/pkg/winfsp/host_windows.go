@@ -3,6 +3,7 @@
 package winfsp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -29,11 +30,16 @@ import (
 
 // MountOptions configures a WinFsp mount of a Btrfs filesystem.
 type MountOptions struct {
-	MountPoint string // e.g. "Z:" or `C:\mnt\btrfs` (empty lets WinFsp pick next free drive letter)
-	VolumeName string // Optional label override (defaults to Btrfs superblock label or "Btrfs")
-	ReadOnly   bool
-	SyncMode   bool // When true, disables Windows Cache Manager writeback and commits every write synchronously
-	DebugLog   bool
+	MountPoint    string // e.g. "Z:" or `C:\mnt\btrfs` (empty lets WinFsp pick free drive letter unless UncPrefix is set)
+	UncPrefix     string // Optional UNC share prefix e.g. `\btrfs\share` (mounts via WinFsp.Net)
+	VolumeName    string // Optional label override (defaults to Btrfs superblock label or "Btrfs")
+	ReadOnly      bool
+	SyncMode      bool // When true, disables Windows Cache Manager writeback and commits every write synchronously
+	HideDotFiles  bool // When true, sets FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)
+	CaseSensitive bool // When true, enables VolFlagCaseSensitiveSearch for strict case-sensitive lookup
+	EnableStreams bool // Opt-in (default false): enables NTFS Alternate Data Streams backed by user.ads.* xattrs
+	EnableACL     bool // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
+	DebugLog      bool
 }
 
 type winfspDLL struct {
@@ -46,9 +52,36 @@ type winfspDLL struct {
 	fsStartDispatcher   *windows.Proc
 	fsStopDispatcher    *windows.Proc
 	fsAddDirInfo        *windows.Proc
+	fsAddEa             *windows.Proc
+	fsAddStreamInfo     *windows.Proc
+	fsResolveReparse    *windows.Proc
+	fsFindReparse       *windows.Proc
+	fsSetSecDesc        *windows.Proc
+	fsDeleteSecDesc     *windows.Proc
 	fsSetGuardStrategyF *windows.Proc
 	fsSetDebugLogF      *windows.Proc
 }
+
+var (
+	advapi32DLL                 = windows.NewLazySystemDLL("advapi32.dll")
+	procGetSecDescLength        = advapi32DLL.NewProc("GetSecurityDescriptorLength")
+	procIsValidSecDesc          = advapi32DLL.NewProc("IsValidSecurityDescriptor")
+	kernel32DLL                 = windows.NewLazySystemDLL("kernel32.dll")
+	procGetVolInfoByHandleW     = kernel32DLL.NewProc("GetVolumeInformationByHandleW")
+	ntdllDLL                    = windows.NewLazySystemDLL("ntdll.dll")
+	procNtQueryObject           = ntdllDLL.NewProc("NtQueryObject")
+)
+
+const (
+	winFileReadData    uint32 = 0x00000001
+	winFileWriteData   uint32 = 0x00000002
+	winFileAppendData  uint32 = 0x00000004
+	winGenericRead     uint32 = 0x80000000
+	winGenericWrite    uint32 = 0x40000000
+	winGenericAll      uint32 = 0x10000000
+	winAccessReadMask  uint32 = winFileReadData | winGenericRead | winGenericAll
+	winAccessWriteMask uint32 = winFileWriteData | winFileAppendData | winGenericWrite | winGenericAll
+)
 
 var (
 	dllOnce sync.Once
@@ -107,6 +140,12 @@ func loadWinFsp() (*winfspDLL, error) {
 			dllErr = e
 			return
 		}
+		w.fsAddEa, _ = d.FindProc("FspFileSystemAddEa")
+		w.fsAddStreamInfo, _ = d.FindProc("FspFileSystemAddStreamInfo")
+		w.fsResolveReparse, _ = d.FindProc("FspFileSystemResolveReparsePoints")
+		w.fsFindReparse, _ = d.FindProc("FspFileSystemFindReparsePoint")
+		w.fsSetSecDesc, _ = d.FindProc("FspSetSecurityDescriptor")
+		w.fsDeleteSecDesc, _ = d.FindProc("FspDeleteSecurityDescriptor")
 		w.fsMountPointF, _ = d.FindProc("FspFileSystemMountPointF")
 		w.fsSetGuardStrategyF, _ = d.FindProc("FspFileSystemSetOperationGuardStrategyF")
 		w.fsSetDebugLogF, _ = d.FindProc("FspFileSystemSetDebugLogF")
@@ -169,24 +208,29 @@ type dirSnapRow struct {
 }
 
 type nodeKey struct {
-	subvolID uint64
-	ino      uint64
+	subvolID   uint64
+	ino        uint64
+	streamName string // empty for main file; lowercase ADS stream name for named streams
 }
 
-// openHandle is a refcounted WinFsp FileNode uniquely representing one open (subvolID, ino).
+// openHandle is a refcounted WinFsp FileNode uniquely representing one open (subvolID, ino, stream).
 // Returning the same FileNode ID for concurrent or repeated opens of the same file allows
 // WinFsp FSD and Windows Cache Manager to share FCB state and keep pages cached across opens.
 type openHandle struct {
-	mu       sync.Mutex
-	id       uintptr
-	refCount int32
-	deleted  bool
-	path     string
-	name     string
-	subvolID uint64
-	ino      uint64
-	isDir    bool
-	dirSnap  []dirSnapRow
+	mu            sync.Mutex
+	id            uintptr
+	refCount      int32
+	deleted       bool
+	orphanIno     bool // true when unlinked/replaced while still open (NLink==0 in Btrfs until last Close)
+	deletePending bool
+	grantedAccess uint32 // union of granted access masks across open handles referencing this FileNode
+	path          string
+	name          string
+	streamName    string // original case ADS name (empty for main file)
+	subvolID      uint64
+	ino           uint64
+	isDir         bool
+	dirSnap       []dirSnapRow
 }
 
 func (oh *openHandle) getPathName() (string, string) {
@@ -228,6 +272,7 @@ type Host struct {
 	nodesByIno map[nodeKey]*openHandle
 
 	stopOnce  sync.Once
+	stopErr   error
 	stoppedCh chan struct{}
 }
 
@@ -236,33 +281,47 @@ var activeHosts sync.Map
 
 // Shared singleton callbacks table (created once so syscall.NewCallback slots are never leaked).
 var (
-	callbacksOnce sync.Once
-	callbacksTbl  FileSystemInterface
+	callbacksOnce       sync.Once
+	callbacksTbl        FileSystemInterface
+	getReparseByNameCb  uintptr
 )
 
 func initCallbacks() *FileSystemInterface {
 	callbacksOnce.Do(func() {
+		getReparseByNameCb = syscall.NewCallback(cbGetReparsePointByName)
 		callbacksTbl = FileSystemInterface{
-			GetVolumeInfo:     syscall.NewCallback(cbGetVolumeInfo),
-			GetSecurityByName: syscall.NewCallback(cbGetSecurityByName),
-			Create:            syscall.NewCallback(cbCreate),
-			Open:              syscall.NewCallback(cbOpen),
-			Overwrite:         syscall.NewCallback(cbOverwrite),
-			Cleanup:           syscall.NewCallback(cbCleanup),
-			Close:             syscall.NewCallback(cbClose),
-			Read:              syscall.NewCallback(cbRead),
-			Write:             syscall.NewCallback(cbWrite),
-			Flush:             syscall.NewCallback(cbFlush),
-			GetFileInfo:       syscall.NewCallback(cbGetFileInfo),
-			SetBasicInfo:      syscall.NewCallback(cbSetBasicInfo),
-			SetFileSize:       syscall.NewCallback(cbSetFileSize),
-			CanDelete:         syscall.NewCallback(cbCanDelete),
-			Rename:            syscall.NewCallback(cbRename),
-			GetSecurity:       syscall.NewCallback(cbGetSecurity),
-			SetSecurity:       syscall.NewCallback(cbSetSecurity),
-			ReadDirectory:     syscall.NewCallback(cbReadDirectory),
-			Control:           syscall.NewCallback(cbControl),
-			DispatcherStopped: syscall.NewCallback(cbDispatcherStopped),
+			GetVolumeInfo:        syscall.NewCallback(cbGetVolumeInfo),
+			SetVolumeLabel:       syscall.NewCallback(cbSetVolumeLabel),
+			GetSecurityByName:    syscall.NewCallback(cbGetSecurityByName),
+			Create:               syscall.NewCallback(cbCreate),
+			Open:                 syscall.NewCallback(cbOpen),
+			Overwrite:            syscall.NewCallback(cbOverwrite),
+			Cleanup:              syscall.NewCallback(cbCleanup),
+			Close:                syscall.NewCallback(cbClose),
+			Read:                 syscall.NewCallback(cbRead),
+			Write:                syscall.NewCallback(cbWrite),
+			Flush:                syscall.NewCallback(cbFlush),
+			GetFileInfo:          syscall.NewCallback(cbGetFileInfo),
+			SetBasicInfo:         syscall.NewCallback(cbSetBasicInfo),
+			SetFileSize:          syscall.NewCallback(cbSetFileSize),
+			CanDelete:            syscall.NewCallback(cbCanDelete),
+			Rename:               syscall.NewCallback(cbRename),
+			GetSecurity:          syscall.NewCallback(cbGetSecurity),
+			SetSecurity:          syscall.NewCallback(cbSetSecurity),
+			ReadDirectory:        syscall.NewCallback(cbReadDirectory),
+			ResolveReparsePoints: syscall.NewCallback(cbResolveReparsePoints),
+			GetReparsePoint:      syscall.NewCallback(cbGetReparsePoint),
+			SetReparsePoint:      syscall.NewCallback(cbSetReparsePoint),
+			DeleteReparsePoint:   syscall.NewCallback(cbDeleteReparsePoint),
+			GetStreamInfo:        syscall.NewCallback(cbGetStreamInfo),
+			GetDirInfoByName:     syscall.NewCallback(cbGetDirInfoByName),
+			Control:              syscall.NewCallback(cbControl),
+			SetDelete:            syscall.NewCallback(cbSetDelete),
+			CreateEx:             syscall.NewCallback(cbCreateEx),
+			OverwriteEx:          syscall.NewCallback(cbOverwriteEx),
+			GetEa:                syscall.NewCallback(cbGetEa),
+			SetEa:                syscall.NewCallback(cbSetEa),
+			DispatcherStopped:    syscall.NewCallback(cbDispatcherStopped),
 		}
 	})
 	return &callbacksTbl
@@ -292,6 +351,11 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		return nil, err
 	}
 
+	uncPrefix, err := NormalizeUncPrefix(opts.UncPrefix)
+	if err != nil {
+		return nil, err
+	}
+
 	sb := fs.Superblock()
 	readOnly := opts.ReadOnly || fs.ReadOnly() || (dev != nil && dev.ReadOnly())
 	volLabel := opts.VolumeName
@@ -306,10 +370,23 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 	// without FlushAndPurgeOnCleanup so Windows Cache Manager keeps clean pages cached across opens.
 	flags := VolFlagCasePreservedNames |
 		VolFlagUnicodeOnDisk |
+		VolFlagReparsePoints |
+		VolFlagExtendedAttributes |
+		VolFlagPassQueryDirectoryFileName |
 		VolFlagPostCleanupWhenModifiedOnly |
 		VolFlagPostDispositionWhenNecessaryOnly |
 		VolFlagAllowOpenInKernelMode |
-		VolFlagDeviceControl
+		VolFlagDeviceControl |
+		VolFlagSupportsPosixUnlinkRename
+	if opts.CaseSensitive {
+		flags |= VolFlagCaseSensitiveSearch
+	}
+	if opts.EnableStreams {
+		flags |= VolFlagNamedStreams
+	}
+	if opts.EnableACL {
+		flags |= VolFlagPersistentAcls
+	}
 	if readOnly {
 		flags |= VolFlagReadOnlyVolume
 	}
@@ -323,10 +400,18 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 	if !readOnly && opts.SyncMode {
 		fileInfoTimeout = 1000
 	}
+	// Map large Btrfs sector sizes (16 KiB / 64 KiB) to Windows-safe 4 KiB sectors with
+	// SectorsPerAllocationUnit = sb.SectorSize / 4096 so Windows reliably mounts 16K/64K volumes.
+	fspSectorSize := uint16(sb.SectorSize)
+	sectorsPerAU := uint16(1)
+	if sb.SectorSize > 4096 {
+		fspSectorSize = 4096
+		sectorsPerAU = uint16(sb.SectorSize / 4096)
+	}
 	params := &VolumeParams{
 		Version:                  uint16(unsafe.Sizeof(VolumeParams{})),
-		SectorSize:               uint16(sb.SectorSize),
-		SectorsPerAllocationUnit: 1,
+		SectorSize:               fspSectorSize,
+		SectorsPerAllocationUnit: sectorsPerAU,
 		MaxComponentLength:       255,
 		VolumeCreationTime:       TimeToFileTime(time.Now().UTC()),
 		VolumeSerialNumber:       binary.LittleEndian.Uint32(sb.FSID[:4]),
@@ -335,11 +420,18 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		FlagsV1:                  VolV1VolumeInfoTimeoutValid,
 		VolumeInfoTimeout:        1000,
 	}
+	if uncPrefix != "" {
+		CopyUTF16Fixed(params.Prefix[:], uncPrefix)
+	}
 	CopyUTF16Fixed(params.FileSystemName[:], "Btrfs")
 
 	iface := initCallbacks()
 
-	devNamePtr, err := windows.UTF16PtrFromString(DiskDeviceName)
+	devName := DiskDeviceName
+	if uncPrefix != "" {
+		devName = NetDeviceName
+	}
+	devNamePtr, err := windows.UTF16PtrFromString(devName)
 	if err != nil {
 		return nil, err
 	}
@@ -352,14 +444,25 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		uintptr(unsafe.Pointer(&fsPtr)),
 	)
 	if uint32(r1) != StatusSuccess {
-		return nil, fmt.Errorf("winfsp: FspFileSystemCreate failed with NTSTATUS 0x%08x", uint32(r1))
+		return nil, fmt.Errorf("winfsp: FspFileSystemCreate(%s) failed with NTSTATUS 0x%08x", devName, uint32(r1))
 	}
 
 	h := &Host{
-		api:        api,
-		fs:         fs,
-		dev:        dev,
-		opts:       MountOptions{MountPoint: opts.MountPoint, VolumeName: volLabel, ReadOnly: readOnly, SyncMode: opts.SyncMode, DebugLog: opts.DebugLog},
+		api: api,
+		fs:  fs,
+		dev: dev,
+		opts: MountOptions{
+			MountPoint:    opts.MountPoint,
+			UncPrefix:     uncPrefix,
+			VolumeName:    volLabel,
+			ReadOnly:      readOnly,
+			SyncMode:      opts.SyncMode,
+			HideDotFiles:  opts.HideDotFiles,
+			CaseSensitive: opts.CaseSensitive,
+			EnableStreams: opts.EnableStreams,
+			EnableACL:     opts.EnableACL,
+			DebugLog:      opts.DebugLog,
+		},
 		sectorSize: uint64(sb.SectorSize),
 		volLabel:   volLabel,
 		defaultSD:  sdBytes,
@@ -380,23 +483,27 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		_, _, _ = api.fsSetDebugLogF.Call(fsPtr, uintptr(0xFFFFFFFF))
 	}
 
-	var mpPtr uintptr
 	mp := opts.MountPoint
 	if len(mp) == 3 && mp[1] == ':' && (mp[2] == '\\' || mp[2] == '/') {
 		mp = mp[:2]
 	}
-	if mp != "" {
-		mpUTF16, err := windows.UTF16PtrFromString(mp)
-		if err != nil {
-			h.cleanupOnCreateFail()
-			return nil, err
+	// For WinFsp.Net UNC-only mounts (uncPrefix != "" && mp == ""), skip SetMountPoint so
+	// Windows exposes \\server\share without allocating a drive letter.
+	if mp != "" || uncPrefix == "" {
+		var mpPtr uintptr
+		if mp != "" {
+			mpUTF16, err := windows.UTF16PtrFromString(mp)
+			if err != nil {
+				h.cleanupOnCreateFail()
+				return nil, err
+			}
+			mpPtr = uintptr(unsafe.Pointer(mpUTF16))
 		}
-		mpPtr = uintptr(unsafe.Pointer(mpUTF16))
-	}
-	r1, _, _ = api.fsSetMountPoint.Call(fsPtr, mpPtr)
-	if uint32(r1) != StatusSuccess {
-		h.cleanupOnCreateFail()
-		return nil, fmt.Errorf("winfsp: FspFileSystemSetMountPoint(%q) failed with NTSTATUS 0x%08x", mp, uint32(r1))
+		r1, _, _ = api.fsSetMountPoint.Call(fsPtr, mpPtr)
+		if uint32(r1) != StatusSuccess {
+			h.cleanupOnCreateFail()
+			return nil, fmt.Errorf("winfsp: FspFileSystemSetMountPoint(%q) failed with NTSTATUS 0x%08x", mp, uint32(r1))
+		}
 	}
 
 	r1, _, _ = api.fsStartDispatcher.Call(fsPtr, 0)
@@ -415,7 +522,7 @@ func (h *Host) cleanupOnCreateFail() {
 	h.fsPtr = 0
 }
 
-// MountPoint returns the effective mount point assigned by WinFsp.
+// MountPoint returns the effective mount point assigned by WinFsp (or \\server\share for UNC-only mounts).
 func (h *Host) MountPoint() string {
 	if h.fsPtr != 0 && h.api != nil && h.api.fsMountPointF != nil {
 		r1, _, _ := h.api.fsMountPointF.Call(h.fsPtr)
@@ -423,7 +530,13 @@ func (h *Host) MountPoint() string {
 			return s
 		}
 	}
-	return h.opts.MountPoint
+	if h.opts.MountPoint != "" {
+		return h.opts.MountPoint
+	}
+	if h.opts.UncPrefix != "" {
+		return `\` + h.opts.UncPrefix
+	}
+	return ""
 }
 
 // Wait blocks until the WinFsp dispatcher stops (either via Stop() or external unmount).
@@ -431,31 +544,57 @@ func (h *Host) Wait() {
 	<-h.stoppedCh
 }
 
+// verifyMountedVolumeHandle checks via GetVolumeInformationByHandleW that handle h belongs
+// to our mounted Btrfs WinFsp volume (matching "Btrfs" filesystem name and volume serial number)
+// so directory mounts never flush the host C: drive by mistake (WFS-07).
+func (h *Host) verifyMountedVolumeHandle(vh windows.Handle) bool {
+	var serial uint32
+	var fsNameBuf [32]uint16
+	r1, _, _ := procGetVolInfoByHandleW.Call(
+		uintptr(vh),
+		0, 0,
+		uintptr(unsafe.Pointer(&serial)),
+		0, 0,
+		uintptr(unsafe.Pointer(&fsNameBuf[0])),
+		uintptr(len(fsNameBuf)),
+	)
+	if r1 == 0 {
+		return false
+	}
+	fsName := windows.UTF16ToString(fsNameBuf[:])
+	return strings.EqualFold(fsName, "Btrfs") && serial == h.params.VolumeSerialNumber
+}
+
 // flushVolumeCache sends IRP_MJ_FLUSH_BUFFERS to the mounted volume/root directory while the
 // WinFsp dispatcher is still active, forcing Windows Cache Manager to flush every dirty page
 // through cbWrite and cbFlush before unmount tears down the dispatcher.
-func (h *Host) flushVolumeCache() {
+func (h *Host) flushVolumeCache() error {
 	if h.opts.ReadOnly {
-		return
+		return nil
 	}
 	mp := h.MountPoint()
 	if mp == "" {
-		return
+		return nil
 	}
 	var candidates []struct {
 		target string
 		flags  uint32
 	}
-	if len(mp) >= 2 && mp[1] == ':' {
+	// Drive-letter mount ONLY when mp is exactly "X:" or "X:\".
+	// Directory mounts like "C:\mnt\btrfs" must open the directory mountpoint itself, NEVER C:\!
+	isDriveLetter := (len(mp) == 2 && mp[1] == ':') ||
+		(len(mp) == 3 && mp[1] == ':' && (mp[2] == '\\' || mp[2] == '/'))
+	if isDriveLetter {
+		drive := mp[:2]
 		candidates = append(candidates,
 			struct {
 				target string
 				flags  uint32
-			}{`\\.\` + mp[:2], windows.FILE_ATTRIBUTE_NORMAL},
+			}{`\\.\` + drive, windows.FILE_ATTRIBUTE_NORMAL},
 			struct {
 				target string
 				flags  uint32
-			}{mp[:2] + `\`, windows.FILE_FLAG_BACKUP_SEMANTICS},
+			}{drive + `\`, windows.FILE_FLAG_BACKUP_SEMANTICS},
 		)
 	} else {
 		root := strings.TrimRight(mp, `\`) + `\`
@@ -466,43 +605,76 @@ func (h *Host) flushVolumeCache() {
 	}
 
 	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	var lastErr error
 	for _, c := range candidates {
 		p16, err := windows.UTF16PtrFromString(c.target)
 		if err != nil {
+			lastErr = err
 			continue
 		}
 		vh, err := windows.CreateFile(p16, windows.GENERIC_READ|windows.GENERIC_WRITE, share, nil, windows.OPEN_EXISTING, c.flags, 0)
 		if err != nil {
+			lastErr = err
+			continue
+		}
+		if !h.verifyMountedVolumeHandle(vh) {
+			_ = windows.CloseHandle(vh)
+			lastErr = fmt.Errorf("winfsp: handle %q did not match mounted Btrfs volume serial 0x%08x", c.target, h.params.VolumeSerialNumber)
 			continue
 		}
 		err = windows.FlushFileBuffers(vh)
 		_ = windows.CloseHandle(vh)
 		if err == nil {
-			return
+			return nil
 		}
+		lastErr = fmt.Errorf("winfsp: FlushFileBuffers(%q): %w", c.target, err)
 	}
+	return lastErr
 }
 
-// Stop cleanly flushes OS Cache Manager pages, stops the WinFsp dispatcher, unmounts, and commits Btrfs.
-func (h *Host) Stop() {
+// Stop cleanly flushes OS Cache Manager pages, stops the WinFsp dispatcher, releases any remaining
+// unlinked orphan inodes, unmounts, and commits Btrfs — returning any flush or commit error (WFS-07).
+func (h *Host) Stop() error {
 	h.stopOnce.Do(func() {
+		var firstErr error
 		if h.fsPtr != 0 {
-			h.flushVolumeCache()
+			if ferr := h.flushVolumeCache(); ferr != nil {
+				firstErr = ferr
+			}
 			_, _, _ = h.api.fsStopDispatcher.Call(h.fsPtr)
 			_, _, _ = h.api.fsRemoveMountPoint.Call(h.fsPtr)
 			_, _, _ = h.api.fsDelete.Call(h.fsPtr)
 			activeHosts.Delete(h.fsPtr)
 			h.fsPtr = 0
 		}
+		// Release any orphan inodes whose handles were still open when unmount began.
 		if !h.opts.ReadOnly && h.fs != nil {
-			_ = h.fs.Sync()
+			h.mu.Lock()
+			var orphans []*openHandle
+			for _, oh := range h.handles {
+				if oh.orphanIno && oh.streamName == "" {
+					orphans = append(orphans, oh)
+					oh.orphanIno = false
+				}
+			}
+			h.mu.Unlock()
+			for _, oh := range orphans {
+				if rerr := h.fs.ReleaseOrphanInode(oh.subvolID, oh.ino); rerr != nil && firstErr == nil {
+					firstErr = rerr
+				}
+			}
+			if serr := h.fs.Sync(); serr != nil && firstErr == nil {
+				firstErr = serr
+			}
 		}
+		h.stopErr = firstErr
 		select {
 		case <-h.stoppedCh:
 		default:
 			close(h.stoppedCh)
 		}
 	})
+	return h.stopErr
 }
 
 func lookupHost(fsPtr uintptr) *Host {
@@ -513,7 +685,7 @@ func lookupHost(fsPtr uintptr) *Host {
 	return v.(*Host)
 }
 
-func (h *Host) allocHandle(p string, fi btrfs.FileInfo) uintptr {
+func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grantedAccess uint32) uintptr {
 	name := fi.Name
 	if name == "" {
 		if p == "/" {
@@ -522,11 +694,12 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo) uintptr {
 			name = path.Base(p)
 		}
 	}
-	k := nodeKey{subvolID: fi.SubvolID, ino: fi.Ino}
+	k := nodeKey{subvolID: fi.SubvolID, ino: fi.Ino, streamName: strings.ToLower(streamName)}
 
 	h.mu.Lock()
 	if existing, ok := h.nodesByIno[k]; ok && !existing.deleted {
 		existing.refCount++
+		existing.grantedAccess |= grantedAccess
 		id := existing.id
 		h.mu.Unlock()
 		existing.setPath(p)
@@ -534,13 +707,15 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo) uintptr {
 	}
 	id := uintptr(atomic.AddUint64(&h.nextHandle, 1))
 	oh := &openHandle{
-		id:       id,
-		refCount: 1,
-		path:     p,
-		name:     name,
-		subvolID: fi.SubvolID,
-		ino:      fi.Ino,
-		isDir:    fi.IsDir(),
+		id:            id,
+		refCount:      1,
+		grantedAccess: grantedAccess,
+		path:          p,
+		name:          name,
+		streamName:    streamName,
+		subvolID:      fi.SubvolID,
+		ino:           fi.Ino,
+		isDir:         fi.IsDir() && streamName == "",
 	}
 	h.handles[id] = oh
 	h.nodesByIno[k] = oh
@@ -555,10 +730,13 @@ func (h *Host) getHandle(id uintptr) (*openHandle, bool) {
 	return oh, ok
 }
 
-func (h *Host) markHandleDeleted(oh *openHandle) {
-	k := nodeKey{subvolID: oh.subvolID, ino: oh.ino}
+func (h *Host) markHandleDeleted(oh *openHandle, keptOrphan bool) {
+	k := nodeKey{subvolID: oh.subvolID, ino: oh.ino, streamName: strings.ToLower(oh.streamName)}
 	h.mu.Lock()
 	oh.deleted = true
+	if keptOrphan {
+		oh.orphanIno = true
+	}
 	if cur, ok := h.nodesByIno[k]; ok && cur == oh {
 		delete(h.nodesByIno, k)
 	}
@@ -566,19 +744,30 @@ func (h *Host) markHandleDeleted(oh *openHandle) {
 }
 
 func (h *Host) freeHandle(id uintptr) {
+	var releaseOrphan bool
+	var subvolID, ino uint64
 	h.mu.Lock()
 	oh, ok := h.handles[id]
 	if ok {
 		oh.refCount--
 		if oh.refCount <= 0 {
 			delete(h.handles, id)
-			k := nodeKey{subvolID: oh.subvolID, ino: oh.ino}
+			k := nodeKey{subvolID: oh.subvolID, ino: oh.ino, streamName: strings.ToLower(oh.streamName)}
 			if cur, exists := h.nodesByIno[k]; exists && cur == oh {
 				delete(h.nodesByIno, k)
+			}
+			if oh.orphanIno && oh.streamName == "" {
+				oh.orphanIno = false
+				releaseOrphan = true
+				subvolID = oh.subvolID
+				ino = oh.ino
 			}
 		}
 	}
 	h.mu.Unlock()
+	if releaseOrphan && !h.opts.ReadOnly && h.fs != nil {
+		_ = h.fs.ReleaseOrphanInode(subvolID, ino)
+	}
 }
 
 func (h *Host) updateHandlesOnRename(oldPath, newPath string) {
@@ -609,10 +798,20 @@ func mapWinFspErr(err error) uint32 {
 	return MapErrorToNTSTATUS(err)
 }
 
-// resolveCaseInsensitive resolves a Windows path using btrfs.FS's O(1) cached lowercase directory lookup.
-func (h *Host) resolveCaseInsensitive(rawPath string) (string, btrfs.FileInfo, error) {
+// resolvePath resolves a Windows path (strict exact match when CaseSensitive, else O(1) lowercase lookup).
+func (h *Host) resolvePath(rawPath string) (string, btrfs.FileInfo, error) {
 	p := WinPathToBtrfs(rawPath)
-	canonical, fi, parentMissing, err := h.fs.ResolveCaseInsensitive(p)
+	var (
+		canonical     string
+		fi            btrfs.FileInfo
+		parentMissing bool
+		err           error
+	)
+	if h.opts.CaseSensitive {
+		canonical, fi, parentMissing, err = h.fs.ResolveExact(p)
+	} else {
+		canonical, fi, parentMissing, err = h.fs.ResolveCaseInsensitive(p)
+	}
 	if err != nil {
 		if parentMissing && errors.Is(err, btrfs.ErrNotFound) {
 			return p, btrfs.FileInfo{}, errPathNotFound
@@ -622,15 +821,15 @@ func (h *Host) resolveCaseInsensitive(rawPath string) (string, btrfs.FileInfo, e
 	return canonical, fi, nil
 }
 
-// resolveParentCaseInsensitive resolves the parent directory of rawPath (case-insensitively) and preserves the final component name.
-func (h *Host) resolveParentCaseInsensitive(rawPath string) (string, error) {
+// resolveParentPath resolves the parent directory of rawPath and preserves the final component name.
+func (h *Host) resolveParentPath(rawPath string) (string, error) {
 	p := WinPathToBtrfs(rawPath)
 	if p == "/" {
 		return "/", nil
 	}
 	dir := path.Dir(p)
 	base := path.Base(p)
-	resolvedDir, _, err := h.resolveCaseInsensitive(dir)
+	resolvedDir, _, err := h.resolvePath(dir)
 	if err != nil {
 		if errors.Is(err, btrfs.ErrNotFound) {
 			return "", errPathNotFound
@@ -653,12 +852,37 @@ func readWideString(ptr uintptr) string {
 	return windows.UTF16PtrToString(cPtr[uint16](ptr))
 }
 
-func (h *Host) copySD(sdBufPtr, sdSizePtr uintptr) uint32 {
+// effectiveSDBytes returns the self-relative Security Descriptor for (subvolID, ino).
+// Per WFS-05: when -acl is enabled, distinguishes genuinely absent security.NTACL (returns defaultSD)
+// from xattr read errors or corrupt/invalid security descriptors (fails closed with StatusAccessDenied,
+// NEVER falling back to Everyone Full Control!).
+func (h *Host) effectiveSDBytes(subvolID, ino uint64) ([]byte, uint32) {
+	if h.opts.EnableACL && h.fs != nil && ino != 0 {
+		pairs, err := h.fs.ListXattrsWithValuesByIno(subvolID, ino)
+		if err != nil {
+			return nil, StatusAccessDenied
+		}
+		for _, p := range pairs {
+			if p.Name == NtAclXattrName {
+				if len(p.Value) < 20 {
+					return nil, StatusAccessDenied
+				}
+				if ok, _, _ := procIsValidSecDesc.Call(uintptr(unsafe.Pointer(&p.Value[0]))); ok == 0 {
+					return nil, StatusAccessDenied
+				}
+				return p.Value, StatusSuccess
+			}
+		}
+	}
+	return h.defaultSD, StatusSuccess
+}
+
+func (h *Host) copySDBytes(sd []byte, sdBufPtr, sdSizePtr uintptr) uint32 {
 	if sdSizePtr == 0 {
 		return StatusSuccess
 	}
 	pSize := cPtr[uintptr](sdSizePtr)
-	need := uintptr(len(h.defaultSD))
+	need := uintptr(len(sd))
 	if sdBufPtr == 0 {
 		*pSize = need
 		return StatusSuccess
@@ -667,20 +891,94 @@ func (h *Host) copySD(sdBufPtr, sdSizePtr uintptr) uint32 {
 		*pSize = need
 		return StatusBufferOverflow
 	}
-	dst := unsafe.Slice(cPtr[byte](sdBufPtr), len(h.defaultSD))
-	copy(dst, h.defaultSD)
+	dst := unsafe.Slice(cPtr[byte](sdBufPtr), len(sd))
+	copy(dst, sd)
 	*pSize = need
 	return StatusSuccess
 }
 
-func fillOpenFileInfo(fileInfoPtr uintptr, resolvedBtrfsPath string, fi btrfs.FileInfo, sectorSize uint64) {
+func (h *Host) copySDForIno(subvolID, ino uint64, sdBufPtr, sdSizePtr uintptr) uint32 {
+	sd, st := h.effectiveSDBytes(subvolID, ino)
+	if st != StatusSuccess {
+		return st
+	}
+	return h.copySDBytes(sd, sdBufPtr, sdSizePtr)
+}
+
+func (h *Host) isSymlinkTargetDir(btrfsPath string, fi btrfs.FileInfo, xattrs []btrfs.XattrPair) bool {
+	if dosAttr, ok := ExtractDosAttribFromXattrs(xattrs); ok && (dosAttr&FileAttributeDirectory) != 0 {
+		return true
+	}
+	target, err := h.fs.ReadLinkByIno(fi.SubvolID, fi.Ino)
+	if err != nil || target == "" {
+		return false
+	}
+	resolvedTarget := target
+	if !strings.HasPrefix(target, "/") {
+		baseDir := "/"
+		if btrfsPath != "" && btrfsPath != "/" {
+			baseDir = path.Dir(btrfsPath)
+		}
+		resolvedTarget = path.Clean(path.Join(baseDir, target))
+	}
+	if _, tfi, _, err := h.fs.ResolveCaseInsensitive(resolvedTarget); err == nil && tfi.IsDir() {
+		return true
+	}
+	return false
+}
+
+func (h *Host) fillFileInfoForPath(dst *FileInfo, btrfsPath string, fi btrfs.FileInfo) {
+	if dst == nil {
+		return
+	}
+	var xattrs []btrfs.XattrPair
+	if h.fs != nil {
+		xattrs, _ = h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
+	}
+	FillFileInfoWithXattrs(dst, fi, h.sectorSize, h.opts.HideDotFiles, xattrs)
+	if fi.IsSymlink() {
+		dst.FileAttributes |= FileAttributeReparsePoint
+		dst.ReparseTag = IoReparseTagSymlink
+		if h.isSymlinkTargetDir(btrfsPath, fi, xattrs) {
+			dst.FileAttributes |= FileAttributeDirectory
+			dst.FileAttributes &^= FileAttributeArchive
+		}
+	}
+}
+
+func (h *Host) fillFileInfo(dst *FileInfo, fi btrfs.FileInfo) {
+	h.fillFileInfoForPath(dst, "", fi)
+}
+
+func (h *Host) fillStreamFileInfo(dst *FileInfo, fi btrfs.FileInfo, streamSize uint64) {
+	if dst == nil {
+		return
+	}
+	h.fillFileInfo(dst, fi)
+	dst.FileAttributes &^= FileAttributeDirectory
+	if dst.FileAttributes == 0 {
+		dst.FileAttributes = FileAttributeNormal
+	}
+	dst.FileSize = streamSize
+	dst.AllocationSize = streamSize
+	dst.EaSize = 0
+}
+
+func (h *Host) fillOpenFileInfo(fileInfoPtr uintptr, resolvedBtrfsPath string, fi btrfs.FileInfo, streamName string, streamSize uint64) {
 	if fileInfoPtr == 0 {
 		return
 	}
 	ofi := cPtr[OpenFileInfo](fileInfoPtr)
-	FillFileInfo(&ofi.FileInfo, fi, sectorSize)
+	if streamName != "" {
+		h.fillStreamFileInfo(&ofi.FileInfo, fi, streamSize)
+	} else {
+		h.fillFileInfoForPath(&ofi.FileInfo, resolvedBtrfsPath, fi)
+	}
 	if ofi.NormalizedName != 0 && ofi.NormalizedNameSize > 0 {
 		winPath := BtrfsPathToWin(resolvedBtrfsPath)
+		if streamName != "" {
+			winPath = winPath + ":" + streamName
+		}
 		u16 := utf16.Encode([]rune(winPath))
 		byteLen := len(u16) * 2
 		if byteLen <= int(ofi.NormalizedNameSize) {
@@ -700,13 +998,34 @@ func cbGetVolumeInfo(fsPtr, volInfoPtr uintptr) uintptr {
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
+	h.mu.RLock()
+	label := h.volLabel
+	h.mu.RUnlock()
 	vi := cPtr[VolumeInfo](volInfoPtr)
 	*vi = VolumeInfo{
 		TotalSize: st.TotalBytes,
 		FreeSize:  st.FreeBytes,
 	}
-	vi.VolumeLabelLength = CopyUTF16Fixed(vi.VolumeLabel[:], h.volLabel)
+	vi.VolumeLabelLength = CopyUTF16Fixed(vi.VolumeLabel[:], label)
 	return uintptr(StatusSuccess)
+}
+
+func cbSetVolumeLabel(fsPtr, volLabelPtr, volInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil || volInfoPtr == 0 {
+		return uintptr(StatusInvalidParameter)
+	}
+	if h.opts.ReadOnly {
+		return uintptr(StatusMediaWriteProtected)
+	}
+	newLabel := readWideString(volLabelPtr)
+	if err := h.fs.SetVolumeLabel(newLabel); err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	h.mu.Lock()
+	h.volLabel = newLabel
+	h.mu.Unlock()
+	return cbGetVolumeInfo(fsPtr, volInfoPtr)
 }
 
 func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDescSizePtr uintptr) uintptr {
@@ -714,16 +1033,41 @@ func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDesc
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
-	_, fi, err := h.resolveCaseInsensitive(readWideString(fileNamePtr))
+	rawWin := readWideString(fileNamePtr)
+	baseWin, streamName, isStream := SplitStreamPath(rawWin)
+	if isStream && !h.opts.EnableStreams {
+		return uintptr(StatusObjectNameInvalid)
+	}
+
+	resolved, fi, err := h.resolvePath(baseWin)
 	if err != nil {
+		// Only when an intermediate path component was not a directory (e.g. a symlink)
+		// can a reparse point exist along the path; avoid extra FspFileSystemFindReparsePoint
+		// callbacks on the hot file-creation (leaf not found) path.
+		if !isStream && errors.Is(err, btrfs.ErrNotDir) && h.api != nil && h.api.fsFindReparse != nil && getReparseByNameCb != 0 {
+			found, _, _ := h.api.fsFindReparse.Call(fsPtr, getReparseByNameCb, 0, fileNamePtr, pFileAttrsPtr)
+			if byte(found) != 0 {
+				return uintptr(StatusReparse)
+			}
+		}
 		return uintptr(mapWinFspErr(err))
+	}
+	if isStream {
+		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
+		if _, _, ok := FindNamedStream(pairs, streamName); !ok {
+			return uintptr(StatusObjectNameNotFound)
+		}
 	}
 	if pFileAttrsPtr != 0 {
 		var fspFI FileInfo
-		FillFileInfo(&fspFI, fi, h.sectorSize)
-		*cPtr[uint32](pFileAttrsPtr) = fspFI.FileAttributes
+		h.fillFileInfoForPath(&fspFI, resolved, fi)
+		attrs := fspFI.FileAttributes
+		if isStream {
+			attrs &^= FileAttributeDirectory
+		}
+		*cPtr[uint32](pFileAttrsPtr) = attrs
 	}
-	return uintptr(h.copySD(secDescPtr, pSecDescSizePtr))
+	return uintptr(h.copySDForIno(fi.SubvolID, fi.Ino, secDescPtr, pSecDescSizePtr))
 }
 
 func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, fileInfoPtr uintptr) uintptr {
@@ -731,32 +1075,121 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
-	resolved, fi, err := h.resolveCaseInsensitive(readWideString(fileNamePtr))
+	rawWin := readWideString(fileNamePtr)
+	baseWin, streamName, isStream := SplitStreamPath(rawWin)
+	if isStream && !h.opts.EnableStreams {
+		return uintptr(StatusObjectNameInvalid)
+	}
+	resolved, fi, err := h.resolvePath(baseWin)
 	if err != nil {
 		return uintptr(mapWinFspErr(err))
 	}
 	opts := uint32(createOptions)
-	if opts&FileDirectoryFile != 0 && !fi.IsDir() {
+	if isStream {
+		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
+		fullXattr, data, ok := FindNamedStream(pairs, streamName)
+		if !ok {
+			return uintptr(StatusObjectNameNotFound)
+		}
+		if opts&FileDirectoryFile != 0 {
+			return uintptr(StatusNotADirectory)
+		}
+		canonicalStream := strings.TrimPrefix(fullXattr, AdsXattrPrefix)
+		handle := h.allocHandle(resolved, fi, canonicalStream, uint32(grantedAccess))
+		*cPtr[uintptr](pFileContextPtr) = handle
+		h.fillOpenFileInfo(fileInfoPtr, resolved, fi, canonicalStream, uint64(len(data)))
+		return uintptr(StatusSuccess)
+	}
+
+	effectiveIsDir := fi.IsDir()
+	if fi.IsSymlink() {
+		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
+		effectiveIsDir = h.isSymlinkTargetDir(resolved, fi, pairs)
+	}
+	if opts&FileDirectoryFile != 0 && !effectiveIsDir {
 		return uintptr(StatusNotADirectory)
 	}
-	if opts&FileNonDirectoryFile != 0 && fi.IsDir() {
+	if opts&FileNonDirectoryFile != 0 && effectiveIsDir {
 		return uintptr(StatusFileIsADirectory)
 	}
-	handle := h.allocHandle(resolved, fi)
+	handle := h.allocHandle(resolved, fi, "", uint32(grantedAccess))
 	*cPtr[uintptr](pFileContextPtr) = handle
-	fillOpenFileInfo(fileInfoPtr, resolved, fi, h.sectorSize)
+	h.fillOpenFileInfo(fileInfoPtr, resolved, fi, "", 0)
 	return uintptr(StatusSuccess)
 }
 
-func cbCreate(fsPtr, fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, allocSize, pFileContextPtr, fileInfoPtr uintptr) uintptr {
-	h := lookupHost(fsPtr)
-	if h == nil {
-		return uintptr(StatusInvalidParameter)
-	}
+func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, extraBufPtr, extraLen, extraIsReparse, pFileContextPtr, fileInfoPtr uintptr) uintptr {
 	if h.opts.ReadOnly {
 		return uintptr(StatusMediaWriteProtected)
 	}
-	targetPath, err := h.resolveParentCaseInsensitive(readWideString(fileNamePtr))
+	rawWin := readWideString(fileNamePtr)
+	baseWin, streamName, isStream := SplitStreamPath(rawWin)
+	if isStream {
+		if !h.opts.EnableStreams {
+			return uintptr(StatusObjectNameInvalid)
+		}
+		// Ensure base file exists (create empty regular file if absent, matching NTFS semantics).
+		resolved, fi, err := h.resolvePath(baseWin)
+		if err != nil {
+			if !errors.Is(err, btrfs.ErrNotFound) {
+				return uintptr(mapWinFspErr(err))
+			}
+			targetPath, perr := h.resolveParentPath(baseWin)
+			if perr != nil {
+				return uintptr(mapWinFspErr(perr))
+			}
+			fi, err = h.fs.CreateFileReturnInfo(targetPath, 0o644)
+			if err != nil {
+				return uintptr(MapErrorToNTSTATUS(err))
+			}
+			resolved = targetPath
+		}
+		// Reject duplicate named stream creation with StatusObjectNameCollision.
+		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
+		if _, _, exists := FindNamedStream(pairs, streamName); exists {
+			return uintptr(StatusObjectNameCollision)
+		}
+		if err := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, AdsXattrName(streamName), []byte{}); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		handle := h.allocHandle(resolved, fi, streamName, uint32(grantedAccess))
+		*cPtr[uintptr](pFileContextPtr) = handle
+		h.fillOpenFileInfo(fileInfoPtr, resolved, fi, streamName, 0)
+		return uintptr(StatusSuccess)
+	}
+
+	// WFS-02: Pre-validate EA buffer (syntax, flags, reserved names, Btrfs leaf capacity) BEFORE creating!
+	var initialEAs []EAEntry
+	if extraBufPtr != 0 && uint32(extraLen) > 0 && byte(extraIsReparse) == 0 {
+		rawEA := unsafe.Slice(cPtr[byte](extraBufPtr), uint32(extraLen))
+		entries, perr := ParseFullEABuffer(rawEA)
+		if perr != nil {
+			return uintptr(StatusInvalidParameter)
+		}
+		if verr := ValidateEAsForFS(h.fs, entries); verr != nil {
+			return uintptr(MapErrorToNTSTATUS(verr))
+		}
+		initialEAs = entries
+	}
+
+	// WFS-05: Pre-validate custom Security Descriptor when -acl is enabled BEFORE creating!
+	var customSD []byte
+	if h.opts.EnableACL && secDesc != 0 {
+		sdLen, _, _ := procGetSecDescLength.Call(secDesc)
+		if sdLen < 20 || sdLen > 65536 {
+			return uintptr(StatusInvalidParameter)
+		}
+		if ok, _, _ := procIsValidSecDesc.Call(secDesc); ok == 0 {
+			return uintptr(StatusInvalidParameter)
+		}
+		rawSD := unsafe.Slice(cPtr[byte](secDesc), sdLen)
+		if !bytes.Equal(rawSD, h.defaultSD) {
+			customSD = make([]byte, len(rawSD))
+			copy(customSD, rawSD)
+		}
+	}
+
+	targetPath, err := h.resolveParentPath(baseWin)
 	if err != nil {
 		return uintptr(mapWinFspErr(err))
 	}
@@ -766,7 +1199,30 @@ func cbCreate(fsPtr, fileNamePtr, createOptions, grantedAccess, fileAttrs, secDe
 	isDir := (opts & FileDirectoryFile) != 0
 
 	var fi btrfs.FileInfo
-	if isDir {
+	if extraBufPtr != 0 && uint32(extraLen) > 0 && byte(extraIsReparse) != 0 {
+		rawReparse := unsafe.Slice(cPtr[byte](extraBufPtr), uint32(extraLen))
+		target, derr := DecodeSymlinkReparseData(rawReparse)
+		if derr != nil {
+			if len(rawReparse) >= 4 && binary.LittleEndian.Uint32(rawReparse[0:4]) != IoReparseTagSymlink {
+				return uintptr(StatusIoReparseTagMismatch)
+			}
+			return uintptr(StatusIoReparseDataInvalid)
+		}
+		if err = h.fs.Symlink(target, targetPath); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		fi, err = h.fs.Stat(targetPath)
+		if err != nil {
+			_ = h.fs.Remove(targetPath)
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		if isDir {
+			if xerr := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, DosAttribXattrName, []byte("0x10")); xerr != nil {
+				_ = h.fs.Remove(targetPath)
+				return uintptr(MapErrorToNTSTATUS(xerr))
+			}
+		}
+	} else if isDir {
 		fi, err = h.fs.MkdirReturnInfo(targetPath, 0o755)
 	} else {
 		var mode uint32 = 0o644
@@ -779,17 +1235,64 @@ func cbCreate(fsPtr, fileNamePtr, createOptions, grantedAccess, fileAttrs, secDe
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
 
-	handle := h.allocHandle(targetPath, fi)
+	rollbackCreate := func(e error) uintptr {
+		_ = h.fs.Remove(targetPath)
+		return uintptr(MapErrorToNTSTATUS(e))
+	}
+
+	// Persist non-default DOS attributes at creation time without slowing default regular file creates.
+	if attrs != 0 && attrs != InvalidFileAttributes && !fi.IsSymlink() {
+		persist := attrs & DosAttribPersistMask
+		needsDosXattr := false
+		if isDir {
+			needsDosXattr = persist != 0
+		} else {
+			needsDosXattr = (persist & (FileAttributeHidden | FileAttributeSystem | FileAttributeReadOnly)) != 0
+		}
+		if needsDosXattr {
+			if xerr := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, DosAttribXattrName, FormatDosAttrib(persist)); xerr != nil {
+				return rollbackCreate(xerr)
+			}
+		}
+	}
+
+	// WFS-05: Persist custom Security Descriptor when -acl is enabled; roll back creation on ANY failure!
+	if len(customSD) > 0 {
+		if aerr := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, NtAclXattrName, customSD); aerr != nil {
+			return rollbackCreate(aerr)
+		}
+	}
+
+	// Apply pre-validated initial Extended Attributes passed via CreateEx; roll back creation on failure.
+	if len(initialEAs) > 0 {
+		if aerr := ApplyEAsToFS(h.fs, fi.SubvolID, fi.Ino, initialEAs); aerr != nil {
+			return rollbackCreate(aerr)
+		}
+	}
+
+	handle := h.allocHandle(targetPath, fi, "", uint32(grantedAccess))
 	*cPtr[uintptr](pFileContextPtr) = handle
-	fillOpenFileInfo(fileInfoPtr, targetPath, fi, h.sectorSize)
+	h.fillOpenFileInfo(fileInfoPtr, targetPath, fi, "", 0)
 	return uintptr(StatusSuccess)
 }
 
-func cbOverwrite(fsPtr, fileCtx, fileAttrs, replaceAttrs, allocSize, fileInfoPtr uintptr) uintptr {
+func cbCreate(fsPtr, fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, allocSize, pFileContextPtr, fileInfoPtr uintptr) uintptr {
 	h := lookupHost(fsPtr)
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
+	return h.createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, 0, 0, 0, pFileContextPtr, fileInfoPtr)
+}
+
+func cbCreateEx(fsPtr, fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, allocSize, extraBufPtr, extraLen, extraIsReparse, pFileContextPtr, fileInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	return h.createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, secDesc, extraBufPtr, extraLen, extraIsReparse, pFileContextPtr, fileInfoPtr)
+}
+
+func (h *Host) overwriteImpl(fileCtx, fileAttrs, replaceAttrs, eaBufPtr, eaLen, fileInfoPtr uintptr) uintptr {
 	if h.opts.ReadOnly {
 		return uintptr(StatusMediaWriteProtected)
 	}
@@ -800,16 +1303,86 @@ func cbOverwrite(fsPtr, fileCtx, fileAttrs, replaceAttrs, allocSize, fileInfoPtr
 	if oh.isDir {
 		return uintptr(StatusFileIsADirectory)
 	}
+	_, name := oh.getPathName()
+	if oh.streamName != "" {
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), []byte{}); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, 0)
+		return uintptr(StatusSuccess)
+	}
+
+	// WFS-02: Pre-validate EA buffer BEFORE truncating existing file data!
+	var newEAs []EAEntry
+	if eaBufPtr != 0 && uint32(eaLen) > 0 {
+		rawEA := unsafe.Slice(cPtr[byte](eaBufPtr), uint32(eaLen))
+		entries, perr := ParseFullEABuffer(rawEA)
+		if perr != nil {
+			return uintptr(StatusInvalidParameter)
+		}
+		if verr := ValidateEAsForFS(h.fs, entries); verr != nil {
+			return uintptr(MapErrorToNTSTATUS(verr))
+		}
+		newEAs = entries
+	}
+
 	if err := h.fs.TruncateByIno(oh.subvolID, oh.ino, 0); err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	_, name := oh.getPathName()
+	// WFS-11: Persist DOS attribute replacement even when clearing bits to 0 (normal/archive-only)
+	// and propagate SetXattrByIno errors.
+	attrs := uint32(fileAttrs)
+	if attrs != InvalidFileAttributes {
+		newPersist := (attrs & DosAttribPersistMask) | FileAttributeArchive
+		if byte(replaceAttrs) == 0 {
+			if pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino); err == nil {
+				if cur, ok := ExtractDosAttribFromXattrs(pairs); ok {
+					newPersist |= (cur & DosAttribPersistMask)
+				}
+			}
+			if (newPersist & (FileAttributeHidden | FileAttributeSystem | FileAttributeReadOnly)) != 0 {
+				if xerr := h.fs.SetXattrByIno(oh.subvolID, oh.ino, DosAttribXattrName, FormatDosAttrib(newPersist)); xerr != nil {
+					return uintptr(MapErrorToNTSTATUS(xerr))
+				}
+			}
+		} else {
+			if xerr := h.fs.SetXattrByIno(oh.subvolID, oh.ino, DosAttribXattrName, FormatDosAttrib(newPersist)); xerr != nil {
+				return uintptr(MapErrorToNTSTATUS(xerr))
+			}
+		}
+	}
+	if len(newEAs) > 0 {
+		if aerr := ApplyEAsToFS(h.fs, oh.subvolID, oh.ino, newEAs); aerr != nil {
+			return uintptr(MapErrorToNTSTATUS(aerr))
+		}
+	}
 	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+	p, _ := oh.getPathName()
+	h.fillFileInfoForPath(cPtr[FileInfo](fileInfoPtr), p, fi)
 	return uintptr(StatusSuccess)
+}
+
+func cbOverwrite(fsPtr, fileCtx, fileAttrs, replaceAttrs, allocSize, fileInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	return h.overwriteImpl(fileCtx, fileAttrs, replaceAttrs, 0, 0, fileInfoPtr)
+}
+
+func cbOverwriteEx(fsPtr, fileCtx, fileAttrs, replaceAttrs, allocSize, eaBufPtr, eaLen, fileInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	return h.overwriteImpl(fileCtx, fileAttrs, replaceAttrs, eaBufPtr, eaLen, fileInfoPtr)
 }
 
 func cbCleanup(fsPtr, fileCtx, fileNamePtr, flags uintptr) uintptr {
@@ -818,11 +1391,51 @@ func cbCleanup(fsPtr, fileCtx, fileNamePtr, flags uintptr) uintptr {
 		return 0
 	}
 	f := uint32(flags)
-	if f&FspCleanupDelete != 0 && !h.opts.ReadOnly {
-		if oh, ok := h.getHandle(fileCtx); ok {
-			p, _ := oh.getPathName()
-			if err := h.fs.Remove(p); err == nil {
-				h.markHandleDeleted(oh)
+	if h.opts.ReadOnly {
+		return 0
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return 0
+	}
+
+	// WFS-11: Persist FILE_ATTRIBUTE_ARCHIVE when Windows sets FspCleanupSetArchiveBit on modified files.
+	if f&FspCleanupSetArchiveBit != 0 && f&FspCleanupDelete == 0 && oh.streamName == "" && !oh.isDir {
+		if pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino); err == nil {
+			if cur, has := ExtractDosAttribFromXattrs(pairs); has && (cur&FileAttributeArchive) == 0 {
+				_ = h.fs.SetXattrByIno(oh.subvolID, oh.ino, DosAttribXattrName, FormatDosAttrib(cur|FileAttributeArchive))
+			}
+		}
+	}
+
+	if f&FspCleanupDelete != 0 {
+		if oh.streamName != "" {
+			_ = h.fs.RemoveXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName))
+			h.markHandleDeleted(oh, false)
+			return 0
+		}
+		// WFS-08: Prefer the exact link path passed by WinFsp (fileNamePtr) over oh.path so hardlinks
+		// always unlink the exact requested directory entry rather than a sibling link!
+		targetPath, _ := oh.getPathName()
+		if rawWin := readWideString(fileNamePtr); rawWin != "" {
+			baseWin, _, _ := SplitStreamPath(rawWin)
+			if resolved, _, rerr := h.resolvePath(baseWin); rerr == nil {
+				targetPath = resolved
+			}
+		}
+		h.mu.RLock()
+		refs := oh.refCount
+		alreadyDel := oh.deleted
+		h.mu.RUnlock()
+		if !alreadyDel {
+			// WFS-01: Keep NLink=0 orphan inode alive in Btrfs when other open handles still reference
+			// it, so reads/writes/ADS stay valid on files of any size and inode numbers are never reused!
+			keepOrphan := refs > 1
+			_, _, keptOrphan, err := h.fs.RemoveKeepOrphan(targetPath, keepOrphan)
+			if err == nil {
+				if keptOrphan || refs <= 1 {
+					h.markHandleDeleted(oh, keptOrphan)
+				}
 			}
 		}
 	}
@@ -857,6 +1470,25 @@ func cbRead(fsPtr, fileCtx, bufPtr, offset, length, pBytesTransferredPtr uintptr
 		return uintptr(StatusSuccess)
 	}
 	dst := unsafe.Slice(cPtr[byte](bufPtr), reqLen)
+
+	if oh.streamName != "" {
+		pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		_, data, found := FindNamedStream(pairs, oh.streamName)
+		if !found {
+			return uintptr(StatusObjectNameNotFound)
+		}
+		off := uint64(offset)
+		if off >= uint64(len(data)) {
+			return uintptr(StatusEndOfFile)
+		}
+		n := copy(dst, data[off:])
+		*pTrans = uint32(n)
+		return uintptr(StatusSuccess)
+	}
+
 	n, err := h.fs.ReadAtByIno(oh.subvolID, oh.ino, dst, int64(offset))
 	if err != nil && !errors.Is(err, io.EOF) {
 		return uintptr(MapErrorToNTSTATUS(err))
@@ -890,6 +1522,52 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 	writeOff := uint64(offset)
 	reqLen := uint64(uint32(length))
 
+	if oh.streamName != "" {
+		pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		_, curData, _ := FindNamedStream(pairs, oh.streamName)
+		if byte(writeToEOF) != 0 {
+			writeOff = uint64(len(curData))
+		}
+		if byte(constrainedIO) != 0 {
+			if writeOff >= uint64(len(curData)) {
+				fi, _ := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+				h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(curData)))
+				return uintptr(StatusSuccess)
+			}
+			if writeOff+reqLen > uint64(len(curData)) {
+				reqLen = uint64(len(curData)) - writeOff
+			}
+		}
+		endOff := writeOff + reqLen
+		// Guard against exceeding Btrfs single-item xattr capacity.
+		if endOff > uint64(h.fs.Superblock().NodeSize)-256 {
+			return uintptr(StatusDiskFull)
+		}
+		newSize := uint64(len(curData))
+		if endOff > newSize {
+			newSize = endOff
+		}
+		updated := make([]byte, newSize)
+		copy(updated, curData)
+		if reqLen > 0 {
+			src := unsafe.Slice(cPtr[byte](bufPtr), reqLen)
+			copy(updated[writeOff:], src)
+		}
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), updated); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		*pTrans = uint32(reqLen)
+		fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(updated)))
+		return uintptr(StatusSuccess)
+	}
+
 	if byte(writeToEOF) != 0 || byte(constrainedIO) != 0 {
 		fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
 		if err != nil {
@@ -900,7 +1578,7 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 		}
 		if byte(constrainedIO) != 0 {
 			if writeOff >= fi.Size {
-				FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+				h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 				return uintptr(StatusSuccess)
 			}
 			if writeOff+reqLen > fi.Size {
@@ -908,7 +1586,7 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 			}
 		}
 		if reqLen == 0 {
-			FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+			h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 			return uintptr(StatusSuccess)
 		}
 	} else if reqLen == 0 {
@@ -916,7 +1594,7 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 		if err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
-		FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+		h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 		return uintptr(StatusSuccess)
 	}
 
@@ -926,7 +1604,7 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
 	*pTrans = uint32(n)
-	FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+	h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 	return uintptr(StatusSuccess)
 }
 
@@ -942,9 +1620,15 @@ func cbFlush(fsPtr, fileCtx, fileInfoPtr uintptr) uintptr {
 	}
 	if fileCtx != 0 && fileInfoPtr != 0 {
 		if oh, ok := h.getHandle(fileCtx); ok {
-			_, name := oh.getPathName()
+			p, name := oh.getPathName()
 			if fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name); err == nil {
-				FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+				if oh.streamName != "" {
+					pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+					_, data, _ := FindNamedStream(pairs, oh.streamName)
+					h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(data)))
+				} else {
+					h.fillFileInfoForPath(cPtr[FileInfo](fileInfoPtr), p, fi)
+				}
 			}
 		}
 	}
@@ -960,12 +1644,21 @@ func cbGetFileInfo(fsPtr, fileCtx, fileInfoPtr uintptr) uintptr {
 	if !ok {
 		return uintptr(StatusInvalidParameter)
 	}
-	_, name := oh.getPathName()
+	p, name := oh.getPathName()
 	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+	if oh.streamName != "" {
+		pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+		_, data, found := FindNamedStream(pairs, oh.streamName)
+		if !found {
+			return uintptr(StatusObjectNameNotFound)
+		}
+		h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(data)))
+		return uintptr(StatusSuccess)
+	}
+	h.fillFileInfoForPath(cPtr[FileInfo](fileInfoPtr), p, fi)
 	return uintptr(StatusSuccess)
 }
 
@@ -993,17 +1686,23 @@ func cbSetBasicInfo(fsPtr, fileCtx, fileAttrs, creationTime, lastAccessTime, las
 	}
 
 	attrs := uint32(fileAttrs)
-	if attrs != InvalidFileAttributes && attrs != 0 && !oh.isDir {
-		if fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name); err == nil {
-			perm := fi.Mode & 0o7777
-			if attrs&FileAttributeReadOnly != 0 {
-				perm &^= 0o222
-			} else {
-				perm |= 0o200
-			}
-			if perm != (fi.Mode & 0o7777) {
-				if err := h.fs.ChmodByIno(oh.subvolID, oh.ino, perm); err != nil {
-					return uintptr(MapErrorToNTSTATUS(err))
+	if attrs != InvalidFileAttributes && attrs != 0 {
+		dosVal := FormatDosAttrib(attrs)
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, DosAttribXattrName, dosVal); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		if !oh.isDir {
+			if fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name); err == nil {
+				perm := fi.Mode & 0o7777
+				if attrs&FileAttributeReadOnly != 0 {
+					perm &^= 0o222
+				} else {
+					perm |= 0o200
+				}
+				if perm != (fi.Mode & 0o7777) {
+					if err := h.fs.ChmodByIno(oh.subvolID, oh.ino, perm); err != nil {
+						return uintptr(MapErrorToNTSTATUS(err))
+					}
 				}
 			}
 		}
@@ -1013,7 +1712,7 @@ func cbSetBasicInfo(fsPtr, fileCtx, fileAttrs, creationTime, lastAccessTime, las
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+	h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 	return uintptr(StatusSuccess)
 }
 
@@ -1040,6 +1739,28 @@ func cbSetFileSize(fsPtr, fileCtx, newSize, setAllocSize, fileInfoPtr uintptr) u
 	}
 
 	target := uint64(newSize)
+	if oh.streamName != "" {
+		pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		_, curData, _ := FindNamedStream(pairs, oh.streamName)
+		if byte(setAllocSize) != 0 && target >= uint64(len(curData)) {
+			h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(curData)))
+			return uintptr(StatusSuccess)
+		}
+		if target > uint64(h.fs.Superblock().NodeSize)-256 {
+			return uintptr(StatusDiskFull)
+		}
+		updated := make([]byte, target)
+		copy(updated, curData)
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), updated); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, target)
+		return uintptr(StatusSuccess)
+	}
+
 	if byte(setAllocSize) != 0 {
 		if target < fi.Size {
 			if err := h.fs.TruncateByIno(oh.subvolID, oh.ino, target); err != nil {
@@ -1056,8 +1777,32 @@ func cbSetFileSize(fsPtr, fileCtx, newSize, setAllocSize, fileInfoPtr uintptr) u
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	FillFileInfo(cPtr[FileInfo](fileInfoPtr), fi, h.sectorSize)
+	h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 	return uintptr(StatusSuccess)
+}
+
+func (h *Host) canDeleteHandle(oh *openHandle) uint32 {
+	if oh.streamName != "" {
+		return StatusSuccess
+	}
+	p, name := oh.getPathName()
+	if p == "/" {
+		return StatusAccessDenied
+	}
+	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+	if err != nil {
+		return MapErrorToNTSTATUS(err)
+	}
+	if fi.IsDir() {
+		entries, err := h.fs.ReadDirByIno(oh.subvolID, oh.ino)
+		if err != nil {
+			return MapErrorToNTSTATUS(err)
+		}
+		if len(entries) > 0 {
+			return StatusDirectoryNotEmpty
+		}
+	}
+	return StatusSuccess
 }
 
 func cbCanDelete(fsPtr, fileCtx, fileNamePtr uintptr) uintptr {
@@ -1072,23 +1817,30 @@ func cbCanDelete(fsPtr, fileCtx, fileNamePtr uintptr) uintptr {
 	if !ok {
 		return uintptr(StatusInvalidParameter)
 	}
-	p, name := oh.getPathName()
-	if p == "/" {
-		return uintptr(StatusAccessDenied)
+	return uintptr(h.canDeleteHandle(oh))
+}
+
+func cbSetDelete(fsPtr, fileCtx, fileNamePtr, deleteFile uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
 	}
-	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
-	if err != nil {
-		return uintptr(MapErrorToNTSTATUS(err))
+	if h.opts.ReadOnly {
+		return uintptr(StatusMediaWriteProtected)
 	}
-	if fi.IsDir() {
-		entries, err := h.fs.ReadDirByIno(oh.subvolID, oh.ino)
-		if err != nil {
-			return uintptr(MapErrorToNTSTATUS(err))
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	wantDel := byte(deleteFile) != 0
+	if wantDel {
+		if st := h.canDeleteHandle(oh); st != StatusSuccess {
+			return uintptr(st)
 		}
-		if len(entries) > 0 {
-			return uintptr(StatusDirectoryNotEmpty)
-		}
 	}
+	oh.mu.Lock()
+	oh.deletePending = wantDel
+	oh.mu.Unlock()
 	return uintptr(StatusSuccess)
 }
 
@@ -1104,24 +1856,43 @@ func cbRename(fsPtr, fileCtx, fileNamePtr, newFileNamePtr, replaceIfExists uintp
 	if !ok {
 		return uintptr(StatusInvalidParameter)
 	}
+	// WFS-08: Use the exact source link path passed by WinFsp (fileNamePtr) when available
+	// so renaming one hardlink never moves a sibling link!
 	oldPath, _ := oh.getPathName()
+	if oldRaw := readWideString(fileNamePtr); oldRaw != "" {
+		baseOld, _, _ := SplitStreamPath(oldRaw)
+		if resolvedOld, _, rerr := h.resolvePath(baseOld); rerr == nil {
+			oldPath = resolvedOld
+		}
+	}
 	newRaw := readWideString(newFileNamePtr)
-	newPath, err := h.resolveParentCaseInsensitive(newRaw)
+	newPath, err := h.resolveParentPath(newRaw)
 	if err != nil {
 		return uintptr(mapWinFspErr(err))
 	}
 
-	if existingPath, _, err := h.resolveCaseInsensitive(newRaw); err == nil {
+	var replacedOH *openHandle
+	if existingPath, existingFI, err := h.resolvePath(newRaw); err == nil {
 		if existingPath != oldPath {
 			if byte(replaceIfExists) == 0 {
 				return uintptr(StatusObjectNameCollision)
 			}
 			newPath = existingPath
+			h.mu.RLock()
+			if openTarget, exists := h.nodesByIno[nodeKey{subvolID: existingFI.SubvolID, ino: existingFI.Ino}]; exists && !openTarget.deleted {
+				replacedOH = openTarget
+			}
+			h.mu.RUnlock()
 		}
 	}
 
-	if err := h.fs.Rename(oldPath, newPath); err != nil {
+	// WFS-01: Perform RenameKeepOrphan FIRST and mark replacedOH deleted/orphan ONLY after success!
+	_, _, keptOrphan, err := h.fs.RenameKeepOrphan(oldPath, newPath, replacedOH != nil)
+	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	if replacedOH != nil {
+		h.markHandleDeleted(replacedOH, keptOrphan)
 	}
 	h.updateHandlesOnRename(oldPath, newPath)
 	return uintptr(StatusSuccess)
@@ -1132,7 +1903,11 @@ func cbGetSecurity(fsPtr, fileCtx, secDescPtr, pSecDescSizePtr uintptr) uintptr 
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
-	return uintptr(h.copySD(secDescPtr, pSecDescSizePtr))
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	return uintptr(h.copySDForIno(oh.subvolID, oh.ino, secDescPtr, pSecDescSizePtr))
 }
 
 func cbSetSecurity(fsPtr, fileCtx, secInfo, modDesc uintptr) uintptr {
@@ -1142,6 +1917,44 @@ func cbSetSecurity(fsPtr, fileCtx, secInfo, modDesc uintptr) uintptr {
 	}
 	if h.opts.ReadOnly {
 		return uintptr(StatusMediaWriteProtected)
+	}
+	if !h.opts.EnableACL {
+		return uintptr(StatusSuccess)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	if h.api == nil || h.api.fsSetSecDesc == nil || h.api.fsDeleteSecDesc == nil {
+		return uintptr(StatusNotSupported)
+	}
+	curSD, sdSt := h.effectiveSDBytes(oh.subvolID, oh.ino)
+	if sdSt != StatusSuccess {
+		return uintptr(sdSt)
+	}
+	if len(curSD) == 0 {
+		return uintptr(StatusInvalidParameter)
+	}
+	var newSDPtr uintptr
+	r1, _, _ := h.api.fsSetSecDesc.Call(
+		uintptr(unsafe.Pointer(&curSD[0])),
+		secInfo,
+		modDesc,
+		uintptr(unsafe.Pointer(&newSDPtr)),
+	)
+	if uint32(r1) != StatusSuccess {
+		return r1
+	}
+	defer h.api.fsDeleteSecDesc.Call(newSDPtr, h.api.fsSetSecDesc.Addr())
+
+	sdLen, _, _ := procGetSecDescLength.Call(newSDPtr)
+	if sdLen < 20 || sdLen > 65536 {
+		return uintptr(StatusInvalidParameter)
+	}
+	out := make([]byte, sdLen)
+	copy(out, unsafe.Slice(cPtr[byte](newSDPtr), sdLen))
+	if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, NtAclXattrName, out); err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
 	}
 	return uintptr(StatusSuccess)
 }
@@ -1221,7 +2034,11 @@ func cbReadDirectory(fsPtr, fileCtx, patternPtr, markerPtr, bufPtr, length, pByt
 		clear(scratch[:totalSize])
 		hdr := (*DirInfoHeader)(unsafe.Pointer(&scratch[0]))
 		hdr.Size = uint16(totalSize)
-		FillFileInfo(&hdr.FileInfo, r.fi, h.sectorSize)
+		entryPath := oh.path
+		if r.name != "." && r.name != ".." {
+			entryPath = path.Join(oh.path, r.name)
+		}
+		h.fillFileInfoForPath(&hdr.FileInfo, entryPath, r.fi)
 		dstU16 := unsafe.Slice((*uint16)(unsafe.Pointer(&scratch[hdrSize])), len(nameU16))
 		copy(dstU16, nameU16)
 
@@ -1239,6 +2056,344 @@ func cbReadDirectory(fsPtr, fileCtx, patternPtr, markerPtr, bufPtr, length, pByt
 	// All entries emitted: release snapshot and send NULL EOF marker.
 	oh.dirSnap = nil
 	_, _, _ = h.api.fsAddDirInfo.Call(0, bufPtr, uintptr(uint32(length)), pBytesTransferredPtr)
+	return uintptr(StatusSuccess)
+}
+
+func cbGetDirInfoByName(fsPtr, parentCtx, fileNamePtr, dirInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil || dirInfoPtr == 0 {
+		return uintptr(StatusInvalidParameter)
+	}
+	oh, ok := h.getHandle(parentCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	if !oh.isDir {
+		return uintptr(StatusNotADirectory)
+	}
+	name := readWideString(fileNamePtr)
+	if name == "" {
+		return uintptr(StatusObjectNameNotFound)
+	}
+	entry, fi, err := h.fs.LookupDirEntryByName(oh.subvolID, oh.ino, name, h.opts.CaseSensitive)
+	if err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	parentPath, _ := oh.getPathName()
+	const hdrSize = int(unsafe.Sizeof(DirInfoHeader{}))
+	nameU16 := utf16.Encode([]rune(entry.Name))
+	nameBytes := len(nameU16) * 2
+	totalSize := hdrSize + nameBytes
+	hdr := cPtr[DirInfoHeader](dirInfoPtr)
+	*hdr = DirInfoHeader{Size: uint16(totalSize)}
+	h.fillFileInfoForPath(&hdr.FileInfo, path.Join(parentPath, entry.Name), fi)
+	if len(nameU16) > 0 {
+		dstU16 := unsafe.Slice(cPtr[uint16](dirInfoPtr+uintptr(hdrSize)), len(nameU16))
+		copy(dstU16, nameU16)
+	}
+	return uintptr(StatusSuccess)
+}
+
+func cbGetReparsePointByName(fsPtr, ctx, fileNamePtr, isDir, bufPtr, pSizePtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	_, fi, err := h.resolvePath(readWideString(fileNamePtr))
+	if err != nil {
+		return uintptr(mapWinFspErr(err))
+	}
+	if !fi.IsSymlink() {
+		return uintptr(StatusNotAReparsePoint)
+	}
+	if bufPtr == 0 {
+		return uintptr(StatusSuccess)
+	}
+	target, err := h.fs.ReadLinkByIno(fi.SubvolID, fi.Ino)
+	if err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	data := EncodeSymlinkReparseData(target)
+	pSize := cPtr[uintptr](pSizePtr)
+	if uintptr(len(data)) > *pSize {
+		*pSize = uintptr(len(data))
+		return uintptr(StatusBufferTooSmall)
+	}
+	copy(unsafe.Slice(cPtr[byte](bufPtr), len(data)), data)
+	*pSize = uintptr(len(data))
+	return uintptr(StatusSuccess)
+}
+
+func cbResolveReparsePoints(fsPtr, fileNamePtr, reparseIdx, resolveLast, pIoStatusPtr, bufPtr, pSizePtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil || h.api == nil || h.api.fsResolveReparse == nil {
+		return uintptr(StatusNotAReparsePoint)
+	}
+	r1, _, _ := h.api.fsResolveReparse.Call(
+		fsPtr,
+		getReparseByNameCb,
+		0,
+		fileNamePtr,
+		reparseIdx,
+		resolveLast,
+		pIoStatusPtr,
+		bufPtr,
+		pSizePtr,
+	)
+	return r1
+}
+
+func cbGetReparsePoint(fsPtr, fileCtx, fileNamePtr, bufPtr, pSizePtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	target, err := h.fs.ReadLinkByIno(oh.subvolID, oh.ino)
+	if err != nil {
+		if errors.Is(err, btrfs.ErrNotSymlink) || errors.Is(err, btrfs.ErrInvalidPath) {
+			return uintptr(StatusNotAReparsePoint)
+		}
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	data := EncodeSymlinkReparseData(target)
+	pSize := cPtr[uintptr](pSizePtr)
+	if bufPtr == 0 {
+		*pSize = uintptr(len(data))
+		return uintptr(StatusSuccess)
+	}
+	if uintptr(len(data)) > *pSize {
+		*pSize = uintptr(len(data))
+		return uintptr(StatusBufferTooSmall)
+	}
+	copy(unsafe.Slice(cPtr[byte](bufPtr), len(data)), data)
+	*pSize = uintptr(len(data))
+	return uintptr(StatusSuccess)
+}
+
+func cbSetReparsePoint(fsPtr, fileCtx, fileNamePtr, bufPtr, size uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if h.opts.ReadOnly {
+		return uintptr(StatusMediaWriteProtected)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	if bufPtr == 0 || size < 20 {
+		return uintptr(StatusIoReparseDataInvalid)
+	}
+	raw := unsafe.Slice(cPtr[byte](bufPtr), size)
+	target, err := DecodeSymlinkReparseData(raw)
+	if err != nil {
+		if binary.LittleEndian.Uint32(raw[0:4]) != IoReparseTagSymlink {
+			return uintptr(StatusIoReparseTagMismatch)
+		}
+		return uintptr(StatusIoReparseDataInvalid)
+	}
+	p, _ := oh.getPathName()
+	wasDir := oh.isDir
+	if err := h.fs.ConvertToSymlink(p, target); err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	oh.mu.Lock()
+	oh.isDir = false
+	oh.dirSnap = nil
+	oh.mu.Unlock()
+	if wasDir {
+		_ = h.fs.SetXattrByIno(oh.subvolID, oh.ino, DosAttribXattrName, []byte("0x10"))
+	}
+	return uintptr(StatusSuccess)
+}
+
+func cbDeleteReparsePoint(fsPtr, fileCtx, fileNamePtr, bufPtr, size uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if h.opts.ReadOnly {
+		return uintptr(StatusMediaWriteProtected)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	if bufPtr != 0 && size >= 4 {
+		tag := binary.LittleEndian.Uint32(unsafe.Slice(cPtr[byte](bufPtr), 4))
+		if tag != IoReparseTagSymlink {
+			return uintptr(StatusIoReparseTagMismatch)
+		}
+	}
+	p, _ := oh.getPathName()
+	if rawWin := readWideString(fileNamePtr); rawWin != "" {
+		if resolved, _, rerr := h.resolvePath(rawWin); rerr == nil {
+			p = resolved
+		}
+	}
+	wasDirSymlink := false
+	if pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino); err == nil {
+		if dosAttr, ok := ExtractDosAttribFromXattrs(pairs); ok && (dosAttr&FileAttributeDirectory) != 0 {
+			wasDirSymlink = true
+		}
+	}
+	if err := h.fs.ConvertSymlinkToObject(p, wasDirSymlink); err != nil {
+		if errors.Is(err, btrfs.ErrNotSymlink) || errors.Is(err, btrfs.ErrInvalidPath) {
+			return uintptr(StatusNotAReparsePoint)
+		}
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	oh.mu.Lock()
+	oh.isDir = wasDirSymlink
+	oh.dirSnap = nil
+	oh.mu.Unlock()
+	return uintptr(StatusSuccess)
+}
+
+func cbGetStreamInfo(fsPtr, fileCtx, bufPtr, length, pBytesTransferredPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if pBytesTransferredPtr != 0 {
+		*cPtr[uint32](pBytesTransferredPtr) = 0
+	}
+	if !h.opts.EnableStreams || h.api == nil || h.api.fsAddStreamInfo == nil {
+		return uintptr(StatusInvalidDeviceRequest)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	_, name := oh.getPathName()
+	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+	if err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+
+	const hdrSize = int(unsafe.Sizeof(StreamInfoHeader{}))
+	var scratch [hdrSize + 512*2]byte
+	addOne := func(streamName string, size, alloc uint64) bool {
+		u16 := utf16.Encode([]rune(streamName))
+		totalSize := hdrSize + len(u16)*2
+		if totalSize > len(scratch) {
+			return true
+		}
+		clear(scratch[:totalSize])
+		hdr := (*StreamInfoHeader)(unsafe.Pointer(&scratch[0]))
+		hdr.Size = uint16(totalSize)
+		hdr.StreamSize = size
+		hdr.StreamAllocationSize = alloc
+		if len(u16) > 0 {
+			dst := unsafe.Slice((*uint16)(unsafe.Pointer(&scratch[hdrSize])), len(u16))
+			copy(dst, u16)
+		}
+		okAdd, _, _ := h.api.fsAddStreamInfo.Call(
+			uintptr(unsafe.Pointer(&scratch[0])),
+			bufPtr,
+			uintptr(uint32(length)),
+			pBytesTransferredPtr,
+		)
+		return byte(okAdd) != 0
+	}
+
+	if !fi.IsDir() {
+		alloc := uint64(0)
+		if fi.Size > 0 {
+			sec := h.sectorSize
+			if sec == 0 {
+				sec = 4096
+			}
+			alloc = ((fi.Size + sec - 1) / sec) * sec
+		}
+		if !addOne("", fi.Size, alloc) {
+			return uintptr(StatusSuccess)
+		}
+	}
+	pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+	if err == nil {
+		for _, s := range ExtractNamedStreams(pairs) {
+			sz := uint64(len(s.Data))
+			if !addOne(s.Name, sz, sz) {
+				return uintptr(StatusSuccess)
+			}
+		}
+	}
+	_, _, _ = h.api.fsAddStreamInfo.Call(0, bufPtr, uintptr(uint32(length)), pBytesTransferredPtr)
+	return uintptr(StatusSuccess)
+}
+
+func cbGetEa(fsPtr, fileCtx, eaBufPtr, eaLen, pBytesTransferredPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if pBytesTransferredPtr != 0 {
+		*cPtr[uint32](pBytesTransferredPtr) = 0
+	}
+	if h.api == nil || h.api.fsAddEa == nil {
+		return uintptr(StatusNotSupported)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+
+	pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+	if err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	eas := VisibleEAsFromXattrs(pairs)
+	for _, ea := range eas {
+		raw := EncodeSingleEA(ea)
+		okAdd, _, _ := h.api.fsAddEa.Call(
+			uintptr(unsafe.Pointer(&raw[0])),
+			eaBufPtr,
+			uintptr(uint32(eaLen)),
+			pBytesTransferredPtr,
+		)
+		if byte(okAdd) == 0 {
+			return uintptr(StatusBufferOverflow)
+		}
+	}
+	// Terminate with NULL SingleEa EOF marker per WinFsp GetEa contract.
+	_, _, _ = h.api.fsAddEa.Call(0, eaBufPtr, uintptr(uint32(eaLen)), pBytesTransferredPtr)
+	return uintptr(StatusSuccess)
+}
+
+func cbSetEa(fsPtr, fileCtx, eaBufPtr, eaLen, fileInfoPtr uintptr) uintptr {
+	h := lookupHost(fsPtr)
+	if h == nil {
+		return uintptr(StatusInvalidParameter)
+	}
+	if h.opts.ReadOnly {
+		return uintptr(StatusMediaWriteProtected)
+	}
+	oh, ok := h.getHandle(fileCtx)
+	if !ok {
+		return uintptr(StatusInvalidParameter)
+	}
+	if eaBufPtr != 0 && uint32(eaLen) > 0 {
+		raw := unsafe.Slice(cPtr[byte](eaBufPtr), uint32(eaLen))
+		entries, err := ParseFullEABuffer(raw)
+		if err != nil {
+			return uintptr(StatusInvalidParameter)
+		}
+		if err := ApplyEAsToFS(h.fs, oh.subvolID, oh.ino, entries); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+	}
+	_, name := oh.getPathName()
+	fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+	if err != nil {
+		return uintptr(MapErrorToNTSTATUS(err))
+	}
+	h.fillFileInfo(cPtr[FileInfo](fileInfoPtr), fi)
 	return uintptr(StatusSuccess)
 }
 
@@ -1266,6 +2421,17 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 		if oh.isDir {
 			return uintptr(StatusFileIsADirectory)
 		}
+		// WFS-06: Enforce target write access; also disable raw path-based clone when -acl is
+		// active because path strings cannot prove the caller holds read access to the source ACL.
+		h.mu.RLock()
+		targetAccess := oh.grantedAccess
+		h.mu.RUnlock()
+		if (targetAccess & winAccessWriteMask) == 0 {
+			return uintptr(StatusAccessDenied)
+		}
+		if h.opts.EnableACL {
+			return uintptr(StatusAccessDenied)
+		}
 		const hdrLen = 28 // SourceFileOffset(8) + TargetFileOffset(8) + ByteCount(8) + SourcePathByteLen(4)
 		if inBufPtr == 0 || inLen < hdrLen {
 			return uintptr(StatusInvalidParameter)
@@ -1283,7 +2449,7 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 			u16[i] = binary.LittleEndian.Uint16(inBytes[hdrLen+i*2 : hdrLen+i*2+2])
 		}
 		srcWinPath := strings.TrimRight(string(utf16.Decode(u16)), "\x00")
-		_, srcFI, err := h.resolveCaseInsensitive(srcWinPath)
+		_, srcFI, err := h.resolvePath(srcWinPath)
 		if err != nil {
 			return uintptr(mapWinFspErr(err))
 		}
@@ -1302,6 +2468,13 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 		if oh.isDir {
 			return uintptr(StatusFileIsADirectory)
 		}
+		// WFS-06: Enforce target handle write access before mutating destination extents.
+		h.mu.RLock()
+		targetAccess := oh.grantedAccess
+		h.mu.RUnlock()
+		if (targetAccess & winAccessWriteMask) == 0 {
+			return uintptr(StatusAccessDenied)
+		}
 		if inBufPtr == 0 || inLen < uint32(unsafe.Sizeof(DuplicateExtentsData{})) {
 			return uintptr(StatusInvalidParameter)
 		}
@@ -1314,15 +2487,18 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 			return uintptr(StatusInvalidParameter)
 		}
 
-		// Resolve source file either via optional appended CallerPID (at bytes [32:36]) + DuplicateHandle,
-		// or via local handle / WinFsp FileContext lookup.
+		// Resolve source handle and verify BOTH same-volume identity AND caller read permission (WFS-06).
 		var srcSubvol, srcIno uint64
 		resolved := false
 		if inLen >= 36 {
 			callerPID := binary.LittleEndian.Uint32(inBytes[32:36])
 			if callerPID != 0 {
-				if relPath, err := resolveRemoteFileHandlePath(callerPID, windows.Handle(fileHandle), h.MountPoint()); err == nil {
-					if _, srcFI, serr := h.resolveCaseInsensitive(relPath); serr == nil && !srcFI.IsDir() {
+				relPath, accessDenied, rerr := h.resolveRemoteFileHandlePathChecked(callerPID, windows.Handle(fileHandle))
+				if accessDenied {
+					return uintptr(StatusAccessDenied)
+				}
+				if rerr == nil {
+					if _, srcFI, serr := h.resolvePath(relPath); serr == nil && !srcFI.IsDir() {
 						srcSubvol, srcIno, resolved = srcFI.SubvolID, srcFI.Ino, true
 					}
 				}
@@ -1330,6 +2506,12 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 		}
 		if !resolved {
 			if srcOH, ok := h.getHandle(uintptr(fileHandle)); ok && !srcOH.isDir {
+				h.mu.RLock()
+				srcAccess := srcOH.grantedAccess
+				h.mu.RUnlock()
+				if (srcAccess & winAccessReadMask) == 0 {
+					return uintptr(StatusAccessDenied)
+				}
 				srcSubvol, srcIno, resolved = srcOH.subvolID, srcOH.ino, true
 			}
 		}
@@ -1346,33 +2528,65 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 	}
 }
 
-func resolveRemoteFileHandlePath(callerPID uint32, remoteHandle windows.Handle, mountPoint string) (string, error) {
+type ntObjectBasicInfo struct {
+	Attributes        uint32
+	GrantedAccess     uint32
+	HandleCount       uint32
+	PointerCount      uint32
+	PagedPoolCharge   uint32
+	NonPagedPoolCharge uint32
+	Reserved          [3]uint32
+	NameInfoSize      uint32
+	TypeInfoSize      uint32
+	SecurityDescSize  uint32
+	CreationTime      int64
+}
+
+func (h *Host) resolveRemoteFileHandlePathChecked(callerPID uint32, remoteHandle windows.Handle) (relPath string, accessDenied bool, err error) {
 	procH, err := windows.OpenProcess(windows.PROCESS_DUP_HANDLE, false, callerPID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer windows.CloseHandle(procH)
 
 	var localH windows.Handle
 	curProc := windows.CurrentProcess()
 	if err := windows.DuplicateHandle(procH, remoteHandle, curProc, &localH, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
-		return "", err
+		return "", false, err
 	}
 	defer windows.CloseHandle(localH)
 
-	// VOLUME_NAME_NONE (0x4) returns the volume-relative path directly (e.g. "\win_zstd.bin"),
-	// avoiding drive-letter or WinFsp device-name prefix ambiguity.
+	// Verify caller's source handle was actually granted FILE_READ_DATA!
+	var basicInfo ntObjectBasicInfo
+	var retLen uint32
+	if st, _, _ := procNtQueryObject.Call(
+		uintptr(localH),
+		0, // ObjectBasicInformation
+		uintptr(unsafe.Pointer(&basicInfo)),
+		unsafe.Sizeof(basicInfo),
+		uintptr(unsafe.Pointer(&retLen)),
+	); uint32(st) == 0 {
+		if (basicInfo.GrantedAccess & winFileReadData) == 0 {
+			return "", true, fmt.Errorf("source handle lacks FILE_READ_DATA (granted=0x%x)", basicInfo.GrantedAccess)
+		}
+	}
+
+	// Verify source handle resides on THIS exact mounted Btrfs volume!
+	if h.params != nil && !h.verifyMountedVolumeHandle(localH) {
+		return "", true, fmt.Errorf("source handle does not belong to target Btrfs volume")
+	}
+
 	const volumeNameNone uint32 = 0x4
 	var buf [1024]uint16
 	n, err := windows.GetFinalPathNameByHandle(localH, &buf[0], uint32(len(buf)), volumeNameNone)
 	if err != nil || n == 0 || int(n) >= len(buf) {
-		return "", fmt.Errorf("GetFinalPathNameByHandle failed: %v", err)
+		return "", false, fmt.Errorf("GetFinalPathNameByHandle failed: %v", err)
 	}
 	rel := windows.UTF16ToString(buf[:n])
 	if rel == "" {
-		return `\`, nil
+		return `\`, false, nil
 	}
-	return rel, nil
+	return rel, false, nil
 }
 
 func cbDispatcherStopped(fsPtr, normally uintptr) uintptr {

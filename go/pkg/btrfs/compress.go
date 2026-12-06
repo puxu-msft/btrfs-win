@@ -188,7 +188,7 @@ func compressLZO1X(src []byte) []byte {
 		return out
 	}
 
-	var dict [hashSize]uint16
+	var dict [hashSize]uint32
 	ip := 4
 	ii := 0
 	inEnd := inLen
@@ -199,7 +199,7 @@ func compressLZO1X(src []byte) []byte {
 		dv := binary.LittleEndian.Uint32(src[ip : ip+4])
 		h := ((dv * 0x1824429d) >> (32 - hashBits)) & (hashSize - 1)
 		mPos := int(dict[h])
-		dict[h] = uint16(ip)
+		dict[h] = uint32(ip)
 
 		mOff := ip - mPos
 		if mOff <= 0 || mOff > m4MaxOffset || mPos >= ip ||

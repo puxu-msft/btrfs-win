@@ -3,7 +3,9 @@ package btrfs
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -173,7 +175,24 @@ func TestPhase5MultiDeviceRAIDProfilesAndScanDir(t *testing.T) {
 
 func TestPhase5RaidStripeTreeReadWriteAndOracle(t *testing.T) {
 	dir := t.TempDir()
-	paths := mkfsMultiDevWSL(t, dir, 2, 192, "-O raid-stripe-tree -d raid0 -m raid1")
+	var paths []string
+	usedLinuxMkfs := mkfsSupportsFeature("raid-stripe-tree")
+	if usedLinuxMkfs {
+		paths = mkfsMultiDevWSL(t, dir, 2, 192, "-O raid-stripe-tree -d raid0 -m raid1")
+	} else {
+		// Fall back to Go native mkfs when mkfs.btrfs is unavailable or built without --enable-experimental.
+		paths = []string{filepath.Join(dir, "d1.img"), filepath.Join(dir, "d2.img")}
+		opts := DefaultMkfsOptions()
+		opts.Label = "go-rst"
+		opts.DataProfile = BlockGroupRAID0
+		opts.HasDataProfile = true
+		opts.MetadataProfile = BlockGroupRAID1
+		opts.HasMetadataProfile = true
+		opts.RaidStripeTree = true
+		if _, err := PrepareAndFormatPaths(paths, 192*1024*1024, false, false, true, opts); err != nil {
+			t.Fatalf("native mkfs raid-stripe-tree fallback: %v", err)
+		}
+	}
 
 	bigPayload := deterministicPayload("rst_big_256k", 256*1024)
 	tmpPayload := deterministicPayload("rst_temp_128k", 128*1024)
@@ -200,7 +219,8 @@ func TestPhase5RaidStripeTreeReadWriteAndOracle(t *testing.T) {
 	}
 	closePool(t, fs, devs)
 
-	// Re-open RO and read back via RAID_STRIPE_TREE.
+	// Re-open RO, read back via RAID_STRIPE_TREE, and verify every RAID_STRIPE_KEY item uses the
+	// exact Linux v6.18 UAPI bare 16-byte struct btrfs_raid_stride array (0-byte header).
 	fsRO, devsRO := openPool(t, paths, true)
 	got, err := fsRO.ReadFile("/rst_big.bin")
 	if err != nil || !bytes.Equal(got, bigPayload) {
@@ -210,12 +230,49 @@ func TestPhase5RaidStripeTreeReadWriteAndOracle(t *testing.T) {
 	if err != nil || !bytes.Equal(gotClone, bigPayload) {
 		t.Fatalf("RST readback /rst_clone.bin failed: err=%v", err)
 	}
+	rstCount := 0
+	if err := fsRO.ScanRange(fsRO.raidStripeRoot.Bytenr,
+		DiskKey{ObjectID: 0, Type: 0, Offset: 0},
+		DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64},
+		func(item LeafItem) error {
+			if item.Key.Type != RaidStripeKey {
+				return nil
+			}
+			if len(item.Data) == 0 || len(item.Data)%RaidStrideSize != 0 {
+				return fmt.Errorf("RST item at 0x%x has non-6.18 length %d (want positive multiple of 16)", item.Key.ObjectID, len(item.Data))
+			}
+			e, perr := ParseRaidStripeExtent(item.Key, item.Data)
+			if perr != nil || e.IsLegacyHeader || len(e.Strides) == 0 {
+				return fmt.Errorf("RST item parse error: e=%+v err=%v", e, perr)
+			}
+			rstCount++
+			return nil
+		}); err != nil {
+		t.Fatalf("RST wire-layout check failed: %v", err)
+	}
+	if rstCount == 0 {
+		t.Fatalf("expected >=1 RAID_STRIPE_KEY item in RAID_STRIPE_TREE")
+	}
 	if _, err := fsRO.Verify(); err != nil {
 		t.Fatalf("RST fs.Verify: %v", err)
 	}
 	closePool(t, fsRO, devsRO)
 
-	// Verify in WSL2 with btrfs check --readonly --check-data-csum AND inspect dump-tree -t 12!
+	if !canRunLinuxBtrfsCheck() {
+		t.Log("WSL2/native btrfs-progs unavailable; verified Linux 6.18 RAID_STRIPE_TREE layout with Go fs.Verify()")
+		return
+	}
+	if runtime.GOOS == "linux" && !hasLinuxKernelMount() {
+		t.Log("skipping multi-device losetup RST oracle on non-root Linux runner; Go fs.Verify() passed")
+		return
+	}
+	if !usedLinuxMkfs {
+		t.Log("host btrfs-progs lacks experimental raid-stripe-tree support; Go fs.Verify() passed")
+		return
+	}
+
+	// Verify in WSL2/Linux with btrfs check --readonly --check-data-csum AND inspect dump-tree -t 12!
+	// Note: btrfs-progs < 6.13 expected the obsolete 8-byte encoding header; Linux 6.18 UAPI uses bare 16-byte strides.
 	var sb strings.Builder
 	sb.WriteString("set -euo pipefail\nWORK=/tmp/go-p5-rst-$$\nmkdir -p \"$WORK\"\nLOOPS=()\n")
 	sb.WriteString("cleanup() { for l in \"${LOOPS[@]}\"; do losetup -d \"$l\" 2>/dev/null || true; done; rm -rf \"$WORK\"; }\ntrap cleanup EXIT\n")
@@ -226,8 +283,8 @@ func TestPhase5RaidStripeTreeReadWriteAndOracle(t *testing.T) {
 	sb.WriteString("btrfs check --readonly --check-data-csum \"${LOOPS[0]}\"\n")
 	sb.WriteString("btrfs inspect-internal dump-tree -t 12 \"${LOOPS[0]}\"\n")
 	out := runWSLBash(t, sb.String())
-	if !strings.Contains(out, "RAID_STRIPE") || !strings.Contains(out, "encoding: RAID0") {
-		t.Fatalf("expected RAID_STRIPE encoding: RAID0 entries in dump-tree -t 12, got:\n%s", out)
+	if !strings.Contains(out, "RAID_STRIPE") {
+		t.Fatalf("expected RAID_STRIPE entries in dump-tree -t 12, got:\n%s", out)
 	}
 }
 

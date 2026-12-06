@@ -288,11 +288,20 @@ func TestWebUIFullRESTLifecycleAnd409MountedGuard(t *testing.T) {
 		t.Fatalf("unexpected quota info: %+v", qInfo)
 	}
 
-	// 10. Ops: verify, scrub, balance (raid1 -> raid0!), discard
+	// 10. Ops: verify, check, probe, scrub, balance (raid1 -> raid0!), discard
 	var opRes OpResult
 	doJSON(t, ts, http.MethodPost, "/api/v1/volumes/"+volID+"/ops/verify", map[string]any{}, http.StatusOK, &opRes)
 	if !opRes.OK {
 		t.Fatalf("verify op failed: %+v", opRes)
+	}
+	doJSON(t, ts, http.MethodPost, "/api/v1/volumes/"+volID+"/ops/check", map[string]any{"repair": false, "data": true}, http.StatusOK, &opRes)
+	if !opRes.OK || !strings.Contains(opRes.Output, "remaining=0") {
+		t.Fatalf("check op failed: %+v", opRes)
+	}
+	var probeRes ProbeVolumeResponse
+	doJSON(t, ts, http.MethodPost, "/api/v1/volumes/probe", ProbeVolumeRequest{Path: d1}, http.StatusOK, &probeRes)
+	if probeRes.Scheme != "raw" || len(probeRes.Partitions) != 1 || !probeRes.Partitions[0].IsBtrfs {
+		t.Fatalf("unexpected probe response: %+v", probeRes)
 	}
 	doJSON(t, ts, http.MethodPost, "/api/v1/volumes/"+volID+"/ops/scrub", map[string]any{"repair": false}, http.StatusOK, &opRes)
 	if !opRes.OK {
@@ -334,6 +343,7 @@ func TestWebUIFullRESTLifecycleAnd409MountedGuard(t *testing.T) {
 	check409(http.MethodPut, "/api/v1/volumes/"+volID+"/subvols/default", map[string]any{"target": "/work"})
 	check409(http.MethodDelete, "/api/v1/volumes/"+volID+"/subvols", map[string]any{"path": "/snap1"})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/scrub", map[string]any{"repair": true})
+	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/check", map[string]any{"repair": true, "data": true})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/balance", map[string]any{"dconvert": "raid1"})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/discard", map[string]any{})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/quota/enable", map[string]any{"simple": true})

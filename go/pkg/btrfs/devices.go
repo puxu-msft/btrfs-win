@@ -13,14 +13,85 @@ import (
 
 // openBlockPath opens a raw disk/partition, a VHDX 1.0 container, or a regular image file.
 func openBlockPath(path string, readOnly bool) (blockdev.Device, error) {
-	return openBlockPathWithOptions(path, readOnly, vhdx.OpenOptions{})
+	return openBlockPathWithOptions(path, readOnly, vhdx.OpenOptions{}, 0)
 }
 
-func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOptions) (blockdev.Device, error) {
+// OpenRawBlockDevice opens the underlying raw/file/VHDX block device without partition slicing
+// (used by `inspect -partitions` and REST `POST /api/v1/volumes/probe`).
+func OpenRawBlockDevice(path string, readOnly bool) (blockdev.Device, error) {
 	if vhdx.IsVHDXPath(path) || vhdx.HasVHDXSignature(path) {
-		return vhdx.OpenDeviceWithOptions(path, readOnly, vhdxOpts)
+		return vhdx.OpenDeviceWithOptions(path, readOnly, vhdx.OpenOptions{})
 	}
 	return blockdev.Open(path, readOnly)
+}
+
+func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOptions, partIndex int) (blockdev.Device, error) {
+	var base blockdev.Device
+	var err error
+	if vhdx.IsVHDXPath(path) || vhdx.HasVHDXSignature(path) {
+		base, err = vhdx.OpenDeviceWithOptions(path, readOnly, vhdxOpts)
+	} else {
+		base, err = blockdev.Open(path, readOnly)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if partIndex > 0 {
+		tbl, serr := blockdev.ScanPartitions(base)
+		if serr != nil {
+			_ = base.Close()
+			return nil, fmt.Errorf("btrfs: scan partitions on %q: %w", path, serr)
+		}
+		for _, pt := range tbl.Partitions {
+			if pt.Index == partIndex {
+				if pt.Scheme == "raw" && pt.StartOffset == 0 && pt.Length == base.Size() {
+					return base, nil
+				}
+				sliced, slerr := blockdev.NewSliceDevice(base, pt.StartOffset, pt.Length)
+				if slerr != nil {
+					_ = base.Close()
+					return nil, slerr
+				}
+				return sliced, nil
+			}
+		}
+		_ = base.Close()
+		return nil, fmt.Errorf("btrfs: partition %d not found in %q (scheme=%s, partitions=%d)", partIndex, path, tbl.Scheme, len(tbl.Partitions))
+	}
+
+	// Fast path: if offset 0x10040 already contains Btrfs magic, use the whole device with zero partition overhead.
+	if blockdev.HasBtrfsMagicAt(base, 0) {
+		return base, nil
+	}
+
+	// Auto-detect single Btrfs partition inside a partitioned MBR/GPT disk or image.
+	tbl, serr := blockdev.ScanPartitions(base)
+	if serr == nil && (tbl.Scheme == "gpt" || tbl.Scheme == "mbr") {
+		var btrfsParts []blockdev.PartitionInfo
+		for _, pt := range tbl.Partitions {
+			if pt.IsBtrfs {
+				btrfsParts = append(btrfsParts, pt)
+			}
+		}
+		if len(btrfsParts) == 1 {
+			sliced, slerr := blockdev.NewSliceDevice(base, btrfsParts[0].StartOffset, btrfsParts[0].Length)
+			if slerr != nil {
+				_ = base.Close()
+				return nil, slerr
+			}
+			return sliced, nil
+		}
+		if len(btrfsParts) > 1 {
+			var idxs []string
+			for _, bp := range btrfsParts {
+				idxs = append(idxs, fmt.Sprintf("%d", bp.Index))
+			}
+			_ = base.Close()
+			return nil, fmt.Errorf("btrfs: multiple Btrfs partitions found on %q (indices: %s); specify -part N", path, strings.Join(idxs, ", "))
+		}
+	}
+	return base, nil
 }
 
 // DeviceMember pairs an open block device with its Btrfs DEV_ITEM metadata and latest superblock.
@@ -168,11 +239,16 @@ func SplitDevicePaths(spec string) []string {
 // OpenDevices opens one or more comma-separated device paths, optionally scanning scanDir
 // for additional member images sharing the same Btrfs FSID.
 func OpenDevices(spec string, scanDir string, readOnly bool) ([]blockdev.Device, error) {
-	return OpenDevicesWithOptions(spec, scanDir, readOnly, vhdx.OpenOptions{})
+	return OpenDevicesFull(spec, scanDir, readOnly, vhdx.OpenOptions{}, 0)
 }
 
 // OpenDevicesWithOptions is like OpenDevices but forwards explicit VHDX open options (such as EnableWriteLog).
 func OpenDevicesWithOptions(spec string, scanDir string, readOnly bool, vhdxOpts vhdx.OpenOptions) ([]blockdev.Device, error) {
+	return OpenDevicesFull(spec, scanDir, readOnly, vhdxOpts, 0)
+}
+
+// OpenDevicesFull opens devices with explicit VHDX options and optional 1-based partition index (-part N).
+func OpenDevicesFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx.OpenOptions, partIndex int) ([]blockdev.Device, error) {
 	paths := SplitDevicePaths(spec)
 	if len(paths) == 0 {
 		return nil, fmt.Errorf("btrfs: empty device specification")
@@ -191,7 +267,7 @@ func OpenDevicesWithOptions(spec string, scanDir string, readOnly bool, vhdxOpts
 	}
 
 	for i, p := range paths {
-		d, err := openBlockPathWithOptions(p, readOnly, vhdxOpts)
+		d, err := openBlockPathWithOptions(p, readOnly, vhdxOpts, partIndex)
 		if err != nil {
 			closeAll()
 			return nil, err
@@ -251,7 +327,7 @@ func OpenDevicesWithOptions(spec string, scanDir string, readOnly bool, vhdxOpts
 			if _, dup := seenDevID[sb.DevItem.DevID]; dup {
 				continue
 			}
-			d, err := openBlockPathWithOptions(full, readOnly, vhdxOpts)
+			d, err := openBlockPathWithOptions(full, readOnly, vhdxOpts, partIndex)
 			if err != nil {
 				closeAll()
 				return nil, err

@@ -69,6 +69,16 @@ func TestWinFspABILayout(t *testing.T) {
 		t.Fatalf("offsetof(DirInfoHeader.Padding) = %d, want 80", got)
 	}
 
+	if got := unsafe.Sizeof(StreamInfoHeader{}); got != 24 {
+		t.Fatalf("sizeof(StreamInfoHeader) = %d, want 24", got)
+	}
+	if got := unsafe.Offsetof(StreamInfoHeader{}.StreamSize); got != 8 {
+		t.Fatalf("offsetof(StreamInfoHeader.StreamSize) = %d, want 8", got)
+	}
+	if got := unsafe.Offsetof(StreamInfoHeader{}.StreamAllocationSize); got != 16 {
+		t.Fatalf("offsetof(StreamInfoHeader.StreamAllocationSize) = %d, want 16", got)
+	}
+
 	if unsafe.Sizeof(uintptr(0)) == 8 {
 		if got := unsafe.Sizeof(FileSystemInterface{}); got != 64*8 {
 			t.Fatalf("sizeof(FileSystemInterface) = %d, want %d", got, 64*8)

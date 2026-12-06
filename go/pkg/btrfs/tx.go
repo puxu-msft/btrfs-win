@@ -63,6 +63,7 @@ type tx struct {
 
 	// Track chunk tree changes when a dynamic chunk is allocated or removed
 	chunkTreeDirty bool
+	forceCommit    bool
 	sysChunkDirty  bool
 	newChunks      []ChunkItem
 
@@ -85,6 +86,199 @@ type tx struct {
 	uuidTreeDirty     bool
 	quotaDeltas       map[uint64]int64
 	quotaStatusSynced bool
+
+	// Set true once the first superblock mirror write begins; if commit fails afterwards,
+	// on-disk generation is ambiguous and further writes must be permanently halted.
+	sbPublishAmbiguous bool
+
+	// Active operation-level savepoint for atomic per-op rollback without disturbing prior dirty work.
+	opUndo *txOpUndo
+}
+
+type treeSnap struct {
+	root      uint64
+	level     uint8
+	bytesUsed uint64
+	dirty     bool
+}
+
+type txOpUndo struct {
+	trees             map[uint64]treeSnap
+	savedNodes        map[uint64]*TreeNode
+	newAllocBlocks    []uint64
+	delayedRefsLen    int
+	csumWritesLen     int
+	csumRemovesLen    int
+	rstInsertsLen     int
+	rstRemovesLen     int
+	freedDataLen      int
+	pendingDataIOLen  int
+	freedTreeLen      int
+	newChunksLen      int
+	chunkTreeDirty    bool
+	sysChunkDirty     bool
+	usedCompressMask  uint8
+	usedExtRef        bool
+	usedRAID1C34      bool
+	usedVerity        bool
+	usedSimpleQuota   bool
+	uuidTreeDirty     bool
+	quotaDeltas       map[uint64]int64
+	devBytesUsed      map[uint64]uint64
+	addedBGs          []uint64
+	droppedDirtyFiles map[inodeKey]*dirtyFile
+	prevTotalDirty    uint64
+	prevDirtyMetaOps  int
+}
+
+func (t *tx) beginOp() {
+	u := &txOpUndo{
+		trees:             make(map[uint64]treeSnap, len(t.trees)),
+		savedNodes:        make(map[uint64]*TreeNode),
+		delayedRefsLen:    len(t.delayedRefs),
+		csumWritesLen:     len(t.csumWrites),
+		csumRemovesLen:    len(t.csumRemoves),
+		rstInsertsLen:     len(t.rstInserts),
+		rstRemovesLen:     len(t.rstRemoves),
+		freedDataLen:      len(t.freedDataExtents),
+		pendingDataIOLen:  len(t.pendingDataIO),
+		freedTreeLen:      len(t.freedTreeBlocks),
+		newChunksLen:      len(t.newChunks),
+		chunkTreeDirty:    t.chunkTreeDirty,
+		sysChunkDirty:     t.sysChunkDirty,
+		usedCompressMask:  t.usedCompressMask,
+		usedExtRef:        t.usedExtRef,
+		usedRAID1C34:      t.usedRAID1C34,
+		usedVerity:        t.usedVerity,
+		usedSimpleQuota:   t.usedSimpleQuota,
+		uuidTreeDirty:     t.uuidTreeDirty,
+		prevTotalDirty:    t.fs.totalDirtyBytes,
+		prevDirtyMetaOps:  t.fs.dirtyMetaOps,
+		devBytesUsed:      make(map[uint64]uint64),
+		droppedDirtyFiles: make(map[inodeKey]*dirtyFile),
+	}
+	for owner, ct := range t.trees {
+		u.trees[owner] = treeSnap{root: ct.root, level: ct.level, bytesUsed: ct.bytesUsed, dirty: ct.dirty}
+	}
+	if len(t.quotaDeltas) > 0 {
+		u.quotaDeltas = make(map[uint64]int64, len(t.quotaDeltas))
+		for k, v := range t.quotaDeltas {
+			u.quotaDeltas[k] = v
+		}
+	}
+	for _, m := range t.fs.devices.Members() {
+		u.devBytesUsed[m.DevItem.DevID] = m.DevItem.BytesUsed
+	}
+	t.opUndo = u
+}
+
+func (t *tx) commitOp() {
+	t.opUndo = nil
+}
+
+func (t *tx) saveNodeBeforeMutate(bytenr uint64) {
+	u := t.opUndo
+	if u == nil {
+		return
+	}
+	if _, already := u.savedNodes[bytenr]; already {
+		return
+	}
+	if n, ok := t.dirtyNodes[bytenr]; ok {
+		u.savedNodes[bytenr] = cloneTreeNode(n)
+	}
+}
+
+func (t *tx) recordOpAllocBlock(bytenr uint64) {
+	if t.opUndo != nil {
+		t.opUndo.newAllocBlocks = append(t.opUndo.newAllocBlocks, bytenr)
+	}
+}
+
+func (t *tx) rollbackOp() {
+	u := t.opUndo
+	if u == nil {
+		return
+	}
+	t.opUndo = nil
+
+	// Remove newly allocated tree blocks and return them to the allocator immediately.
+	nodeSize := uint64(t.fs.sb.NodeSize)
+	for _, b := range u.newAllocBlocks {
+		delete(t.dirtyNodes, b)
+		if t.alloc != nil {
+			_ = t.alloc.freeRange(b, nodeSize, false)
+		}
+	}
+	// Restore before-images of any existing dirtyNodes modified in place during this op.
+	for bytenr, snap := range u.savedNodes {
+		t.dirtyNodes[bytenr] = snap
+	}
+	// Restore cowTree headers and delete any trees newly opened only by this failed op.
+	for owner := range t.trees {
+		if snap, existed := u.trees[owner]; existed {
+			ct := t.trees[owner]
+			ct.root = snap.root
+			ct.level = snap.level
+			ct.bytesUsed = snap.bytesUsed
+			ct.dirty = snap.dirty
+		} else {
+			delete(t.trees, owner)
+		}
+	}
+	t.delayedRefs = t.delayedRefs[:u.delayedRefsLen]
+	t.csumWrites = t.csumWrites[:u.csumWritesLen]
+	t.csumRemoves = t.csumRemoves[:u.csumRemovesLen]
+	t.rstInserts = t.rstInserts[:u.rstInsertsLen]
+	t.rstRemoves = t.rstRemoves[:u.rstRemovesLen]
+	t.freedDataExtents = t.freedDataExtents[:u.freedDataLen]
+	t.pendingDataIO = t.pendingDataIO[:u.pendingDataIOLen]
+	t.freedTreeBlocks = t.freedTreeBlocks[:u.freedTreeLen]
+	if len(t.newChunks) > u.newChunksLen {
+		for _, c := range t.newChunks[u.newChunksLen:] {
+			t.fs.chunks.Remove(c.Logical)
+			if t.alloc != nil {
+				t.alloc.removeBG(c.Logical)
+			}
+		}
+		t.newChunks = t.newChunks[:u.newChunksLen]
+		for devID, used := range u.devBytesUsed {
+			if m, ok := t.fs.devices.Member(devID); ok {
+				m.DevItem.BytesUsed = used
+			}
+		}
+	}
+	t.chunkTreeDirty = u.chunkTreeDirty
+	t.sysChunkDirty = u.sysChunkDirty
+	t.usedCompressMask = u.usedCompressMask
+	t.usedExtRef = u.usedExtRef
+	t.usedRAID1C34 = u.usedRAID1C34
+	t.usedVerity = u.usedVerity
+	t.usedSimpleQuota = u.usedSimpleQuota
+	t.uuidTreeDirty = u.uuidTreeDirty
+	t.quotaDeltas = u.quotaDeltas
+	for k, df := range u.droppedDirtyFiles {
+		t.fs.dirtyFiles[k] = df
+	}
+	t.fs.totalDirtyBytes = u.prevTotalDirty
+	t.fs.dirtyMetaOps = u.prevDirtyMetaOps
+	t.fs.dirLowerClear()
+	t.fs.xattrCacheClear()
+	// If no dirty work remains in activeTx after rolling back this op, release activeTx so
+	// bgFlusher does not commit an empty transaction.
+	anyDirty := len(t.delayedRefs) > 0 || len(t.pendingDataIO) > 0 || len(t.csumWrites) > 0 ||
+		len(t.csumRemoves) > 0 || len(t.rstInserts) > 0 || len(t.rstRemoves) > 0 || t.chunkTreeDirty
+	if !anyDirty {
+		for _, ct := range t.trees {
+			if ct.dirty {
+				anyDirty = true
+				break
+			}
+		}
+	}
+	if !anyDirty && t.fs.activeTx == t {
+		t.fs.activeTx = nil
+	}
 }
 
 type dataWrite struct {
@@ -896,7 +1090,7 @@ func (t *tx) commit() error {
 	}
 	if !anyDirtyTree && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 && len(t.csumWrites) == 0 &&
 		len(t.csumRemoves) == 0 && len(t.rstInserts) == 0 && len(t.rstRemoves) == 0 &&
-		!t.clearLogRoot && !t.usedVerity && !t.usedSimpleQuota && !t.chunkTreeDirty {
+		!t.clearLogRoot && !t.forceCommit && !t.usedVerity && !t.usedSimpleQuota && !t.chunkTreeDirty {
 		return nil
 	}
 
@@ -916,9 +1110,9 @@ func (t *tx) commit() error {
 	}
 
 	// Ensure ROOT_TREE root block is COWed whenever we commit a new superblock generation
-	// (e.g. log_root-only cleanup where no other tree became dirty), keeping sb.Root's
-	// header.generation strictly equal to sb.Generation.
-	if t.clearLogRoot {
+	// (e.g. log_root-only or check-repair metadata cleanup where no other tree became dirty),
+	// keeping sb.Root's header.generation strictly equal to sb.Generation.
+	if t.clearLogRoot || t.forceCommit {
 		rt, err := t.tree(RootTreeObjectID)
 		if err != nil {
 			return err
@@ -1123,6 +1317,46 @@ func (t *tx) commit() error {
 		}
 	}
 
+	// 3h. Hard pre-commit squota enforcement across every subvolume with net positive allocation
+	// (covering both data and metadata allocations before any blocks or superblocks hit disk).
+	if t.fs.simpleQuotaEnabled && len(t.quotaDeltas) > 0 {
+		for svID, delta := range t.quotaDeltas {
+			if delta <= 0 {
+				continue
+			}
+			lim, ok := t.fs.qgroupLimits[svID]
+			if !ok || (lim.Flags&(QgroupLimitMaxRfer|QgroupLimitMaxExcl)) == 0 {
+				continue
+			}
+			info := t.fs.qgroupInfos[svID]
+			newRfer := applySignedDelta(info.Referenced, delta)
+			newExcl := applySignedDelta(info.Exclusive, delta)
+			if lim.Flags&QgroupLimitMaxRfer != 0 && newRfer > lim.MaxReferenced {
+				return fmt.Errorf("%w: pre-commit qgroup 0/%d max_referenced limit exceeded (%d > %d)",
+					ErrNoSpace, svID, newRfer, lim.MaxReferenced)
+			}
+			if lim.Flags&QgroupLimitMaxExcl != 0 && newExcl > lim.MaxExclusive {
+				return fmt.Errorf("%w: pre-commit qgroup 0/%d max_exclusive limit exceeded (%d > %d)",
+					ErrNoSpace, svID, newExcl, lim.MaxExclusive)
+			}
+		}
+	}
+
+	// 3i. Verify every dirty tree's actual root node header matches published generation & level.
+	for owner, ct := range t.trees {
+		if !ct.dirty {
+			continue
+		}
+		rn, rerr := t.readNodeAny(ct.root)
+		if rerr != nil {
+			return fmt.Errorf("btrfs: verify dirty root for owner %d at 0x%x: %w", owner, ct.root, rerr)
+		}
+		if rn.Header.Generation != t.gen || rn.Header.Level != ct.level {
+			return fmt.Errorf("btrfs: root generation/level mismatch for owner %d: block has gen=%d level=%d, expected gen=%d level=%d",
+				owner, rn.Header.Generation, rn.Header.Level, t.gen, ct.level)
+		}
+	}
+
 	// 4. Serialize and write all dirty tree blocks (to every physical stripe/mirror).
 	nodeSize := int(t.fs.sb.NodeSize)
 	csumType := t.fs.sb.CsumType
@@ -1196,6 +1430,9 @@ func (t *tx) commit() error {
 	// Update super_roots backup ring buffer.
 	t.updateSuperRoots(&newSB)
 
+	// Once we begin writing superblock mirrors, any failure leaves the published generation
+	// ambiguous on disk; mark sbPublishAmbiguous so the caller permanently halts writes.
+	t.sbPublishAmbiguous = true
 	for _, m := range t.fs.devices.Members() {
 		devSB := newSB
 		devSB.DevItem = m.DevItem
@@ -1220,6 +1457,7 @@ func (t *tx) commit() error {
 	if err := t.fs.devices.SyncAll(); err != nil {
 		return fmt.Errorf("btrfs: sync superblocks: %w", err)
 	}
+	t.sbPublishAmbiguous = false
 
 	// 8. Commit in-memory FS state incrementally (no full ROOT_TREE rescan).
 	newSB.Bytenr = SuperblockOffset0
@@ -1395,15 +1633,20 @@ func (t *tx) updateRootItem(owner uint64, ct *cowTree) error {
 	if err != nil {
 		return err
 	}
-	ri.Generation = t.gen
+	rootNode, err := t.readNodeAny(ct.root)
+	if err != nil {
+		return err
+	}
+	pubGen := rootNode.Header.Generation
+	ri.Generation = pubGen
 	if ri.IsV2 {
-		ri.GenerationV2 = t.gen
+		ri.GenerationV2 = pubGen
 		if owner == FSTreeObjectID || owner >= FirstFreeObjectID {
-			ri.CTransID = t.gen
+			ri.CTransID = pubGen
 		}
 	}
 	ri.Bytenr = ct.root
-	ri.Level = ct.level
+	ri.Level = rootNode.Header.Level
 	ri.BytesUsed = ct.bytesUsed
 	return rootTree.Put(targetKey, MarshalRootItem(ri))
 }

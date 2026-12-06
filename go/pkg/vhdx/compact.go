@@ -54,7 +54,9 @@ func Compact(path string) (CompactReport, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	if err := d.ensureWriteGUIDRotatedLocked(); err != nil {
+	// Compact only rearranges physical blocks without altering any virtual disk bytes,
+	// so rotate FileWriteGuid ONLY (preserving DataWriteGuid so differencing children stay valid!).
+	if err := d.ensureFileWriteGUIDRotatedLocked(); err != nil {
 		return rep, err
 	}
 
@@ -152,7 +154,8 @@ func Compact(path string) (CompactReport, error) {
 		return -1
 	}
 
-	// 4. Relocate trailing live blocks into the lowest available non-overlapping free MiB gaps.
+	// 4. Relocate trailing live blocks STRICTLY into non-overlapping lower free MiB runs
+	// (never overwrite any bytes of the source block before BAT points to the new copy!).
 	sort.Slice(live, func(i, j int) bool { return live[i].physOff > live[j].physOff })
 	for i := range live {
 		c := &live[i]
@@ -160,17 +163,8 @@ func Compact(path string) (CompactReport, error) {
 		needMiB := c.lenBytes / vhdxMiB
 
 		dstMiB := findFreeRun(needMiB, srcMiB)
-		if dstMiB < 0 {
-			// Check if a contiguous free gap directly precedes srcMiB (overlap-safe via full-block memory copy).
-			gapStart := srcMiB
-			for gapStart > minMiB && !used[gapStart-1] {
-				gapStart--
-			}
-			if gapStart < srcMiB {
-				dstMiB = gapStart
-			} else {
-				continue
-			}
+		if dstMiB < 0 || dstMiB+needMiB > srcMiB {
+			continue
 		}
 
 		dstOff := dstMiB * vhdxMiB
@@ -187,6 +181,9 @@ func Compact(path string) (CompactReport, error) {
 		newEntry := (uint64(dstMiB) << 20) | c.state
 		if err := d.writeBATEntryLocked(c.batIdx, newEntry); err != nil {
 			return rep, err
+		}
+		if err := d.file.Sync(); err != nil {
+			return rep, fmt.Errorf("vhdx compact: sync BAT after relocation: %w", err)
 		}
 
 		for k := int64(0); k < needMiB; k++ {
@@ -235,7 +232,9 @@ func Compact(path string) (CompactReport, error) {
 	} else {
 		rep.AfterBytes = rep.BeforeBytes
 	}
-	clearSparseFlag(d.file)
+	if err := clearSparseFlag(d.file, rep.AfterBytes); err != nil {
+		return rep, err
+	}
 	if err := d.file.Sync(); err != nil {
 		return rep, err
 	}

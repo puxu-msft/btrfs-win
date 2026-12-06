@@ -388,16 +388,134 @@ func (s *Server) handleRegisterVolumes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"volumes": registered})
 }
 
+func isRawDevicePath(p string) bool {
+	s := strings.ToLower(strings.TrimSpace(p))
+	return strings.HasPrefix(s, `\\.\`) ||
+		strings.HasPrefix(s, `\\?\`) ||
+		strings.HasPrefix(s, `\device\`) ||
+		strings.HasPrefix(s, `/dev/`)
+}
+
+// validatePathsNotSystemDisk enforces WEB-SYSTEM-DISK-FAIL-OPEN: classifies EVERY target path
+// authoritatively (independent of req.Kind!) and FAILS CLOSED if disk enumeration fails or
+// if any target matches a Windows system/boot disk, partition, or volume.
+func validatePathsNotSystemDisk(kind string, paths []string) (int, string, string) {
+	needsCheck := strings.EqualFold(strings.TrimSpace(kind), "physical")
+	for _, p := range paths {
+		if isRawDevicePath(p) {
+			needsCheck = true
+			break
+		}
+	}
+	if !needsCheck {
+		return 0, "", ""
+	}
+	sysDrive := strings.ToUpper(strings.TrimSpace(os.Getenv("SystemDrive")))
+	if sysDrive == "" {
+		sysDrive = "C:"
+	}
+	for _, rawP := range paths {
+		lp := strings.ToLower(strings.TrimSpace(rawP))
+		// Always block direct raw system drive letter access (e.g. \\.\C:, \\?\C:) and unverified device namespaces immediately.
+		if lp == strings.ToLower(`\\.\`+sysDrive) || lp == strings.ToLower(`\\?\`+sysDrive) ||
+			lp == strings.ToLower(`\\.\`+sysDrive+`\`) || lp == strings.ToLower(`\\?\`+sysDrive+`\`) {
+			return http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
+				fmt.Sprintf("refusing to format Windows system drive %s", rawP)
+		}
+		if strings.HasPrefix(lp, `\\?\volume{`) || strings.HasPrefix(lp, `\\.\volume{`) || strings.HasPrefix(lp, `\device\`) {
+			return http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
+				fmt.Sprintf("refusing to format unverified raw volume/device namespace path %s", rawP)
+		}
+	}
+	disks, err := queryPhysicalDisksAuthoritative()
+	if err != nil {
+		return http.StatusForbidden, "SYSTEM_DISK_CHECK_FAILED",
+			fmt.Sprintf("refusing raw/physical format because Windows system/boot disk classification failed (fail-closed): %v", err)
+	}
+	if len(disks) == 0 {
+		return http.StatusForbidden, "SYSTEM_DISK_CHECK_FAILED",
+			"refusing raw/physical format because no physical disks could be verified (fail-closed)"
+	}
+
+	for _, rawP := range paths {
+		lp := strings.ToLower(strings.TrimSpace(rawP))
+		matchedKnownNonSystem := false
+		for _, d := range disks {
+			if strings.EqualFold(d.DevicePath, lp) {
+				if d.IsSystem || d.IsBoot {
+					return http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
+						fmt.Sprintf("refusing to format system/boot disk %s (%s)", d.DevicePath, d.FriendlyName)
+				}
+				matchedKnownNonSystem = true
+			}
+			for _, pt := range d.Partitions {
+				matchPart := strings.EqualFold(pt.DevicePath, lp) ||
+					(pt.DriveLetter != "" && (strings.EqualFold(`\\.\`+pt.DriveLetter, lp) || strings.EqualFold(`\\?\`+pt.DriveLetter, lp)))
+				if matchPart {
+					if d.IsSystem || d.IsBoot || strings.EqualFold(pt.DriveLetter, sysDrive) {
+						return http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
+							fmt.Sprintf("refusing to format partition on system/boot disk %s", d.DevicePath)
+					}
+					matchedKnownNonSystem = true
+				}
+			}
+		}
+		if isRawDevicePath(rawP) && !matchedKnownNonSystem {
+			return http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
+				fmt.Sprintf("refusing to format raw device %q: could not verify it is a non-system/non-boot disk (fail-closed)", rawP)
+		}
+	}
+	return 0, "", ""
+}
+
 func (s *Server) handleDeleteVolume(w http.ResponseWriter, r *http.Request) {
 	vol, ok := s.requireVolume(w, r)
 	if !ok {
 		return
 	}
-	if !s.requireNotMounted(w, vol) {
+	release, ok := s.acquireVolumeWriteLease(w, vol, "volume.delete")
+	if !ok {
 		return
 	}
+	defer release()
+
 	deleteFiles := strings.EqualFold(r.URL.Query().Get("deleteFiles"), "true")
-	removed, found, err := s.store.DeleteVolume(vol.ID)
+	deletedFiles := []string{}
+	failedFiles := []DeleteVolumeFileFailure{}
+
+	// delete-false-success: remove files FIRST and verify every deletion succeeded BEFORE
+	// dropping the volume from the registry or reporting ok:true!
+	if deleteFiles {
+		for _, p := range vol.Devices {
+			if isRawDevicePath(p) {
+				continue
+			}
+			if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+				failedFiles = append(failedFiles, DeleteVolumeFileFailure{Path: p, Error: err.Error()})
+			} else {
+				deletedFiles = append(deletedFiles, p)
+			}
+		}
+		if len(failedFiles) > 0 {
+			msgs := make([]string, 0, len(failedFiles))
+			for _, f := range failedFiles {
+				msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Error))
+			}
+			writeJSON(w, http.StatusInternalServerError, DeleteVolumeResponse{
+				OK:           false,
+				Deleted:      false,
+				ID:           vol.ID,
+				FilesDeleted: false,
+				DeletedFiles: deletedFiles,
+				FailedFiles:  failedFiles,
+				Error:        fmt.Sprintf("failed to delete %d volume file(s): %s", len(failedFiles), strings.Join(msgs, "; ")),
+				Code:         "DELETE_FILES_FAILED",
+			})
+			return
+		}
+	}
+
+	_, found, err := s.store.DeleteVolume(vol.ID)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "STATE_SAVE_FAILED", err.Error())
 		return
@@ -406,15 +524,14 @@ func (s *Server) handleDeleteVolume(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusNotFound, "VOLUME_NOT_FOUND", "volume not found")
 		return
 	}
-	if deleteFiles {
-		for _, p := range removed.Devices {
-			if strings.HasPrefix(p, `\\.\`) || strings.HasPrefix(p, `\\?\`) {
-				continue
-			}
-			_ = os.Remove(p)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, DeleteVolumeResponse{
+		OK:           true,
+		Deleted:      true,
+		ID:           vol.ID,
+		FilesDeleted: deleteFiles,
+		DeletedFiles: deletedFiles,
+		FailedFiles:  failedFiles,
+	})
 }
 
 func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
@@ -428,28 +545,23 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Guard against formatting Windows system or boot physical disks!
-	if strings.EqualFold(req.Kind, "physical") {
-		if disks, err := queryPhysicalDisks(); err == nil {
-			for _, p := range req.Paths {
-				lp := strings.ToLower(strings.TrimSpace(p))
-				for _, d := range disks {
-					if (d.IsSystem || d.IsBoot) && strings.EqualFold(d.DevicePath, lp) {
-						writeAPIError(w, http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
-							fmt.Sprintf("refusing to format system/boot disk %s (%s)", d.DevicePath, d.FriendlyName))
-						return
-					}
-					for _, pt := range d.Partitions {
-						if (d.IsSystem || d.IsBoot) && strings.EqualFold(pt.DevicePath, lp) {
-							writeAPIError(w, http.StatusForbidden, "SYSTEM_DISK_PROTECTED",
-								fmt.Sprintf("refusing to format partition on system/boot disk %s", d.DevicePath))
-							return
-						}
-					}
-				}
-			}
-		}
+	// WEB-SYSTEM-DISK-FAIL-OPEN: authoritatively guard ALL raw/physical target paths and fail closed!
+	if status, code, msg := validatePathsNotSystemDisk(req.Kind, req.Paths); status != 0 {
+		writeAPIError(w, status, code, msg)
+		return
 	}
+
+	// Acquire exclusive write lease on target paths BEFORE formatting!
+	release, conflict, ok := s.leases.AcquireOp("mkfs", req.Paths, 0)
+	if !ok {
+		if conflict != nil && conflict.IsMount {
+			writeMountConflict(w, req.Name, conflict.MountID, "", "", conflict.CanUnmount)
+		} else {
+			writeAPIError(w, http.StatusConflict, "VOLUME_BUSY", "target paths are currently busy with another operation")
+		}
+		return
+	}
+	defer release()
 
 	opts := btrfs.DefaultMkfsOptions()
 	opts.Label = req.Label
@@ -492,19 +604,81 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	engine := req.Engine
-	if engine == "" {
-		engine = "go"
+	// WEB-MKFS-ENGINE-CONTRACT: validate requested engine BEFORE writing anything to disk!
+	engine := normEngine(req.Engine)
+	var engInfo EngineInfo
+	if engine != "go" || req.AutoMount {
+		var avail bool
+		engInfo, avail = s.findEngineBinary(engine)
+		if !avail || engInfo.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", engine))
+			return
+		}
 	}
+
 	start := time.Now()
 	jobID := s.store.StartJob("mkfs", "", engine, fmt.Sprintf("Create %s volume %q (%d dev)", req.Kind, req.Name, len(req.Paths)))
 
 	useVHDX := strings.EqualFold(req.Kind, "vhdx") || req.VHDXFixed
-	rep, err := btrfs.PrepareAndFormatPaths(req.Paths, req.SizeBytes, useVHDX, req.VHDXFixed, true, opts)
-	if err != nil {
-		s.store.FinishJob(jobID, false, time.Since(start), "mkfs failed", err.Error())
-		writeAPIError(w, http.StatusBadRequest, "MKFS_FAILED", err.Error())
-		return
+	var fsidStr, summaryOut, detailOut string
+
+	if engine != "go" {
+		// Genuinely dispatch mkfs to the selected engine binary (csharp / zig)!
+		mkArgs := []string{"mkfs", "-force"}
+		if req.Label != "" {
+			mkArgs = append(mkArgs, "-label", req.Label)
+		}
+		if req.Csum != "" {
+			mkArgs = append(mkArgs, "-csum", req.Csum)
+		}
+		if req.DataProfile != "" {
+			mkArgs = append(mkArgs, "-data", req.DataProfile)
+		}
+		if req.MetaProfile != "" {
+			mkArgs = append(mkArgs, "-metadata", req.MetaProfile)
+		}
+		if len(req.Features) > 0 {
+			mkArgs = append(mkArgs, "-features", strings.Join(req.Features, ","))
+		}
+		if req.SectorSize > 0 {
+			mkArgs = append(mkArgs, "-sectorsize", strconv.FormatUint(uint64(req.SectorSize), 10))
+		}
+		if req.NodeSize > 0 {
+			mkArgs = append(mkArgs, "-nodesize", strconv.FormatUint(uint64(req.NodeSize), 10))
+		}
+		if req.SizeBytes > 0 {
+			mkArgs = append(mkArgs, "-size", strconv.FormatUint(req.SizeBytes, 10))
+		}
+		if req.VHDXFixed {
+			mkArgs = append(mkArgs, "-vhdx-fixed")
+		} else if useVHDX {
+			mkArgs = append(mkArgs, "-vhdx")
+		}
+		mkArgs = append(mkArgs, strings.Join(req.Paths, ","))
+		out, err := runExternalCLI(engInfo.Path, mkArgs...)
+		if err != nil {
+			s.store.FinishJob(jobID, false, time.Since(start), "mkfs failed", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "MKFS_FAILED", err.Error())
+			return
+		}
+		// Inspect formatted superblock to record authoritative FSID.
+		if fs, devs, oerr := openFSForDevices(req.Paths, true); oerr == nil {
+			sb := fs.Superblock()
+			fsidStr = btrfs.FormatUUID(sb.FSID)
+			_ = closeFSAndDevs(fs, devs)
+		}
+		summaryOut = fmt.Sprintf("Formatted %s via %s (FSID=%s)", req.Name, engine, fsidStr)
+		detailOut = out
+	} else {
+		rep, err := btrfs.PrepareAndFormatPaths(req.Paths, req.SizeBytes, useVHDX, req.VHDXFixed, true, opts)
+		if err != nil {
+			s.store.FinishJob(jobID, false, time.Since(start), "mkfs failed", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "MKFS_FAILED", err.Error())
+			return
+		}
+		fsidStr = btrfs.FormatUUID(rep.FSID)
+		summaryOut = fmt.Sprintf("Formatted %s (FSID=%s, %s/%s)", req.Name, fsidStr, rep.DataProfile, rep.MetaProfile)
+		detailOut = fmt.Sprintf("fsid=%s total=%d data=%s meta=%s", fsidStr, rep.TotalBytes, rep.DataProfile, rep.MetaProfile)
 	}
 
 	name := strings.TrimSpace(req.Name)
@@ -520,7 +694,7 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		Name:    name,
 		Kind:    kind,
 		Devices: req.Paths,
-		FSID:    btrfs.FormatUUID(rep.FSID),
+		FSID:    fsidStr,
 	})
 	if err != nil {
 		s.store.FinishJob(jobID, false, time.Since(start), "save volume failed", err.Error())
@@ -528,20 +702,15 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.store.FinishJob(jobID, true, time.Since(start),
-		fmt.Sprintf("Formatted %s (FSID=%s, %s/%s)", name, btrfs.FormatUUID(rep.FSID), rep.DataProfile, rep.MetaProfile),
-		fmt.Sprintf("fsid=%s total=%d data=%s meta=%s", btrfs.FormatUUID(rep.FSID), rep.TotalBytes, rep.DataProfile, rep.MetaProfile))
+	s.store.FinishJob(jobID, true, time.Since(start), summaryOut, detailOut)
 
 	resp := CreateVolumeResponse{
 		Volume: s.buildVolumeSummary(rec),
 	}
 
 	if req.AutoMount {
-		engInfo, ok := s.findEngineBinary(engine)
-		if !ok || engInfo.Path == "" {
-			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("mount engine %q is not available", engine))
-			return
-		}
+		// Release mkfs write lease before acquiring the mount lease!
+		release()
 		mInfo, merr := s.mounts.Start(engInfo.Path, MountRequest{
 			VolumeID:   rec.ID,
 			Devices:    rec.Devices,
@@ -552,7 +721,10 @@ func (s *Server) handleCreateVolume(w http.ResponseWriter, r *http.Request) {
 			VolName:    req.Label,
 		})
 		if merr != nil {
-			writeAPIError(w, http.StatusInternalServerError, "AUTO_MOUNT_FAILED", merr.Error())
+			// WEB-MKFS-ENGINE-CONTRACT: format succeeded and volume is persisted; report BOTH
+			// the created volume and the separate auto-mount failure cleanly instead of hiding the volume!
+			resp.MountError = merr.Error()
+			writeJSON(w, http.StatusCreated, resp)
 			return
 		}
 		resp.Mount = &mInfo
@@ -757,13 +929,16 @@ func (s *Server) handleCreateMount(w http.ResponseWriter, r *http.Request) {
 	info, err := s.mounts.Start(eng.Path, req)
 	if err != nil {
 		s.store.FinishJob(jobID, false, time.Since(start), "mount failed", err.Error())
-		status := http.StatusInternalServerError
-		code := "MOUNT_FAILED"
-		if strings.Contains(err.Error(), "already mounted") {
-			status = http.StatusConflict
-			code = "VOLUME_MOUNTED"
+		var ce *MountConflictError
+		if errors.As(err, &ce) && ce.Conflict != nil {
+			if ce.Conflict.IsMount {
+				writeMountConflict(w, req.VolumeID, ce.Conflict.MountID, "", "", ce.Conflict.CanUnmount)
+				return
+			}
+			writeAPIError(w, http.StatusConflict, "VOLUME_BUSY", ce.Error())
+			return
 		}
-		writeAPIError(w, status, code, err.Error())
+		writeAPIError(w, http.StatusInternalServerError, "MOUNT_FAILED", err.Error())
 		return
 	}
 	s.store.FinishJob(jobID, true, time.Since(start), fmt.Sprintf("Mounted at %s (pid=%d)", info.MountPoint, info.PID), "")
@@ -776,7 +951,12 @@ func (s *Server) handleDeleteMount(w http.ResponseWriter, r *http.Request) {
 	jobID := s.store.StartJob("unmount", "", "go", fmt.Sprintf("Unmount %s", mountID))
 	if err := s.mounts.Stop(mountID); err != nil {
 		s.store.FinishJob(jobID, false, time.Since(start), "unmount failed", err.Error())
-		writeAPIError(w, http.StatusNotFound, "MOUNT_NOT_FOUND", err.Error())
+		var nf *MountNotFoundError
+		if errors.As(err, &nf) {
+			writeAPIError(w, http.StatusNotFound, "MOUNT_NOT_FOUND", err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "UNMOUNT_FAILED", err.Error())
 		return
 	}
 	s.store.FinishJob(jobID, true, time.Since(start), fmt.Sprintf("Unmounted %s", mountID), "")
@@ -974,12 +1154,28 @@ func (s *Server) handleOpScrub(w http.ResponseWriter, r *http.Request) {
 		Repair bool   `json:"repair"`
 		Engine string `json:"engine"`
 	}
-	_ = decodeJSON(r, &req)
-	if req.Repair && !s.requireNotMounted(w, vol) {
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
 		return
+	}
+	if req.Repair {
+		release, ok := s.acquireVolumeWriteLease(w, vol, "scrub.repair")
+		if !ok {
+			return
+		}
+		defer release()
 	}
 
 	engine := normEngine(req.Engine)
+	var extBin string
+	if engine != "go" {
+		eng, avail := s.findEngineBinary(engine)
+		if !avail || eng.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", engine))
+			return
+		}
+		extBin = eng.Path
+	}
 	start := time.Now()
 	action := "scrub"
 	if req.Repair {
@@ -987,23 +1183,17 @@ func (s *Server) handleOpScrub(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID := s.store.StartJob(action, vol.ID, engine, fmt.Sprintf("Scrub volume %s (repair=%v)", vol.Name, req.Repair))
 
-	if engine != "go" {
-		if eng, avail := s.findEngineBinary(engine); avail && eng.Path != "" {
-			args := []string{"scrub"}
-			if req.Repair {
-				args = append(args, "-repair")
-			}
-			args = append(args, strings.Join(vol.Devices, ","))
-			out, err := runExternalCLI(eng.Path, args...)
-			dur := time.Since(start)
-			s.store.FinishJob(jobID, err == nil, dur, action, out)
-			if err != nil {
-				writeJSON(w, http.StatusOK, OpResult{OK: false, Output: out, DurationMs: dur.Milliseconds()})
-				return
-			}
-			writeJSON(w, http.StatusOK, OpResult{OK: true, Output: out, DurationMs: dur.Milliseconds()})
-			return
+	if extBin != "" {
+		args := []string{"scrub"}
+		if req.Repair {
+			args = append(args, "-repair")
 		}
+		args = append(args, strings.Join(vol.Devices, ","))
+		out, err := runExternalCLI(extBin, args...)
+		dur := time.Since(start)
+		s.store.FinishJob(jobID, err == nil, dur, action, out)
+		writeJSON(w, http.StatusOK, OpResult{OK: err == nil, Output: out, DurationMs: dur.Milliseconds()})
+		return
 	}
 
 	devs, err := btrfs.OpenDevices(strings.Join(vol.Devices, ","), "", !req.Repair)
@@ -1052,7 +1242,10 @@ func (s *Server) handleOpBalance(w http.ResponseWriter, r *http.Request) {
 		DUsage   *int   `json:"dusage"`
 		Engine   string `json:"engine"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
+		return
+	}
 
 	var opts btrfs.BalanceOptions
 	cliArgs := []string{"balance"}
@@ -1108,7 +1301,10 @@ func (s *Server) handleOpDiscard(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Engine string `json:"engine"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
+		return
+	}
 	s.execVolumeOpResult(w, vol, req.Engine, "discard", fmt.Sprintf("Discard free space on %s", vol.Name),
 		func(fs *btrfs.FS) (string, error) {
 			rep, err := fs.Discard()
@@ -1129,23 +1325,29 @@ func (s *Server) handleOpVerify(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Engine string `json:"engine"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
+		return
+	}
 	engine := normEngine(req.Engine)
+	var extBin string
+	if engine != "go" {
+		eng, avail := s.findEngineBinary(engine)
+		if !avail || eng.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", engine))
+			return
+		}
+		extBin = eng.Path
+	}
 	start := time.Now()
 	jobID := s.store.StartJob("verify", vol.ID, engine, fmt.Sprintf("Verify %s", vol.Name))
 
-	if engine != "go" {
-		if eng, avail := s.findEngineBinary(engine); avail && eng.Path != "" {
-			out, err := runExternalCLI(eng.Path, "verify", strings.Join(vol.Devices, ","))
-			dur := time.Since(start)
-			s.store.FinishJob(jobID, err == nil, dur, "verify", out)
-			if err != nil {
-				writeJSON(w, http.StatusOK, OpResult{OK: false, Output: out, DurationMs: dur.Milliseconds()})
-				return
-			}
-			writeJSON(w, http.StatusOK, OpResult{OK: true, Output: out, DurationMs: dur.Milliseconds()})
-			return
-		}
+	if extBin != "" {
+		out, err := runExternalCLI(extBin, "verify", strings.Join(vol.Devices, ","))
+		dur := time.Since(start)
+		s.store.FinishJob(jobID, err == nil, dur, "verify", out)
+		writeJSON(w, http.StatusOK, OpResult{OK: err == nil, Output: out, DurationMs: dur.Milliseconds()})
+		return
 	}
 
 	fs, devs, err := openFSForDevices(vol.Devices, true)
@@ -1166,6 +1368,134 @@ func (s *Server) handleOpVerify(w http.ResponseWriter, r *http.Request) {
 		rep.RootsChecked, rep.TreeBlocksChecked, rep.FilesChecked, rep.DataSectorsChecked)
 	s.store.FinishJob(jobID, true, dur, out, out)
 	writeJSON(w, http.StatusOK, OpResult{OK: true, Output: out, DurationMs: dur.Milliseconds()})
+}
+
+func (s *Server) handleProbeVolume(w http.ResponseWriter, r *http.Request) {
+	var req ProbeVolumeRequest
+	if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Path) == "" {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path is required")
+		return
+	}
+	dev, err := btrfs.OpenRawBlockDevice(strings.TrimSpace(req.Path), true)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "PROBE_OPEN_FAILED", err.Error())
+		return
+	}
+	defer dev.Close()
+
+	pt, err := blockdev.ScanPartitions(dev)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "PROBE_SCAN_FAILED", err.Error())
+		return
+	}
+	parts := make([]ProbePartitionInfo, 0, len(pt.Partitions))
+	for _, p := range pt.Partitions {
+		parts = append(parts, ProbePartitionInfo{
+			Index:       p.Index,
+			StartOffset: p.StartOffset,
+			Length:      p.Length,
+			IsBtrfs:     p.IsBtrfs,
+			Name:        p.Name,
+			Label:       p.Label,
+			FSID:        p.FSID,
+		})
+	}
+	writeJSON(w, http.StatusOK, ProbeVolumeResponse{
+		Scheme:     pt.Scheme,
+		Partitions: parts,
+	})
+}
+
+func (s *Server) handleOpCheck(w http.ResponseWriter, r *http.Request) {
+	vol, ok := s.requireVolume(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Repair bool   `json:"repair"`
+		Data   bool   `json:"data"`
+		Engine string `json:"engine"`
+	}
+	// WEB-CHECK-BODY: strictly validate JSON before opening disk or starting a job;
+	// reject malformed/wrong-type JSON so partial repair flags never touch disk!
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
+		return
+	}
+	if req.Repair {
+		release, ok := s.acquireVolumeWriteLease(w, vol, "check.repair")
+		if !ok {
+			return
+		}
+		defer release()
+	}
+
+	engine := normEngine(req.Engine)
+	var extBin string
+	if engine != "go" {
+		eng, avail := s.findEngineBinary(engine)
+		if !avail || eng.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", engine))
+			return
+		}
+		extBin = eng.Path
+	}
+
+	start := time.Now()
+	jobID := s.store.StartJob("check", vol.ID, engine, fmt.Sprintf("Check %s (repair=%v data=%v)", vol.Name, req.Repair, req.Data))
+
+	if extBin != "" {
+		cliArgs := []string{"check"}
+		if req.Repair {
+			cliArgs = append(cliArgs, "-repair")
+		}
+		if req.Data {
+			cliArgs = append(cliArgs, "-data")
+		}
+		cliArgs = append(cliArgs, strings.Join(vol.Devices, ","))
+		out, err := runExternalCLI(extBin, cliArgs...)
+		dur := time.Since(start)
+		s.store.FinishJob(jobID, err == nil, dur, "check", out)
+		writeJSON(w, http.StatusOK, OpResult{OK: err == nil, Output: out, DurationMs: dur.Milliseconds()})
+		return
+	}
+
+	devs, err := btrfs.OpenDevicesFull(strings.Join(vol.Devices, ","), "", !req.Repair, vhdx.OpenOptions{}, 0)
+	if err != nil {
+		s.store.FinishJob(jobID, false, time.Since(start), "open failed", err.Error())
+		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
+		return
+	}
+	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{SuppressSelfHeal: true})
+	if err != nil {
+		for _, d := range devs {
+			_ = d.Close()
+		}
+		s.store.FinishJob(jobID, false, time.Since(start), "open failed", err.Error())
+		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
+		return
+	}
+	rep, cerr := fs.Check(btrfs.CheckOptions{Repair: req.Repair, CheckData: req.Data})
+	_ = closeFSAndDevs(fs, devs)
+	dur := time.Since(start)
+	if cerr != nil {
+		s.store.FinishJob(jobID, false, dur, "check failed", cerr.Error())
+		writeJSON(w, http.StatusOK, OpResult{OK: false, Output: cerr.Error(), DurationMs: dur.Milliseconds()})
+		return
+	}
+	var sb strings.Builder
+	for _, iss := range rep.Issues {
+		st := "UNREPAIRED"
+		if iss.Repaired {
+			st = "REPAIRED"
+		}
+		fmt.Fprintf(&sb, "[%s] (%s) %s\n", st, iss.Category, iss.Message)
+	}
+	fmt.Fprintf(&sb, "check: errors=%d repaired=%d remaining=%d", rep.Errors, rep.Repaired, rep.Remaining)
+	out := sb.String()
+	okCheck := rep.Remaining == 0
+	s.store.FinishJob(jobID, okCheck, dur, out, out)
+	writeJSON(w, http.StatusOK, OpResult{OK: okCheck, Output: out, DurationMs: dur.Milliseconds()})
 }
 
 // --- Quota ---
@@ -1287,6 +1617,63 @@ func formatInodeFlags(flags uint64) string {
 	return strings.Join(parts, ",")
 }
 
+// resolveSubvolStrict enforces web-subvol-sink: parses explicit subvol/subvolId (numeric ID or path)
+// and returns a 400-mappable error on invalid values instead of silently falling back to defaultSubvol.
+func resolveSubvolStrict(fs *btrfs.FS, raw string) (uint64, error) {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return fs.DefaultSubvolID(), nil
+	}
+	return fs.ResolveSubvolSpec(q)
+}
+
+func extractQuerySubvol(r *http.Request) (string, error) {
+	sv := strings.TrimSpace(r.URL.Query().Get("subvol"))
+	svID := strings.TrimSpace(r.URL.Query().Get("subvolId"))
+	if sv != "" && svID != "" && sv != svID {
+		return "", fmt.Errorf("conflicting subvol (%q) and subvolId (%q) parameters", sv, svID)
+	}
+	if sv != "" {
+		return sv, nil
+	}
+	return svID, nil
+}
+
+func mergeSubvolSpec(r *http.Request, bodySubvol string, bodySubvolID *uint64) (string, error) {
+	qSpec, err := extractQuerySubvol(r)
+	if err != nil {
+		return "", err
+	}
+	bSpec := strings.TrimSpace(bodySubvol)
+	if bodySubvolID != nil {
+		idStr := strconv.FormatUint(*bodySubvolID, 10)
+		if bSpec != "" && bSpec != idStr {
+			return "", fmt.Errorf("conflicting subvol (%q) and subvolId (%q)", bSpec, idStr)
+		}
+		bSpec = idStr
+	}
+	if qSpec != "" && bSpec != "" && qSpec != bSpec {
+		return "", fmt.Errorf("conflicting query subvol (%q) and body subvol (%q)", qSpec, bSpec)
+	}
+	if bSpec != "" {
+		return bSpec, nil
+	}
+	return qSpec, nil
+}
+
+func applySubvolScope(fs *btrfs.FS, subvolSpec string) error {
+	if strings.TrimSpace(subvolSpec) == "" {
+		return nil
+	}
+	svID, err := resolveSubvolStrict(fs, subvolSpec)
+	if err != nil {
+		return err
+	}
+	return fs.SetMountRootSubvol(svID)
+}
+
+const maxUploadBodyBytes int64 = 128 << 20 // 128 MiB hard cap on file uploads (WEB-UNBOUNDED-BODY)
+
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	vol, ok := s.requireVolume(w, r)
 	if !ok {
@@ -1296,6 +1683,11 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	if dirPath == "" {
 		dirPath = "/"
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
 	fs, devs, err := openFSForDevices(vol.Devices, true)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
@@ -1303,7 +1695,11 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeFSAndDevs(fs, devs)
 
-	sv := parseSubvolQuery(fs, r.URL.Query().Get("subvol"))
+	sv, err := resolveSubvolStrict(fs, subvolSpec)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
 	entries, err := fs.ReadDirInSubvol(sv, dirPath)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -1364,6 +1760,11 @@ func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path query parameter is required")
 		return
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
 	fs, devs, err := openFSForDevices(vol.Devices, true)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
@@ -1371,7 +1772,11 @@ func (s *Server) handleFileContent(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeFSAndDevs(fs, devs)
 
-	sv := parseSubvolQuery(fs, r.URL.Query().Get("subvol"))
+	sv, err := resolveSubvolStrict(fs, subvolSpec)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
 	data, err := fs.ReadFileInSubvol(sv, filePath)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -1403,21 +1808,36 @@ func (s *Server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Engine string `json:"engine"`
+		Path     string  `json:"path"`
+		Subvol   string  `json:"subvol"`
+		SubvolID *uint64 `json:"subvolId"`
+		Engine   string  `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Path == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path is required")
 		return
 	}
+	subvolSpec, err := mergeSubvolSpec(r, req.Subvol, req.SubvolID)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
+	cliArgs := []string{"mkdir", strings.Join(vol.Devices, ","), req.Path}
+	if subvolSpec != "" {
+		// Explicit subvol targeting runs directly in Go engine so it never silently writes default subvol.
+		cliArgs = nil
+	}
 	s.execVolumeOpResult(w, vol, req.Engine, "files.mkdir", fmt.Sprintf("Mkdir %s", req.Path),
 		func(fs *btrfs.FS) (string, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", err
+			}
 			if err := fs.Mkdir(req.Path, 0o755); err != nil {
 				return "", err
 			}
 			return "OK", nil
 		},
-		[]string{"mkdir", strings.Join(vol.Devices, ","), req.Path},
+		cliArgs,
 	)
 }
 
@@ -1433,27 +1853,56 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	compressStr := r.URL.Query().Get("compress")
 	nocow := strings.EqualFold(r.URL.Query().Get("nocow"), "true")
 	engine := r.URL.Query().Get("engine")
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
+
+	// WEB-UNBOUNDED-BODY: strictly cap total upload body size at maxUploadBodyBytes!
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBodyBytes)
 
 	var data []byte
 	var err error
 	ct := r.Header.Get("Content-Type")
 	if strings.HasPrefix(strings.ToLower(ct), "multipart/form-data") {
-		if err := r.ParseMultipartForm(64 << 20); err != nil {
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE",
+					fmt.Sprintf("upload body exceeds maximum allowed size (%d bytes)", maxUploadBodyBytes))
+				return
+			}
 			writeAPIError(w, http.StatusBadRequest, "MULTIPART_PARSE_FAILED", err.Error())
 			return
 		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
 		if filePath == "" {
 			filePath = r.FormValue("path")
+		}
+		if subvolSpec == "" {
+			if fsv := strings.TrimSpace(r.FormValue("subvol")); fsv != "" {
+				subvolSpec = fsv
+			} else if fsvID := strings.TrimSpace(r.FormValue("subvolId")); fsvID != "" {
+				subvolSpec = fsvID
+			}
 		}
 		mf, hdr, ferr := r.FormFile("file")
 		if ferr != nil {
 			writeAPIError(w, http.StatusBadRequest, "MISSING_FILE", ferr.Error())
 			return
 		}
-		data, err = io.ReadAll(mf)
+		data, err = io.ReadAll(io.LimitReader(mf, maxUploadBodyBytes+1))
 		_ = mf.Close()
 		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "READ_UPLOAD_FAILED", err.Error())
+			return
+		}
+		if int64(len(data)) > maxUploadBodyBytes {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE",
+				fmt.Sprintf("uploaded file exceeds maximum allowed size (%d bytes)", maxUploadBodyBytes))
 			return
 		}
 		if filePath == "" && hdr != nil {
@@ -1462,6 +1911,12 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 	} else {
 		data, err = io.ReadAll(r.Body)
 		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeAPIError(w, http.StatusRequestEntityTooLarge, "UPLOAD_TOO_LARGE",
+					fmt.Sprintf("upload body exceeds maximum allowed size (%d bytes)", maxUploadBodyBytes))
+				return
+			}
 			writeAPIError(w, http.StatusBadRequest, "READ_BODY_FAILED", err.Error())
 			return
 		}
@@ -1483,29 +1938,47 @@ func (s *Server) handleUploadFile(w http.ResponseWriter, r *http.Request) {
 		opts.Compress = algo
 	}
 
-	// Write temp file only if delegating to external engine.
+	// Write staging temp file ONLY if delegating to external engine without explicit subvol,
+	// propagating every Write/Sync/Close error cleanly (WEB-UNBOUNDED-BODY)!
 	var tmpSrc string
 	var cliArgs []string
-	if normEngine(engine) != "go" {
+	if normEngine(engine) != "go" && subvolSpec == "" {
 		tf, terr := os.CreateTemp("", "btrfs-upload-*")
-		if terr == nil {
-			_, _ = tf.Write(data)
-			tmpSrc = tf.Name()
-			_ = tf.Close()
-			defer os.Remove(tmpSrc)
-			cliArgs = []string{"write"}
-			if compressStr != "" && compressStr != "none" {
-				cliArgs = append(cliArgs, "-compress", compressStr)
-			}
-			if nocow {
-				cliArgs = append(cliArgs, "-nocow")
-			}
-			cliArgs = append(cliArgs, strings.Join(vol.Devices, ","), filePath, tmpSrc)
+		if terr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "UPLOAD_STAGE_FAILED", terr.Error())
+			return
 		}
+		tmpSrc = tf.Name()
+		defer os.Remove(tmpSrc)
+		if _, werr := tf.Write(data); werr != nil {
+			_ = tf.Close()
+			writeAPIError(w, http.StatusInternalServerError, "UPLOAD_STAGE_FAILED", werr.Error())
+			return
+		}
+		if serr := tf.Sync(); serr != nil {
+			_ = tf.Close()
+			writeAPIError(w, http.StatusInternalServerError, "UPLOAD_STAGE_FAILED", serr.Error())
+			return
+		}
+		if cerr := tf.Close(); cerr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "UPLOAD_STAGE_FAILED", cerr.Error())
+			return
+		}
+		cliArgs = []string{"write"}
+		if compressStr != "" && compressStr != "none" {
+			cliArgs = append(cliArgs, "-compress", compressStr)
+		}
+		if nocow {
+			cliArgs = append(cliArgs, "-nocow")
+		}
+		cliArgs = append(cliArgs, strings.Join(vol.Devices, ","), filePath, tmpSrc)
 	}
 
 	s.execVolumeOpResult(w, vol, engine, "files.upload", fmt.Sprintf("Upload %s (%d B)", filePath, len(data)),
 		func(fs *btrfs.FS) (string, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", err
+			}
 			if err := fs.WriteFileWithOptions(filePath, data, 0o644, opts); err != nil {
 				return "", err
 			}
@@ -1529,14 +2002,26 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path query parameter is required")
 		return
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
+	cliArgs := []string{"rm", strings.Join(vol.Devices, ","), filePath}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 	s.execVolumeOp(w, vol, engine, "files.delete", fmt.Sprintf("Delete %s", filePath),
 		func(fs *btrfs.FS) (string, any, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", nil, err
+			}
 			if err := fs.Remove(filePath); err != nil {
 				return "", nil, err
 			}
 			return "OK", map[string]bool{"ok": true}, nil
 		},
-		[]string{"rm", strings.Join(vol.Devices, ","), filePath},
+		cliArgs,
 	)
 }
 
@@ -1549,15 +2034,22 @@ func (s *Server) handleReflink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		SrcPath string  `json:"srcPath"`
-		DstPath string  `json:"dstPath"`
-		SrcOff  *uint64 `json:"srcOff"`
-		DstOff  *uint64 `json:"dstOff"`
-		Length  *uint64 `json:"length"`
-		Engine  string  `json:"engine"`
+		SrcPath  string  `json:"srcPath"`
+		DstPath  string  `json:"dstPath"`
+		SrcOff   *uint64 `json:"srcOff"`
+		DstOff   *uint64 `json:"dstOff"`
+		Length   *uint64 `json:"length"`
+		Subvol   string  `json:"subvol"`
+		SubvolID *uint64 `json:"subvolId"`
+		Engine   string  `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.SrcPath == "" || req.DstPath == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "srcPath and dstPath are required")
+		return
+	}
+	subvolSpec, err := mergeSubvolSpec(r, req.Subvol, req.SubvolID)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
 		return
 	}
 	hasRange := req.SrcOff != nil || req.DstOff != nil || (req.Length != nil && *req.Length > 0)
@@ -1575,9 +2067,15 @@ func (s *Server) handleReflink(w http.ResponseWriter, r *http.Request) {
 	if hasRange {
 		cliArgs = append(cliArgs, strconv.FormatUint(srcOff, 10), strconv.FormatUint(dstOff, 10), strconv.FormatUint(length, 10))
 	}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 
 	s.execVolumeOpResult(w, vol, req.Engine, "files.reflink", fmt.Sprintf("Reflink %s -> %s", req.SrcPath, req.DstPath),
 		func(fs *btrfs.FS) (string, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", err
+			}
 			if hasRange {
 				if err := fs.CloneRange(req.SrcPath, req.DstPath, srcOff, dstOff, length); err != nil {
 					return "", err
@@ -1603,6 +2101,11 @@ func (s *Server) handleGetXattrs(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path query parameter is required")
 		return
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
 	fs, devs, err := openFSForDevices(vol.Devices, true)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
@@ -1610,6 +2113,10 @@ func (s *Server) handleGetXattrs(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeFSAndDevs(fs, devs)
 
+	if err := applySubvolScope(fs, subvolSpec); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
 	names, err := fs.ListXattrs(filePath)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -1639,23 +2146,37 @@ func (s *Server) handleSetXattr(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Name   string `json:"name"`
-		Value  string `json:"value"`
-		Engine string `json:"engine"`
+		Path     string  `json:"path"`
+		Name     string  `json:"name"`
+		Value    string  `json:"value"`
+		Subvol   string  `json:"subvol"`
+		SubvolID *uint64 `json:"subvolId"`
+		Engine   string  `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Path == "" || req.Name == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path and name are required")
 		return
 	}
+	subvolSpec, err := mergeSubvolSpec(r, req.Subvol, req.SubvolID)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
+	cliArgs := []string{"xattr", "set", strings.Join(vol.Devices, ","), req.Path, req.Name, req.Value}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 	s.execVolumeOpResult(w, vol, req.Engine, "xattr.set", fmt.Sprintf("Set xattr %s on %s", req.Name, req.Path),
 		func(fs *btrfs.FS) (string, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", err
+			}
 			if err := fs.SetXattr(req.Path, req.Name, []byte(req.Value)); err != nil {
 				return "", err
 			}
 			return "OK", nil
 		},
-		[]string{"xattr", "set", strings.Join(vol.Devices, ","), req.Path, req.Name, req.Value},
+		cliArgs,
 	)
 }
 
@@ -1674,14 +2195,26 @@ func (s *Server) handleDeleteXattr(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path and name query parameters are required")
 		return
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
+	cliArgs := []string{"xattr", "rm", strings.Join(vol.Devices, ","), filePath, name}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 	s.execVolumeOp(w, vol, engine, "xattr.rm", fmt.Sprintf("Remove xattr %s on %s", name, filePath),
 		func(fs *btrfs.FS) (string, any, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", nil, err
+			}
 			if err := fs.RemoveXattr(filePath, name); err != nil {
 				return "", nil, err
 			}
 			return "OK", map[string]bool{"ok": true}, nil
 		},
-		[]string{"xattr", "rm", strings.Join(vol.Devices, ","), filePath, name},
+		cliArgs,
 	)
 }
 
@@ -1694,12 +2227,19 @@ func (s *Server) handleChattr(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Flag   string `json:"flag"`
-		Engine string `json:"engine"`
+		Path     string  `json:"path"`
+		Flag     string  `json:"flag"`
+		Subvol   string  `json:"subvol"`
+		SubvolID *uint64 `json:"subvolId"`
+		Engine   string  `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Path == "" || req.Flag == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path and flag are required")
+		return
+	}
+	subvolSpec, err := mergeSubvolSpec(r, req.Subvol, req.SubvolID)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
 		return
 	}
 	var addFlags, clearFlags uint64
@@ -1716,14 +2256,21 @@ func (s *Server) handleChattr(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_FLAG", fmt.Sprintf("unsupported flag %q (expected +C|-C|+m|-m)", req.Flag))
 		return
 	}
+	cliArgs := []string{"chattr", strings.Join(vol.Devices, ","), req.Path, req.Flag}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 	s.execVolumeOpResult(w, vol, req.Engine, "files.chattr", fmt.Sprintf("Chattr %s %s", req.Flag, req.Path),
 		func(fs *btrfs.FS) (string, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", err
+			}
 			if err := fs.SetInodeFlags(req.Path, addFlags, clearFlags); err != nil {
 				return "", err
 			}
 			return "OK", nil
 		},
-		[]string{"chattr", strings.Join(vol.Devices, ","), req.Path, req.Flag},
+		cliArgs,
 	)
 }
 
@@ -1736,22 +2283,36 @@ func (s *Server) handleEnableVerity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Path   string `json:"path"`
-		Engine string `json:"engine"`
+		Path     string  `json:"path"`
+		Subvol   string  `json:"subvol"`
+		SubvolID *uint64 `json:"subvolId"`
+		Engine   string  `json:"engine"`
 	}
 	if err := decodeJSON(r, &req); err != nil || req.Path == "" {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path is required")
 		return
 	}
+	subvolSpec, err := mergeSubvolSpec(r, req.Subvol, req.SubvolID)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
+	cliArgs := []string{"verity", "enable", strings.Join(vol.Devices, ","), req.Path}
+	if subvolSpec != "" {
+		cliArgs = nil
+	}
 	s.execVolumeOp(w, vol, req.Engine, "verity.enable", fmt.Sprintf("Enable fs-verity on %s", req.Path),
 		func(fs *btrfs.FS) (string, any, error) {
+			if err := applySubvolScope(fs, subvolSpec); err != nil {
+				return "", nil, err
+			}
 			digest, err := fs.EnableVerity(req.Path)
 			if err != nil {
 				return "", nil, err
 			}
 			return digest, map[string]string{"digest": digest}, nil
 		},
-		[]string{"verity", "enable", strings.Join(vol.Devices, ","), req.Path},
+		cliArgs,
 	)
 }
 
@@ -1765,6 +2326,11 @@ func (s *Server) handleMeasureVerity(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "path query parameter is required")
 		return
 	}
+	subvolSpec, svErr := extractQuerySubvol(r)
+	if svErr != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", svErr.Error())
+		return
+	}
 	fs, devs, err := openFSForDevices(vol.Devices, true)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "OPEN_VOLUME_FAILED", err.Error())
@@ -1772,6 +2338,10 @@ func (s *Server) handleMeasureVerity(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeFSAndDevs(fs, devs)
 
+	if err := applySubvolScope(fs, subvolSpec); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_SUBVOL", err.Error())
+		return
+	}
 	digest, err := fs.MeasureVerity(filePath)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -1810,30 +2380,39 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if engine != "go" {
-		if eng, avail := s.findEngineBinary(engine); avail && eng.Path != "" {
-			args := []string{"send", "-proto", strconv.FormatUint(uint64(req.Proto), 10)}
-			if req.ParentPath != "" {
-				args = append(args, "-p", req.ParentPath)
-			}
-			if req.Compressed {
-				args = append(args, "-compressed")
-			}
-			args = append(args, strings.Join(vol.Devices, ","), req.SubvolPath, req.OutFile)
-			out, err := runExternalCLI(eng.Path, args...)
-			dur := time.Since(start)
-			if err != nil {
-				s.store.FinishJob(jobID, false, dur, "send failed", err.Error())
-				writeAPIError(w, http.StatusBadRequest, "SEND_FAILED", err.Error())
-				return
-			}
-			var sz int64
-			if st, serr := os.Stat(req.OutFile); serr == nil {
-				sz = st.Size()
-			}
-			s.store.FinishJob(jobID, true, dur, fmt.Sprintf("Sent %d bytes", sz), out)
-			writeJSON(w, http.StatusOK, SendResponse{OK: true, OutFile: req.OutFile, SizeBytes: sz, Output: out})
+		eng, avail := s.findEngineBinary(engine)
+		if !avail || eng.Path == "" {
+			s.store.FinishJob(jobID, false, time.Since(start), "engine unavailable", engine)
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", engine))
 			return
 		}
+		if err := btrfs.CheckSendOutputPath(req.OutFile, vol.Devices, nil, false); err != nil {
+			s.store.FinishJob(jobID, false, time.Since(start), "invalid output", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "SEND_OUTPUT_UNSAFE", err.Error())
+			return
+		}
+		args := []string{"send", "-proto", strconv.FormatUint(uint64(req.Proto), 10)}
+		if req.ParentPath != "" {
+			args = append(args, "-p", req.ParentPath)
+		}
+		if req.Compressed {
+			args = append(args, "-compressed")
+		}
+		args = append(args, strings.Join(vol.Devices, ","), req.SubvolPath, req.OutFile)
+		out, err := runExternalCLI(eng.Path, args...)
+		dur := time.Since(start)
+		if err != nil {
+			s.store.FinishJob(jobID, false, dur, "send failed", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "SEND_FAILED", err.Error())
+			return
+		}
+		var sz int64
+		if st, serr := os.Stat(req.OutFile); serr == nil {
+			sz = st.Size()
+		}
+		s.store.FinishJob(jobID, true, dur, fmt.Sprintf("Sent %d bytes", sz), out)
+		writeJSON(w, http.StatusOK, SendResponse{OK: true, OutFile: req.OutFile, SizeBytes: sz, Output: out})
+		return
 	}
 
 	fs, devs, err := openFSForDevices(vol.Devices, true)
@@ -1844,21 +2423,14 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closeFSAndDevs(fs, devs)
 
-	outF, err := os.Create(req.OutFile)
-	if err != nil {
-		s.store.FinishJob(jobID, false, time.Since(start), "create output failed", err.Error())
-		writeAPIError(w, http.StatusBadRequest, "SEND_CREATE_FAILED", err.Error())
-		return
-	}
-	err = fs.Send(req.SubvolPath, outF, btrfs.SendOptions{
-		ParentPath: req.ParentPath,
-		Proto:      req.Proto,
-		Compressed: req.Compressed,
+	// SEND-OUTPUT-ALIAS: refuse overwriting any source volume/VHDX parent or existing file, and stage atomically!
+	err = btrfs.WriteSendToFileAtomically(req.OutFile, vol.Devices, devs, false, func(outW io.Writer) error {
+		return fs.Send(req.SubvolPath, outW, btrfs.SendOptions{
+			ParentPath: req.ParentPath,
+			Proto:      req.Proto,
+			Compressed: req.Compressed,
+		})
 	})
-	cerr := outF.Close()
-	if err == nil {
-		err = cerr
-	}
 	dur := time.Since(start)
 	if err != nil {
 		s.store.FinishJob(jobID, false, dur, "send failed", err.Error())
@@ -1934,23 +2506,37 @@ func (s *Server) execVolumeOpResult(
 	goFn func(*btrfs.FS) (string, error),
 	cliArgs []string,
 ) {
+	release, ok := s.acquireVolumeWriteLease(w, vol, action)
+	if !ok {
+		return
+	}
+	defer release()
+
 	eng := normEngine(engine)
+	var extBin string
+	if eng != "go" && len(cliArgs) > 0 {
+		eInfo, avail := s.findEngineBinary(eng)
+		if !avail || eInfo.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", eng))
+			return
+		}
+		extBin = eInfo.Path
+	}
+
 	start := time.Now()
 	jobID := s.store.StartJob(action, vol.ID, eng, summary)
 
-	if eng != "go" && len(cliArgs) > 0 {
-		if eInfo, avail := s.findEngineBinary(eng); avail && eInfo.Path != "" {
-			out, err := runExternalCLI(eInfo.Path, cliArgs...)
-			dur := time.Since(start)
-			if err != nil {
-				s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
-				writeAPIError(w, http.StatusBadRequest, "OP_FAILED", err.Error())
-				return
-			}
-			s.store.FinishJob(jobID, true, dur, summary, out)
-			writeJSON(w, http.StatusOK, OpResult{OK: true, Output: out, DurationMs: dur.Milliseconds()})
+	if extBin != "" {
+		out, err := runExternalCLI(extBin, cliArgs...)
+		dur := time.Since(start)
+		if err != nil {
+			s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "OP_FAILED", err.Error())
 			return
 		}
+		s.store.FinishJob(jobID, true, dur, summary, out)
+		writeJSON(w, http.StatusOK, OpResult{OK: true, Output: out, DurationMs: dur.Milliseconds()})
+		return
 	}
 
 	fs, devs, err := openFSForDevices(vol.Devices, false)
@@ -1968,10 +2554,15 @@ func (s *Server) execVolumeOpResult(
 	if opErr != nil {
 		s.store.FinishJob(jobID, false, dur, action+" failed", opErr.Error())
 		status := http.StatusBadRequest
+		code := "OP_FAILED"
 		if errors.Is(opErr, btrfs.ErrNotFound) {
 			status = http.StatusNotFound
 		}
-		writeAPIError(w, status, "OP_FAILED", opErr.Error())
+		if strings.Contains(opErr.Error(), "subvolume") {
+			status = http.StatusBadRequest
+			code = "INVALID_SUBVOL"
+		}
+		writeAPIError(w, status, code, opErr.Error())
 		return
 	}
 	s.store.FinishJob(jobID, true, dur, summary, out)
@@ -1987,27 +2578,41 @@ func (s *Server) execVolumeOp(
 	goFn func(*btrfs.FS) (string, any, error),
 	cliArgs []string,
 ) {
+	release, ok := s.acquireVolumeWriteLease(w, vol, action)
+	if !ok {
+		return
+	}
+	defer release()
+
 	eng := normEngine(engine)
+	var extBin string
+	if eng != "go" && len(cliArgs) > 0 {
+		eInfo, avail := s.findEngineBinary(eng)
+		if !avail || eInfo.Path == "" {
+			writeAPIError(w, http.StatusBadRequest, "ENGINE_NOT_AVAILABLE", fmt.Sprintf("requested engine %q is not available", eng))
+			return
+		}
+		extBin = eInfo.Path
+	}
+
 	start := time.Now()
 	jobID := s.store.StartJob(action, vol.ID, eng, summary)
 
-	if eng != "go" && len(cliArgs) > 0 {
-		if eInfo, avail := s.findEngineBinary(eng); avail && eInfo.Path != "" {
-			out, err := runExternalCLI(eInfo.Path, cliArgs...)
-			dur := time.Since(start)
-			if err != nil {
-				s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
-				writeAPIError(w, http.StatusBadRequest, "OP_FAILED", err.Error())
-				return
-			}
-			s.store.FinishJob(jobID, true, dur, summary, out)
-			if action == "verity.enable" {
-				writeJSON(w, http.StatusOK, map[string]string{"digest": strings.TrimSpace(out)})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+	if extBin != "" {
+		out, err := runExternalCLI(extBin, cliArgs...)
+		dur := time.Since(start)
+		if err != nil {
+			s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
+			writeAPIError(w, http.StatusBadRequest, "OP_FAILED", err.Error())
 			return
 		}
+		s.store.FinishJob(jobID, true, dur, summary, out)
+		if action == "verity.enable" {
+			writeJSON(w, http.StatusOK, map[string]string{"digest": strings.TrimSpace(out)})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "output": out})
+		return
 	}
 
 	fs, devs, err := openFSForDevices(vol.Devices, false)
@@ -2025,10 +2630,15 @@ func (s *Server) execVolumeOp(
 	if opErr != nil {
 		s.store.FinishJob(jobID, false, dur, action+" failed", opErr.Error())
 		status := http.StatusBadRequest
+		code := "OP_FAILED"
 		if errors.Is(opErr, btrfs.ErrNotFound) {
 			status = http.StatusNotFound
 		}
-		writeAPIError(w, status, "OP_FAILED", opErr.Error())
+		if strings.Contains(opErr.Error(), "subvolume") {
+			status = http.StatusBadRequest
+			code = "INVALID_SUBVOL"
+		}
+		writeAPIError(w, status, code, opErr.Error())
 		return
 	}
 	s.store.FinishJob(jobID, true, dur, summary, out)

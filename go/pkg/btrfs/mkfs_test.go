@@ -86,8 +86,8 @@ func TestPhase7NativeMkfsAllLayoutsAgainstLinux618(t *testing.T) {
 			// (runs native btrfs check on Linux runners or WSL2 on Windows when available).
 			if canRunLinuxBtrfsCheck() {
 				outEmpty := verifyMultiDevWSL(t, paths, map[string]string{}, tc.mountKernel, false)
-				if tc.expectQuota && outEmpty != "" && strings.Contains(outEmpty, "checking quota groups skipped") {
-					t.Fatalf("expected [7/7] checking quota groups on squota volume, got:\n%s", outEmpty)
+				if tc.expectQuota && outEmpty != "" && (!strings.Contains(outEmpty, "checking quota groups") || strings.Contains(outEmpty, "checking quota groups skipped")) {
+					t.Fatalf("expected checking quota groups on squota volume, got:\n%s", outEmpty)
 				}
 			}
 
@@ -125,8 +125,8 @@ func TestPhase7NativeMkfsAllLayoutsAgainstLinux618(t *testing.T) {
 					"/sv_snap/item.bin": sha256Hex(payload[:64*1024]),
 				}
 				outPop := verifyMultiDevWSL(t, paths, expected, tc.mountKernel, tc.mountKernel)
-				if tc.expectQuota && outPop != "" && strings.Contains(outPop, "checking quota groups skipped") {
-					t.Fatalf("expected [7/7] checking quota groups after writes on squota volume, got:\n%s", outPop)
+				if tc.expectQuota && outPop != "" && (!strings.Contains(outPop, "checking quota groups") || strings.Contains(outPop, "checking quota groups skipped")) {
+					t.Fatalf("expected checking quota groups after writes on squota volume, got:\n%s", outPop)
 				}
 			} else {
 				t.Logf("WSL2/native btrfs-progs unavailable; verified %s with Go engine fs.Verify()", tc.name)

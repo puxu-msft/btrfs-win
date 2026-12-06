@@ -175,7 +175,220 @@ func PrepareAndFormatPaths(paths []string, sizeBytes uint64, useVHDX, vhdxFixed,
 	return PrepareAndFormatPathsWithOptions(paths, sizeBytes, useVHDX, vhdxFixed, force, opts, vhdx.OpenOptions{})
 }
 
+// preflightMkfs validates all MkfsOptions, RAID profile constraints, minimum device sizes,
+// and simulates the full initial chunk layout (SYSTEM, METADATA, DATA/MIXED) purely in memory
+// so no device or file is truncated or wiped when formatting cannot succeed (e.g. 17 MiB default DUP).
+func preflightMkfs(devSizes []uint64, opts MkfsOptions) error {
+	if len(devSizes) == 0 {
+		return fmt.Errorf("btrfs mkfs: no devices provided")
+	}
+	if _, err := CsumSize(opts.CsumType); err != nil {
+		return err
+	}
+	sectorSize := opts.SectorSize
+	if sectorSize == 0 {
+		sectorSize = 4096
+	}
+	if sectorSize < 4096 || sectorSize > 65536 || (sectorSize&(sectorSize-1)) != 0 {
+		return fmt.Errorf("btrfs mkfs: unsupported sector size %d (must be power of 2 in 4096..65536, e.g. 4096, 16384, 65536)", sectorSize)
+	}
+	nodeSize := opts.NodeSize
+	if nodeSize == 0 {
+		nodeSize = max(uint32(16384), sectorSize)
+	}
+	if opts.MixedBG {
+		nodeSize = sectorSize
+	}
+	if nodeSize < 4096 || nodeSize > 65536 || (nodeSize&(nodeSize-1)) != 0 {
+		return fmt.Errorf("btrfs mkfs: invalid nodesize %d (must be power of 2 in 4096..65536)", nodeSize)
+	}
+	if nodeSize < sectorSize {
+		return fmt.Errorf("btrfs mkfs: nodesize %d must be >= sectorsize %d", nodeSize, sectorSize)
+	}
+	if len(opts.Label) > 255 {
+		return fmt.Errorf("btrfs mkfs: label exceeds 255 bytes")
+	}
+
+	numDevs := len(devSizes)
+	dataProf := opts.DataProfile
+	metaProf := opts.MetadataProfile
+	if !opts.HasDataProfile {
+		if numDevs == 1 || opts.MixedBG {
+			dataProf = 0
+		} else {
+			dataProf = BlockGroupRAID0
+		}
+	}
+	if !opts.HasMetadataProfile {
+		if opts.MixedBG {
+			metaProf = dataProf
+		} else if numDevs == 1 {
+			metaProf = BlockGroupDUP
+		} else {
+			metaProf = BlockGroupRAID1
+		}
+	}
+	if opts.MixedBG {
+		if opts.HasDataProfile && opts.HasMetadataProfile && dataProf != metaProf {
+			return fmt.Errorf("btrfs mkfs: mixed-bg requires matching data and metadata profiles (%s vs %s)",
+				BlockGroupFlagsString(dataProf), BlockGroupFlagsString(metaProf))
+		}
+		if opts.HasMetadataProfile && !opts.HasDataProfile {
+			dataProf = metaProf
+		} else {
+			metaProf = dataProf
+		}
+	}
+	if req := minDevicesForProfile(dataProf); numDevs < req {
+		return fmt.Errorf("btrfs mkfs: data profile %s requires at least %d devices (have %d)",
+			BlockGroupFlagsString(dataProf), req, numDevs)
+	}
+	if req := minDevicesForProfile(metaProf); numDevs < req {
+		return fmt.Errorf("btrfs mkfs: metadata profile %s requires at least %d devices (have %d)",
+			BlockGroupFlagsString(metaProf), req, numDevs)
+	}
+	sysProf := metaProf
+	if sysProf == BlockGroupRAID0 || sysProf == BlockGroupRAID10 {
+		if numDevs >= 2 {
+			sysProf = BlockGroupRAID1
+		} else {
+			sysProf = 0
+		}
+	}
+
+	const oneMiB uint64 = 1024 * 1024
+	const minDevBytes uint64 = 16 * oneMiB
+	devTotals := make([]uint64, numDevs)
+	devCursors := make([]uint64, numDevs)
+	for i, raw := range devSizes {
+		sz := (raw / oneMiB) * oneMiB
+		if sz < minDevBytes {
+			return fmt.Errorf("btrfs mkfs: device[%d] too small (%d bytes; minimum 16 MiB)", i, raw)
+		}
+		devTotals[i] = sz
+		devCursors[i] = oneMiB
+	}
+
+	simAlloc := func(profile, desiredStripe uint64) error {
+		order := make([]int, numDevs)
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(a, b int) bool {
+			remA := devTotals[order[a]] - devCursors[order[a]]
+			remB := devTotals[order[b]] - devCursors[order[b]]
+			if remA != remB {
+				return remA > remB
+			}
+			return order[a] < order[b]
+		})
+		switch profile {
+		case 0:
+			idx := order[0]
+			rem := devTotals[idx] - devCursors[idx]
+			if rem < oneMiB {
+				return fmt.Errorf("%w: no space for SINGLE chunk", ErrNoSpace)
+			}
+			devCursors[idx] += min(desiredStripe, (rem/oneMiB)*oneMiB)
+		case BlockGroupDUP:
+			idx := order[0]
+			rem := devTotals[idx] - devCursors[idx]
+			half := ((rem / 2) / oneMiB) * oneMiB
+			if half < oneMiB {
+				return fmt.Errorf("%w: no space for DUP chunk", ErrNoSpace)
+			}
+			devCursors[idx] += 2 * min(desiredStripe, half)
+		case BlockGroupRAID0:
+			stripeSize := desiredStripe
+			for _, idx := range order {
+				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
+				if rem < oneMiB {
+					return fmt.Errorf("%w: insufficient space for RAID0 on device %d", ErrNoSpace, idx+1)
+				}
+				if rem < stripeSize {
+					stripeSize = rem
+				}
+			}
+			for _, idx := range order {
+				devCursors[idx] += stripeSize
+			}
+		case BlockGroupRAID1, BlockGroupRAID1C3, BlockGroupRAID1C4:
+			copies := 2
+			if profile == BlockGroupRAID1C3 {
+				copies = 3
+			} else if profile == BlockGroupRAID1C4 {
+				copies = 4
+			}
+			if numDevs < copies {
+				return fmt.Errorf("%w: need %d devices for %s", ErrNoSpace, copies, BlockGroupFlagsString(profile))
+			}
+			stripeSize := desiredStripe
+			for _, idx := range order[:copies] {
+				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
+				if rem < oneMiB {
+					return fmt.Errorf("%w: insufficient space for %s", ErrNoSpace, BlockGroupFlagsString(profile))
+				}
+				if rem < stripeSize {
+					stripeSize = rem
+				}
+			}
+			for _, idx := range order[:copies] {
+				devCursors[idx] += stripeSize
+			}
+		case BlockGroupRAID10:
+			usableCount := (numDevs / 2) * 2
+			if usableCount < 4 {
+				return fmt.Errorf("%w: RAID10 requires at least 4 devices", ErrNoSpace)
+			}
+			stripeSize := desiredStripe
+			for _, idx := range order[:usableCount] {
+				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
+				if rem < oneMiB {
+					return fmt.Errorf("%w: insufficient space for RAID10", ErrNoSpace)
+				}
+				if rem < stripeSize {
+					stripeSize = rem
+				}
+			}
+			for _, idx := range order[:usableCount] {
+				devCursors[idx] += stripeSize
+			}
+		default:
+			return fmt.Errorf("%w: unsupported profile %s", ErrUnsupported, BlockGroupFlagsString(profile))
+		}
+		return nil
+	}
+
+	minCap := devTotals[0]
+	for _, s := range devTotals[1:] {
+		if s < minCap {
+			minCap = s
+		}
+	}
+	sysDesired := uint64(4 * oneMiB)
+	if minCap >= 128*oneMiB {
+		sysDesired = 8 * oneMiB
+	}
+	metaDesired := clampMiB(minCap/8, 4*oneMiB, 32*oneMiB)
+	dataDesired := clampMiB(minCap/4, 8*oneMiB, 64*oneMiB)
+
+	if err := simAlloc(sysProf, sysDesired); err != nil {
+		return err
+	}
+	if opts.MixedBG {
+		mixedDesired := clampMiB(minCap/3, 8*oneMiB, 32*oneMiB)
+		return simAlloc(dataProf, mixedDesired)
+	}
+	if err := simAlloc(metaProf, metaDesired); err != nil {
+		return err
+	}
+	return simAlloc(dataProf, dataDesired)
+}
+
 // PrepareAndFormatPathsWithOptions is like PrepareAndFormatPaths with explicit VHDX open options.
+// Performs complete read-only preflight validation (options, existing filesystem checks, and chunk layout)
+// before creating, truncating, or modifying any target file or block device. Newly created files are
+// staged in same-directory temporary files and published atomically only after Format succeeds.
 func PrepareAndFormatPathsWithOptions(paths []string, sizeBytes uint64, useVHDX, vhdxFixed, force bool, opts MkfsOptions, vhdxOpts vhdx.OpenOptions) (MkfsReport, error) {
 	if len(paths) == 0 {
 		return MkfsReport{}, fmt.Errorf("btrfs mkfs: at least one device path is required")
@@ -185,142 +398,223 @@ func PrepareAndFormatPathsWithOptions(paths []string, sizeBytes uint64, useVHDX,
 		sizeBytes = ((sizeBytes + oneMiB - 1) / oneMiB) * oneMiB
 	}
 
-	var devs []blockdev.Device
-	closeAll := func() {
-		for _, d := range devs {
-			if d != nil {
-				_ = d.Close()
-			}
-		}
+	type targetPlan struct {
+		finalPath string
+		workPath  string
+		isRaw     bool
+		isVHDX    bool
+		exists    bool
+		staged    bool
+		targetSz  uint64
 	}
+	plans := make([]targetPlan, len(paths))
+	plannedSizes := make([]uint64, len(paths))
 
-	for _, p := range paths {
+	// Phase 1: Pure read-only preflight inspection of every target path (zero disk writes/truncations).
+	for i, p := range paths {
 		isRaw := strings.HasPrefix(p, `\\.\`) || strings.HasPrefix(p, `\\?\`)
 		isVHDX := useVHDX || vhdxFixed || vhdx.IsVHDXPath(p)
+		pl := targetPlan{finalPath: p, workPath: p, isRaw: isRaw, isVHDX: isVHDX}
 
 		if isRaw {
-			if !force {
-				// Probe whether device already has a Btrfs superblock or non-empty data.
-				if probe, err := blockdev.Open(p, true); err == nil {
-					_, sbErr := readBestSuperblock(probe)
-					_ = probe.Close()
-					if sbErr == nil {
-						closeAll()
-						return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
-					}
-				}
-			}
-			d, err := blockdev.Open(p, false)
+			probe, err := blockdev.Open(p, true)
 			if err != nil {
-				closeAll()
 				return MkfsReport{}, err
 			}
-			devs = append(devs, d)
-			continue
-		}
-
-		if parentDir := filepath.Dir(p); parentDir != "" && parentDir != "." {
-			if err := os.MkdirAll(parentDir, 0o755); err != nil {
-				closeAll()
-				return MkfsReport{}, fmt.Errorf("btrfs mkfs: create parent dir %q: %w", parentDir, err)
+			devSz := uint64(probe.Size())
+			if !force {
+				if _, sbErr := readBestSuperblock(probe); sbErr == nil {
+					_ = probe.Close()
+					return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
+				}
 			}
+			_ = probe.Close()
+			pl.exists = true
+			pl.targetSz = devSz
+			plans[i] = pl
+			plannedSizes[i] = devSz
+			continue
 		}
 
 		st, statErr := os.Stat(p)
 		exists := statErr == nil
+		pl.exists = exists
 
 		if isVHDX {
-			if exists && !force && sizeBytes == 0 {
-				// Check whether existing VHDX already holds a Btrfs filesystem.
+			if exists && !force {
+				if sizeBytes > 0 {
+					return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already exists (pass -force to overwrite)", p)
+				}
 				if probe, err := vhdx.OpenDevice(p, true); err == nil {
 					_, sbErr := readBestSuperblock(probe)
 					_ = probe.Close()
 					if sbErr == nil {
-						closeAll()
 						return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
 					}
 				}
 			}
 			if !exists || sizeBytes > 0 {
 				if sizeBytes == 0 {
-					closeAll()
 					return MkfsReport{}, fmt.Errorf("btrfs mkfs: -size is required to create new VHDX %q", p)
 				}
-				if err := vhdx.Create(p, sizeBytes, vhdxFixed, force); err != nil {
-					closeAll()
+				pl.targetSz = sizeBytes
+				if !exists {
+					pl.staged = true
+				}
+			} else {
+				probe, err := vhdx.OpenDevice(p, true)
+				if err != nil {
 					return MkfsReport{}, err
 				}
+				pl.targetSz = uint64(probe.Size())
+				_ = probe.Close()
 			}
-			d, err := vhdx.OpenDeviceWithOptions(p, false, vhdxOpts)
+		} else {
+			if exists {
+				if !force && st.Size() > 0 {
+					if probe, err := blockdev.Open(p, true); err == nil {
+						_, sbErr := readBestSuperblock(probe)
+						_ = probe.Close()
+						if sbErr == nil {
+							return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
+						}
+					}
+				}
+				if sizeBytes > 0 {
+					pl.targetSz = sizeBytes
+				} else {
+					pl.targetSz = uint64(st.Size())
+				}
+			} else {
+				if sizeBytes == 0 {
+					return MkfsReport{}, fmt.Errorf("btrfs mkfs: -size is required to create new image %q", p)
+				}
+				pl.targetSz = sizeBytes
+				pl.staged = true
+			}
+		}
+		plans[i] = pl
+		plannedSizes[i] = pl.targetSz
+	}
+
+	// Validate ALL options, profiles, and full initial chunk layout BEFORE touching disk!
+	if err := preflightMkfs(plannedSizes, opts); err != nil {
+		return MkfsReport{}, err
+	}
+
+	// Phase 2: Open/create backing devices (staging newly created files into same-directory temps).
+	var devs []blockdev.Device
+	var tempFiles []string
+	cleanupOnErr := func() {
+		for _, d := range devs {
+			if d != nil {
+				_ = d.Close()
+			}
+		}
+		for _, tf := range tempFiles {
+			_ = os.Remove(tf)
+		}
+	}
+
+	pid := os.Getpid()
+	for i := range plans {
+		pl := &plans[i]
+		if pl.isRaw {
+			d, err := blockdev.Open(pl.finalPath, false)
 			if err != nil {
-				closeAll()
+				cleanupOnErr()
 				return MkfsReport{}, err
 			}
 			devs = append(devs, d)
 			continue
 		}
 
-		// Regular raw image file (.img)
-		if exists {
-			if !force {
-				if st.Size() > 0 {
-					if probe, err := blockdev.Open(p, true); err == nil {
-						_, sbErr := readBestSuperblock(probe)
-						_ = probe.Close()
-						if sbErr == nil {
-							closeAll()
-							return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
-						}
-					}
-				}
-			}
-			if sizeBytes > 0 {
-				f, err := os.OpenFile(p, os.O_RDWR|os.O_TRUNC, 0o644)
-				if err != nil {
-					closeAll()
-					return MkfsReport{}, err
-				}
-				if err := f.Truncate(int64(sizeBytes)); err != nil {
-					_ = f.Close()
-					closeAll()
-					return MkfsReport{}, err
-				}
-				if err := f.Close(); err != nil {
-					closeAll()
-					return MkfsReport{}, err
-				}
-			}
-		} else {
-			if sizeBytes == 0 {
-				closeAll()
-				return MkfsReport{}, fmt.Errorf("btrfs mkfs: -size is required to create new image %q", p)
-			}
-			f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
-			if err != nil {
-				closeAll()
-				return MkfsReport{}, err
-			}
-			if err := f.Truncate(int64(sizeBytes)); err != nil {
-				_ = f.Close()
-				closeAll()
-				return MkfsReport{}, err
-			}
-			if err := f.Close(); err != nil {
-				closeAll()
-				return MkfsReport{}, err
+		if parentDir := filepath.Dir(pl.finalPath); parentDir != "" && parentDir != "." {
+			if err := os.MkdirAll(parentDir, 0o755); err != nil {
+				cleanupOnErr()
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: create parent dir %q: %w", parentDir, err)
 			}
 		}
 
-		d, err := blockdev.Open(p, false)
+		if pl.staged {
+			suffix := ".mkfs.tmp"
+			if pl.isVHDX {
+				suffix = ".mkfs.tmp.vhdx"
+			}
+			pl.workPath = fmt.Sprintf("%s.%d.%d%s", pl.finalPath, pid, i, suffix)
+			tempFiles = append(tempFiles, pl.workPath)
+		}
+
+		if pl.isVHDX {
+			if !pl.exists || sizeBytes > 0 {
+				if err := vhdx.Create(pl.workPath, pl.targetSz, vhdxFixed, force || pl.staged); err != nil {
+					cleanupOnErr()
+					return MkfsReport{}, err
+				}
+			}
+			d, err := vhdx.OpenDeviceWithOptions(pl.workPath, false, vhdxOpts)
+			if err != nil {
+				cleanupOnErr()
+				return MkfsReport{}, err
+			}
+			devs = append(devs, d)
+			continue
+		}
+
+		if !pl.exists || sizeBytes > 0 {
+			flags := os.O_RDWR | os.O_CREATE | os.O_TRUNC
+			f, err := os.OpenFile(pl.workPath, flags, 0o644)
+			if err != nil {
+				cleanupOnErr()
+				return MkfsReport{}, err
+			}
+			if err := f.Truncate(int64(pl.targetSz)); err != nil {
+				_ = f.Close()
+				cleanupOnErr()
+				return MkfsReport{}, err
+			}
+			if err := f.Close(); err != nil {
+				cleanupOnErr()
+				return MkfsReport{}, err
+			}
+		}
+		d, err := blockdev.Open(pl.workPath, false)
 		if err != nil {
-			closeAll()
+			cleanupOnErr()
 			return MkfsReport{}, err
 		}
 		devs = append(devs, d)
 	}
-	defer closeAll()
 
-	return Format(devs, opts)
+	rep, err := Format(devs, opts)
+	if err != nil {
+		cleanupOnErr()
+		return MkfsReport{}, err
+	}
+
+	// Close all devices before publishing staged temp files.
+	for _, d := range devs {
+		if d != nil {
+			if cerr := d.Close(); cerr != nil && err == nil {
+				err = cerr
+			}
+		}
+	}
+	devs = nil
+	if err != nil {
+		cleanupOnErr()
+		return MkfsReport{}, err
+	}
+
+	for _, pl := range plans {
+		if pl.staged {
+			if rerr := os.Rename(pl.workPath, pl.finalPath); rerr != nil {
+				cleanupOnErr()
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: publish staged image %q: %w", pl.finalPath, rerr)
+			}
+		}
+	}
+	return rep, nil
 }
 
 // Format formats the provided writable block devices into a fresh Btrfs filesystem
@@ -344,17 +638,20 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 	if opts.SectorSize == 0 {
 		opts.SectorSize = 4096
 	}
-	if opts.SectorSize != 4096 {
-		return MkfsReport{}, fmt.Errorf("btrfs mkfs: unsupported sector size %d (only 4096 is supported)", opts.SectorSize)
+	if opts.SectorSize < 4096 || opts.SectorSize > 65536 || (opts.SectorSize&(opts.SectorSize-1)) != 0 {
+		return MkfsReport{}, fmt.Errorf("btrfs mkfs: unsupported sector size %d (must be power of 2 in 4096..65536, e.g. 4096, 16384, 65536)", opts.SectorSize)
 	}
 	if opts.NodeSize == 0 {
-		opts.NodeSize = 16384
+		opts.NodeSize = max(uint32(16384), opts.SectorSize)
 	}
 	if opts.MixedBG {
 		opts.NodeSize = opts.SectorSize
 	}
 	if opts.NodeSize < 4096 || opts.NodeSize > 65536 || (opts.NodeSize&(opts.NodeSize-1)) != 0 {
 		return MkfsReport{}, fmt.Errorf("btrfs mkfs: invalid nodesize %d (must be power of 2 in 4096..65536)", opts.NodeSize)
+	}
+	if opts.NodeSize < opts.SectorSize {
+		return MkfsReport{}, fmt.Errorf("btrfs mkfs: nodesize %d must be >= sectorsize %d", opts.NodeSize, opts.SectorSize)
 	}
 	if len(opts.Label) > 255 {
 		return MkfsReport{}, fmt.Errorf("btrfs mkfs: label exceeds 255 bytes")
@@ -424,18 +721,6 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		}
 		devTotals[i] = sz
 		totalBytes += sz
-	}
-
-	// Wipe any stale superblock copies on every device before formatting.
-	zeroSB := make([]byte, SuperblockSize)
-	for _, d := range devs {
-		for _, sbOff := range SuperblockOffsets {
-			if sbOff+SuperblockSize <= d.Size() {
-				if _, err := d.WriteAt(zeroSB, sbOff); err != nil {
-					return MkfsReport{}, fmt.Errorf("btrfs mkfs: wipe superblock at 0x%x: %w", sbOff, err)
-				}
-			}
-		}
 	}
 
 	fsid, err := NewRandomUUID()
@@ -1046,13 +1331,31 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		}
 	}
 
-	// 11. Serialize and write all initial tree blocks to every physical replica.
-	for _, sp := range allTreeNodes {
+	// 11. Serialize all initial tree blocks in memory first (zero disk writes until 100% validated).
+	rawNodes := make([][]byte, len(allTreeNodes))
+	for i, sp := range allTreeNodes {
 		raw, err := MarshalTreeNode(sp.node, int(opts.NodeSize), opts.CsumType)
 		if err != nil {
 			return MkfsReport{}, fmt.Errorf("btrfs mkfs: marshal tree %d: %w", sp.owner, err)
 		}
-		if err := cm.WriteLogical(ds, sp.bytenr, raw); err != nil {
+		rawNodes[i] = raw
+	}
+
+	// Wipe any stale superblock copies only after every preflight check, chunk layout, and node marshal succeeded.
+	zeroSB := make([]byte, SuperblockSize)
+	for _, d := range devs {
+		for _, sbOff := range SuperblockOffsets {
+			if sbOff+SuperblockSize <= d.Size() {
+				if _, err := d.WriteAt(zeroSB, sbOff); err != nil {
+					return MkfsReport{}, fmt.Errorf("btrfs mkfs: wipe superblock at 0x%x: %w", sbOff, err)
+				}
+			}
+		}
+	}
+
+	// Write all initial tree blocks to every physical replica.
+	for i, sp := range allTreeNodes {
+		if err := cm.WriteLogical(ds, sp.bytenr, rawNodes[i]); err != nil {
 			return MkfsReport{}, fmt.Errorf("btrfs mkfs: write tree %d at 0x%x: %w", sp.owner, sp.bytenr, err)
 		}
 	}

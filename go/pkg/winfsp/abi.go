@@ -12,11 +12,13 @@ import (
 // NTSTATUS constants used by WinFsp callbacks.
 const (
 	StatusSuccess              uint32 = 0x00000000
+	StatusReparse              uint32 = 0x00000104
 	StatusBufferOverflow       uint32 = 0x80000005
 	StatusInvalidParameter     uint32 = 0xC000000D
 	StatusInvalidDeviceRequest uint32 = 0xC0000010
 	StatusEndOfFile            uint32 = 0xC0000011
 	StatusAccessDenied         uint32 = 0xC0000022
+	StatusBufferTooSmall       uint32 = 0xC0000023
 	StatusObjectNameInvalid    uint32 = 0xC0000033
 	StatusObjectNameNotFound   uint32 = 0xC0000034
 	StatusObjectNameCollision  uint32 = 0xC0000035
@@ -28,6 +30,16 @@ const (
 	StatusDirectoryNotEmpty    uint32 = 0xC0000101
 	StatusNotADirectory        uint32 = 0xC0000103
 	StatusInternalError        uint32 = 0xC00000E5
+	StatusNotAReparsePoint     uint32 = 0xC0000275
+	StatusIoReparseTagMismatch uint32 = 0xC0000277
+	StatusIoReparseDataInvalid uint32 = 0xC0000278
+)
+
+// Reparse point constants (NT symbolic link reparse point).
+const (
+	FileAttributeReparsePoint uint32 = 0x00000400
+	IoReparseTagSymlink       uint32 = 0xA000000C
+	SymlinkFlagRelative       uint32 = 0x00000001
 )
 
 // Reflink / DeviceControl IOCTL codes.
@@ -125,8 +137,11 @@ const (
 	VolV1EaTimeoutValid         uint32 = 1 << 4
 )
 
-// WinFsp control device name for local disk filesystems.
-const DiskDeviceName = "WinFsp.Disk"
+// WinFsp control device names for local disk and network UNC filesystems.
+const (
+	DiskDeviceName = "WinFsp.Disk"
+	NetDeviceName  = "WinFsp.Net"
+)
 
 // VolumeParams matches FSP_FSCTL_VOLUME_PARAMS (504 bytes on x64).
 type VolumeParams struct {
@@ -194,6 +209,15 @@ type DirInfoHeader struct {
 	_        [3]uint16 // align FileInfo to offset 8
 	FileInfo FileInfo
 	Padding  [24]byte // union { UINT64 NextOffset; UINT8 Padding[24]; }
+}
+
+// StreamInfoHeader matches the 24-byte fixed prefix of FSP_FSCTL_STREAM_INFO on x64.
+// Variable-length UTF-16LE StreamNameBuf immediately follows at offset 24.
+type StreamInfoHeader struct {
+	Size                 uint16
+	_                    [3]uint16 // align StreamSize to offset 8
+	StreamSize           uint64
+	StreamAllocationSize uint64
 }
 
 // FileSystemInterface matches FSP_FILE_SYSTEM_INTERFACE (64 function pointers = 512 bytes on x64).
@@ -314,12 +338,14 @@ func FillFileInfo(dst *FileInfo, src btrfs.FileInfo, sectorSize uint64) {
 	} else {
 		attrs |= FileAttributeArchive
 	}
-	// If no write bits are set on a regular file, reflect READONLY.
-	if !src.IsDir() && (src.Mode&0o222) == 0 {
-		attrs |= FileAttributeReadOnly
+	var reparseTag uint32
+	if src.IsSymlink() {
+		attrs |= FileAttributeReparsePoint
+		reparseTag = IoReparseTagSymlink
 	}
-	if strings.HasPrefix(src.Name, ".") && src.Name != "." && src.Name != ".." {
-		attrs |= FileAttributeHidden
+	// If no write bits are set on a regular file, reflect READONLY.
+	if !src.IsDir() && !src.IsSymlink() && (src.Mode&0o222) == 0 {
+		attrs |= FileAttributeReadOnly
 	}
 	if attrs == 0 {
 		attrs = FileAttributeNormal
@@ -340,7 +366,7 @@ func FillFileInfo(dst *FileInfo, src btrfs.FileInfo, sectorSize uint64) {
 
 	*dst = FileInfo{
 		FileAttributes: attrs,
-		ReparseTag:     0,
+		ReparseTag:     reparseTag,
 		AllocationSize: allocSize,
 		FileSize:       src.Size,
 		CreationTime:   TimeToFileTime(ctime),

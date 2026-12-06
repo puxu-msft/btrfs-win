@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -427,41 +429,61 @@ func TestPhase4ReflinkHardlinkExtRefXattrNoCOWAndLogRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5. Simulate a dirty superblock log_root pointing to an unreadable/stale log block, then reopen RW -> must cleanly clear log_root!
+	// 5. Simulate a non-zero superblock log_root on a copy: Open MUST preserve log_root on disk
+	// and force read-only degradation (LOG-REPLAY-TRUNCATED safety guarantee).
+	logCopyPath := filepath.Join(t.TempDir(), "log_root_copy.img")
+	origBytes, err := os.ReadFile(imgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logCopyPath, origBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logDev, err := blockdev.Open(logCopyPath, false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sbRaw := make([]byte, SuperblockSize)
-	if _, err := dev.ReadAt(sbRaw, SuperblockOffset0); err != nil {
+	if _, err := logDev.ReadAt(sbRaw, SuperblockOffset0); err != nil {
 		t.Fatal(err)
 	}
 	dirtySB, err := ParseSuperblock(sbRaw, SuperblockOffset0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dirtySB.LogRoot = dirtySB.Root // point to an existing tree block to simulate non-zero log_root
+	dirtySB.LogRoot = dirtySB.Root
 	dirtySB.LogRootTransID = dirtySB.Generation
 	for _, off := range SuperblockOffsets {
-		if off+SuperblockSize > dev.Size() {
+		if off+SuperblockSize > logDev.Size() {
 			continue
 		}
 		raw, err := dirtySB.Marshal(uint64(off))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := dev.WriteAt(raw, off); err != nil {
+		if _, err := logDev.WriteAt(raw, off); err != nil {
 			t.Fatal(err)
 		}
 	}
-	_ = dev.Sync()
+	_ = logDev.Sync()
 
-	fsRec, err := Open(dev)
+	fsRec, err := Open(logDev)
 	if err != nil {
-		t.Fatalf("Open with dirty log_root failed: %v", err)
+		t.Fatalf("Open with non-zero log_root should degrade gracefully to RO, got error: %v", err)
 	}
-	if fsRec.Superblock().LogRoot != 0 {
-		t.Fatalf("expected Open to clear dirty LogRoot, still 0x%x", fsRec.Superblock().LogRoot)
+	if !fsRec.ReadOnlyForced() || !fsRec.ReadOnly() {
+		t.Fatalf("expected ReadOnlyForced=true for non-zero log_root")
+	}
+	if fsRec.Superblock().LogRoot != dirtySB.LogRoot {
+		t.Fatalf("expected non-zero LogRoot 0x%x to be preserved untouched, got 0x%x", dirtySB.LogRoot, fsRec.Superblock().LogRoot)
+	}
+	if err := fsRec.WriteFile("/blocked.txt", []byte("no"), 0o644); !errors.Is(err, ErrReadOnlyFS) {
+		t.Fatalf("expected ErrReadOnlyFS when writing to log_root volume, got %v", err)
 	}
 	if err := fsRec.Close(); err != nil {
 		t.Fatal(err)
 	}
+	_ = logDev.Close()
 	_ = dev.Close()
 
 	// Real Linux 6.18 kernel + btrfs check verification!

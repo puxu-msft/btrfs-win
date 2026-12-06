@@ -117,24 +117,65 @@ func MarshalTreeNode(node *TreeNode, nodeSize int, csumType uint16) ([]byte, err
 	return raw, nil
 }
 
+// TreeExpectation describes the expected identity of a tree block obtained from its parent KeyPtr
+// or superblock/ROOT_ITEM. Used by read-time self-healing, scrub, and check to ensure a stale
+// replica (valid CRC/FSID/bytenr from an older generation) is never accepted or propagated.
+type TreeExpectation struct {
+	ExpectedLevel    int // -1 means unspecified
+	ExpectedGen      uint64
+	HasExpectedGen   bool
+	ExpectedFirstKey *DiskKey
+}
+
+func validateTreeNodeExpectation(n *TreeNode, exp TreeExpectation) error {
+	if exp.ExpectedLevel >= 0 && int(n.Header.Level) != exp.ExpectedLevel {
+		return fmt.Errorf("btrfs: tree block 0x%x level=%d want=%d", n.Header.Bytenr, n.Header.Level, exp.ExpectedLevel)
+	}
+	if exp.HasExpectedGen && exp.ExpectedGen != 0 && n.Header.Generation != exp.ExpectedGen {
+		return fmt.Errorf("btrfs: tree block 0x%x generation=%d want=%d", n.Header.Bytenr, n.Header.Generation, exp.ExpectedGen)
+	}
+	if exp.ExpectedFirstKey != nil {
+		fk := firstKeyOf(n)
+		if fk.Compare(*exp.ExpectedFirstKey) != 0 {
+			return fmt.Errorf("btrfs: tree block 0x%x first key %+v != expected %+v", n.Header.Bytenr, fk, *exp.ExpectedFirstKey)
+		}
+	}
+	return nil
+}
+
 // readNode loads a tree node by logical address, checking active uncommitted tx nodes first,
 // then the concurrent sharded LRU nodeCache. Safe under fs.mu.RLock() and fs.mu.Lock().
 func (fs *FS) readNode(logical uint64) (*TreeNode, error) {
+	return fs.readNodeExpected(logical, TreeExpectation{ExpectedLevel: -1})
+}
+
+func (fs *FS) readNodeExpected(logical uint64, exp TreeExpectation) (*TreeNode, error) {
 	if fs.activeTx != nil {
 		if n, ok := fs.activeTx.dirtyNodes[logical]; ok {
+			if err := validateTreeNodeExpectation(n, exp); err != nil {
+				return nil, err
+			}
 			return n, nil
 		}
 	}
 	if cached, ok := fs.nodeCache.Get(logical); ok {
-		return cached, nil
+		if err := validateTreeNodeExpectation(cached, exp); err == nil {
+			return cached, nil
+		}
 	}
 	buf := make([]byte, fs.sb.NodeSize)
 	metaUUID := fs.sb.EffectiveMetadataUUID()
 	var parsed *TreeNode
-	heal := !fs.readOnly && !fs.suppressSelfHeal
+	// Only enable automatic read-time self-healing when the replica passes both ParseTreeNode AND
+	// any parent-supplied generation/level/first-key expectation (and only when an expectation
+	// was supplied or on a single-copy chunk so an unverified stale replica is never propagated).
+	heal := !fs.readOnly && !fs.suppressSelfHeal && (exp.HasExpectedGen || exp.ExpectedLevel >= 0)
 	err := fs.chunks.ReadLogical(fs.devices, logical, buf, func(b []byte) error {
 		n, err := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
 		if err != nil {
+			return err
+		}
+		if err := validateTreeNodeExpectation(n, exp); err != nil {
 			return err
 		}
 		parsed = n
@@ -147,11 +188,41 @@ func (fs *FS) readNode(logical uint64) (*TreeNode, error) {
 	return parsed, nil
 }
 
+// rootExpectationLocked derives the authoritative TreeExpectation (Level, Generation) for
+// a known tree root bytenr from the superblock or cached ROOT_ITEMs so read-time self-healing
+// works on root nodes while still rejecting stale-generation replicas (CHECK-STALE-REPLICA).
+func (fs *FS) rootExpectationLocked(rootBytenr uint64) TreeExpectation {
+	if rootBytenr == 0 || fs.sb == nil {
+		return TreeExpectation{ExpectedLevel: -1}
+	}
+	if rootBytenr == fs.sb.Root {
+		return TreeExpectation{ExpectedLevel: int(fs.sb.RootLevel), ExpectedGen: fs.sb.Generation, HasExpectedGen: fs.sb.Generation != 0}
+	}
+	if rootBytenr == fs.sb.ChunkRoot {
+		return TreeExpectation{ExpectedLevel: int(fs.sb.ChunkRootLevel), ExpectedGen: fs.sb.ChunkRootGeneration, HasExpectedGen: fs.sb.ChunkRootGeneration != 0}
+	}
+	for _, ri := range []RootItem{
+		fs.extentRoot, fs.devRoot, fs.csumRoot, fs.quotaRoot, fs.uuidRoot,
+		fs.freeSpaceRoot, fs.blockGroupRoot, fs.raidStripeRoot,
+	} {
+		if ri.Bytenr == rootBytenr {
+			return TreeExpectation{ExpectedLevel: int(ri.Level), ExpectedGen: ri.Generation, HasExpectedGen: ri.Generation != 0}
+		}
+	}
+	for _, ri := range fs.subvols {
+		if ri.Bytenr == rootBytenr {
+			return TreeExpectation{ExpectedLevel: int(ri.Level), ExpectedGen: ri.Generation, HasExpectedGen: ri.Generation != 0}
+		}
+	}
+	return TreeExpectation{ExpectedLevel: -1}
+}
+
 // Search finds an exact key match in the B-tree rooted at rootBytenr.
 func (fs *FS) Search(rootBytenr uint64, target DiskKey) (LeafItem, bool, error) {
 	cur := rootBytenr
+	exp := fs.rootExpectationLocked(rootBytenr)
 	for {
-		node, err := fs.readNode(cur)
+		node, err := fs.readNodeExpected(cur, exp)
 		if err != nil {
 			return LeafItem{}, false, err
 		}
@@ -174,17 +245,25 @@ func (fs *FS) Search(rootBytenr uint64, target DiskKey) (LeafItem, bool, error) 
 		if idx < 0 {
 			return LeafItem{}, false, nil
 		}
-		cur = node.KeyPtrs[idx].BlockPtr
+		kp := node.KeyPtrs[idx]
+		fk := kp.Key
+		cur = kp.BlockPtr
+		exp = TreeExpectation{
+			ExpectedLevel:    int(node.Header.Level) - 1,
+			ExpectedGen:      kp.Generation,
+			HasExpectedGen:   kp.Generation != 0,
+			ExpectedFirstKey: &fk,
+		}
 	}
 }
 
 // SearchLower finds the largest item with key <= target in the B-tree rooted at rootBytenr.
 func (fs *FS) SearchLower(rootBytenr uint64, target DiskKey) (LeafItem, bool, error) {
-	return fs.searchLowerNode(rootBytenr, target)
+	return fs.searchLowerNode(rootBytenr, target, fs.rootExpectationLocked(rootBytenr))
 }
 
-func (fs *FS) searchLowerNode(bytenr uint64, target DiskKey) (LeafItem, bool, error) {
-	node, err := fs.readNode(bytenr)
+func (fs *FS) searchLowerNode(bytenr uint64, target DiskKey, exp TreeExpectation) (LeafItem, bool, error) {
+	node, err := fs.readNodeExpected(bytenr, exp)
 	if err != nil {
 		return LeafItem{}, false, err
 	}
@@ -208,7 +287,15 @@ func (fs *FS) searchLowerNode(bytenr uint64, target DiskKey) (LeafItem, bool, er
 	}
 	// Try the matching child; if it happens to have no item <= target (rare), try predecessor.
 	for i := idx; i >= 0; i-- {
-		item, found, err := fs.searchLowerNode(node.KeyPtrs[i].BlockPtr, target)
+		kp := node.KeyPtrs[i]
+		fk := kp.Key
+		childExp := TreeExpectation{
+			ExpectedLevel:    int(node.Header.Level) - 1,
+			ExpectedGen:      kp.Generation,
+			HasExpectedGen:   kp.Generation != 0,
+			ExpectedFirstKey: &fk,
+		}
+		item, found, err := fs.searchLowerNode(kp.BlockPtr, target, childExp)
 		if err != nil {
 			return LeafItem{}, false, err
 		}
@@ -224,15 +311,15 @@ var errStopScan = fmt.Errorf("stop scan")
 
 // ScanRange visits all leaf items with minKey <= key <= maxKey in ascending key order.
 func (fs *FS) ScanRange(rootBytenr uint64, minKey, maxKey DiskKey, fn func(LeafItem) error) error {
-	err := fs.scanRangeNode(rootBytenr, minKey, maxKey, fn)
+	err := fs.scanRangeNode(rootBytenr, minKey, maxKey, fs.rootExpectationLocked(rootBytenr), fn)
 	if err == errStopScan {
 		return nil
 	}
 	return err
 }
 
-func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, fn func(LeafItem) error) error {
-	node, err := fs.readNode(bytenr)
+func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, exp TreeExpectation, fn func(LeafItem) error) error {
+	node, err := fs.readNodeExpected(bytenr, exp)
 	if err != nil {
 		return err
 	}
@@ -265,7 +352,15 @@ func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, fn func(LeafI
 		if node.KeyPtrs[i].Key.Compare(maxKey) > 0 {
 			return errStopScan
 		}
-		if err := fs.scanRangeNode(node.KeyPtrs[i].BlockPtr, minKey, maxKey, fn); err != nil {
+		kp := node.KeyPtrs[i]
+		fk := kp.Key
+		childExp := TreeExpectation{
+			ExpectedLevel:    int(node.Header.Level) - 1,
+			ExpectedGen:      kp.Generation,
+			HasExpectedGen:   kp.Generation != 0,
+			ExpectedFirstKey: &fk,
+		}
+		if err := fs.scanRangeNode(kp.BlockPtr, minKey, maxKey, childExp, fn); err != nil {
 			return err
 		}
 	}

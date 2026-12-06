@@ -82,7 +82,7 @@ const (
 	StringItemKey     uint8 = 253
 )
 
-// RAID_STRIPE_TREE encoding values (btrfs_stripe_extent.encoding, verified against btrfs-progs 6.6.3).
+// RAID_STRIPE_TREE encoding values (only used when reading legacy experimental 8-byte header items).
 const (
 	RaidStripeEncodingUnknown uint8 = 0
 	RaidStripeEncodingRAID0   uint8 = 1
@@ -96,8 +96,11 @@ const (
 )
 
 const (
-	RaidStripeHeaderSize = 8
-	RaidStrideSize       = 16
+	// Linux 6.18 UAPI struct btrfs_stripe_extent is a bare flex array of 16-byte btrfs_raid_stride
+	// entries starting at offset 0 (zero header bytes).
+	RaidStripeHeaderSize       = 0
+	RaidStripeLegacyHeaderSize = 8
+	RaidStrideSize             = 16
 )
 
 // MaxCompressedExtentSize is the Btrfs maximum uncompressed size of one compressed extent (128 KiB).
@@ -176,6 +179,9 @@ const (
 	CompatROFreeSpaceTreeValid uint64 = 1 << 1
 	CompatROVerity             uint64 = 1 << 2
 	CompatROBlockGroupTree     uint64 = 1 << 3
+
+	CompatROSupportedMask uint64 = CompatROFreeSpaceTree | CompatROFreeSpaceTreeValid |
+		CompatROVerity | CompatROBlockGroupTree
 )
 
 // Superblock incompat_flags.
@@ -196,6 +202,12 @@ const (
 	IncompatExtentTreeV2   uint64 = 1 << 13
 	IncompatRAIDStripeTree uint64 = 1 << 14
 	IncompatSimpleQuota    uint64 = 1 << 16
+
+	IncompatSupportedMask uint64 = IncompatMixedBackref | IncompatDefaultSubvol |
+		IncompatMixedGroups | IncompatCompressLZO | IncompatCompressZstd |
+		IncompatBigMetadata | IncompatExtendedIref | IncompatSkinnyMetadata |
+		IncompatNoHoles | IncompatMetadataUUID | IncompatRAID1C34 |
+		IncompatRAIDStripeTree | IncompatSimpleQuota
 )
 
 // Header / superblock flags.

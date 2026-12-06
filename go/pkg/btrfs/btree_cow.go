@@ -88,6 +88,7 @@ func (ct *cowTree) cowNode(bytenr uint64) (*TreeNode, error) {
 		return nil, err
 	}
 	if orig.Header.Generation == ct.tx.gen && orig.Header.Owner == ct.owner {
+		ct.tx.saveNodeBeforeMutate(bytenr)
 		ct.tx.dirtyNodes[bytenr] = orig
 		ct.dirty = true
 		return orig, nil
@@ -114,6 +115,7 @@ func (ct *cowTree) cowNode(bytenr uint64) (*TreeNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	ct.tx.recordOpAllocBlock(newBytenr)
 	cloned := cloneTreeNode(orig)
 	cloned.Header.Bytenr = newBytenr
 	cloned.Header.Generation = ct.tx.gen
@@ -158,6 +160,7 @@ func (ct *cowTree) allocNewNode(level uint8) (*TreeNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	ct.tx.recordOpAllocBlock(bytenr)
 	node := &TreeNode{
 		Header: Header{
 			FSID:          ct.tx.fs.sb.EffectiveMetadataUUID(),
@@ -173,6 +176,45 @@ func (ct *cowTree) allocNewNode(level uint8) (*TreeNode, error) {
 	ct.bytesUsed += uint64(ct.tx.fs.sb.NodeSize)
 	ct.dirty = true
 	return node, nil
+}
+
+// isLeafPathExclusive reports whether EVERY tree block along the path from ct.root down to
+// the leaf containing target is exclusively owned by ct.owner (never shared with any snapshot).
+// Required before allowing NOCOW in-place writes so shared deep-snapshot leaves are never aliased.
+func (ct *cowTree) isLeafPathExclusive(target DiskKey) (bool, error) {
+	hasSnapshots := len(ct.tx.fs.subvols) > 1
+	cur := ct.root
+	for {
+		node, err := ct.readNode(cur)
+		if err != nil {
+			return false, err
+		}
+		if node.Header.Owner != ct.owner {
+			return false, nil
+		}
+		if hasSnapshots && node.Header.Generation != ct.tx.gen {
+			ei, found, err := ct.tx.inspectTreeBlockExtent(cur)
+			if err != nil {
+				return false, err
+			}
+			if !found || ei.Refs != 1 || (ei.Flags&BlockFlagFullBackref) != 0 {
+				return false, nil
+			}
+		}
+		if node.Header.Level == 0 {
+			return true, nil
+		}
+		if len(node.KeyPtrs) == 0 {
+			return false, nil
+		}
+		idx := sort.Search(len(node.KeyPtrs), func(i int) bool {
+			return node.KeyPtrs[i].Key.Compare(target) > 0
+		}) - 1
+		if idx < 0 {
+			return false, nil
+		}
+		cur = node.KeyPtrs[idx].BlockPtr
+	}
 }
 
 // freeNode frees an exclusively owned tree block (used for root collapse or empty node pruning).
@@ -441,7 +483,13 @@ func chooseLeafSplit(items []LeafItem, maxBytes int) int {
 
 // Delete removes key from the tree if present, returning whether it existed.
 // Automatically prunes empty children, merges underfull adjacent siblings, and collapses single-child roots.
+// Performs a read-only existence check first, then descends strictly top-down COW so multi-level
+// shared snapshot trees always establish child backrefs before mutating/freeing descendant nodes.
 func (ct *cowTree) Delete(key DiskKey) (bool, error) {
+	if _, exists, err := ct.Get(key); err != nil || !exists {
+		return false, err
+	}
+
 	rootNode, deleted, err := ct.deleteRec(ct.root, key)
 	if err != nil {
 		return false, err
@@ -451,9 +499,11 @@ func (ct *cowTree) Delete(key DiskKey) (bool, error) {
 	}
 
 	// Collapse root if it is an internal node with a single child.
+	// Always COW the promoted child so the new root has Header.Generation == ct.tx.gen and
+	// Header.Owner == ct.owner with properly transferred backrefs (never publishing a stale generation).
 	for rootNode.Header.Level > 0 && len(rootNode.KeyPtrs) == 1 {
 		childBytenr := rootNode.KeyPtrs[0].BlockPtr
-		childNode, err := ct.readNode(childBytenr)
+		childNode, err := ct.cowNode(childBytenr)
 		if err != nil {
 			return false, err
 		}
@@ -467,44 +517,36 @@ func (ct *cowTree) Delete(key DiskKey) (bool, error) {
 }
 
 func (ct *cowTree) deleteRec(bytenr uint64, key DiskKey) (*TreeNode, bool, error) {
-	orig, err := ct.readNode(bytenr)
+	// Strictly top-down COW: establish parent's FULL_BACKREF / child edges BEFORE descending into children.
+	node, err := ct.cowNode(bytenr)
 	if err != nil {
 		return nil, false, err
 	}
 
-	if orig.Header.Level == 0 {
-		idx := sort.Search(len(orig.Items), func(i int) bool {
-			return orig.Items[i].Key.Compare(key) >= 0
+	if node.Header.Level == 0 {
+		idx := sort.Search(len(node.Items), func(i int) bool {
+			return node.Items[i].Key.Compare(key) >= 0
 		})
-		if idx >= len(orig.Items) || orig.Items[idx].Key != key {
-			return orig, false, nil
-		}
-		node, err := ct.cowNode(bytenr)
-		if err != nil {
-			return nil, false, err
+		if idx >= len(node.Items) || node.Items[idx].Key != key {
+			return node, false, nil
 		}
 		node.Items = append(node.Items[:idx], node.Items[idx+1:]...)
 		return node, true, nil
 	}
 
-	if len(orig.KeyPtrs) == 0 {
-		return orig, false, nil
+	if len(node.KeyPtrs) == 0 {
+		return node, false, nil
 	}
-	idx := sort.Search(len(orig.KeyPtrs), func(i int) bool {
-		return orig.KeyPtrs[i].Key.Compare(key) > 0
+	idx := sort.Search(len(node.KeyPtrs), func(i int) bool {
+		return node.KeyPtrs[i].Key.Compare(key) > 0
 	}) - 1
 	if idx < 0 {
-		return orig, false, nil
+		return node, false, nil
 	}
 
-	child, deleted, err := ct.deleteRec(orig.KeyPtrs[idx].BlockPtr, key)
+	child, deleted, err := ct.deleteRec(node.KeyPtrs[idx].BlockPtr, key)
 	if err != nil || !deleted {
-		return orig, deleted, err
-	}
-
-	node, err := ct.cowNode(bytenr)
-	if err != nil {
-		return nil, false, err
+		return node, deleted, err
 	}
 
 	// If child became completely empty, remove its KeyPtr and free it.

@@ -69,8 +69,9 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 		return rep, err
 	}
 
-	// scrubTreeBlock inspects every replica of metadata tree block logical and repairs if requested.
-	scrubTreeBlock := func(logical uint64) (*TreeNode, error) {
+	// scrubTreeBlock inspects every replica of metadata tree block logical against its expected
+	// generation/level/first-key and repairs only from a verified replica matching expectation.
+	scrubTreeBlock := func(logical uint64, exp TreeExpectation) (*TreeNode, error) {
 		segs, err := fs.chunks.MapSegments(logical, nodeSize)
 		if err != nil {
 			return nil, err
@@ -83,6 +84,7 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 			var goodRaw []byte
 			var goodNode *TreeNode
 			var badTargets []PhysTarget
+			ambiguousGen := false
 
 			for _, tgt := range seg.Targets {
 				rep.TreeCopiesChecked++
@@ -104,13 +106,23 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 					badTargets = append(badTargets, tgt)
 					continue
 				}
+				if verr := validateTreeNodeExpectation(n, exp); verr != nil {
+					rep.TreeErrorsFound++
+					badTargets = append(badTargets, tgt)
+					continue
+				}
 				if goodNode == nil {
 					goodNode = n
 					goodRaw = buf
+				} else if !exp.HasExpectedGen && n.Header.Generation != goodNode.Header.Generation {
+					ambiguousGen = true
 				}
 			}
 
-			if len(badTargets) > 0 {
+			if ambiguousGen {
+				rep.TreeErrorsFound++
+				rep.TreeUnrepairable++
+			} else if len(badTargets) > 0 {
 				if goodNode != nil {
 					if repair {
 						for _, bt := range badTargets {
@@ -142,6 +154,9 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 			if perr != nil {
 				return perr
 			}
+			if verr := validateTreeNodeExpectation(n, exp); verr != nil {
+				return verr
+			}
 			parsed = n
 			return nil
 		}, false)
@@ -153,14 +168,14 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 		return parsed, nil
 	}
 
-	// Recursively walk and scrub every reachable tree block in a tree.
-	var walkAndScrubTree func(bytenr uint64) error
-	walkAndScrubTree = func(bytenr uint64) error {
+	// Recursively walk and scrub every reachable tree block in a tree with full parent identity checks.
+	var walkAndScrubTree func(bytenr uint64, exp TreeExpectation) error
+	walkAndScrubTree = func(bytenr uint64, exp TreeExpectation) error {
 		if bytenr == 0 || visitedTrees[bytenr] {
 			return nil
 		}
 		visitedTrees[bytenr] = true
-		node, err := scrubTreeBlock(bytenr)
+		node, err := scrubTreeBlock(bytenr, exp)
 		if err != nil {
 			return err
 		}
@@ -169,7 +184,14 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 		}
 		if node.Header.Level > 0 {
 			for _, kp := range node.KeyPtrs {
-				if err := walkAndScrubTree(kp.BlockPtr); err != nil {
+				fk := kp.Key
+				childExp := TreeExpectation{
+					ExpectedLevel:    int(node.Header.Level) - 1,
+					ExpectedGen:      kp.Generation,
+					HasExpectedGen:   kp.Generation != 0,
+					ExpectedFirstKey: &fk,
+				}
+				if err := walkAndScrubTree(kp.BlockPtr, childExp); err != nil {
 					return err
 				}
 			}
@@ -177,28 +199,42 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 		return nil
 	}
 
-	// 1. Scrub all metadata trees.
-	rootsToScrub := []uint64{
-		fs.sb.Root,
-		fs.sb.ChunkRoot,
-		fs.extentRoot.Bytenr,
-		fs.devRoot.Bytenr,
-		fs.csumRoot.Bytenr,
+	// 1. Scrub all metadata trees with their authoritative root expectations.
+	type scrubRootSpec struct {
+		bytenr uint64
+		exp    TreeExpectation
+	}
+	rootSpecFromRI := func(ri RootItem) scrubRootSpec {
+		return scrubRootSpec{
+			bytenr: ri.Bytenr,
+			exp: TreeExpectation{
+				ExpectedLevel:  int(ri.Level),
+				ExpectedGen:    ri.Generation,
+				HasExpectedGen: ri.Generation != 0,
+			},
+		}
+	}
+	rootsToScrub := []scrubRootSpec{
+		{bytenr: fs.sb.Root, exp: TreeExpectation{ExpectedLevel: int(fs.sb.RootLevel), ExpectedGen: fs.sb.Generation, HasExpectedGen: fs.sb.Generation != 0}},
+		{bytenr: fs.sb.ChunkRoot, exp: TreeExpectation{ExpectedLevel: int(fs.sb.ChunkRootLevel), ExpectedGen: fs.sb.ChunkRootGeneration, HasExpectedGen: fs.sb.ChunkRootGeneration != 0}},
+		rootSpecFromRI(fs.extentRoot),
+		rootSpecFromRI(fs.devRoot),
+		rootSpecFromRI(fs.csumRoot),
 	}
 	if fs.hasUUIDTree {
-		rootsToScrub = append(rootsToScrub, fs.uuidRoot.Bytenr)
+		rootsToScrub = append(rootsToScrub, rootSpecFromRI(fs.uuidRoot))
 	}
 	if fs.hasFreeSpace {
-		rootsToScrub = append(rootsToScrub, fs.freeSpaceRoot.Bytenr)
+		rootsToScrub = append(rootsToScrub, rootSpecFromRI(fs.freeSpaceRoot))
 	}
 	if fs.hasBlockGroup {
-		rootsToScrub = append(rootsToScrub, fs.blockGroupRoot.Bytenr)
+		rootsToScrub = append(rootsToScrub, rootSpecFromRI(fs.blockGroupRoot))
 	}
 	if fs.hasRaidStripe {
-		rootsToScrub = append(rootsToScrub, fs.raidStripeRoot.Bytenr)
+		rootsToScrub = append(rootsToScrub, rootSpecFromRI(fs.raidStripeRoot))
 	}
 	for _, ri := range fs.subvols {
-		rootsToScrub = append(rootsToScrub, ri.Bytenr)
+		rootsToScrub = append(rootsToScrub, rootSpecFromRI(ri))
 	}
 	// Also discover any auxiliary roots (e.g. DATA_RELOC_TREE -7, QUOTA_TREE 8) from ROOT_TREE.
 	if fs.sb.Root != 0 {
@@ -209,13 +245,13 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 				return nil
 			}
 			if ri, err := ParseRootItem(item.Data); err == nil && ri.Bytenr != 0 {
-				rootsToScrub = append(rootsToScrub, ri.Bytenr)
+				rootsToScrub = append(rootsToScrub, rootSpecFromRI(ri))
 			}
 			return nil
 		})
 	}
 	for _, r := range rootsToScrub {
-		if err := walkAndScrubTree(r); err != nil {
+		if err := walkAndScrubTree(r.bytenr, r.exp); err != nil {
 			return rep, err
 		}
 	}

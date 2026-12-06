@@ -1087,11 +1087,28 @@ func (fs *FS) Receive(targetDirPath string, r io.Reader) (ReceiveReport, error) 
 		dstSubvolPath = "/" + cleanTarget + "/" + subvolName
 	}
 
+	// Pre-check that the final destination name does not already exist before staging.
+	if _, serr := fs.Stat(dstSubvolPath); serr == nil {
+		return ReceiveReport{}, fmt.Errorf("btrfs: receive target %q: %w", dstSubvolPath, ErrExist)
+	}
+
+	// Stage into an isolated temporary subvolume name so any stream error, truncation,
+	// or unsupported command cleans up cleanly without leaving a half-received named subvolume.
+	tmpUUID, err := NewRandomUUID()
+	if err != nil {
+		return ReceiveReport{}, err
+	}
+	stagingName := fmt.Sprintf(".btrfs-recv-tmp-%x", tmpUUID[:6])
+	stagingPath := "/" + stagingName
+	if cleanTarget != "" {
+		stagingPath = "/" + cleanTarget + "/" + stagingName
+	}
+
 	var recvSubvolID uint64
 	if first.cmd == sendCmdSubvol {
-		recvSubvolID, err = fs.SubvolCreate(dstSubvolPath)
+		recvSubvolID, err = fs.SubvolCreate(stagingPath)
 		if err != nil {
-			return ReceiveReport{}, fmt.Errorf("btrfs: receive SubvolCreate %q: %w", dstSubvolPath, err)
+			return ReceiveReport{}, fmt.Errorf("btrfs: receive SubvolCreate %q: %w", stagingPath, err)
 		}
 	} else {
 		var cloneUUID [16]byte
@@ -1102,12 +1119,20 @@ func (fs *FS) Receive(targetDirPath string, r io.Reader) (ReceiveReport, error) 
 			return ReceiveReport{}, fmt.Errorf("btrfs: receive SNAPSHOT parent lookup (uuid=%s ctransid=%d): %w",
 				FormatUUID(cloneUUID), cloneCTransID, err)
 		}
-		// Create writable snapshot while receiving incremental stream; mark RO at END.
-		recvSubvolID, err = fs.SubvolSnapshot(parentPath, dstSubvolPath, false)
+		// Create writable snapshot while receiving incremental stream; mark RO and publish at END.
+		recvSubvolID, err = fs.SubvolSnapshot(parentPath, stagingPath, false)
 		if err != nil {
-			return ReceiveReport{}, fmt.Errorf("btrfs: receive SubvolSnapshot %q -> %q: %w", parentPath, dstSubvolPath, err)
+			return ReceiveReport{}, fmt.Errorf("btrfs: receive SubvolSnapshot %q -> %q: %w", parentPath, stagingPath, err)
 		}
 	}
+
+	published := false
+	defer func() {
+		if !published {
+			_ = fs.SubvolSetRO(stagingPath, false)
+			_ = fs.SubvolDelete(stagingPath)
+		}
+	}()
 
 	relToPath := func(rel string) string {
 		rel = strings.TrimPrefix(strings.ReplaceAll(rel, "\\", "/"), "/")
@@ -1130,16 +1155,25 @@ func (fs *FS) Receive(targetDirPath string, r io.Reader) (ReceiveReport, error) 
 
 		p := relToPath(c.str(sendAttrPath))
 		switch c.cmd {
-		case sendCmdMkfile, sendCmdMkfifo, sendCmdMksock:
+		case sendCmdMkfile:
 			if err := fs.CreateFileInSubvol(recvSubvolID, p, 0o644); err != nil && !errors.Is(err, ErrExist) {
 				return ReceiveReport{}, fmt.Errorf("btrfs: receive MKFILE %q: %w", p, err)
 			}
+		case sendCmdMkfifo:
+			if _, err := fs.CreateSpecialInSubvol(recvSubvolID, p, ModeFifo|0o644, 0); err != nil && !errors.Is(err, ErrExist) {
+				return ReceiveReport{}, fmt.Errorf("btrfs: receive MKFIFO %q: %w", p, err)
+			}
+		case sendCmdMksock:
+			if _, err := fs.CreateSpecialInSubvol(recvSubvolID, p, ModeSock|0o644, 0); err != nil && !errors.Is(err, ErrExist) {
+				return ReceiveReport{}, fmt.Errorf("btrfs: receive MKSOCK %q: %w", p, err)
+			}
 		case sendCmdMknod:
 			mode := uint32(c.u64(sendAttrMode))
-			if mode == 0 {
-				mode = 0o644
+			rdev := c.u64(sendAttrRdev)
+			if mode&ModeTypeMask == 0 {
+				return ReceiveReport{}, fmt.Errorf("btrfs: receive MKNOD %q: missing file type bits in mode 0%o", p, mode)
 			}
-			if err := fs.CreateFileInSubvol(recvSubvolID, p, mode); err != nil && !errors.Is(err, ErrExist) {
+			if _, err := fs.CreateSpecialInSubvol(recvSubvolID, p, mode, rdev); err != nil && !errors.Is(err, ErrExist) {
 				return ReceiveReport{}, fmt.Errorf("btrfs: receive MKNOD %q: %w", p, err)
 			}
 		case sendCmdMkdir:
@@ -1213,17 +1247,43 @@ func (fs *FS) Receive(targetDirPath string, r io.Reader) (ReceiveReport, error) 
 				return ReceiveReport{}, fmt.Errorf("btrfs: receive UTIMES %q: %w", p, err)
 			}
 		case sendCmdFallocate:
+			fmode := c.u32(sendAttrFallocateMode)
 			off := c.u64(sendAttrFileOffset)
 			sz := c.u64(sendAttrSize)
+			if fmode != 0 {
+				return ReceiveReport{}, fmt.Errorf("%w: receive FALLOCATE %q mode 0x%x", ErrUnsupported, p, fmode)
+			}
 			if fi, err := fs.StatInSubvol(recvSubvolID, p); err == nil && off+sz > fi.Size {
 				if err := fs.TruncateInSubvol(recvSubvolID, p, off+sz); err != nil {
 					return ReceiveReport{}, err
 				}
 			}
-		case sendCmdUpdateExtent, sendCmdFileattr:
-			// Informational / advisory metadata attributes; safe no-op.
+		case sendCmdFileattr:
+			fattr := c.u32(sendAttrFileattr)
+			// FS_NOCOW_FL (0x00800000) -> InodeNoDataCow|InodeNoDataSum; FS_NOCOMP_FL (0x00000400) -> InodeNoCompress.
+			const (
+				fsNoCompFL uint32 = 0x00000400
+				fsNoCowFL  uint32 = 0x00800000
+			)
+			if unsupported := fattr &^ (fsNoCompFL | fsNoCowFL); unsupported != 0 {
+				return ReceiveReport{}, fmt.Errorf("%w: receive FILEATTR %q unsupported flags 0x%x", ErrUnsupported, p, unsupported)
+			}
+			var addFlags uint64
+			if fattr&fsNoCowFL != 0 {
+				addFlags |= InodeNoDataCow | InodeNoDataSum
+			}
+			if fattr&fsNoCompFL != 0 {
+				addFlags |= InodeNoCompress
+			}
+			if addFlags != 0 {
+				if err := fs.SetInodeFlags(path.Join(stagingPath, strings.TrimPrefix(p, "/")), addFlags, 0); err != nil {
+					return ReceiveReport{}, fmt.Errorf("btrfs: receive FILEATTR %q: %w", p, err)
+				}
+			}
+		case sendCmdUpdateExtent:
+			// Informational range extent hint; safe no-op.
 		case sendCmdEnableVerity:
-			if _, err := fs.EnableVerity(path.Join(dstSubvolPath, strings.TrimPrefix(p, "/"))); err != nil {
+			if _, err := fs.EnableVerity(path.Join(stagingPath, strings.TrimPrefix(p, "/"))); err != nil {
 				return ReceiveReport{}, err
 			}
 		default:
@@ -1231,10 +1291,15 @@ func (fs *FS) Receive(targetDirPath string, r io.Reader) (ReceiveReport, error) 
 		}
 	}
 
-	// Finalize received subvolume: flush writes, set ReceivedUUID / STransID / RTransID / ReadOnly.
+	// Finalize staged subvolume (flush writes, set ReceivedUUID / STransID / RTransID / ReadOnly),
+	// then atomically publish it to its final name.
 	if err := fs.finalizeReceivedSubvol(recvSubvolID, recvUUID, sentCTransID); err != nil {
 		return ReceiveReport{}, err
 	}
+	if err := fs.renameSubvolInSameDir(recvSubvolID, subvolName); err != nil {
+		return ReceiveReport{}, fmt.Errorf("btrfs: receive publish %q: %w", dstSubvolPath, err)
+	}
+	published = true
 	return ReceiveReport{
 		SubvolID:      recvSubvolID,
 		SubvolName:    subvolName,

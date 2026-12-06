@@ -42,6 +42,8 @@ func main() {
 		err = cmdCat(args)
 	case "verify":
 		err = cmdVerify(args)
+	case "check":
+		err = cmdCheck(args)
 	case "write":
 		err = cmdWrite(args)
 	case "mkdir":
@@ -102,11 +104,12 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: btrfs-win-go <command> [args...]")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-scan-dir DIR] [devices]      Show backend/SIMD info, superblock, chunks, block groups, subvols")
-	fmt.Fprintln(os.Stderr, "  ls [-subvol ID] <image> [path]                     List directory entries")
-	fmt.Fprintln(os.Stderr, "  cat [-subvol ID] <image> <path>                    Print file contents to stdout")
-	fmt.Fprintln(os.Stderr, "  verify <image>                                     Verify all tree blocks, checksums, and compressed extents")
-	fmt.Fprintln(os.Stderr, "  write [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
+	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-partitions] [-part N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  ls [-part N] [-subvol ID|PATH] <image> [path]      List directory entries")
+	fmt.Fprintln(os.Stderr, "  cat [-part N] [-subvol ID|PATH] <image> <path>     Print file contents to stdout")
+	fmt.Fprintln(os.Stderr, "  verify [-part N] [-scan-dir DIR] <devices>         Verify all tree blocks, checksums, and compressed extents")
+	fmt.Fprintln(os.Stderr, "  check [-repair] [-data] [-part N] [-scan-dir DIR] <devices>")
+	fmt.Fprintln(os.Stderr, "  write [-part N] [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
 	fmt.Fprintln(os.Stderr, "  mkdir <image> <path>                               Create directory on image")
 	fmt.Fprintln(os.Stderr, "  rm <image> <path>                                  Remove file, symlink, or empty directory")
 	fmt.Fprintln(os.Stderr, "  mv <image> <oldpath> <newpath>                     Rename file or directory")
@@ -134,7 +137,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> <mountpoint>")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> [mountpoint]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
@@ -147,11 +150,15 @@ func closeDevices(devs []blockdev.Device) {
 }
 
 func openRW(deviceSpec string) (*btrfs.FS, []blockdev.Device, error) {
-	return openRWWithScan(deviceSpec, "")
+	return openRWWithScanPart(deviceSpec, "", 0)
 }
 
 func openRWWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, error) {
-	devs, err := btrfs.OpenDevices(deviceSpec, scanDir, false)
+	return openRWWithScanPart(deviceSpec, scanDir, 0)
+}
+
+func openRWWithScanPart(deviceSpec, scanDir string, part int) (*btrfs.FS, []blockdev.Device, error) {
+	devs, err := btrfs.OpenDevicesFull(deviceSpec, scanDir, false, vhdx.OpenOptions{}, part)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -164,11 +171,15 @@ func openRWWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, e
 }
 
 func openRO(deviceSpec string) (*btrfs.FS, []blockdev.Device, error) {
-	return openROWithScan(deviceSpec, "")
+	return openROWithScanPart(deviceSpec, "", 0)
 }
 
 func openROWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, error) {
-	devs, err := btrfs.OpenDevices(deviceSpec, scanDir, true)
+	return openROWithScanPart(deviceSpec, scanDir, 0)
+}
+
+func openROWithScanPart(deviceSpec, scanDir string, part int) (*btrfs.FS, []blockdev.Device, error) {
+	devs, err := btrfs.OpenDevicesFull(deviceSpec, scanDir, true, vhdx.OpenOptions{}, part)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -183,6 +194,8 @@ func openROWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, e
 func cmdInspect(args []string) error {
 	fl := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = raw or auto-detect single Btrfs partition)")
+	showPartitions := fl.Bool("partitions", false, "scan and print MBR/GPT partition table and Btrfs markers")
 	showBackends := fl.Bool("backends", false, "print build codec/hash backends and detected CPU SIMD instructions")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -208,9 +221,39 @@ func cmdInspect(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: inspect [-backends] [-scan-dir DIR] [devices]")
+		return fmt.Errorf("usage: inspect [-backends] [-partitions] [-part N] [-scan-dir DIR] [devices]")
 	}
-	fs, devs, err := openROWithScan(rest[0], *scanDir)
+	if *showPartitions {
+		dev, err := btrfs.OpenRawBlockDevice(rest[0], true)
+		if err != nil {
+			return err
+		}
+		defer dev.Close()
+		pt, err := blockdev.ScanPartitions(dev)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Scheme:          %s\n", pt.Scheme)
+		fmt.Printf("DiskSize:        %d\n", dev.Size())
+		fmt.Printf("SectorSize:      %d\n", pt.SectorSize)
+		fmt.Printf("Partitions (%d):\n", len(pt.Partitions))
+		for _, p := range pt.Partitions {
+			btrfsTag := "no"
+			if p.IsBtrfs {
+				btrfsTag = "btrfs"
+			}
+			extra := ""
+			if p.IsBtrfs {
+				extra = fmt.Sprintf(" label=%q fsid=%s", p.Label, p.FSID)
+			}
+			if p.Name != "" {
+				extra += fmt.Sprintf(" name=%q", p.Name)
+			}
+			fmt.Printf("  part=%d offset=%d length=%d fs=%s%s\n", p.Index, p.StartOffset, p.Length, btrfsTag, extra)
+		}
+		return nil
+	}
+	fs, devs, err := openROWithScanPart(rest[0], *scanDir, *part)
 	if err != nil {
 		return err
 	}
@@ -230,6 +273,11 @@ func cmdInspect(args []string) error {
 	fmt.Printf("CompatROFlags:   0x%x\n", sb.CompatROFlags)
 	fmt.Printf("IncompatFlags:   0x%x\n", sb.IncompatFlags)
 	fmt.Printf("DefaultSubvol:   %d\n", fs.DefaultSubvolID())
+	if fs.ReadOnlyForced() {
+		fmt.Printf("ReadOnlyForced:  true (%s)\n", fs.ReadOnlyReason())
+	} else {
+		fmt.Printf("ReadOnlyForced:  false\n")
+	}
 
 	devItems := fs.Devices()
 	fmt.Printf("\nDevices (%d):\n", len(devItems))
@@ -271,29 +319,33 @@ func cmdInspect(args []string) error {
 
 func cmdLS(args []string) error {
 	fl := flag.NewFlagSet("ls", flag.ContinueOnError)
-	subvol := fl.Uint64("subvol", 0, "subvolume ID (0 = default)")
+	subvol := fl.String("subvol", "", "subvolume ID or path (empty = default)")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: ls [-subvol ID] <image> [path]")
+		return fmt.Errorf("usage: ls [-part N] [-subvol ID|PATH] <image> [path]")
 	}
 	p := "/"
 	if len(rest) == 2 {
 		p = rest[1]
 	}
 
-	fs, devs, err := openRO(rest[0])
+	fs, devs, err := openROWithScanPart(rest[0], "", *part)
 	if err != nil {
 		return err
 	}
 	defer closeDevices(devs)
 	defer fs.Close()
 
-	sv := *subvol
-	if sv == 0 {
-		sv = fs.DefaultSubvolID()
+	sv := fs.DefaultSubvolID()
+	if *subvol != "" {
+		sv, err = fs.ResolveSubvolSpec(*subvol)
+		if err != nil {
+			return err
+		}
 	}
 	entries, err := fs.ReadDirInSubvol(sv, p)
 	if err != nil {
@@ -337,25 +389,29 @@ func fileTypeChar(ft uint8) string {
 
 func cmdCat(args []string) error {
 	fl := flag.NewFlagSet("cat", flag.ContinueOnError)
-	subvol := fl.Uint64("subvol", 0, "subvolume ID (0 = default)")
+	subvol := fl.String("subvol", "", "subvolume ID or path (empty = default)")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 2 {
-		return fmt.Errorf("usage: cat [-subvol ID] <image> <path>")
+		return fmt.Errorf("usage: cat [-part N] [-subvol ID|PATH] <image> <path>")
 	}
 
-	fs, devs, err := openRO(rest[0])
+	fs, devs, err := openROWithScanPart(rest[0], "", *part)
 	if err != nil {
 		return err
 	}
 	defer closeDevices(devs)
 	defer fs.Close()
 
-	sv := *subvol
-	if sv == 0 {
-		sv = fs.DefaultSubvolID()
+	sv := fs.DefaultSubvolID()
+	if *subvol != "" {
+		sv, err = fs.ResolveSubvolSpec(*subvol)
+		if err != nil {
+			return err
+		}
 	}
 	data, err := fs.ReadFileInSubvol(sv, rest[1])
 	if err != nil {
@@ -368,14 +424,15 @@ func cmdCat(args []string) error {
 func cmdVerify(args []string) error {
 	fl := flag.NewFlagSet("verify", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: verify [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: verify [-part N] [-scan-dir DIR] <devices>")
 	}
-	fs, devs, err := openROWithScan(rest[0], *scanDir)
+	fs, devs, err := openROWithScanPart(rest[0], *scanDir, *part)
 	if err != nil {
 		return err
 	}
@@ -391,12 +448,67 @@ func cmdVerify(args []string) error {
 	return nil
 }
 
+func cmdCheck(args []string) error {
+	fl := flag.NewFlagSet("check", flag.ContinueOnError)
+	repair := fl.Bool("repair", false, "safely repair deterministically recomputable metadata and redundant replicas")
+	checkData := fl.Bool("data", false, "verify all file data sectors against CSUM_TREE across all replicas")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 1 {
+		return fmt.Errorf("usage: check [-repair] [-data] [-part N] [-scan-dir DIR] <devices>")
+	}
+
+	devs, err := btrfs.OpenDevicesFull(rest[0], *scanDir, !*repair, vhdx.OpenOptions{}, *part)
+	if err != nil {
+		return err
+	}
+	defer closeDevices(devs)
+
+	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{SuppressSelfHeal: true})
+	if err != nil {
+		return err
+	}
+	defer fs.Close()
+
+	rep, err := fs.Check(btrfs.CheckOptions{
+		Repair:    *repair,
+		CheckData: *checkData,
+	})
+	if err != nil {
+		return err
+	}
+	for _, iss := range rep.Issues {
+		status := "UNREPAIRED"
+		if iss.Repaired {
+			status = "REPAIRED"
+		}
+		fmt.Printf("  [%s] (%s) %s\n", status, iss.Category, iss.Message)
+	}
+	fmt.Printf("check: errors=%d repaired=%d remaining=%d (sb=%d chunks=%d tree_blocks=%d tree_copies=%d extents=%d bgs=%d fst=%d csum_extents=%d data_sectors=%d subvols=%d inodes=%d)\n",
+		rep.Errors, rep.Repaired, rep.Remaining,
+		rep.SuperblocksChecked, rep.ChunksChecked, rep.TreeBlocksChecked, rep.TreeCopiesChecked,
+		rep.ExtentsChecked, rep.BlockGroupsChecked, rep.FSTGroupsChecked,
+		rep.CsumExtentsChecked, rep.DataSectorsChecked, rep.SubvolsChecked, rep.InodesChecked)
+	if rep.Remaining > 0 {
+		return fmt.Errorf("check found %d remaining errors", rep.Remaining)
+	}
+	return nil
+}
+
 func withRW(deviceSpec string, fn func(*btrfs.FS) error) error {
-	return withRWScan(deviceSpec, "", fn)
+	return withRWScanPart(deviceSpec, "", 0, fn)
 }
 
 func withRWScan(deviceSpec, scanDir string, fn func(*btrfs.FS) error) error {
-	fs, devs, err := openRWWithScan(deviceSpec, scanDir)
+	return withRWScanPart(deviceSpec, scanDir, 0, fn)
+}
+
+func withRWScanPart(deviceSpec, scanDir string, part int, fn func(*btrfs.FS) error) error {
+	fs, devs, err := openRWWithScanPart(deviceSpec, scanDir, part)
 	if err != nil {
 		return err
 	}
@@ -412,12 +524,13 @@ func cmdWrite(args []string) error {
 	fl := flag.NewFlagSet("write", flag.ContinueOnError)
 	compressStr := fl.String("compress", "", "compression algorithm: none|zlib|zstd|lzo")
 	nocow := fl.Bool("nocow", false, "set INODE_NODATACOW|INODE_NODATASUM on file")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) < 2 || len(rest) > 3 {
-		return fmt.Errorf("usage: write [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
+		return fmt.Errorf("usage: write [-part N] [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
 	}
 	var opts btrfs.WriteOptions
 	opts.NoCOW = *nocow
@@ -439,57 +552,87 @@ func cmdWrite(args []string) error {
 	if err != nil {
 		return err
 	}
-	return withRW(rest[0], func(fs *btrfs.FS) error {
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
 		return fs.WriteFileWithOptions(rest[1], data, 0o644, opts)
 	})
 }
 
 func cmdMkdir(args []string) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: mkdir <image> <path>")
+	fl := flag.NewFlagSet("mkdir", flag.ContinueOnError)
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	return withRW(args[0], func(fs *btrfs.FS) error {
-		return fs.Mkdir(args[1], 0o755)
+	rest := fl.Args()
+	if len(rest) != 2 {
+		return fmt.Errorf("usage: mkdir [-part N] <image> <path>")
+	}
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
+		return fs.Mkdir(rest[1], 0o755)
 	})
 }
 
 func cmdRm(args []string) error {
-	if len(args) != 2 {
-		return fmt.Errorf("usage: rm <image> <path>")
+	fl := flag.NewFlagSet("rm", flag.ContinueOnError)
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	return withRW(args[0], func(fs *btrfs.FS) error {
-		return fs.Remove(args[1])
+	rest := fl.Args()
+	if len(rest) != 2 {
+		return fmt.Errorf("usage: rm [-part N] <image> <path>")
+	}
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
+		return fs.Remove(rest[1])
 	})
 }
 
 func cmdMv(args []string) error {
-	if len(args) != 3 {
-		return fmt.Errorf("usage: mv <image> <oldpath> <newpath>")
+	fl := flag.NewFlagSet("mv", flag.ContinueOnError)
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	return withRW(args[0], func(fs *btrfs.FS) error {
-		return fs.Rename(args[1], args[2])
+	rest := fl.Args()
+	if len(rest) != 3 {
+		return fmt.Errorf("usage: mv [-part N] <image> <oldpath> <newpath>")
+	}
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
+		return fs.Rename(rest[1], rest[2])
 	})
 }
 
 func cmdTruncate(args []string) error {
-	if len(args) != 3 {
-		return fmt.Errorf("usage: truncate <image> <path> <size>")
+	fl := flag.NewFlagSet("truncate", flag.ContinueOnError)
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	sz, err := strconv.ParseUint(args[2], 10, 64)
+	rest := fl.Args()
+	if len(rest) != 3 {
+		return fmt.Errorf("usage: truncate [-part N] <image> <path> <size>")
+	}
+	sz, err := strconv.ParseUint(rest[2], 10, 64)
 	if err != nil {
-		return fmt.Errorf("invalid size %q: %w", args[2], err)
+		return fmt.Errorf("invalid size %q: %w", rest[2], err)
 	}
-	return withRW(args[0], func(fs *btrfs.FS) error {
-		return fs.Truncate(args[1], sz)
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
+		return fs.Truncate(rest[1], sz)
 	})
 }
 
 func cmdSymlink(args []string) error {
-	if len(args) != 3 {
-		return fmt.Errorf("usage: symlink <image> <target> <linkpath>")
+	fl := flag.NewFlagSet("symlink", flag.ContinueOnError)
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	if err := fl.Parse(args); err != nil {
+		return err
 	}
-	return withRW(args[0], func(fs *btrfs.FS) error {
-		return fs.Symlink(args[1], args[2])
+	rest := fl.Args()
+	if len(rest) != 3 {
+		return fmt.Errorf("usage: symlink [-part N] <image> <target> <linkpath>")
+	}
+	return withRWScanPart(rest[0], "", *part, func(fs *btrfs.FS) error {
+		return fs.Symlink(rest[1], rest[2])
 	})
 }
 
@@ -751,15 +894,16 @@ func cmdScrub(args []string) error {
 	fl := flag.NewFlagSet("scrub", flag.ContinueOnError)
 	repair := fl.Bool("repair", false, "repair corrupted replicas from healthy mirrors")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: scrub [-repair] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: scrub [-repair] [-part N] [-scan-dir DIR] <devices>")
 	}
 
-	devs, err := btrfs.OpenDevices(rest[0], *scanDir, !*repair)
+	devs, err := btrfs.OpenDevicesFull(rest[0], *scanDir, !*repair, vhdx.OpenOptions{}, *part)
 	if err != nil {
 		return err
 	}
@@ -798,12 +942,13 @@ func cmdBalance(args []string) error {
 	mconvert := fl.String("mconvert", "", "convert METADATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
 	dusage := fl.Int("dusage", -1, "only balance DATA block groups with usage <= PCT (0..100)")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: balance [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: balance [-part N] [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
 	}
 	var opts btrfs.BalanceOptions
 	if *dconvert != "" {
@@ -827,7 +972,7 @@ func cmdBalance(args []string) error {
 		opts.DataUsageMax = *dusage
 	}
 	var rep btrfs.BalanceReport
-	if err := withRWScan(rest[0], *scanDir, func(fs *btrfs.FS) error {
+	if err := withRWScanPart(rest[0], *scanDir, *part, func(fs *btrfs.FS) error {
 		var err error
 		rep, err = fs.Balance(opts)
 		return err
@@ -842,15 +987,16 @@ func cmdBalance(args []string) error {
 func cmdDiscard(args []string) error {
 	fl := flag.NewFlagSet("discard", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: discard [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: discard [-part N] [-scan-dir DIR] <devices>")
 	}
 	var rep btrfs.DiscardReport
-	if err := withRWScan(rest[0], *scanDir, func(fs *btrfs.FS) error {
+	if err := withRWScanPart(rest[0], *scanDir, *part, func(fs *btrfs.FS) error {
 		var err error
 		rep, err = fs.Discard()
 		return err
@@ -866,12 +1012,13 @@ func cmdSend(args []string) error {
 	parent := fl.String("p", "", "parent subvolume path for incremental send")
 	proto := fl.Uint("proto", 0, "btrfs-stream protocol version (1 or 2)")
 	compressed := fl.Bool("compressed", false, "emit protocol v2 ENCODED_WRITE for compressed extents")
+	force := fl.Bool("force", false, "overwrite existing output file (still refuses overwriting any source device/parent)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 3 {
-		return fmt.Errorf("usage: send [-p <parent_subvol>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->")
+		return fmt.Errorf("usage: send [-p <parent_subvol>] [-proto 1|2] [-compressed] [-force] <devices> <subvol_path> <outfile|->")
 	}
 	fs, devs, err := openRO(rest[0])
 	if err != nil {
@@ -880,28 +1027,18 @@ func cmdSend(args []string) error {
 	defer closeDevices(devs)
 	defer fs.Close()
 
-	var out io.Writer = os.Stdout
-	var f *os.File
-	if rest[2] != "-" {
-		f, err = os.Create(rest[2])
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		out = f
-	}
-	err = fs.Send(rest[1], out, btrfs.SendOptions{
+	sendOpts := btrfs.SendOptions{
 		ParentPath: *parent,
 		Proto:      uint32(*proto),
 		Compressed: *compressed,
+	}
+	if rest[2] == "-" {
+		return fs.Send(rest[1], os.Stdout, sendOpts)
+	}
+	srcPaths := btrfs.SplitDevicePaths(rest[0])
+	return btrfs.WriteSendToFileAtomically(rest[2], srcPaths, devs, *force, func(w io.Writer) error {
+		return fs.Send(rest[1], w, sendOpts)
 	})
-	if err != nil {
-		return err
-	}
-	if f != nil {
-		return f.Close()
-	}
-	return nil
 }
 
 func cmdReceive(args []string) error {
@@ -1069,8 +1206,8 @@ func cmdMkfs(args []string) error {
 	dataStr := fl.String("data", "", "data RAID profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
 	metaStr := fl.String("metadata", "", "metadata RAID profile: dup|single|raid0|raid1|raid10|raid1c3|raid1c4")
 	features := fl.String("features", "", "comma-separated features (default: free-space-tree,no-holes,skinny-metadata; optional: block-group-tree,squota,mixed-bg,raid-stripe-tree, or ^feature)")
-	sectorSize := fl.Uint("sectorsize", 4096, "sector size in bytes (4096)")
-	nodeSize := fl.Uint("nodesize", 16384, "B-tree node size in bytes (4096..65536)")
+	sectorSize := fl.Uint("sectorsize", 4096, "sector size in bytes (4096|16384|65536)")
+	nodeSize := fl.Uint("nodesize", 0, "B-tree node size in bytes (power of 2 in 4096..65536; default max(16384, sectorsize))")
 	sizeStr := fl.String("size", "", "size per new image/VHDX file (e.g. 128M, 1G, or bytes)")
 	useVHDX := fl.Bool("vhdx", false, "create and format Windows-native dynamic VHDX container(s)")
 	vhdxFixed := fl.Bool("vhdx-fixed", false, "create and format Windows-native fixed-size VHDX container(s)")
@@ -1380,6 +1517,13 @@ func cmdMount(args []string) error {
 	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
 	discardMode := fl.Bool("discard", false, "enable online discard/TRIM of freed extents after commit")
 	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (default off)")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto-detect)")
+	uncPrefix := fl.String("unc", "", "mount as WinFsp.Net UNC share prefix (e.g. \\btrfs\\share; drive letter optional)")
+	subvolSpec := fl.String("subvol", "", "mount specified subvolume ID or path as Windows root \\")
+	hideDotFiles := fl.Bool("hide-dot-files", false, "set FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)")
+	caseSensitive := fl.Bool("case-sensitive", false, "enable strict case-sensitive lookup (VolFlagCaseSensitiveSearch)")
+	enableStreams := fl.Bool("streams", false, "opt-in (default off): enable NTFS Alternate Data Streams backed by user.ads.* xattrs")
+	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	volName := fl.String("volname", "", "override Windows volume label")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
@@ -1391,7 +1535,7 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
 	}
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
 	if err != nil {
@@ -1403,9 +1547,9 @@ func cmdMount(args []string) error {
 		mountPoint = rest[1]
 	}
 
-	devs, err := btrfs.OpenDevicesWithOptions(src, *scanDir, *ro, vhdx.OpenOptions{
+	devs, err := btrfs.OpenDevicesFull(src, *scanDir, *ro, vhdx.OpenOptions{
 		EnableWriteLog: *vhdxLog,
-	})
+	}, *part)
 	if err != nil {
 		return err
 	}
@@ -1417,7 +1561,22 @@ func cmdMount(args []string) error {
 	}
 	defer fs.Close()
 
-	if !*ro {
+	if *subvolSpec != "" {
+		svID, err := fs.ResolveSubvolSpec(*subvolSpec)
+		if err != nil {
+			return err
+		}
+		if err := fs.SetMountRootSubvol(svID); err != nil {
+			return err
+		}
+	}
+
+	effectiveRO := *ro || fs.ReadOnly()
+	if fs.ReadOnlyForced() {
+		fmt.Fprintf(os.Stderr, "warning: forcing read-only mount (%s)\n", fs.ReadOnlyReason())
+	}
+
+	if !effectiveRO {
 		if *syncMode {
 			if err := fs.SetSyncMode(true); err != nil {
 				return err
@@ -1434,31 +1593,53 @@ func cmdMount(args []string) error {
 	}
 
 	host, err := winfsp.Mount(fs, devs[0], winfsp.MountOptions{
-		MountPoint: mountPoint,
-		VolumeName: *volName,
-		ReadOnly:   *ro,
-		SyncMode:   *syncMode,
-		DebugLog:   *debugLog,
+		MountPoint:    mountPoint,
+		UncPrefix:     *uncPrefix,
+		VolumeName:    *volName,
+		ReadOnly:      effectiveRO,
+		SyncMode:      *syncMode,
+		HideDotFiles:  *hideDotFiles,
+		CaseSensitive: *caseSensitive,
+		EnableStreams: *enableStreams,
+		EnableACL:     *enableACL,
+		DebugLog:      *debugLog,
 	})
 	if err != nil {
 		return err
 	}
-	defer host.Stop()
 
 	effectiveMP := host.MountPoint()
 	if effectiveMP == "" {
 		effectiveMP = mountPoint
 	}
 	if *readyFile != "" {
+		// Line 1: effective mountpoint (100% backward compatible with existing scripts).
+		// Line 2: structured effective mount mode metadata (mount-effective-mode).
+		metaBytes, _ := json.Marshal(struct {
+			MountPoint     string `json:"mountPoint"`
+			ReadOnly       bool   `json:"readOnly"`
+			ReadOnlyForced bool   `json:"readOnlyForced"`
+			ReadOnlyReason string `json:"readOnlyReason,omitempty"`
+		}{
+			MountPoint:     effectiveMP,
+			ReadOnly:       effectiveRO,
+			ReadOnlyForced: fs.ReadOnlyForced(),
+			ReadOnlyReason: fs.ReadOnlyReason(),
+		})
+		content := effectiveMP + "\nMETA=" + string(metaBytes) + "\n"
 		tmpReady := *readyFile + ".tmp"
-		if err := os.WriteFile(tmpReady, []byte(effectiveMP+"\n"), 0o600); err == nil {
+		if err := os.WriteFile(tmpReady, []byte(content), 0o600); err == nil {
 			_ = os.Rename(tmpReady, *readyFile)
 		}
 	}
 
 	modeStr := "read-write (writeback)"
-	if *ro {
-		modeStr = "read-only"
+	if effectiveRO {
+		if fs.ReadOnlyForced() {
+			modeStr = fmt.Sprintf("read-only forced: %s", fs.ReadOnlyReason())
+		} else {
+			modeStr = "read-only"
+		}
 	} else if *syncMode {
 		modeStr = "read-write (sync)"
 	}
@@ -1492,15 +1673,20 @@ func cmdMount(args []string) error {
 		}()
 	}
 
+	var stopErr error
 	select {
 	case <-sigCh:
 		fmt.Println("Unmounting...")
-		host.Stop()
+		stopErr = host.Stop()
 	case <-stopFileCh:
 		fmt.Println("Stop signal received, unmounting...")
-		host.Stop()
+		stopErr = host.Stop()
 	case <-doneCh:
 		fmt.Println("Dispatcher stopped.")
+		stopErr = host.Stop()
 	}
-	return nil
+	if closeErr := fs.Close(); closeErr != nil && stopErr == nil {
+		stopErr = closeErr
+	}
+	return stopErr
 }

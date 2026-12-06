@@ -14,13 +14,14 @@ type RaidStride struct {
 
 // RaidStripeExtent represents a parsed RAID_STRIPE_KEY (230) item in RAID_STRIPE_TREE (root 12).
 type RaidStripeExtent struct {
-	Logical  uint64
-	Length   uint64
-	Encoding uint8
-	Strides  []RaidStride
+	Logical        uint64
+	Length         uint64
+	Encoding       uint8
+	IsLegacyHeader bool // true if decoded from pre-Linux-6.13 experimental 8-byte header format
+	Strides        []RaidStride
 }
 
-// ChunkProfileToRaidEncoding maps Btrfs chunk profile flags to btrfs_stripe_extent.encoding.
+// ChunkProfileToRaidEncoding maps Btrfs chunk profile flags to legacy btrfs_stripe_extent.encoding.
 func ChunkProfileToRaidEncoding(chunkType uint64) uint8 {
 	switch chunkType & BlockGroupProfileMask {
 	case BlockGroupRAID0:
@@ -45,42 +46,104 @@ func ChunkProfileToRaidEncoding(chunkType uint64) uint8 {
 }
 
 // ParseRaidStripeExtent parses a RAID_STRIPE_KEY (230) leaf item payload.
+// Per Linux v6.18 UAPI (include/uapi/linux/btrfs_tree.h), struct btrfs_stripe_extent is a bare array
+// of 16-byte struct btrfs_raid_stride entries starting at offset 0 (size = 16 * N).
+// Pre-6.13 experimental items with an 8-byte encoding header (size = 8 + 16 * N) are disjoint mod 16
+// and are explicitly tagged with IsLegacyHeader=true so RW mounts refuse mixing wire layouts.
 func ParseRaidStripeExtent(key DiskKey, data []byte) (RaidStripeExtent, error) {
-	if len(data) < RaidStripeHeaderSize || (len(data)-RaidStripeHeaderSize)%RaidStrideSize != 0 {
-		return RaidStripeExtent{}, fmt.Errorf("btrfs: invalid RAID_STRIPE item size %d at logical 0x%x", len(data), key.ObjectID)
-	}
-	n := (len(data) - RaidStripeHeaderSize) / RaidStrideSize
-	strides := make([]RaidStride, n)
-	for i := 0; i < n; i++ {
-		off := RaidStripeHeaderSize + i*RaidStrideSize
-		strides[i] = RaidStride{
-			DevID:    binary.LittleEndian.Uint64(data[off : off+8]),
-			Physical: binary.LittleEndian.Uint64(data[off+8 : off+16]),
+	if len(data) >= RaidStrideSize && len(data)%RaidStrideSize == 0 {
+		n := len(data) / RaidStrideSize
+		strides := make([]RaidStride, n)
+		for i := 0; i < n; i++ {
+			off := i * RaidStrideSize
+			strides[i] = RaidStride{
+				DevID:    binary.LittleEndian.Uint64(data[off : off+8]),
+				Physical: binary.LittleEndian.Uint64(data[off+8 : off+16]),
+			}
 		}
+		return RaidStripeExtent{
+			Logical: key.ObjectID,
+			Length:  key.Offset,
+			Strides: strides,
+		}, nil
 	}
-	return RaidStripeExtent{
-		Logical:  key.ObjectID,
-		Length:   key.Offset,
-		Encoding: data[0],
-		Strides:  strides,
-	}, nil
+	if len(data) >= RaidStripeLegacyHeaderSize+RaidStrideSize && (len(data)-RaidStripeLegacyHeaderSize)%RaidStrideSize == 0 {
+		n := (len(data) - RaidStripeLegacyHeaderSize) / RaidStrideSize
+		strides := make([]RaidStride, n)
+		for i := 0; i < n; i++ {
+			off := RaidStripeLegacyHeaderSize + i*RaidStrideSize
+			strides[i] = RaidStride{
+				DevID:    binary.LittleEndian.Uint64(data[off : off+8]),
+				Physical: binary.LittleEndian.Uint64(data[off+8 : off+16]),
+			}
+		}
+		return RaidStripeExtent{
+			Logical:        key.ObjectID,
+			Length:         key.Offset,
+			Encoding:       data[0],
+			IsLegacyHeader: true,
+			Strides:        strides,
+		}, nil
+	}
+	return RaidStripeExtent{}, fmt.Errorf("btrfs: invalid RAID_STRIPE item size %d at logical 0x%x", len(data), key.ObjectID)
 }
 
-// MarshalRaidStripeExtent encodes a RaidStripeExtent into btrfs_stripe_extent wire format.
+// MarshalRaidStripeExtent encodes a RaidStripeExtent into Linux 6.18 UAPI struct btrfs_stripe_extent
+// wire format (bare array of 16-byte struct btrfs_raid_stride entries starting at offset 0).
 func MarshalRaidStripeExtent(e RaidStripeExtent) []byte {
-	buf := make([]byte, RaidStripeHeaderSize+len(e.Strides)*RaidStrideSize)
-	buf[0] = e.Encoding
+	buf := make([]byte, len(e.Strides)*RaidStrideSize)
 	for i, s := range e.Strides {
-		off := RaidStripeHeaderSize + i*RaidStrideSize
+		off := i * RaidStrideSize
 		binary.LittleEndian.PutUint64(buf[off:off+8], s.DevID)
 		binary.LittleEndian.PutUint64(buf[off+8:off+16], s.Physical)
 	}
 	return buf
 }
 
-// needsRaidStripe returns true when data extents in a chunk of chunkType use RAID_STRIPE_TREE.
+// rstSupportedProfileMask matches Linux v6.18 BTRFS_RST_SUPP_BLOCK_GROUP_MASK.
+const rstSupportedProfileMask = BlockGroupDUP | BlockGroupRAID1 | BlockGroupRAID1C3 | BlockGroupRAID1C4 | BlockGroupRAID0 | BlockGroupRAID10
+
+// needsRaidStripe matches Linux v6.18 btrfs_need_stripe_tree_update:
+// strictly pure DATA block groups (NOT mixed DATA|METADATA) with a supported RAID profile.
 func (fs *FS) needsRaidStripe(chunkType uint64) bool {
-	return fs.hasRaidStripe && (chunkType&BlockGroupData != 0) && (chunkType&BlockGroupProfileMask != 0)
+	if !fs.hasRaidStripe {
+		return false
+	}
+	if (chunkType & BlockGroupTypeMask) != BlockGroupData {
+		return false
+	}
+	return (chunkType & rstSupportedProfileMask) != 0
+}
+
+// probeRaidStripeCompatLocked scans RAID_STRIPE_TREE on open; if any item uses the obsolete
+// pre-Linux-6.13 8-byte header format or an unparseable payload, returns an error so the volume
+// degrades safely to read-only instead of writing incompatible Linux 6.18 entries alongside it.
+func (fs *FS) probeRaidStripeCompatLocked() error {
+	if !fs.hasRaidStripe || fs.raidStripeRoot.Bytenr == 0 {
+		return nil
+	}
+	minKey := DiskKey{ObjectID: 0, Type: 0, Offset: 0}
+	maxKey := DiskKey{ObjectID: math.MaxUint64, Type: math.MaxUint8, Offset: math.MaxUint64}
+	var incompatErr error
+	err := fs.ScanRange(fs.raidStripeRoot.Bytenr, minKey, maxKey, func(item LeafItem) error {
+		if item.Key.Type != RaidStripeKey {
+			return nil
+		}
+		e, perr := ParseRaidStripeExtent(item.Key, item.Data)
+		if perr != nil {
+			incompatErr = fmt.Errorf("invalid RAID_STRIPE_TREE item at 0x%x: %w", item.Key.ObjectID, perr)
+			return errStopScan
+		}
+		if e.IsLegacyHeader {
+			incompatErr = fmt.Errorf("legacy pre-Linux-6.13 8-byte RAID_STRIPE_TREE layout detected at 0x%x; mounted read-only to prevent mixed wire formats", item.Key.ObjectID)
+			return errStopScan
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("failed to inspect RAID_STRIPE_TREE: %w", err)
+	}
+	return incompatErr
 }
 
 func (fs *FS) liveRaidStripeRootLocked() uint64 {

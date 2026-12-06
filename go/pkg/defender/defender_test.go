@@ -218,9 +218,10 @@ func TestValidateAddTargetProcess(t *testing.T) {
 }
 
 func TestPowerShellEscapingAndUTF16LEBase64(t *testing.T) {
-	injected := `Z:\dir'$(calc.exe); Remove-Item C:\`
+	// Include ASCII single quote AND Unicode typographic quotes (‘ ’ ‚ ‛ “ ”) that PowerShell parses as string delimiters!
+	injected := "Z:\\dir'\u2018\u2019$(calc.exe); Remove-Item C:\\"
 	escaped := EscapePowerShellSingleQuoted(injected)
-	wantEscaped := `'Z:\dir''$(calc.exe); Remove-Item C:\'`
+	wantEscaped := "'Z:\\dir''\u2018\u2019$(calc.exe); Remove-Item C:\\'"
 	if escaped != wantEscaped {
 		t.Fatalf("EscapePowerShellSingleQuoted = %s, want %s", escaped, wantEscaped)
 	}
@@ -229,8 +230,22 @@ func TestPowerShellEscapingAndUTF16LEBase64(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(script, "Add-MpPreference -ExclusionPath "+wantEscaped) {
-		t.Fatalf("unexpected exclusion script: %s", script)
+	// defender-literal: BuildExclusionScript MUST be a fixed constant script reading BTRFS_DEFENDER_TARGET
+	// from environment and MUST NEVER embed user-controlled text into PowerShell code!
+	if strings.Contains(script, "calc.exe") || strings.Contains(script, "Remove-Item") || strings.Contains(script, "\u2019") {
+		t.Fatalf("defender-literal regression: target was interpolated into PowerShell script: %s", script)
+	}
+	if !strings.Contains(script, "Add-MpPreference -ExclusionPath $t") || !strings.Contains(script, DefenderTargetEnvVar) {
+		t.Fatalf("unexpected constant exclusion script: %s", script)
+	}
+	// Ordinary path with apostrophe / Unicode quote also passes ValidateAddTarget and gets identical constant script!
+	uniPath := "Z:\\O\u2019Reilly\\data"
+	if norm, err := ValidateAddTarget("path", uniPath); err != nil || norm != uniPath {
+		t.Fatalf("ValidateAddTarget(%q) = (%q, %v)", uniPath, norm, err)
+	}
+	script2, err := BuildExclusionScript("add", "path", uniPath)
+	if err != nil || script2 != script {
+		t.Fatalf("expected identical constant script across targets")
 	}
 
 	encoded := EncodePowerShellCommand(script)

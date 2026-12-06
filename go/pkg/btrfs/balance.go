@@ -65,6 +65,10 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 		isMixed := (item.Flags&BlockGroupData != 0) && (item.Flags&BlockGroupMetadata != 0)
 		if isMixed {
 			if doData || doMeta {
+				if opts.HasDataConvert && opts.HasMetaConvert && opts.DataProfile != opts.MetaProfile {
+					return BalanceReport{}, fmt.Errorf("%w: conflicting -dconvert (%s) and -mconvert (%s) on mixed DATA|METADATA block group",
+						ErrUnsupported, BlockGroupFlagsString(opts.DataProfile), BlockGroupFlagsString(opts.MetaProfile))
+				}
 				pct := 0
 				if item.Length > 0 {
 					pct = int((item.Used * 100) / item.Length)
