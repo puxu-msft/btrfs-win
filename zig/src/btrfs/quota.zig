@@ -390,6 +390,56 @@ pub fn quotaSetLimit(fs: *FS, subvol_path_or_id: []const u8, max_ref: u64, max_e
     return target_id;
 }
 
+/// Computes the deduplicated sector-aligned COW footprint of buffered dirty runs for `subvol_id`.
+pub fn computeDirtySubvolAlignedBytes(fs: *const FS, subvol_id: u64) u64 {
+    const ss: u64 = fs.sb.sectorsize;
+    var total: u64 = 0;
+    var dit = fs.dirty_files.iterator();
+    while (dit.next()) |e| {
+        if (e.key_ptr.subvol_id != subvol_id) continue;
+        // runs in DirtyFile are kept sorted and non-overlapping, so adjacent runs can only touch on a shared sector boundary.
+        var file_aligned: u64 = 0;
+        var prev_end: u64 = 0;
+        for (e.value_ptr.runs.items) |run| {
+            if (run.data.items.len == 0) continue;
+            var r_start = (run.offset / ss) * ss;
+            const r_end = ((run.offset + run.data.items.len + ss - 1) / ss) * ss;
+            if (r_start < prev_end) r_start = prev_end;
+            if (r_end > r_start) {
+                file_aligned += r_end - r_start;
+                prev_end = r_end;
+            }
+        }
+        total += file_aligned;
+    }
+    return total;
+}
+
+/// Estimates ONLY the incremental sector-aligned bytes added by writing `[off, off+len)` to `(subvol_id, ino)`,
+/// avoiding double-counting when overwriting already-buffered dirty sectors in writeback mode.
+pub fn estimateWriteQuotaDeltaLocked(fs: *const FS, subvol_id: u64, ino: u64, off: u64, len: usize) u64 {
+    if (!fs.simple_quota_enabled or len == 0) return 0;
+    const ss: u64 = fs.sb.sectorsize;
+    const w_start = (off / ss) * ss;
+    const w_end = ((off + len + ss - 1) / ss) * ss;
+    const df = fs.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino }) orelse return w_end - w_start;
+
+    var uncovered: u64 = 0;
+    var cur = w_start;
+    for (df.runs.items) |run| {
+        if (run.data.items.len == 0) continue;
+        const r_start = (run.offset / ss) * ss;
+        const r_end = ((run.offset + run.data.items.len + ss - 1) / ss) * ss;
+        if (r_end <= cur) continue;
+        if (r_start >= w_end) break;
+        if (r_start > cur) uncovered += r_start - cur;
+        if (r_end > cur) cur = @min(r_end, w_end);
+        if (cur >= w_end) break;
+    }
+    if (cur < w_end) uncovered += w_end - cur;
+    return uncovered;
+}
+
 /// Validates that adding `delta_bytes` to `subvol_id` will not exceed its configured `QGROUP_LIMIT`.
 /// Zero-overhead fast path when `fs.simple_quota_enabled == false`.
 pub inline fn checkQuotaLimitLocked(fs: *const FS, active_tx: ?*const Tx, subvol_id: u64, delta_bytes: u64) !void {
@@ -403,22 +453,27 @@ fn checkQuotaLimitSlow(fs: *const FS, active_tx: ?*const Tx, subvol_id: u64, del
     if ((lim.flags & (c.qgroup_limit_max_rfer | c.qgroup_limit_max_excl)) == 0) return;
 
     const info = fs.qgroup_infos.get(subvol_id) orelse QgroupInfo{};
-    var pending: i64 = 0;
+    var tx_delta: i64 = 0;
+    var tx_pending_alloc: u64 = 0;
+    var is_dirty_flush = false;
     if (active_tx) |t| {
-        pending = t.quota_deltas.get(subvol_id) orelse 0;
-        pending += @intCast(t.pending_quota_alloc.get(subvol_id) orelse 0);
+        tx_delta = t.quota_deltas.get(subvol_id) orelse 0;
+        tx_pending_alloc = t.pending_quota_alloc.get(subvol_id) orelse 0;
+        is_dirty_flush = t.is_dirty_flush;
     }
+    const pending: i64 = tx_delta + @as(i64, @intCast(tx_pending_alloc));
 
-    var dirty_buf: u64 = 0;
-    var dit = fs.dirty_files.iterator();
-    while (dit.next()) |e| {
-        if (e.key_ptr.subvol_id == subvol_id) {
-            dirty_buf += e.value_ptr.buffered_bytes;
-        }
-    }
+    const dirty_buf = computeDirtySubvolAlignedBytes(fs, subvol_id);
+    // ZIG-SQUOTA-RESERVE: During a writeback flush transaction, actual extent allocations (`flushed_alloc + delta_bytes`)
+    // CONSUME/REPLACE the subvolume's buffered dirty reservation rather than stacking on top of it a second time!
+    const remaining_dirty: u64 = if (is_dirty_flush) blk: {
+        const pos_delta: u64 = if (tx_delta > 0) @intCast(tx_delta) else 0;
+        const consumed = pos_delta + tx_pending_alloc + delta_bytes;
+        break :blk dirty_buf -| consumed;
+    } else dirty_buf;
 
-    const cur_rfer = applySignedDelta(info.referenced, pending) + dirty_buf;
-    const cur_excl = applySignedDelta(info.exclusive, pending) + dirty_buf;
+    const cur_rfer = applySignedDelta(info.referenced, pending) + remaining_dirty;
+    const cur_excl = applySignedDelta(info.exclusive, pending) + remaining_dirty;
 
     if ((lim.flags & c.qgroup_limit_max_rfer) != 0 and cur_rfer + delta_bytes > lim.max_referenced) {
         return fs_mod.FsError.QuotaExceeded;

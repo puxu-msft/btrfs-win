@@ -95,6 +95,9 @@ const attr_unencoded_offset: u16 = 29;
 const attr_compression: u16 = 30;
 const attr_encryption: u16 = 31;
 
+const falloc_fl_keep_size: u32 = 0x01;
+const falloc_fl_punch_hole: u32 = 0x02;
+
 // BTRFS_ENCODED_IO_COMPRESSION values in protocol v2 ENCODED_WRITE (note: ZSTD=2, LZO_4K=3!).
 const encoded_comp_none: u32 = 0;
 const encoded_comp_zlib: u32 = 1;
@@ -1014,23 +1017,47 @@ pub fn receive(fs: *FS, target_dir_path: []const u8, reader: *std.Io.Reader) !Re
     const sent_ctransid = first.u64Val(attr_ctransid);
 
     const clean_target = std.mem.trim(u8, target_dir_path, "/\\");
-    const dst_subvol_path = if (clean_target.len == 0)
-        try std.fmt.allocPrint(alloc, "/{s}", .{subvol_name})
-    else blk: {
+    const norm_target: ?[]u8 = if (clean_target.len == 0) null else blk: {
         const norm = try alloc.dupe(u8, clean_target);
-        defer alloc.free(norm);
         for (norm) |*ch| if (ch.* == '\\') {
             ch.* = '/';
         };
-        break :blk try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ norm, subvol_name });
+        break :blk norm;
     };
+    defer if (norm_target) |nt| alloc.free(nt);
+
+    const dst_subvol_path = if (norm_target) |nt|
+        try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ nt, subvol_name })
+    else
+        try std.fmt.allocPrint(alloc, "/{s}", .{subvol_name});
     errdefer alloc.free(dst_subvol_path);
     const subvol_name_owned = try alloc.dupe(u8, subvol_name);
     errdefer alloc.free(subvol_name_owned);
 
+    // Reject immediately if final destination already exists (before creating any staging subvolume!).
+    if (fs.stat(alloc, dst_subvol_path)) |fi_val| {
+        var fi = fi_val;
+        fi.deinit(alloc);
+        return fs_mod.FsError.AlreadyExists;
+    } else |err| {
+        if (err != fs_mod.FsError.NotFound) return err;
+    }
+
+    // ZIG-RECEIVE-CLEANUP: Receive into a hidden staging subvolume and atomically rename + seal at END!
+    // On ANY error (even after intermediate 16 MiB batch commits), errdefer deletes the staging subvolume
+    // so no half-received writable subvolume is left behind and retries with the same name succeed cleanly.
+    const staging_rand = ondisk.randomUuidV4("recv-stage");
+    const staging_name = try std.fmt.allocPrint(alloc, ".btrfs-recv-tmp-{x}", .{std.mem.readInt(u64, staging_rand[0..8], .little)});
+    defer alloc.free(staging_name);
+    const staging_path = if (norm_target) |nt|
+        try std.fmt.allocPrint(alloc, "/{s}/{s}", .{ nt, staging_name })
+    else
+        try std.fmt.allocPrint(alloc, "/{s}", .{staging_name});
+    defer alloc.free(staging_path);
+
     var recv_subvol_id: u64 = 0;
     if (first.cmd == cmd_subvol) {
-        recv_subvol_id = try subvol.createSubvolume(fs, dst_subvol_path);
+        recv_subvol_id = try subvol.createSubvolume(fs, staging_path);
     } else {
         var clone_uuid: [16]u8 = @splat(0);
         const cu_bytes = first.bytes(attr_clone_uuid);
@@ -1038,15 +1065,26 @@ pub fn receive(fs: *FS, target_dir_path: []const u8, reader: *std.Io.Reader) !Re
         const clone_ctransid = first.u64Val(attr_clone_ctransid);
         const parent_path = try findSubvolPathByUuid(fs, alloc, clone_uuid, clone_ctransid);
         defer alloc.free(parent_path);
-        // Writable snapshot while receiving incremental stream; seal read-only at END.
-        recv_subvol_id = try subvol.createSnapshot(fs, parent_path, dst_subvol_path, false);
+        // Writable snapshot at staging path while receiving incremental stream; atomically publish + seal RO at END.
+        recv_subvol_id = try subvol.createSnapshot(fs, parent_path, staging_path, false);
     }
 
     // Batch stream mutations inside a live Tx (flushing every ~16 MiB or before CLONE/ENABLE_VERITY)
     // for high throughput and clean atomic rollback on stream errors!
     var active_tx: ?*Tx = null;
     var active_tx_bytes: usize = 0;
-    defer if (active_tx) |t| t.deinit();
+    var published = false;
+    errdefer if (!published) {
+        if (active_tx) |t| {
+            t.deinit();
+            active_tx = null;
+        }
+        subvol.deleteSubvolume(fs, staging_path) catch {};
+    };
+    defer if (active_tx) |t| {
+        t.deinit();
+        active_tx = null;
+    };
 
     const flushBatchTx = struct {
         fn call(fs_ptr: *FS, tx_opt: *?*Tx, bytes_acc: *usize, do_sync: bool) !void {
@@ -1092,7 +1130,7 @@ pub fn receive(fs: *FS, target_dir_path: []const u8, reader: *std.Io.Reader) !Re
         if (parsed.cmd == cmd_enable_verity) {
             try flushBatchTx(fs, &active_tx, &active_tx_bytes, false);
             const rel = std.mem.trimStart(u8, parsed.bytes(attr_path), "/\\");
-            const full_p = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ dst_subvol_path, rel });
+            const full_p = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ staging_path, rel });
             defer alloc.free(full_p);
             _ = try verity.enableVerity(fs, full_p);
             continue;
@@ -1276,9 +1314,22 @@ pub fn receive(fs: *FS, target_dir_path: []const u8, reader: *std.Io.Reader) !Re
             cmd_fallocate => {
                 const off = parsed.u64Val(attr_file_offset);
                 const sz = parsed.u64Val(attr_size);
+                // Linux 6.18 sends BTRFS_SEND_A_FALLOCATE_MODE as a 4-byte u32 TLV!
+                const mode: u32 = parsed.u32Val(attr_fallocate_mode);
+                const end_off = std.math.add(u64, off, sz) catch return SendRecvError.PayloadTooLarge;
                 const target = try write.resolvePathTx(t, recv_subvol_id, p);
-                if (off + sz > target.item.size) {
-                    try write.truncateInodeTx(t, recv_subvol_id, fs_tree, target.ino, off + sz, now);
+                // ZIG-RECEIVE-HOLE: Honor Linux fallocate modes strictly (PUNCH_HOLE | KEEP_SIZE, KEEP_SIZE, 0);
+                // reject unsupported modes instead of silently sealing a corrupt subvolume!
+                if (mode == (falloc_fl_punch_hole | falloc_fl_keep_size)) {
+                    try write.punchHoleInodeTx(t, recv_subvol_id, fs_tree, target.ino, off, sz, now);
+                } else if (mode == falloc_fl_keep_size) {
+                    // Preallocation with KEEP_SIZE preserves current inode.size (reads return zeros).
+                } else if (mode == 0) {
+                    if (end_off > target.item.size) {
+                        try write.truncateInodeTx(t, recv_subvol_id, fs_tree, target.ino, end_off, now);
+                    }
+                } else {
+                    return SendRecvError.UnsupportedSendCommand;
                 }
             },
             else => return SendRecvError.UnsupportedSendCommand,
@@ -1292,9 +1343,10 @@ pub fn receive(fs: *FS, target_dir_path: []const u8, reader: *std.Io.Reader) !Re
         }
     }
 
-    // Flush any pending stream writes, then seal received subvolume with received_uuid/stransid/rtransid/UUID_TREE/RO.
+    // Flush any pending stream writes, then atomically rename staging -> final name and seal read-only!
     try flushBatchTx(fs, &active_tx, &active_tx_bytes, false);
-    try finalizeReceivedSubvol(fs, recv_subvol_id, recv_uuid, sent_ctransid);
+    try finalizeReceivedSubvol(fs, recv_subvol_id, recv_uuid, sent_ctransid, staging_path, subvol_name_owned);
+    published = true;
 
     return .{
         .subvol_id = recv_subvol_id,
@@ -1316,6 +1368,11 @@ fn renameInTx(t: *Tx, subvol_id: u64, fs_tree: *CowTree, old_path: []const u8, n
     const src_ino = src_di.location.objectid;
     const src_ft = src_di.file_type;
     var src_inode = try write.getInodeTx(fs_tree, src_ino);
+
+    // ZIG-RENAME-ANCESTRY: Share strict root-reaching directory ancestry validation with general rename!
+    if (src_inode.isDir()) {
+        try write.validateRenameDirAncestryTx(t, subvol_id, fs_tree, src_ino, new_parent.parent.ino);
+    }
 
     if (try write.lookupInDirTx(t, fs_tree, new_parent.parent.ino, new_parent.name)) |dst_di| {
         if (dst_di.location.key_type == c.root_item_key) return fs_mod.FsError.Unsupported;
@@ -1481,23 +1538,31 @@ fn applySendClone(fs: *FS, dst_subvol: u64, stream_uuid: [16]u8, dst_path: []con
     };
 }
 
-fn finalizeReceivedSubvol(fs: *FS, subvol_id: u64, recv_uuid: [16]u8, sent_ctransid: u64) !void {
+fn finalizeReceivedSubvol(
+    fs: *FS,
+    subvol_id: u64,
+    recv_uuid: [16]u8,
+    sent_ctransid: u64,
+    staging_path: []const u8,
+    final_name: []const u8,
+) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
 
-    var updated_ri: ondisk.RootItem = .{};
     const Ctx = struct {
         subvol_id: u64,
         recv_uuid: [16]u8,
         sent_ctransid: u64,
-        out_ri: *ondisk.RootItem,
+        staging_path: []const u8,
+        final_name: []const u8,
     };
     try write.runTxLocked(fs, true, Ctx{
         .subvol_id = subvol_id,
         .recv_uuid = recv_uuid,
         .sent_ctransid = sent_ctransid,
-        .out_ri = &updated_ri,
+        .staging_path = staging_path,
+        .final_name = final_name,
     }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const root_tree = try t.tree(c.root_tree_objectid);
@@ -1516,9 +1581,9 @@ fn finalizeReceivedSubvol(fs: *FS, subvol_id: u64, recv_uuid: [16]u8, sent_ctran
 
             // Record UUID_KEY_RECEIVED_SUBVOL (252) in UUID_TREE for Linux incremental receive lookup.
             try subvol.uuidTreeAddWithType(t, ctx.recv_uuid, c.uuid_key_received_subvol, ctx.subvol_id);
-            ctx.out_ri.* = ri;
+
+            // Atomically publish staging subvolume under its final name in the exact same COW transaction!
+            try subvol.renameSubvolSameDirInTx(t, ctx.subvol_id, ri, ctx.staging_path, ctx.final_name, now);
         }
     }.exec);
-
-    try fs.subvols.put(fs.allocator, subvol_id, updated_ri);
 }

@@ -40,6 +40,8 @@ pub const DeviceSlot = struct {
 };
 
 pub const OpenOptions = struct {
+    read_only: bool = false,
+    disable_read_heal: bool = false,
     writeback: bool = false,
     compress: u8 = c.compress_none,
     discard: bool = false,
@@ -149,9 +151,80 @@ pub const DirEntry = struct {
     }
 };
 
+pub const XattrMeta = struct {
+    has_dos_attrib: bool = false,
+    dos_attrib: u32 = 0,
+    ea_size: u32 = 0,
+
+    pub fn pack(self: XattrMeta) u64 {
+        const flag_bit: u64 = if (self.has_dos_attrib) (@as(u64, 1) << 63) else 0;
+        const dos_bits: u64 = (@as(u64, self.dos_attrib & 0x7FFFFFFF) << 32);
+        return flag_bit | dos_bits | @as(u64, self.ea_size);
+    }
+
+    pub fn unpack(packed_val: u64) XattrMeta {
+        return .{
+            .has_dos_attrib = (packed_val & (@as(u64, 1) << 63)) != 0,
+            .dos_attrib = @intCast((packed_val >> 32) & 0x7FFFFFFF),
+            .ea_size = @truncate(packed_val),
+        };
+    }
+};
+
+pub const XattrEntry = struct {
+    name: []u8,
+    value: []u8,
+
+    pub fn deinit(self: *XattrEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.value);
+    }
+};
+
+pub fn freeXattrEntries(allocator: std.mem.Allocator, list: []XattrEntry) void {
+    for (list) |*e| e.deinit(allocator);
+    allocator.free(list);
+}
+
+/// Parses `user.DOSATTRIB` supporting both hexadecimal text (`"0x22"`, Samba/WinBtrfs)
+/// and Samba NDR v1/v2/v3/v4 binary `xattr_DosAttrib` blobs.
+pub fn parseDosAttrib(raw: []const u8) ?u32 {
+    if (raw.len == 0) return null;
+
+    // 1. Hex text format: "0x..." / "0X..." (allowing optional trailing NUL/whitespace).
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n\x00");
+    if (trimmed.len >= 3 and trimmed[0] == '0' and (trimmed[1] == 'x' or trimmed[1] == 'X')) {
+        return std.fmt.parseInt(u32, trimmed[2..], 16) catch null;
+    }
+
+    // 2. Samba NDR binary xattr_DosAttrib: [0..2] version (u16 LE), [2..4] switch_val (u16 LE).
+    if (raw.len >= 8) {
+        const ver = std.mem.readInt(u16, raw[0..2], .little);
+        const sw = std.mem.readInt(u16, raw[2..4], .little);
+        if (ver == sw) {
+            if ((ver == 3 or ver == 4) and raw.len >= 12) {
+                const valid_flags = std.mem.readInt(u32, raw[4..8], .little);
+                const attrib = std.mem.readInt(u32, raw[8..12], .little);
+                // XATTR_DOSINFO_ATTRIB = 0x00000001
+                return if ((valid_flags & 0x00000001) != 0) attrib else 0;
+            }
+            if (ver == 1 or ver == 2) {
+                return std.mem.readInt(u32, raw[4..8], .little);
+            }
+        }
+    }
+    return null;
+}
+
+/// Formats DOS attribute flags as Samba/WinBtrfs compatible hexadecimal string `"0x..."`.
+pub fn formatDosAttrib(attrs: u32, buf: *[16]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "0x{x}", .{attrs}) catch "0x0";
+}
+
 pub const DirEntryStat = struct {
     name: []u8,
     stat: StatInfo,
+    xattr_meta: XattrMeta = .{},
 
     pub fn deinit(self: *DirEntryStat, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -294,10 +367,23 @@ pub const DirCaseTable = struct {
 pub const ResolvedCI = struct {
     path: []u8,
     stat: StatInfo,
+    xattr_meta: XattrMeta = .{},
     is_empty_subvol_stub: bool = false,
+    is_dir_symlink: bool = false,
 
     pub fn deinit(self: *ResolvedCI, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
+    }
+};
+
+pub const DirEntryLookup = struct {
+    name: []u8,
+    stat: StatInfo,
+    xattr_meta: XattrMeta = .{},
+    is_dir_symlink: bool = false,
+
+    pub fn deinit(self: *DirEntryLookup, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
     }
 };
 
@@ -316,6 +402,11 @@ pub const FS = struct {
     devices: std.ArrayList(DeviceSlot) = .empty,
     dev_by_id: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     read_only: bool,
+    disable_read_heal: bool = false,
+    read_only_forced: bool = false,
+    read_only_reason_buf: [256]u8 = @splat(0),
+    read_only_reason_len: usize = 0,
+    sticky_write_err: ?anyerror = null,
 
     sb: ondisk.Superblock,
     chunks: chunk.ChunkMap,
@@ -416,10 +507,16 @@ pub const FS = struct {
             }
         }.lt);
 
-        // Unlock RAID1C34 (0x800) and RAID_STRIPE_TREE (0x4000)! Keep RAID5/6, Zoned, and ExtentTreeV2 rejected.
-        const unsupported_incompat =
-            c.incompat_raid56 | c.incompat_zoned | c.incompat_extent_tree_v2;
-        if ((sb.incompat_flags & unsupported_incompat) != 0) return FsError.Unsupported;
+        // Reject any unknown/unsupported IncompatFlags (including RAID5/6, Zoned, ExtentTreeV2, and future bits).
+        if ((sb.incompat_flags & ~c.incompat_flags_supported) != 0) return FsError.Unsupported;
+        if (sb.sectorsize != 4096 and sb.sectorsize != 16384 and sb.sectorsize != 65536) return FsError.Unsupported;
+        if (sb.nodesize < sb.sectorsize or sb.nodesize > 65536 or (sb.nodesize & (sb.nodesize - 1)) != 0) {
+            return FsError.CorruptFilesystem;
+        }
+
+        const unknown_compat_ro = sb.compat_ro_flags & ~c.compat_ro_flags_known;
+        const forced_ro_compat = unknown_compat_ro != 0;
+        const effective_ro = any_ro or opts.read_only or forced_ro_compat;
 
         const self = try allocator.create(FS);
         errdefer allocator.destroy(self);
@@ -434,16 +531,20 @@ pub const FS = struct {
             .allocator = allocator,
             .dev = slots.items[0].dev,
             .devices = slots,
-            .read_only = any_ro,
+            .read_only = effective_ro,
+            .disable_read_heal = opts.disable_read_heal,
             .sb = sb,
             .chunks = chunk.ChunkMap.init(allocator),
             .node_cache = node_cache,
             .comp_cache = comp_cache,
             .default_compress = opts.compress,
-            .discard_enabled = opts.discard,
-            .writeback_enabled = opts.writeback and !any_ro,
+            .discard_enabled = opts.discard and !effective_ro,
+            .writeback_enabled = opts.writeback and !effective_ro,
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
         };
+        if (forced_ro_compat) {
+            self.setForcedReadOnlyFmt("unknown compat_ro_flags 0x{x}", .{unknown_compat_ro});
+        }
         moved = true;
         errdefer self.deinitInner();
 
@@ -454,18 +555,82 @@ pub const FS = struct {
         try self.chunks.loadSysChunkArray(sb.sys_chunk_array[0..sb.sys_chunk_array_size]);
         try self.loadChunkTreeLocked();
         try self.loadRootTreeLocked();
-        if (!self.read_only and self.sb.log_root != 0) {
-            try subvol_ops.recoverLogTreeLocked(self);
-            self.recovered_dirty_log = true;
+        if (self.sb.log_root != 0) {
+            if (!self.read_only) {
+                if (subvol_ops.recoverLogTreeLocked(self)) {
+                    self.recovered_dirty_log = true;
+                } else |err| {
+                    // Graceful read-only degradation when fsync log_root is corrupt or unreplayable.
+                    self.setForcedReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
+                }
+            } else if (!self.read_only_forced) {
+                // Probe log_root readability even on RO opens (e.g. `inspect`) so forced-RO status is accurately surfaced.
+                if (self.readNode(self.sb.log_root)) |blk| {
+                    blk.release();
+                } else |err| {
+                    self.setForcedReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
+                }
+            }
         }
         return self;
+    }
+
+    pub fn setForcedReadOnlyFmt(self: *FS, comptime fmt: []const u8, args: anytype) void {
+        self.read_only = true;
+        self.read_only_forced = true;
+        self.writeback_enabled = false;
+        self.discard_enabled = false;
+        const msg = std.fmt.bufPrint(&self.read_only_reason_buf, fmt, args) catch
+            self.read_only_reason_buf[0..self.read_only_reason_buf.len];
+        self.read_only_reason_len = msg.len;
+    }
+
+    pub fn isReadOnly(self: *FS) bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return self.read_only;
+    }
+
+    pub fn isReadOnlyForced(self: *FS) bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return self.read_only_forced;
+    }
+
+    pub fn readOnlyReason(self: *const FS) []const u8 {
+        return self.read_only_reason_buf[0..self.read_only_reason_len];
+    }
+
+    pub fn recordWriteErrorLocked(self: *FS, err: anyerror) void {
+        if (self.sticky_write_err == null) {
+            self.sticky_write_err = err;
+        }
+    }
+
+    pub fn checkStickyErrorLocked(self: *const FS) anyerror!void {
+        if (self.sticky_write_err) |err| return err;
+    }
+
+    /// ZIG-WB-READONLY: Verifies sticky error state, volume writability, AND target subvolume's
+    /// `root_subvol_readonly` flag BEFORE admitting any buffered writeback mutation!
+    pub fn checkSubvolWritableLocked(self: *const FS, subvol_id: u64) anyerror!void {
+        try self.checkStickyErrorLocked();
+        if (self.read_only) return FsError.ReadOnlyFs;
+        const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
+        if ((ri.flags & c.root_subvol_readonly) != 0) return FsError.ReadOnlyFs;
+    }
+
+    pub fn lastWriteError(self: *FS) ?anyerror {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return self.sticky_write_err;
     }
 
     pub fn devicePool(self: *FS) chunk.DevicePool {
         return .{
             .ctx = self,
             .getFn = lookupDeviceById,
-            .read_only = self.read_only,
+            .read_only = self.read_only or self.disable_read_heal,
             .healed_counter = &self.healed_blocks,
         };
     }
@@ -574,14 +739,18 @@ pub const FS = struct {
             self.allocator.free(lower);
             return;
         };
-        if (tbl.map.fetchPut(self.allocator, lower, exact)) |old_opt| {
-            if (old_opt) |old| {
-                self.allocator.free(old.key);
-                self.allocator.free(old.value);
-            }
-        } else |_| {
+        const gop = tbl.map.getOrPut(self.allocator, lower) catch {
             self.allocator.free(lower);
             self.allocator.free(exact);
+            return;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(lower);
+            self.allocator.free(gop.value_ptr.*);
+            gop.value_ptr.* = exact;
+        } else {
+            gop.key_ptr.* = lower;
+            gop.value_ptr.* = exact;
         }
     }
 
@@ -643,9 +812,18 @@ pub const FS = struct {
                 self.allocator.free(k);
                 return err;
             };
-            if (try tbl.map.fetchPut(self.allocator, k, v)) |old| {
-                self.allocator.free(old.key);
-                self.allocator.free(old.value);
+            const gop = tbl.map.getOrPut(self.allocator, k) catch |err| {
+                self.allocator.free(k);
+                self.allocator.free(v);
+                return err;
+            };
+            if (gop.found_existing) {
+                self.allocator.free(k);
+                self.allocator.free(gop.value_ptr.*);
+                gop.value_ptr.* = v;
+            } else {
+                gop.key_ptr.* = k;
+                gop.value_ptr.* = v;
             }
         }
 
@@ -674,6 +852,12 @@ pub const FS = struct {
     /// Returns ResolveCIError.ParentPathNotFound if an intermediate directory is missing,
     /// or FsError.NotFound if only the final component is missing.
     pub fn resolveCaseInsensitive(self: *FS, allocator: std.mem.Allocator, p: []const u8) !ResolvedCI {
+        return self.resolvePathWithCase(allocator, p, false);
+    }
+
+    /// Resolves `p` starting at `self.default_subvol`, using exact match only when `case_sensitive == true`,
+    /// or exact-first + cached O(1) lowercase lookup when `case_sensitive == false`.
+    pub fn resolvePathWithCase(self: *FS, allocator: std.mem.Allocator, p: []const u8, case_sensitive: bool) !ResolvedCI {
         self.lock.lockShared();
         defer self.lock.unlockShared();
 
@@ -703,7 +887,7 @@ pub const FS = struct {
 
             var di_opt = try self.lookupInDirLocked(cur_subvol, cur_ino, comp);
             var matched_comp: []const u8 = comp;
-            if (di_opt == null) {
+            if (di_opt == null and !case_sensitive) {
                 if (try self.lookupCaseInsensitiveInDirLocked(allocator, cur_subvol, cur_ino, comp)) |exact| {
                     exact_owned = exact;
                     matched_comp = exact;
@@ -748,11 +932,194 @@ pub const FS = struct {
 
         var in = try self.getInodeLocked(cur_subvol, cur_ino);
         if (!cur_stub) self.applyDirtyToInodeLocked(cur_subvol, cur_ino, &in);
+        const xmeta = self.queryXattrMetaByInoLocked(cur_subvol, cur_ino, cur_stub);
+        const canon_path = try canonical.toOwnedSlice(allocator);
+        errdefer allocator.free(canon_path);
+        const is_dir_sym = if (!cur_stub and in.isSymlink())
+            self.isSymlinkDirLocked(cur_subvol, cur_ino, in, xmeta, canon_path, 0)
+        else
+            false;
         return .{
-            .path = try canonical.toOwnedSlice(allocator),
+            .path = canon_path,
             .stat = statInfoFromInode(cur_subvol, cur_ino, in),
+            .xattr_meta = xmeta,
             .is_empty_subvol_stub = cur_stub,
+            .is_dir_symlink = is_dir_sym,
         };
+    }
+
+    /// Configures `self.default_subvol` for a `-subvol <id|path>` mount without modifying disk.
+    /// Automatically inherits read-only protection when the target subvolume carries `root_subvol_readonly`.
+    pub fn setMountSubvol(self: *FS, id_or_path: []const u8) !u64 {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+
+        const trimmed = std.mem.trim(u8, id_or_path, " \t\r\n");
+        if (trimmed.len == 0) return FsError.InvalidPath;
+
+        var target_id: u64 = 0;
+        if (std.fmt.parseInt(u64, trimmed, 10)) |id| {
+            if (!self.subvols.contains(id)) return FsError.NotFound;
+            target_id = id;
+        } else |_| {
+            var r = try self.resolvePathLocked(self.allocator, c.fs_tree_objectid, trimmed);
+            defer r.deinit(self.allocator);
+            if (r.is_empty_subvol_stub) return FsError.InvalidPath;
+            const ri = self.subvols.get(r.subvol_id) orelse return FsError.NotFound;
+            if (r.ino != ri.root_dirid) return FsError.InvalidPath;
+            target_id = r.subvol_id;
+        }
+
+        self.default_subvol = target_id;
+        self.clearDirCaseCache();
+
+        if (self.subvols.get(target_id)) |ri| {
+            if ((ri.flags & c.root_subvol_readonly) != 0 and !self.read_only) {
+                self.setForcedReadOnlyFmt("mounted subvolume {d} is read-only", .{target_id});
+            }
+        }
+        return target_id;
+    }
+
+    /// O(1) single-entry directory lookup for WinFsp `GetDirInfoByName` (slot 24).
+    pub fn lookupDirEntryByName(
+        self: *FS,
+        allocator: std.mem.Allocator,
+        subvol_id: u64,
+        dir_ino: u64,
+        dir_path: []const u8,
+        is_stub: bool,
+        name: []const u8,
+        case_sensitive: bool,
+    ) !DirEntryLookup {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) return FsError.NotFound;
+
+        var exact_owned: ?[]u8 = null;
+        defer if (exact_owned) |eo| allocator.free(eo);
+
+        var di_opt = try self.lookupInDirLocked(subvol_id, dir_ino, name);
+        var matched: []const u8 = name;
+        if (di_opt == null and !case_sensitive) {
+            if (try self.lookupCaseInsensitiveInDirLocked(allocator, subvol_id, dir_ino, name)) |exact| {
+                exact_owned = exact;
+                matched = exact;
+                di_opt = try self.lookupInDirLocked(subvol_id, dir_ino, exact);
+            }
+        }
+        const di = di_opt orelse return FsError.NotFound;
+
+        var child_sv = subvol_id;
+        var child_ino = di.location.objectid;
+        var child_stub = false;
+        if (di.location.key_type == c.root_item_key) {
+            const lk: SubvolLinkKey = .{ .parent_subvol = subvol_id, .dir_id = dir_ino, .name = matched };
+            if (self.subvol_links.get(lk)) |link_id| {
+                if (link_id == di.location.objectid) {
+                    const sv = self.subvols.get(di.location.objectid) orelse return FsError.NotFound;
+                    child_sv = di.location.objectid;
+                    child_ino = sv.root_dirid;
+                } else {
+                    child_ino = c.empty_subvol_dir_objectid;
+                    child_stub = true;
+                }
+            } else {
+                child_ino = c.empty_subvol_dir_objectid;
+                child_stub = true;
+            }
+        } else if (di.location.objectid == c.empty_subvol_dir_objectid) {
+            child_stub = true;
+        }
+
+        var in = try self.getInodeLocked(child_sv, child_ino);
+        if (!child_stub) self.applyDirtyToInodeLocked(child_sv, child_ino, &in);
+        const xmeta = self.queryXattrMetaByInoLocked(child_sv, child_ino, child_stub);
+        const is_dir_sym = if (!child_stub and in.isSymlink()) blk: {
+            const full_p = if (std.mem.eql(u8, dir_path, "/"))
+                std.fmt.allocPrint(allocator, "/{s}", .{matched}) catch break :blk false
+            else
+                std.fmt.allocPrint(allocator, "{s}/{s}", .{ dir_path, matched }) catch break :blk false;
+            defer allocator.free(full_p);
+            break :blk self.isSymlinkDirLocked(child_sv, child_ino, in, xmeta, full_p, 0);
+        } else false;
+
+        return .{
+            .name = try allocator.dupe(u8, matched),
+            .stat = statInfoFromInode(child_sv, child_ino, in),
+            .xattr_meta = xmeta,
+            .is_dir_symlink = is_dir_sym,
+        };
+    }
+
+    pub fn readLinkByIno(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, ino: u64) ![]u8 {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        var in = try self.getInodeLocked(subvol_id, ino);
+        self.applyDirtyToInodeLocked(subvol_id, ino, &in);
+        if (!in.isSymlink()) return FsError.NotSymlink;
+        if (in.size == 0) return try allocator.alloc(u8, 0);
+        const buf = try allocator.alloc(u8, @intCast(in.size));
+        errdefer allocator.free(buf);
+        const res = try self.readInodeDataLocked(subvol_id, ino, in, buf, 0);
+        if (res.bytes_read < buf.len) {
+            return allocator.realloc(buf, res.bytes_read) catch buf[0..res.bytes_read];
+        }
+        return buf;
+    }
+
+    /// Determines whether a symlink inode should expose `FILE_ATTRIBUTE_DIRECTORY` on Windows:
+    /// checks `user.DOSATTRIB` DIRECTORY bit (0x10) first (set by Windows `mklink /D`), then falls back
+    /// to safely resolving the symlink target up to 8 hops (covers Linux `ln -s dir link`).
+    pub fn isSymlinkDirLocked(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        inode: ondisk.InodeItem,
+        xmeta: XattrMeta,
+        link_path: []const u8,
+        depth: usize,
+    ) bool {
+        if (xmeta.has_dos_attrib and (xmeta.dos_attrib & 0x10) != 0) return true;
+        if (depth >= 8 or inode.size == 0 or inode.size > 4096) return false;
+
+        const target = self.allocator.alloc(u8, @intCast(inode.size)) catch return false;
+        defer self.allocator.free(target);
+        const res = self.readInodeDataLocked(subvol_id, ino, inode, target, 0) catch return false;
+        const t_slice = target[0..res.bytes_read];
+        if (t_slice.len == 0) return false;
+
+        const resolved_path = if (t_slice[0] == '/')
+            self.allocator.dupe(u8, t_slice) catch return false
+        else blk: {
+            const parent = if (std.mem.lastIndexOfScalar(u8, link_path, '/')) |idx|
+                (if (idx == 0) "/" else link_path[0..idx])
+            else
+                "/";
+            break :blk (if (std.mem.eql(u8, parent, "/"))
+                std.fmt.allocPrint(self.allocator, "/{s}", .{t_slice})
+            else
+                std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ parent, t_slice })) catch return false;
+        };
+        defer self.allocator.free(resolved_path);
+
+        var r = self.resolvePathLocked(self.allocator, self.default_subvol, resolved_path) catch return false;
+        defer r.deinit(self.allocator);
+        if (r.item.isDir()) return true;
+        if (r.item.isSymlink()) {
+            const next_meta = self.queryXattrMetaByInoLocked(r.subvol_id, r.ino, r.is_empty_subvol_stub);
+            return self.isSymlinkDirLocked(r.subvol_id, r.ino, r.item, next_meta, resolved_path, depth + 1);
+        }
+        return false;
+    }
+
+    pub fn isSymlinkDirByIno(self: *FS, subvol_id: u64, ino: u64, link_path: []const u8) bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        const in = self.getInodeLocked(subvol_id, ino) catch return false;
+        if (!in.isSymlink()) return false;
+        const xmeta = self.queryXattrMetaByInoLocked(subvol_id, ino, false);
+        return self.isSymlinkDirLocked(subvol_id, ino, in, xmeta, link_path, 0);
     }
 
     pub fn ensureSpaceAllocatorLocked(self: *FS) !*alloc_mod.SpaceAllocator {
@@ -822,11 +1189,29 @@ pub const FS = struct {
 
     pub fn putSubvolLinkLocked(self: *FS, parent_subvol: u64, dir_id: u64, name: []const u8, child_subvol: u64) std.mem.Allocator.Error!void {
         const dup = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(dup);
         const lk: SubvolLinkKey = .{ .parent_subvol = parent_subvol, .dir_id = dir_id, .name = dup };
-        if (try self.subvol_links.fetchPut(self.allocator, lk, child_subvol)) |old| {
-            self.allocator.free(old.key.name);
+        const gop = self.subvol_links.getOrPut(self.allocator, lk) catch |err| {
+            self.allocator.free(dup);
+            return err;
+        };
+        if (gop.found_existing) {
+            self.allocator.free(dup);
+        } else {
+            gop.key_ptr.* = lk;
         }
+        gop.value_ptr.* = child_subvol;
+    }
+
+    /// No-fail subvol link insertion using pre-reserved capacity and caller-owned `name_dup` (allocated on `self.allocator`).
+    pub fn putSubvolLinkAssumeCapacityLocked(self: *FS, parent_subvol: u64, dir_id: u64, name_dup: []u8, child_subvol: u64) void {
+        const lk: SubvolLinkKey = .{ .parent_subvol = parent_subvol, .dir_id = dir_id, .name = name_dup };
+        const gop = self.subvol_links.getOrPutAssumeCapacity(lk);
+        if (gop.found_existing) {
+            self.allocator.free(name_dup);
+        } else {
+            gop.key_ptr.* = lk;
+        }
+        gop.value_ptr.* = child_subvol;
     }
 
     pub fn removeSubvolLinkLocked(self: *FS, parent_subvol: u64, dir_id: u64, name: []const u8) void {
@@ -865,7 +1250,11 @@ pub const FS = struct {
     }
 
     pub fn loadChunkTreeLocked(self: *FS) !void {
-        const root_node = try self.readNode(self.sb.chunk_root);
+        const chunk_exp: btree.NodeExpectation = .{
+            .level = self.sb.chunk_root_level,
+            .gen = if (self.sb.chunk_root_generation != 0) self.sb.chunk_root_generation else null,
+        };
+        const root_node = try self.readNodeExpected(self.sb.chunk_root, chunk_exp);
         defer root_node.release();
         self.chunk_tree_uuid = root_node.header.chunk_tree_uuid;
 
@@ -923,9 +1312,16 @@ pub const FS = struct {
                         .dir_id = rr.dirid,
                         .name = name_dup,
                     };
-                    if (try ctx.fs.subvol_links.fetchPut(ctx.fs.allocator, lk, item.key.objectid)) |old| {
-                        ctx.fs.allocator.free(old.key.name);
+                    const gop = ctx.fs.subvol_links.getOrPut(ctx.fs.allocator, lk) catch |err| {
+                        ctx.fs.allocator.free(name_dup);
+                        return err;
+                    };
+                    if (gop.found_existing) {
+                        ctx.fs.allocator.free(name_dup);
+                    } else {
+                        gop.key_ptr.* = lk;
                     }
+                    gop.value_ptr.* = item.key.objectid;
                     return;
                 }
                 if (item.key.key_type != c.root_item_key) return;
@@ -989,9 +1385,73 @@ pub const FS = struct {
         try quota_ops.loadQuotaTreeLocked(self);
     }
 
-    /// Loads an immutable zero-copy BlockNode by logical address (caller MUST call `node.release()`).
+    /// Resolves authoritative `(level, gen)` expectations for a known root block address.
+    pub fn rootExpectationForBytenr(self: *const FS, root_bytenr: u64) btree.NodeExpectation {
+        if (root_bytenr == 0) return .{};
+        if (root_bytenr == self.sb.root) {
+            return .{
+                .level = self.sb.root_level,
+                .gen = if (self.sb.generation != 0) self.sb.generation else null,
+            };
+        }
+        if (root_bytenr == self.sb.chunk_root) {
+            return .{
+                .level = self.sb.chunk_root_level,
+                .gen = if (self.sb.chunk_root_generation != 0) self.sb.chunk_root_generation else null,
+            };
+        }
+        if (self.sb.log_root != 0 and root_bytenr == self.sb.log_root) {
+            return .{
+                .level = self.sb.log_root_level,
+                .gen = if (self.sb.log_root_transid != 0) self.sb.log_root_transid else null,
+            };
+        }
+        const roots = [_]ondisk.RootItem{
+            self.extent_root,
+            self.dev_root,
+            self.csum_root,
+            self.quota_root,
+            self.free_space_root,
+            self.block_group_root,
+            self.uuid_root,
+            self.raid_stripe_root,
+        };
+        for (roots) |ri| {
+            if (ri.bytenr == root_bytenr) {
+                return .{
+                    .level = ri.level,
+                    .gen = if (ri.generation != 0) ri.generation else null,
+                };
+            }
+        }
+        var sv_it = self.subvols.valueIterator();
+        while (sv_it.next()) |ri| {
+            if (ri.bytenr == root_bytenr) {
+                return .{
+                    .level = ri.level,
+                    .gen = if (ri.generation != 0) ri.generation else null,
+                };
+            }
+        }
+        return .{};
+    }
+
+    /// Loads an immutable zero-copy BlockNode by logical address without authoritative generation constraint
+    /// (caller MUST call `node.release()`). Does NOT perform mirror self-healing since no expected generation is bound.
     pub fn readNode(self: *FS, logical: u64) !*btree.BlockNode {
-        if (self.node_cache.get(logical)) |cached| return cached;
+        return self.readNodeExpected(logical, .{});
+    }
+
+    /// Loads an immutable zero-copy BlockNode and enforces authoritative `(level, gen, first_key)` expectations
+    /// on both cache hits and disk reads (ZIG-META-REPLICA). Only performs mirror self-healing when `exp.gen != null`.
+    pub fn readNodeExpected(self: *FS, logical: u64, exp: btree.NodeExpectation) !*btree.BlockNode {
+        if (self.node_cache.get(logical)) |cached| {
+            if (cached.validateExpectation(exp)) {
+                return cached;
+            } else |_| {
+                cached.release();
+            }
+        }
 
         const blk = try btree.BlockNode.allocRaw(self.allocator, self.sb.nodesize);
         errdefer blk.release();
@@ -1001,17 +1461,20 @@ pub const FS = struct {
             csum_type: u16,
             meta_uuid: [16]u8,
             logical: u64,
+            exp: btree.NodeExpectation,
 
             fn validate(ctx: @This(), _: usize, _: []const u8) anyerror!void {
                 try ctx.blk.validateInPlace(ctx.csum_type, ctx.meta_uuid, ctx.logical);
+                try ctx.blk.validateExpectation(ctx.exp);
             }
         };
-        try self.chunks.readLogical(self.devicePool(), logical, blk.rawBufMut(), ValCtx{
+        try self.chunks.readLogicalOpt(self.devicePool(), logical, blk.rawBufMut(), ValCtx{
             .blk = blk,
             .csum_type = self.sb.csum_type,
             .meta_uuid = self.sb.effectiveMetadataUuid(),
             .logical = logical,
-        }, ValCtx.validate);
+            .exp = exp,
+        }, ValCtx.validate, exp.gen != null);
 
         self.node_cache.put(logical, blk) catch {};
         return blk;
@@ -1019,8 +1482,10 @@ pub const FS = struct {
 
     pub fn search(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?SearchHit {
         var cur = root_bytenr;
-        while (true) {
-            const node = try self.readNode(cur);
+        var exp = self.rootExpectationForBytenr(root_bytenr);
+        var depth: u8 = 0;
+        while (depth < c.max_level) : (depth += 1) {
+            const node = try self.readNodeExpected(cur, exp);
             if (node.header.level == 0) {
                 const idx = node.lowerBoundItems(target);
                 if (idx < node.header.nritems) {
@@ -1036,16 +1501,24 @@ pub const FS = struct {
             if (node.header.nritems == 0) return null;
             const ub = node.upperBoundKeyPtrs(target);
             if (ub == 0) return null;
-            cur = node.keyPtr(ub - 1).blockptr;
+            const kp = node.keyPtr(ub - 1);
+            cur = kp.blockptr;
+            exp = .{
+                .level = node.header.level - 1,
+                .gen = kp.generation,
+                .first_key = kp.key,
+            };
         }
+        return btree.TreeError.CorruptTreeBlock;
     }
 
     pub fn searchLower(self: *FS, root_bytenr: u64, target: ondisk.DiskKey) !?SearchHit {
-        return self.searchLowerNode(root_bytenr, target);
+        return self.searchLowerNode(root_bytenr, target, self.rootExpectationForBytenr(root_bytenr), 0);
     }
 
-    fn searchLowerNode(self: *FS, bytenr: u64, target: ondisk.DiskKey) anyerror!?SearchHit {
-        const node = try self.readNode(bytenr);
+    fn searchLowerNode(self: *FS, bytenr: u64, target: ondisk.DiskKey, exp: btree.NodeExpectation, depth: u8) anyerror!?SearchHit {
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
+        const node = try self.readNodeExpected(bytenr, exp);
         if (node.header.level == 0) {
             const ub = node.upperBoundItems(target);
             if (ub == 0) {
@@ -1062,7 +1535,13 @@ pub const FS = struct {
         var i: usize = ub;
         while (i > 0) {
             i -= 1;
-            if (try self.searchLowerNode(node.keyPtr(i).blockptr, target)) |hit| return hit;
+            const kp = node.keyPtr(i);
+            const child_exp: btree.NodeExpectation = .{
+                .level = node.header.level - 1,
+                .gen = kp.generation,
+                .first_key = kp.key,
+            };
+            if (try self.searchLowerNode(kp.blockptr, target, child_exp, depth + 1)) |hit| return hit;
         }
         return null;
     }
@@ -1075,7 +1554,7 @@ pub const FS = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
-        self.scanRangeNode(root_bytenr, min_key, max_key, ctx, callback) catch |err| {
+        self.scanRangeNode(root_bytenr, min_key, max_key, self.rootExpectationForBytenr(root_bytenr), 0, ctx, callback) catch |err| {
             if (err == ScanError.StopScan) return;
             return err;
         };
@@ -1086,10 +1565,13 @@ pub const FS = struct {
         bytenr: u64,
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
+        exp: btree.NodeExpectation,
+        depth: u8,
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
-        const node = try self.readNode(bytenr);
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
+        const node = try self.readNodeExpected(bytenr, exp);
         defer node.release();
         if (node.header.level == 0) {
             const start = node.lowerBoundItems(min_key);
@@ -1106,7 +1588,12 @@ pub const FS = struct {
         for (start..node.header.nritems) |i| {
             const kp = node.keyPtr(i);
             if (kp.key.order(max_key) == .gt) return ScanError.StopScan;
-            try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+            const child_exp: btree.NodeExpectation = .{
+                .level = node.header.level - 1,
+                .gen = kp.generation,
+                .first_key = kp.key,
+            };
+            try self.scanRangeNode(kp.blockptr, min_key, max_key, child_exp, depth + 1, ctx, callback);
         }
     }
 
@@ -1116,14 +1603,32 @@ pub const FS = struct {
         visited: *std.AutoHashMapUnmanaged(u64, void),
         count: *usize,
     ) anyerror!void {
+        return self.walkTreeBlocksRec(bytenr, self.rootExpectationForBytenr(bytenr), 0, visited, count);
+    }
+
+    fn walkTreeBlocksRec(
+        self: *FS,
+        bytenr: u64,
+        exp: btree.NodeExpectation,
+        depth: u8,
+        visited: *std.AutoHashMapUnmanaged(u64, void),
+        count: *usize,
+    ) anyerror!void {
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
         if (visited.contains(bytenr)) return;
-        const node = try self.readNode(bytenr);
+        const node = try self.readNodeExpected(bytenr, exp);
         defer node.release();
         try visited.put(self.allocator, bytenr, {});
         count.* += 1;
         if (node.header.level > 0) {
             for (0..node.header.nritems) |i| {
-                try self.walkTreeBlocks(node.keyPtr(i).blockptr, visited, count);
+                const kp = node.keyPtr(i);
+                const child_exp: btree.NodeExpectation = .{
+                    .level = node.header.level - 1,
+                    .gen = kp.generation,
+                    .first_key = kp.key,
+                };
+                try self.walkTreeBlocksRec(kp.blockptr, child_exp, depth + 1, visited, count);
             }
         }
     }
@@ -1174,6 +1679,7 @@ pub const FS = struct {
             out.appendAssumeCapacity(.{
                 .name = name_dup,
                 .stat = statInfoFromInode(e.subvol_id, e.ino, in),
+                .xattr_meta = self.queryXattrMetaByInoLocked(e.subvol_id, e.ino, e.ino == c.empty_subvol_dir_objectid),
             });
         }
         return out.toOwnedSlice(allocator);
@@ -1442,10 +1948,8 @@ pub const FS = struct {
                             if (fe.compression != c.compress_none) {
                                 const plain = try compress.decompressExtent(self.allocator, fe.compression, fe.inline_data, @intCast(fe.ram_bytes), @intCast(sector_size));
                                 defer self.allocator.free(plain);
-                                if (in_ext_off < plain.len) {
-                                    const take = @min(out.len, plain.len - @as(usize, @intCast(in_ext_off)));
-                                    @memcpy(out[0..take], plain[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
-                                }
+                                if (plain.len != fe.ram_bytes or in_ext_off + out.len > plain.len) return FsError.CorruptFilesystem;
+                                @memcpy(out, plain[@intCast(in_ext_off) .. @intCast(in_ext_off + out.len)]);
                             } else if (in_ext_off < fe.inline_data.len) {
                                 const take = @min(out.len, fe.inline_data.len - @as(usize, @intCast(in_ext_off)));
                                 @memcpy(out[0..take], fe.inline_data[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
@@ -1459,11 +1963,8 @@ pub const FS = struct {
                                 defer comp_blk.release();
                                 const plain = comp_blk.data();
                                 const s_start = fe.offset + in_ext_off;
-                                if (s_start < plain.len) {
-                                    const s_end = @min(s_start + out.len, plain.len);
-                                    const take: usize = @intCast(s_end - s_start);
-                                    @memcpy(out[0..take], plain[@intCast(s_start)..@intCast(s_end)]);
-                                }
+                                if (plain.len != fe.ram_bytes or s_start + out.len > plain.len) return FsError.CorruptFilesystem;
+                                @memcpy(out, plain[@intCast(s_start) .. @intCast(s_start + out.len)]);
                                 return;
                             }
                             const logical_start = fe.disk_bytenr + fe.offset + in_ext_off;
@@ -1558,10 +2059,8 @@ pub const FS = struct {
                     if (fe.compression != c.compress_none) {
                         const plain = try compress.decompressExtent(self.allocator, fe.compression, fe.inline_data, @intCast(fe.ram_bytes), @intCast(sector_size));
                         defer self.allocator.free(plain);
-                        if (in_ext_off < plain.len) {
-                            const take = @min(dst_slice.len, plain.len - @as(usize, @intCast(in_ext_off)));
-                            @memcpy(dst_slice[0..take], plain[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
-                        }
+                        if (plain.len != fe.ram_bytes or in_ext_off + dst_slice.len > plain.len) return FsError.CorruptFilesystem;
+                        @memcpy(dst_slice, plain[@intCast(in_ext_off) .. @intCast(in_ext_off + dst_slice.len)]);
                     } else if (in_ext_off < fe.inline_data.len) {
                         const take = @min(dst_slice.len, fe.inline_data.len - @as(usize, @intCast(in_ext_off)));
                         @memcpy(dst_slice[0..take], fe.inline_data[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
@@ -1574,11 +2073,8 @@ pub const FS = struct {
                         defer comp_blk.release();
                         const plain = comp_blk.data();
                         const s_start = fe.offset + in_ext_off;
-                        if (s_start < plain.len) {
-                            const s_end = @min(s_start + in_ext_len, plain.len);
-                            const take: usize = @intCast(s_end - s_start);
-                            @memcpy(dst_slice[0..take], plain[@intCast(s_start)..@intCast(s_end)]);
-                        }
+                        if (plain.len != fe.ram_bytes or s_start + in_ext_len > plain.len) return FsError.CorruptFilesystem;
+                        @memcpy(dst_slice, plain[@intCast(s_start) .. @intCast(s_start + in_ext_len)]);
                     } else {
                         const logical_start = fe.disk_bytenr + fe.offset + in_ext_off;
                         const logical_end = logical_start + in_ext_len;
@@ -1617,6 +2113,7 @@ pub const FS = struct {
             self.sb.sectorsize,
         );
         defer self.allocator.free(plain);
+        if (plain.len != fe.ram_bytes) return FsError.CorruptFilesystem;
 
         const blk = try cache.CompBlock.createFromSlice(self.allocator, plain);
         self.comp_cache.put(key, blk) catch {};
@@ -1645,6 +2142,15 @@ pub const FS = struct {
 
         const delta = logical - item_start;
         const avail = (item_start + item_len) - logical;
+        const take_len = @min(rem_len, avail);
+        // For legacy header entries, validate every stride resolves to an existing member device within bounds.
+        if (se.legacy_header) {
+            for (se.strides) |st| {
+                const slot = self.getDeviceSlot(st.devid) orelse return FsError.Unsupported;
+                const end_phys = std.math.add(u64, st.physical, delta + take_len) catch return FsError.Unsupported;
+                if (end_phys > slot.dev.size()) return FsError.Unsupported;
+            }
+        }
         var seg: chunk.SegmentMapping = .{
             .count = se.strides.len,
             .length = @min(rem_len, avail),
@@ -2242,6 +2748,239 @@ pub const FS = struct {
         const m = @as(u64, self.sb.sectorsize) - 1;
         const half_leaf: u64 = (@as(u64, self.sb.nodesize) - c.header_size) / 2 - c.file_extent_inline_offset - c.item_size - 64;
         return @min(@min(m, 2048), half_leaf);
+    }
+
+    /// Zero-allocation summary of `user.DOSATTRIB` and NT EA total size (`sum(5 + EaNameLen + EaValLen)`)
+    /// for `(subvol_id, ino)`. Caller holds `self.lock`.
+    pub fn queryXattrMetaByInoLocked(self: *FS, subvol_id: u64, ino: u64, is_stub: bool) XattrMeta {
+        if (is_stub) return .{};
+        const ri = self.subvols.get(subvol_id) orelse return .{};
+        const Ctx = struct {
+            meta: XattrMeta = .{},
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                var pos: usize = 0;
+                while (pos + c.dir_item_hdr_size <= item.data.len) {
+                    const data_len = std.mem.readInt(u16, item.data[pos + 25 ..][0..2], .little);
+                    const name_len = std.mem.readInt(u16, item.data[pos + 27 ..][0..2], .little);
+                    const end = pos + c.dir_item_hdr_size + @as(usize, name_len) + @as(usize, data_len);
+                    if (end > item.data.len) break;
+                    const name = item.data[pos + c.dir_item_hdr_size .. pos + c.dir_item_hdr_size + name_len];
+                    const val = item.data[pos + c.dir_item_hdr_size + name_len .. end];
+                    pos = end;
+                    if (std.ascii.eqlIgnoreCase(name, "user.DOSATTRIB")) {
+                        if (parseDosAttrib(val)) |dos| {
+                            ctx.meta.has_dos_attrib = true;
+                            ctx.meta.dos_attrib = dos;
+                        }
+                    } else if (name.len > 9 and std.ascii.eqlIgnoreCase(name[0..9], "user.ads.")) {
+                        // Named streams (`user.ads.*`) are internal ADS backing store; never count in NT EA size.
+                    } else if (std.mem.startsWith(u8, name, "user.") and name.len > 5) {
+                        const ea_name_len = name.len - 5;
+                        if (ea_name_len <= 255 and val.len <= 65535) {
+                            ctx.meta.ea_size +|= @intCast(5 + ea_name_len + val.len);
+                        }
+                    }
+                }
+            }
+        };
+        var ctx: Ctx = .{};
+        self.scanRange(
+            ri.bytenr,
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = 0 },
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
+            &ctx,
+            Ctx.onItem,
+        ) catch return .{};
+        return ctx.meta;
+    }
+
+    pub fn queryXattrMetaByIno(self: *FS, subvol_id: u64, ino: u64, is_stub: bool) XattrMeta {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        return self.queryXattrMetaByInoLocked(subvol_id, ino, is_stub);
+    }
+
+    /// Lists all extended attributes `(name, value)` on `(subvol_id, ino)` sorted by name.
+    pub fn listXattrsWithValuesByIno(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, ino: u64, is_stub: bool) ![]XattrEntry {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) return try allocator.alloc(XattrEntry, 0);
+
+        const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
+        var out: std.ArrayList(XattrEntry) = .empty;
+        errdefer {
+            for (out.items) |*e| e.deinit(allocator);
+            out.deinit(allocator);
+        }
+
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            list: *std.ArrayList(XattrEntry),
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                const dis = try ondisk.DirItem.parseAll(ctx.alloc, item.data);
+                defer ctx.alloc.free(dis);
+                for (dis) |di| {
+                    const n_dup = try ctx.alloc.dupe(u8, di.name);
+                    errdefer ctx.alloc.free(n_dup);
+                    const v_dup = try ctx.alloc.dupe(u8, di.data);
+                    try ctx.list.append(ctx.alloc, .{ .name = n_dup, .value = v_dup });
+                }
+            }
+        };
+        var ctx: Ctx = .{ .alloc = allocator, .list = &out };
+        try self.scanRange(
+            ri.bytenr,
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = 0 },
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
+            &ctx,
+            Ctx.onItem,
+        );
+        std.mem.sort(XattrEntry, out.items, {}, struct {
+            fn lt(_: void, a: XattrEntry, b: XattrEntry) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lt);
+        return out.toOwnedSlice(allocator);
+    }
+
+    pub fn getXattrByIno(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, ino: u64, is_stub: bool, name: []const u8) ![]u8 {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        if (is_stub) return FsError.NotFound;
+
+        const ri = self.subvols.get(subvol_id) orelse return FsError.NotFound;
+        const xkey: ondisk.DiskKey = .{
+            .objectid = ino,
+            .key_type = c.xattr_item_key,
+            .offset = csum.nameHash(name),
+        };
+        const hit = (try self.search(ri.bytenr, xkey)) orelse return FsError.NotFound;
+        defer hit.deinit();
+        const dis = try ondisk.DirItem.parseAll(allocator, hit.data);
+        defer allocator.free(dis);
+        for (dis) |di| {
+            if (std.mem.eql(u8, di.name, name)) {
+                return try allocator.dupe(u8, di.data);
+            }
+        }
+        return FsError.NotFound;
+    }
+
+    pub fn setVolumeLabel(self: *FS, new_label: []const u8) !void {
+        return subvol_ops.setVolumeLabel(self, new_label);
+    }
+
+    pub fn setXattrByIno(self: *FS, subvol_id: u64, ino: u64, name: []const u8, value: []const u8) !void {
+        return write_ops.setXattrByIno(self, subvol_id, ino, name, value);
+    }
+
+    pub fn removeXattrByIno(self: *FS, subvol_id: u64, ino: u64, name: []const u8) !bool {
+        return write_ops.removeXattrByIno(self, subvol_id, ino, name);
+    }
+
+    pub fn createInodeFull(
+        self: *FS,
+        target_path: []const u8,
+        mode: u32,
+        is_dir: bool,
+        dos_attrib: ?u32,
+        ea_ops: []const write_ops.EaOp,
+        acl_bytes: ?[]const u8,
+    ) !write_ops.CreateFullResult {
+        return write_ops.createInodeFull(self, target_path, mode, is_dir, dos_attrib, ea_ops, acl_bytes);
+    }
+
+    pub fn createSymlinkFull(
+        self: *FS,
+        target_path: []const u8,
+        symlink_target: []const u8,
+        is_dir_symlink: bool,
+        dos_attrib: ?u32,
+        acl_bytes: ?[]const u8,
+    ) !write_ops.CreateFullResult {
+        return write_ops.createSymlinkFull(self, target_path, symlink_target, is_dir_symlink, dos_attrib, acl_bytes);
+    }
+
+    pub fn overwriteInodeFull(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        new_perm: ?u32,
+        dos_attrib: ?u32,
+        ea_ops: ?[]const write_ops.EaOp,
+    ) !write_ops.SetBasicWithDosResult {
+        return write_ops.overwriteInodeFull(self, subvol_id, ino, new_perm, dos_attrib, ea_ops);
+    }
+
+    pub fn convertInodeToSymlink(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        link_path: []const u8,
+        target: []const u8,
+        mark_dir_symlink: bool,
+    ) !XattrMeta {
+        return write_ops.convertInodeToSymlink(self, subvol_id, ino, link_path, target, mark_dir_symlink);
+    }
+
+    pub fn clearSymlinkReparse(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        link_path: []const u8,
+        restore_as_dir: bool,
+    ) !XattrMeta {
+        return write_ops.clearSymlinkReparse(self, subvol_id, ino, link_path, restore_as_dir);
+    }
+
+    pub fn unlinkPathKeepOrphan(self: *FS, p: []const u8, keep_orphan_if_last_link: bool) !write_ops.UnlinkResult {
+        return write_ops.unlinkPathKeepOrphan(self, p, keep_orphan_if_last_link);
+    }
+
+    pub fn unlinkPathKeepOrphanExpected(
+        self: *FS,
+        p: []const u8,
+        expected_subvol: ?u64,
+        expected_ino: ?u64,
+        keep_orphan_if_last_link: bool,
+    ) !write_ops.UnlinkResult {
+        return write_ops.unlinkPathKeepOrphanExpected(self, p, expected_subvol, expected_ino, keep_orphan_if_last_link);
+    }
+
+    pub fn purgeOrphanInode(self: *FS, subvol_id: u64, ino: u64) !void {
+        return write_ops.purgeOrphanInode(self, subvol_id, ino);
+    }
+
+    pub fn renameKeepOrphan(self: *FS, old_path: []const u8, new_path: []const u8, keep_victim_orphan: bool) !write_ops.RenameOrphanResult {
+        return write_ops.renameKeepOrphan(self, old_path, new_path, keep_victim_orphan);
+    }
+
+    pub fn renameKeepOrphanExpected(
+        self: *FS,
+        old_path: []const u8,
+        new_path: []const u8,
+        expected_src_sv: ?u64,
+        expected_src_ino: ?u64,
+        keep_victim_orphan: bool,
+    ) !write_ops.RenameOrphanResult {
+        return write_ops.renameKeepOrphanExpected(self, old_path, new_path, expected_src_sv, expected_src_ino, keep_victim_orphan);
+    }
+
+    pub fn applyEaBatchByIno(self: *FS, subvol_id: u64, ino: u64, ops: []const write_ops.EaOp) !XattrMeta {
+        return write_ops.applyEaBatchByIno(self, subvol_id, ino, ops);
+    }
+
+    pub fn setBasicWithDosAttribByIno(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        atime: ?ondisk.Timespec,
+        mtime: ?ondisk.Timespec,
+        ctime: ?ondisk.Timespec,
+        new_perm: ?u32,
+        dos_attrib_update: ?u32,
+    ) !write_ops.SetBasicWithDosResult {
+        return write_ops.setBasicWithDosAttribByIno(self, subvol_id, ino, atime, mtime, ctime, new_perm, dos_attrib_update);
     }
 
     // --- Extended Attribute Read Operations ---

@@ -7,11 +7,18 @@ pub const TreeError = error{
     TooShort,
     BytenrMismatch,
     FsidMismatch,
+    GenerationMismatch,
     CorruptTreeBlock,
     NodeOverflow,
     UnsupportedCsumType,
     ChecksumMismatch,
     OutOfMemory,
+};
+
+pub const NodeExpectation = struct {
+    level: ?u8 = null,
+    gen: ?u64 = null,
+    first_key: ?ondisk.DiskKey = null,
 };
 
 /// Borrowed read-only leaf item view backed directly by a BlockNode's raw nodesize buffer (zero copies).
@@ -81,6 +88,7 @@ pub const BlockNode = struct {
             error.ChecksumMismatch => return TreeError.ChecksumMismatch,
         };
         const hdr = ondisk.Header.parse(raw) catch return TreeError.TooShort;
+        if (hdr.level >= c.max_level) return TreeError.CorruptTreeBlock;
         if (expected_bytenr != 0 and hdr.bytenr != expected_bytenr) return TreeError.BytenrMismatch;
         if (!std.mem.eql(u8, &hdr.fsid, &expected_uuid)) return TreeError.FsidMismatch;
 
@@ -102,6 +110,22 @@ pub const BlockNode = struct {
             if (ptrs_end > node_size) return TreeError.CorruptTreeBlock;
         }
         self.header = hdr;
+    }
+
+    pub fn validateExpectation(self: *const BlockNode, exp: NodeExpectation) TreeError!void {
+        if (self.header.level >= c.max_level) return TreeError.CorruptTreeBlock;
+        if (exp.level) |el| {
+            if (self.header.level != el) return TreeError.CorruptTreeBlock;
+        }
+        if (exp.gen) |eg| {
+            if (self.header.generation != eg) return TreeError.GenerationMismatch;
+        }
+        if (exp.first_key) |ek| {
+            if (self.header.nritems > 0) {
+                const fk = if (self.header.level == 0) self.itemKey(0) else self.keyPtr(0).key;
+                if (!fk.eql(ek)) return TreeError.CorruptTreeBlock;
+            }
+        }
     }
 
     pub inline fn itemCount(self: *const BlockNode) usize {

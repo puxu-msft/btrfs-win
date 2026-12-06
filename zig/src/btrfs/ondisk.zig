@@ -1084,9 +1084,11 @@ pub const RaidStride = struct {
     physical: u64 = 0,
 };
 
-/// btrfs_stripe_extent (8B header + N * 16B RaidStride) matching Linux 6.7+ uapi/linux/btrfs_tree.h.
+/// btrfs_stripe_extent: Linux 6.18 UAPI headerless `N * 16B btrfs_raid_stride` wire layout.
+/// Reader also accepts validated legacy btrfs-progs v6.6.3 `8B header + N * 16B` layout (marked `legacy_header = true`).
 pub const StripeExtent = struct {
     encoding: u8 = 0,
+    legacy_header: bool = false,
     strides: []RaidStride = &.{},
 
     pub fn deinit(self: *StripeExtent, allocator: std.mem.Allocator) void {
@@ -1095,30 +1097,52 @@ pub const StripeExtent = struct {
     }
 
     pub fn parse(allocator: std.mem.Allocator, b: []const u8) ParseError!StripeExtent {
-        if (b.len < c.raid_stripe_hdr_size) return ParseError.TooShort;
-        const payload = b.len - c.raid_stripe_hdr_size;
-        if (payload % c.raid_stride_size != 0) return ParseError.TooShort;
-        const count = payload / c.raid_stride_size;
-        const strides = try allocator.alloc(RaidStride, count);
-        for (0..count) |i| {
-            const off = c.raid_stripe_hdr_size + i * c.raid_stride_size;
-            strides[i] = .{
-                .devid = std.mem.readInt(u64, b[off..][0..8], .little),
-                .physical = std.mem.readInt(u64, b[off + 8 ..][0..8], .little),
+        if (b.len >= c.raid_stride_size and (b.len % c.raid_stride_size) == 0) {
+            // Modern Linux 6.18 UAPI headerless layout: N * 16B {le64 devid, le64 physical}.
+            const count = b.len / c.raid_stride_size;
+            const strides = try allocator.alloc(RaidStride, count);
+            for (0..count) |i| {
+                const off = i * c.raid_stride_size;
+                strides[i] = .{
+                    .devid = std.mem.readInt(u64, b[off..][0..8], .little),
+                    .physical = std.mem.readInt(u64, b[off + 8 ..][0..8], .little),
+                };
+            }
+            return .{
+                .encoding = 0,
+                .legacy_header = false,
+                .strides = strides,
             };
         }
-        return .{
-            .encoding = b[0],
-            .strides = strides,
-        };
+        // Validated legacy v6.6.3 8B-header fallback: encoding <= 7, 7 reserved zero bytes, followed by N * 16B.
+        if (b.len >= c.raid_stripe_hdr_size + c.raid_stride_size and
+            (b.len - c.raid_stripe_hdr_size) % c.raid_stride_size == 0 and
+            b[0] <= 7 and std.mem.allEqual(u8, b[1..c.raid_stripe_hdr_size], 0))
+        {
+            const payload = b.len - c.raid_stripe_hdr_size;
+            const count = payload / c.raid_stride_size;
+            const strides = try allocator.alloc(RaidStride, count);
+            for (0..count) |i| {
+                const off = c.raid_stripe_hdr_size + i * c.raid_stride_size;
+                strides[i] = .{
+                    .devid = std.mem.readInt(u64, b[off..][0..8], .little),
+                    .physical = std.mem.readInt(u64, b[off + 8 ..][0..8], .little),
+                };
+            }
+            return .{
+                .encoding = b[0],
+                .legacy_header = true,
+                .strides = strides,
+            };
+        }
+        return ParseError.TooShort;
     }
 
+    /// Always marshals in the modern Linux 6.18 UAPI headerless `16 * N` wire format.
     pub fn marshal(self: StripeExtent, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        const out = try allocator.alloc(u8, c.raid_stripe_hdr_size + self.strides.len * c.raid_stride_size);
-        @memset(out[0..c.raid_stripe_hdr_size], 0);
-        out[0] = self.encoding;
+        const out = try allocator.alloc(u8, self.strides.len * c.raid_stride_size);
         for (self.strides, 0..) |st, i| {
-            const off = c.raid_stripe_hdr_size + i * c.raid_stride_size;
+            const off = i * c.raid_stride_size;
             std.mem.writeInt(u64, out[off..][0..8], st.devid, .little);
             std.mem.writeInt(u64, out[off + 8 ..][0..8], st.physical, .little);
         }

@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const vhdx = @import("vhdx.zig");
+const partition = @import("partition.zig");
 
 pub const default_sector_size: usize = 512;
 
@@ -10,6 +11,9 @@ pub const Error = error{
     IoFailed,
     OpenFailed,
     InvalidPath,
+    PartitionNotFound,
+    MultipleBtrfsPartitions,
+    InvalidPartitionTable,
     OutOfMemory,
 };
 
@@ -373,14 +377,16 @@ pub fn splitDevicePaths(allocator: std.mem.Allocator, spec: []const u8) Error![]
     return list.toOwnedSlice(allocator) catch return Error.OutOfMemory;
 }
 
-/// Manages a set of opened block devices (supports single-device paths or comma-separated multi-device specs).
+/// Manages a set of opened block devices (supports single-device paths or comma-separated multi-device specs,
+/// plus optional transparent MBR/GPT partition slicing via `part_num`).
 pub const OpenedDeviceSet = struct {
     allocator: std.mem.Allocator,
     holders: []OpenedDevice,
+    slices: []?partition.PartitionSliceDevice,
     devs: []Device,
 
     pub fn openSpec(allocator: std.mem.Allocator, spec: []const u8, read_only: bool) Error!OpenedDeviceSet {
-        return openSpecWithVhdxOptions(allocator, spec, read_only, .{});
+        return openSpecWithOptions(allocator, spec, read_only, .{}, 0);
     }
 
     pub fn openSpecWithVhdxOptions(
@@ -389,13 +395,23 @@ pub const OpenedDeviceSet = struct {
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) Error!OpenedDeviceSet {
+        return openSpecWithOptions(allocator, spec, read_only, vhdx_opts, 0);
+    }
+
+    pub fn openSpecWithOptions(
+        allocator: std.mem.Allocator,
+        spec: []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+        part_num: u32,
+    ) Error!OpenedDeviceSet {
         const paths = try splitDevicePaths(allocator, spec);
         defer allocator.free(paths);
-        return openPathsWithVhdxOptions(allocator, paths, read_only, vhdx_opts);
+        return openPathsWithOptions(allocator, paths, read_only, vhdx_opts, part_num);
     }
 
     pub fn openPaths(allocator: std.mem.Allocator, paths: []const []const u8, read_only: bool) Error!OpenedDeviceSet {
-        return openPathsWithVhdxOptions(allocator, paths, read_only, .{});
+        return openPathsWithOptions(allocator, paths, read_only, .{}, 0);
     }
 
     pub fn openPathsWithVhdxOptions(
@@ -404,9 +420,23 @@ pub const OpenedDeviceSet = struct {
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) Error!OpenedDeviceSet {
+        return openPathsWithOptions(allocator, paths, read_only, vhdx_opts, 0);
+    }
+
+    pub fn openPathsWithOptions(
+        allocator: std.mem.Allocator,
+        paths: []const []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+        part_num: u32,
+    ) Error!OpenedDeviceSet {
         if (paths.len == 0) return Error.InvalidPath;
         const holders = allocator.alloc(OpenedDevice, paths.len) catch return Error.OutOfMemory;
         errdefer allocator.free(holders);
+
+        const slices = allocator.alloc(?partition.PartitionSliceDevice, paths.len) catch return Error.OutOfMemory;
+        errdefer allocator.free(slices);
+        @memset(slices, null);
 
         var opened: usize = 0;
         errdefer {
@@ -418,12 +448,27 @@ pub const OpenedDeviceSet = struct {
         }
 
         const devs = allocator.alloc(Device, paths.len) catch return Error.OutOfMemory;
+        errdefer allocator.free(devs);
+
         for (holders, 0..) |*h, i| {
-            devs[i] = h.device();
+            const raw_dev = h.device();
+            const sel = partition.selectPartition(allocator, raw_dev, part_num) catch |err| switch (err) {
+                partition.PartitionError.PartitionNotFound => return Error.PartitionNotFound,
+                partition.PartitionError.MultipleBtrfsPartitions => return Error.MultipleBtrfsPartitions,
+                partition.PartitionError.InvalidPartitionTable => return Error.InvalidPartitionTable,
+                partition.PartitionError.OutOfMemory => return Error.OutOfMemory,
+            };
+            if (sel.sliced) {
+                slices[i] = try partition.PartitionSliceDevice.init(raw_dev, sel.offset_bytes, sel.length_bytes);
+                devs[i] = slices[i].?.device();
+            } else {
+                devs[i] = raw_dev;
+            }
         }
         return .{
             .allocator = allocator,
             .holders = holders,
+            .slices = slices,
             .devs = devs,
         };
     }
@@ -431,7 +476,7 @@ pub const OpenedDeviceSet = struct {
     /// Appends any additional sibling `.img` files in `scan_dir` that share the same Btrfs FSID
     /// (magic `_BHRfS_M` at 0x10040 and matching 16-byte FSID at 0x10020) not already opened.
     pub fn openSpecWithScanDir(allocator: std.mem.Allocator, io: std.Io, spec: []const u8, scan_dir: []const u8, read_only: bool) Error!OpenedDeviceSet {
-        return openSpecWithScanDirAndVhdxOptions(allocator, io, spec, scan_dir, read_only, .{});
+        return openSpecWithScanDirAndOptions(allocator, io, spec, scan_dir, read_only, .{}, 0);
     }
 
     pub fn openSpecWithScanDirAndVhdxOptions(
@@ -442,7 +487,19 @@ pub const OpenedDeviceSet = struct {
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) Error!OpenedDeviceSet {
-        if (scan_dir.len == 0) return openSpecWithVhdxOptions(allocator, spec, read_only, vhdx_opts);
+        return openSpecWithScanDirAndOptions(allocator, io, spec, scan_dir, read_only, vhdx_opts, 0);
+    }
+
+    pub fn openSpecWithScanDirAndOptions(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        spec: []const u8,
+        scan_dir: []const u8,
+        read_only: bool,
+        vhdx_opts: vhdx.VhdxOpenOptions,
+        part_num: u32,
+    ) Error!OpenedDeviceSet {
+        if (scan_dir.len == 0) return openSpecWithOptions(allocator, spec, read_only, vhdx_opts, part_num);
         const base_paths = try splitDevicePaths(allocator, spec);
         defer allocator.free(base_paths);
 
@@ -455,14 +512,17 @@ pub const OpenedDeviceSet = struct {
             all_paths.append(allocator, allocator.dupe(u8, p) catch return Error.OutOfMemory) catch return Error.OutOfMemory;
         }
 
-        // Probe first device's FSID at 0x10000
+        // Probe first device's FSID at 0x10000 (honoring partition slicing if applicable)
         var target_fsid: [16]u8 = undefined;
         var have_fsid = false;
         {
             var first = try OpenedDevice.open(allocator, base_paths[0], true);
             defer first.close();
+            const raw_d = first.device();
+            const sel = partition.selectPartition(allocator, raw_d, part_num) catch partition.SelectedSlice{};
+            const sb_base = if (sel.sliced) sel.offset_bytes else 0;
             var sb_hdr: [0x48]u8 = undefined;
-            if (first.device().readAt(&sb_hdr, 0x10000)) |_| {
+            if (raw_d.readAt(&sb_hdr, sb_base + 0x10000)) |_| {
                 if (std.mem.eql(u8, sb_hdr[0x40..0x48], "_BHRfS_M")) {
                     @memcpy(&target_fsid, sb_hdr[0x20..0x30]);
                     have_fsid = true;
@@ -516,7 +576,7 @@ pub const OpenedDeviceSet = struct {
         const slices = allocator.alloc([]const u8, all_paths.items.len) catch return Error.OutOfMemory;
         defer allocator.free(slices);
         for (all_paths.items, 0..) |p, i| slices[i] = p;
-        return openPathsWithVhdxOptions(allocator, slices, read_only, vhdx_opts);
+        return openPathsWithOptions(allocator, slices, read_only, vhdx_opts, part_num);
     }
 
     pub fn devices(self: *const OpenedDeviceSet) []const Device {
@@ -524,8 +584,9 @@ pub const OpenedDeviceSet = struct {
     }
 
     pub fn close(self: *OpenedDeviceSet) void {
-        for (self.holders) |*h| h.close();
         self.allocator.free(self.devs);
+        self.allocator.free(self.slices);
+        for (self.holders) |*h| h.close();
         self.allocator.free(self.holders);
     }
 };
@@ -553,6 +614,16 @@ const PosixFileDevice = struct {
         );
         if (std.os.linux.errno(rc) != .SUCCESS) return Error.OpenFailed;
         const fd: i32 = @intCast(rc);
+        if (!read_only) {
+            // ZIG-DEVICE-LEASE: acquire OS-level non-blocking exclusive write lease on the underlying inode.
+            const lock_ex: i32 = 2; // LOCK_EX
+            const lock_nb: i32 = 4; // LOCK_NB
+            const lock_rc = std.os.linux.flock(fd, lock_ex | lock_nb);
+            if (std.os.linux.errno(lock_rc) != .SUCCESS) {
+                _ = std.os.linux.close(fd);
+                return Error.OpenFailed;
+            }
+        }
         const end_rc = std.os.linux.lseek(fd, 0, std.os.linux.SEEK.END);
         if (std.os.linux.errno(end_rc) != .SUCCESS) {
             _ = std.os.linux.close(fd);
@@ -673,12 +744,15 @@ const WindowsFileDevice = struct {
 
         var access: DWORD = GENERIC_READ;
         if (!read_only) access |= GENERIC_WRITE;
-        const share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // ZIG-DEVICE-LEASE: RW open denies FILE_SHARE_WRITE so Windows enforces an OS-level
+        // single-writer lease by underlying file identity (blocking path aliases & other processes).
+        const main_share: DWORD = if (read_only) (FILE_SHARE_READ | FILE_SHARE_WRITE) else FILE_SHARE_READ;
+        const read_pool_share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
 
         const main_h = CreateFileW(
             wpath.ptr,
             access,
-            share,
+            main_share,
             null,
             OPEN_EXISTING,
             FILE_ATTRIBUTE_NORMAL,
@@ -705,7 +779,7 @@ const WindowsFileDevice = struct {
             const rh = CreateFileW(
                 wpath.ptr,
                 GENERIC_READ,
-                share,
+                read_pool_share,
                 null,
                 OPEN_EXISTING,
                 FILE_ATTRIBUTE_NORMAL,
@@ -913,7 +987,8 @@ const WindowsRawDeviceImpl = struct {
             access |= GENERIC_WRITE;
             flags |= FILE_FLAG_WRITE_THROUGH;
         }
-        const share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // ZIG-DEVICE-LEASE: RW raw open denies FILE_SHARE_WRITE to prevent concurrent writers.
+        const share: DWORD = if (read_only) (FILE_SHARE_READ | FILE_SHARE_WRITE) else FILE_SHARE_READ;
 
         const h = CreateFileW(wpath.ptr, access, share, null, OPEN_EXISTING, flags, null);
         if (h == INVALID_HANDLE_VALUE) {

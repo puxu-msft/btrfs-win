@@ -19,6 +19,9 @@ pub const BgState = struct {
     item: ondisk.BlockGroupItem,
     allocated: std.ArrayList(Interval) = .empty,
     pinned: std.ArrayList(Interval) = .empty,
+    /// Freed spans from prior async (`do_sync=false`) commits that must stay pinned until the next
+    /// device barrier confirms their publishing superblock is durable (ZIG-TX-ORDER).
+    pinned_awaiting_sync: std.ArrayList(Interval) = .empty,
     alloc_hint: u64 = 0,
     dirty: bool = false,
     ro_relocating: bool = false,
@@ -26,6 +29,7 @@ pub const BgState = struct {
     pub fn deinit(self: *BgState, allocator: std.mem.Allocator) void {
         self.allocated.deinit(allocator);
         self.pinned.deinit(allocator);
+        self.pinned_awaiting_sync.deinit(allocator);
     }
 };
 
@@ -253,10 +257,54 @@ pub const SpaceAllocator = struct {
         return self;
     }
 
-    /// Called after a transaction commits its Superblock: unpins freed spans and clears dirty flags.
-    pub fn onTxCommitted(self: *SpaceAllocator) void {
+    /// Called after a device barrier sync succeeds: any previously published superblocks are now durable,
+    /// so extents awaiting sync can be safely unpinned for future reuse (ZIG-TX-ORDER).
+    pub fn onDevicesSynced(self: *SpaceAllocator) void {
         for (self.groups.items) |bg| {
-            bg.pinned.clearRetainingCapacity();
+            bg.pinned_awaiting_sync.clearRetainingCapacity();
+        }
+    }
+
+    /// Called after a transaction commits its Superblock:
+    /// - When `sb_synced == true`, the new Superblock is durable, so all pinned spans can be unpinned immediately.
+    /// - When `sb_synced == false`, move current `pinned` into `pinned_awaiting_sync` (no-fail when pre-reserved)
+    ///   so future transactions cannot overwrite extents still referenced by the last durable Superblock!
+    pub fn preparePendingSyncPins(self: *SpaceAllocator) std.mem.Allocator.Error!void {
+        for (self.groups.items) |bg| {
+            if (bg.pinned.items.len > 0) {
+                try bg.pinned_awaiting_sync.ensureUnusedCapacity(self.allocator, bg.pinned.items.len);
+            }
+        }
+    }
+
+    pub fn onTxCommitted(self: *SpaceAllocator, sb_synced: bool) void {
+        for (self.groups.items) |bg| {
+            if (sb_synced) {
+                bg.pinned.clearRetainingCapacity();
+                bg.pinned_awaiting_sync.clearRetainingCapacity();
+            } else if (bg.pinned.items.len > 0) {
+                if (bg.pinned_awaiting_sync.items.len == 0) {
+                    const tmp = bg.pinned_awaiting_sync;
+                    bg.pinned_awaiting_sync = bg.pinned;
+                    bg.pinned = tmp;
+                } else {
+                    for (bg.pinned.items) |iv| {
+                        bg.pinned_awaiting_sync.appendAssumeCapacity(iv);
+                    }
+                    std.mem.sort(Interval, bg.pinned_awaiting_sync.items, {}, Interval.lessThan);
+                    var w: usize = 0;
+                    for (bg.pinned_awaiting_sync.items) |iv| {
+                        if (w == 0 or bg.pinned_awaiting_sync.items[w - 1].end < iv.start) {
+                            bg.pinned_awaiting_sync.items[w] = iv;
+                            w += 1;
+                        } else if (iv.end > bg.pinned_awaiting_sync.items[w - 1].end) {
+                            bg.pinned_awaiting_sync.items[w - 1].end = iv.end;
+                        }
+                    }
+                    bg.pinned_awaiting_sync.shrinkRetainingCapacity(w);
+                    bg.pinned.clearRetainingCapacity();
+                }
+            }
             bg.dirty = false;
         }
     }
@@ -396,15 +444,22 @@ pub const SpaceAllocator = struct {
             const hint = if (bg.alloc_hint >= bg_start and bg.alloc_hint < bg_end) bg.alloc_hint else bg_start;
 
             // Zero-allocation fast path when no intervals are pinned in this BG.
-            const found: ?u64 = if (bg.pinned.items.len == 0) blk: {
+            const has_pins = bg.pinned.items.len > 0 or bg.pinned_awaiting_sync.items.len > 0;
+            const found: ?u64 = if (!has_pins) blk: {
                 if (self.findGapInSlice(bg.allocated.items, hint, bg_end, length, alignment)) |addr| break :blk addr;
                 if (hint > bg_start) break :blk self.findGapInSlice(bg.allocated.items, bg_start, bg_end, length, alignment);
                 break :blk null;
             } else blk: {
-                const busy = try unionIntervals(self.allocator, bg.allocated.items, bg.pinned.items);
-                defer self.allocator.free(busy);
-                if (self.findGapInSlice(busy, hint, bg_end, length, alignment)) |addr| break :blk addr;
-                if (hint > bg_start) break :blk self.findGapInSlice(busy, bg_start, bg_end, length, alignment);
+                const busy1 = try unionIntervals(self.allocator, bg.allocated.items, bg.pinned.items);
+                defer self.allocator.free(busy1);
+                const busy = if (bg.pinned_awaiting_sync.items.len > 0)
+                    try unionIntervals(self.allocator, busy1, bg.pinned_awaiting_sync.items)
+                else
+                    null;
+                defer if (busy) |b| self.allocator.free(b);
+                const eff_busy = busy orelse busy1;
+                if (self.findGapInSlice(eff_busy, hint, bg_end, length, alignment)) |addr| break :blk addr;
+                if (hint > bg_start) break :blk self.findGapInSlice(eff_busy, bg_start, bg_end, length, alignment);
                 break :blk null;
             };
 

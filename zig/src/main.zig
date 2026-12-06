@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const bw = @import("btrfs_win");
 const blockdev = bw.blockdev;
+const partition = bw.partition;
 const vhdx = bw.vhdx;
 const defender = bw.defender;
 const btrfs = bw.btrfs;
@@ -26,6 +27,8 @@ const WinConsole = struct {
     }
 };
 
+var g_cli_part_num: u32 = 0;
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -46,7 +49,45 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const cmd = args[1];
-    const rest = args[2..];
+    const raw_rest = args[2..];
+
+    // Pre-extract `-part N` / `--part=N` for all volume-opening commands so every command
+    // (`inspect`, `ls`, `cat`, `verify`, `check`, `write`, `scrub`, `balance`, `discard`, `mount`, etc.)
+    // uniformly supports partition slicing regardless of flag position.
+    g_cli_part_num = 0;
+    var filtered_args: std.ArrayList([]const u8) = .empty;
+    defer filtered_args.deinit(allocator);
+    const accept_part = !std.mem.eql(u8, cmd, "mkfs") and !std.mem.eql(u8, cmd, "vhdx") and !std.mem.eql(u8, cmd, "defender");
+    if (accept_part) {
+        var ai: usize = 0;
+        while (ai < raw_rest.len) : (ai += 1) {
+            const a = raw_rest[ai];
+            if (isFlag(a, "part")) {
+                if (ai + 1 >= raw_rest.len) {
+                    try stderr.writeAll("error: -part requires a 1-based partition number\n");
+                    try stderr.flush();
+                    std.process.exit(2);
+                }
+                ai += 1;
+                g_cli_part_num = std.fmt.parseInt(u32, raw_rest[ai], 10) catch {
+                    try stderr.writeAll("error: invalid -part value\n");
+                    try stderr.flush();
+                    std.process.exit(2);
+                };
+            } else if (flagValueEq(a, "part")) |v| {
+                g_cli_part_num = std.fmt.parseInt(u32, v, 10) catch {
+                    try stderr.writeAll("error: invalid -part value\n");
+                    try stderr.flush();
+                    std.process.exit(2);
+                };
+            } else {
+                try filtered_args.append(allocator, a);
+            }
+        }
+    } else {
+        try filtered_args.appendSlice(allocator, raw_rest);
+    }
+    const rest = filtered_args.items;
 
     const result: anyerror!void = blk: {
         if (std.mem.eql(u8, cmd, "inspect")) {
@@ -57,6 +98,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdCat(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "verify")) {
             break :blk cmdVerify(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "check")) {
+            break :blk cmdCheck(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "write")) {
             break :blk cmdWrite(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "mkdir")) {
@@ -110,8 +153,13 @@ pub fn main(init: std.process.Init) !void {
 
     try stdout.flush();
     if (result) |_| {} else |err| {
-        try stderr.print("error: {s}\n", .{@errorName(err)});
-        try stderr.flush();
+        if (err == error.MultipleBtrfsPartitions) {
+            try stderr.writeAll("error: MultipleBtrfsPartitions: multiple Btrfs partitions found on disk; run `inspect -partitions <device>` and specify `-part N`\n");
+            try stderr.flush();
+        } else if (err != error.CheckRemainingErrors) {
+            try stderr.print("error: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+        }
         std.process.exit(1);
     }
 }
@@ -119,13 +167,15 @@ pub fn main(init: std.process.Init) !void {
 fn printUsage(w: *Io.Writer) !void {
     try w.writeAll(
         \\Usage: btrfs-win-zig <command> [args...]
-        \\  (<devices> accepts a single path or comma-separated multi-device list d1.img,d2.img,...)
+        \\  (<devices> accepts a single path or comma-separated multi-device list d1.img,d2.img,...; use -part N for GPT/MBR partition slicing)
         \\Commands:
-        \\  inspect [-scan-dir DIR] <devices>                    Show superblock, devices, chunks, block groups, and subvolumes
+        \\  inspect [-part N] [-scan-dir DIR] <devices>         Show superblock, devices, chunks, block groups, and subvolumes
+        \\  inspect -partitions <disk-or-image>                 Scan MBR/GPT partition table and probe Btrfs partitions
         \\  inspect -backends [<devices>]                       Show build backends and runtime CPU features
         \\  ls [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
         \\  cat [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
         \\  verify [-scan-dir DIR] <devices>                     Verify all tree blocks, checksums, and compressed extents
+        \\  check [-repair] [-data] [-scan-dir DIR] <devices>    Offline 7-dimension integrity check and lightweight repair
         \\  write [-compress none|zlib|zstd|lzo] [-nocow] [-scan-dir DIR] <devices> <path> [srcfile]
         \\  mkdir [-scan-dir DIR] <devices> <path>               Create directory
         \\  rm [-scan-dir DIR] <devices> <path>                  Remove file, symlink, or empty directory
@@ -148,7 +198,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  vhdx diff [-force] <parent.vhdx> <child.avhdx>       Create differencing VHDX child referencing parent
         \\  vhdx compact <file.vhdx>                             Reclaim holes and shrink physical VHDX size
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
-        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\
     );
 }
@@ -170,7 +220,7 @@ const OpenedVolume = struct {
         opts: btrfs.OpenOptions,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) !OpenedVolume {
-        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndVhdxOptions(allocator, io, spec, scan_dir, read_only, vhdx_opts);
+        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(allocator, io, spec, scan_dir, read_only, vhdx_opts, g_cli_part_num);
         errdefer dev_set.close();
         const fs = try btrfs.FS.openMulti(allocator, dev_set.devices(), opts);
         return .{ .dev_set = dev_set, .fs = fs };
@@ -215,6 +265,20 @@ fn flagValueEq(arg: []const u8, name: []const u8) ?[]const u8 {
         return arg[3 + name.len ..];
     }
     return null;
+}
+
+fn resolveCanonicalPathBestEffort(allocator: std.mem.Allocator, io: Io, path: []const u8) ![]u8 {
+    if (Io.Dir.cwd().realPathFileAlloc(io, path, allocator)) |abs| {
+        if (std.mem.startsWith(u8, abs, "\\\\?\\")) {
+            defer allocator.free(abs);
+            return allocator.dupe(u8, abs[4..]);
+        }
+        return abs;
+    } else |_| {}
+    if (comptime builtin.os.tag == .windows) {
+        return defender.normalizeWindowsPath(allocator, path) catch allocator.dupe(u8, path);
+    }
+    return allocator.dupe(u8, path);
 }
 
 fn writeFilePath(io: Io, path: []const u8, data: []const u8) !void {
@@ -269,6 +333,48 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
         });
         return;
     }
+    if (args.len != 0 and isFlag(args[0], "partitions")) {
+        if (args.len != 2) return error.InvalidArguments;
+        var holder = try blockdev.OpenedDevice.open(allocator, args[1], true);
+        defer holder.close();
+        var scan = try partition.scanPartitions(allocator, holder.device());
+        defer scan.deinit(allocator);
+
+        var uuid_buf: [36]u8 = undefined;
+        try out.print("Table:      {s} (sector_size={d}, disk_size={d})\n", .{
+            scan.table_kind.name(),
+            scan.sector_size,
+            scan.disk_size,
+        });
+        if (scan.raw_btrfs) {
+            try out.print("RawBtrfs:   true label=\"{s}\" fsid={s}\n", .{
+                scan.rawLabelSlice(),
+                btrfs.ondisk.formatUuid(scan.raw_btrfs_fsid, &uuid_buf),
+            });
+        }
+        try out.print("Partitions: {d}\n", .{scan.partitions.len});
+        for (scan.partitions) |p| {
+            try out.print("  part={d} lba={d}..{d} offset={d} size={d}", .{
+                p.index,
+                p.start_lba,
+                p.end_lba,
+                p.offset_bytes,
+                p.length_bytes,
+            });
+            if (p.name_len > 0) {
+                try out.print(" name=\"{s}\"", .{p.nameSlice()});
+            }
+            if (p.is_btrfs) {
+                try out.print(" fs=Btrfs label=\"{s}\" fsid={s}\n", .{
+                    p.btrfsLabelSlice(),
+                    btrfs.ondisk.formatUuid(p.btrfs_fsid, &uuid_buf),
+                });
+            } else {
+                try out.writeAll(" fs=other\n");
+            }
+        }
+        return;
+    }
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
     const scan_dir = try extractScanDir(allocator, args, &pos);
@@ -290,6 +396,11 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
     try out.print("BytesUsed:       {d}\n", .{sb.bytes_used});
     try out.print("CompatROFlags:   0x{x}\n", .{sb.compat_ro_flags});
     try out.print("IncompatFlags:   0x{x}\n", .{sb.incompat_flags});
+    if (fs.isReadOnlyForced()) {
+        try out.print("ReadOnlyForced:  true ({s})\n", .{fs.readOnlyReason()});
+    } else {
+        try out.print("ReadOnlyForced:  false\n", .{});
+    }
     try out.print("DefaultSubvol:   {d}\n", .{fs.defaultSubvolId()});
 
     try out.print("\nDevices ({d}):\n", .{fs.devices.items.len});
@@ -465,6 +576,59 @@ fn cmdVerify(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []cons
         rep.files_checked,
         rep.data_sectors_checked,
     });
+}
+
+fn cmdCheck(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var repair = false;
+    var check_data = false;
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "repair")) {
+            repair = true;
+        } else if (flagValueEq(a, "repair")) |v| {
+            repair = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "data")) {
+            check_data = true;
+        } else if (flagValueEq(a, "data")) |v| {
+            check_data = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (pos.items.len != 1) return error.InvalidArguments;
+
+    var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(allocator, io, pos.items[0], scan_dir, !repair, .{}, g_cli_part_num);
+    defer dev_set.close();
+
+    var rep = try btrfs.check.checkVolume(allocator, dev_set.devices(), .{
+        .repair = repair,
+        .check_data = check_data,
+    });
+    defer rep.deinit(allocator);
+
+    for (rep.issues.items) |it| {
+        const tag: []const u8 = if (it.repaired) "REPAIRED" else "ERROR";
+        try out.print("  [dim {d}] {s}: {s}\n", .{ it.dim, tag, it.message });
+    }
+    try out.print("check: errors={d} repaired={d} remaining={d}\n", .{
+        rep.errors,
+        rep.repaired,
+        rep.remaining,
+    });
+    if (rep.remaining > 0) return error.CheckRemainingErrors;
 }
 
 fn cmdWrite(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
@@ -948,6 +1112,24 @@ fn cmdSend(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void
     }
     if (pos.items.len != 3) return error.InvalidArguments;
 
+    const out_path = pos.items[2];
+    if (!std.mem.eql(u8, out_path, "-")) {
+        // Prevent accidental self-truncation when `<outfile>` aliases any source Btrfs device/image!
+        const src_paths = try blockdev.splitDevicePaths(allocator, pos.items[0]);
+        defer allocator.free(src_paths);
+        const out_norm = try resolveCanonicalPathBestEffort(allocator, io, out_path);
+        defer allocator.free(out_norm);
+        for (src_paths) |sp| {
+            const sp_norm = try resolveCanonicalPathBestEffort(allocator, io, sp);
+            defer allocator.free(sp_norm);
+            const same = if (comptime builtin.os.tag == .windows)
+                std.ascii.eqlIgnoreCase(out_norm, sp_norm)
+            else
+                std.mem.eql(u8, out_norm, sp_norm);
+            if (same) return error.OutputAliasesSourceDevice;
+        }
+    }
+
     var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
     defer vol.close();
 
@@ -957,7 +1139,6 @@ fn cmdSend(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void
         .compressed = compressed,
     };
 
-    const out_path = pos.items[2];
     if (std.mem.eql(u8, out_path, "-")) {
         var out_buf: [65536]u8 = undefined;
         var fw: Io.File.Writer = .init(.stdout(), io, &out_buf);
@@ -1411,8 +1592,14 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     var strict_sync = false;
     var enable_discard = false;
     var vhdx_log = false;
+    var hide_dot_files = false;
+    var case_sensitive = false;
+    var enable_streams = false;
+    var enable_acl = false;
     var debug_log = false;
     var comp_algo: u8 = btrfs.constants.compress_none;
+    var unc_prefix: []const u8 = "";
+    var mount_subvol: []const u8 = "";
     var vol_name: []const u8 = "";
     var ready_file: []const u8 = "";
     var stop_file: []const u8 = "";
@@ -1434,6 +1621,34 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             vhdx_log = true;
         } else if (flagValueEq(a, "vhdx-log")) |v| {
             vhdx_log = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "hide-dot-files")) {
+            hide_dot_files = true;
+        } else if (flagValueEq(a, "hide-dot-files")) |v| {
+            hide_dot_files = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "case-sensitive")) {
+            case_sensitive = true;
+        } else if (flagValueEq(a, "case-sensitive")) |v| {
+            case_sensitive = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "streams")) {
+            enable_streams = true;
+        } else if (flagValueEq(a, "streams")) |v| {
+            enable_streams = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "acl")) {
+            enable_acl = true;
+        } else if (flagValueEq(a, "acl")) |v| {
+            enable_acl = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "unc")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            unc_prefix = args[i];
+        } else if (flagValueEq(a, "unc")) |v| {
+            unc_prefix = v;
+        } else if (isFlag(a, "subvol")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            mount_subvol = args[i];
+        } else if (flagValueEq(a, "subvol")) |v| {
+            mount_subvol = v;
         } else if (isFlag(a, "debug")) {
             debug_log = true;
         } else if (isFlag(a, "compress")) {
@@ -1483,14 +1698,30 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     }, .{ .enable_log_journal = vhdx_log and !ro });
     defer vol.close();
 
+    if (mount_subvol.len > 0) {
+        _ = try vol.fs.setMountSubvol(mount_subvol);
+    }
+
+    if (vol.fs.isReadOnlyForced()) {
+        ro = true;
+        try out.print("Warning: volume degraded to read-only ({s})\n", .{vol.fs.readOnlyReason()});
+        try out.flush();
+    }
+
+    const eff_writeback = !ro and !strict_sync;
     const host = try winfsp.Host.mount(allocator, vol.fs, vol.dev_set.devices()[0], .{
         .mount_point = mount_point,
+        .unc_prefix = unc_prefix,
         .volume_name = vol_name,
         .read_only = ro,
-        .writeback = use_writeback,
+        .writeback = eff_writeback,
         .sync_mode = strict_sync,
-        .discard = enable_discard,
+        .discard = enable_discard and !ro,
         .compress = comp_algo,
+        .hide_dot_files = hide_dot_files,
+        .case_sensitive = case_sensitive,
+        .enable_streams = enable_streams,
+        .enable_acl = enable_acl,
         .debug_log = debug_log,
     });
     defer host.deinit();
@@ -1501,7 +1732,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     if (ready_file.len > 0) {
         const tmp_ready = try std.fmt.allocPrint(allocator, "{s}.tmp", .{ready_file});
         defer allocator.free(tmp_ready);
-        const content = try std.fmt.allocPrint(allocator, "{s}\n", .{eff_mp});
+        const content = try std.fmt.allocPrint(allocator, "{s}\nreadOnly={}\n", .{ eff_mp, ro or vol.fs.isReadOnly() });
         defer allocator.free(content);
         if (writeFilePath(io, tmp_ready, content)) {
             renamePath(io, tmp_ready, ready_file) catch {
@@ -1512,7 +1743,14 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         }
     }
 
-    const mode_str = if (ro) "read-only" else if (use_writeback) "read-write, writeback" else "read-write, sync";
+    const mode_str = if (vol.fs.isReadOnlyForced())
+        "read-only (forced)"
+    else if (ro)
+        "read-only"
+    else if (eff_writeback)
+        "read-write, writeback"
+    else
+        "read-write, sync";
     try out.print("Mounted {s} at {s} ({s}). Press Ctrl+C to unmount.\n", .{ src, eff_mp, mode_str });
     try out.flush();
 
@@ -1525,16 +1763,17 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             if (g_ctrl_c_requested.load(.acquire)) {
                 try out.writeAll("Unmounting...\n");
                 try out.flush();
-                host.stop();
                 break;
             }
             if (stop_file.len > 0 and pathExists(io, stop_file)) {
                 try out.writeAll("Stop signal received, unmounting...\n");
                 try out.flush();
-                host.stop();
                 break;
             }
             WinConsole.Sleep(25);
         }
+        // ZIG-WIN-UNMOUNT-WRITEBACK: Always execute final unmount flush/orphan cleanup and propagate
+        // any writeback or sync failure to CLI exit code (covers Ctrl+C, stop-file, AND dispatcher self-stop!).
+        try host.stop();
     }
 }

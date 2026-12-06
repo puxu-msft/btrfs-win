@@ -550,7 +550,6 @@ const VhdxHeader = struct {
         if (Crc32c.hash(&tmp) != stored_crc) return null;
 
         const ver = std.mem.readInt(u16, raw[0x42..0x44], .little);
-        if (ver != 1) return null;
 
         var hdr: VhdxHeader = .{
             .seq = std.mem.readInt(u64, raw[0x08..0x10], .little),
@@ -800,6 +799,28 @@ const ReplayResult = struct {
     max_file_size: u64 = 0,
 };
 
+fn divCeilU64(a: u64, b: u64) u64 {
+    if (a == 0) return 0;
+    return ((a - 1) / b) + 1;
+}
+
+const FileRange = struct {
+    start: u64,
+    end: u64,
+
+    fn lt(_: void, a: FileRange, b: FileRange) bool {
+        if (a.start != b.start) return a.start < b.start;
+        return a.end < b.end;
+    }
+};
+
+fn rangesOverlapChecked(a_off: u64, a_len: u64, b_off: u64, b_len: u64) bool {
+    if (a_len == 0 or b_len == 0) return false;
+    const a_end = std.math.add(u64, a_off, a_len) catch return true;
+    const b_end = std.math.add(u64, b_off, b_len) catch return true;
+    return a_off < b_end and b_off < a_end;
+}
+
 /// Finds and replays the active VHDX log sequence ([MS-VHDX] §4.3).
 /// When `overlay_out != null` (RO mode), populates memory overlay without modifying the underlying file.
 /// When `overlay_out == null` (RW mode), replays to disk, syncs, clears LogGuid in dual Headers, and syncs.
@@ -813,9 +834,10 @@ fn replayVhdxLog(
     if (std.mem.allEqual(u8, &hdr.log_guid, 0)) {
         return .{ .entries_replayed = 0, .max_file_size = actual_file_size };
     }
+    const log_end = std.math.add(u64, hdr.log_offset, hdr.log_length) catch return VhdxError.CorruptLog;
     if (hdr.log_version != 0 or hdr.log_length < vhdx_mib or
         hdr.log_length % vhdx_mib != 0 or hdr.log_offset < vhdx_mib or
-        hdr.log_offset % vhdx_mib != 0 or hdr.log_offset + hdr.log_length > actual_file_size)
+        hdr.log_offset % vhdx_mib != 0 or log_end > actual_file_size)
     {
         return VhdxError.CorruptLog;
     }
@@ -837,14 +859,9 @@ fn replayVhdxLog(
         }
     }
 
-    if (!any_valid) {
-        if (overlay_out == null) {
-            hdr.log_guid = @splat(0);
-            if (!writeDualHeaders(handle, hdr)) return VhdxError.IoFailed;
-            if (FlushFileBuffers(handle) == 0) return VhdxError.IoFailed;
-        }
-        return .{ .entries_replayed = 0, .max_file_size = actual_file_size };
-    }
+    // ZIG-VHDX-REPLAY: Per [MS-VHDX] §4.3.2, a non-zero LogGuid with NO valid log sequence MUST be rejected
+    // identically in both RO and RW modes (never silently accepted or cleared!).
+    if (!any_valid) return VhdxError.CorruptLog;
 
     var best_chain: std.ArrayList(ParsedLogEntry) = .empty;
     defer best_chain.deinit(allocator);
@@ -880,14 +897,56 @@ fn replayVhdxLog(
 
     if (best_chain.items.len == 0) return VhdxError.CorruptLog;
 
-    var max_file_size = actual_file_size;
+    // ZIG-VHDX-REPLAY: Per [MS-VHDX] §4.3, FlushedFileOffset represents data that MUST already be
+    // persisted in the file. If actual_file_size < FlushedFileOffset, the file was truncated and CANNOT
+    // be safely recovered by zero-extending! Only LastFileOffset >= FlushedFileOffset may extend the file.
+    const max_vhdx_file_size: u64 = 64 * 1024 * 1024 * 1024 * 1024 + 1024 * vhdx_mib;
+    var target_file_size = actual_file_size;
     for (best_chain.items) |e| {
-        if (e.last_file_offset > max_file_size) max_file_size = e.last_file_offset;
-        if (e.flushed_file_offset > max_file_size) max_file_size = e.flushed_file_offset;
+        if (e.flushed_file_offset < vhdx_mib or (e.flushed_file_offset % vhdx_mib) != 0) return VhdxError.CorruptLog;
+        if (e.last_file_offset < e.flushed_file_offset or (e.last_file_offset % vhdx_mib) != 0) return VhdxError.CorruptLog;
+        if (e.flushed_file_offset > actual_file_size) return VhdxError.CorruptLog;
+        if (e.last_file_offset > max_vhdx_file_size) return VhdxError.CorruptLog;
+        if (e.last_file_offset > target_file_size) target_file_size = e.last_file_offset;
     }
 
-    if (overlay_out == null and max_file_size > actual_file_size) {
-        if (SetFilePointerEx(handle, @intCast(max_file_size), null, FILE_BEGIN) == 0 or
+    // Pre-validate EVERY descriptor target range across the entire active sequence BEFORE making ANY
+    // file extension or on-disk modification, ensuring identical RO and RW validity decisions.
+    var total_zero_sectors: u64 = 0;
+    for (best_chain.items) |e| {
+        const entry_raw = try allocator.alloc(u8, e.entry_length);
+        defer allocator.free(entry_raw);
+        readCircular(log_buf, e.start_off, entry_raw);
+
+        for (0..e.desc_count) |i| {
+            const d_off = 64 + i * 32;
+            const sig = entry_raw[d_off .. d_off + 4];
+            if (std.mem.eql(u8, sig, vhdx_log_desc_sig)) {
+                const file_off = std.mem.readInt(u64, entry_raw[d_off + 16 ..][0..8], .little);
+                const end_off = std.math.add(u64, file_off, log_sector_size) catch return VhdxError.CorruptLog;
+                if (file_off < vhdx_mib or end_off > target_file_size) return VhdxError.CorruptLog;
+                if (rangesOverlapChecked(file_off, log_sector_size, hdr.log_offset, hdr.log_length)) {
+                    return VhdxError.CorruptLog;
+                }
+            } else if (std.mem.eql(u8, sig, vhdx_log_zero_sig)) {
+                const zero_len = std.mem.readInt(u64, entry_raw[d_off + 8 ..][0..8], .little);
+                const file_off = std.mem.readInt(u64, entry_raw[d_off + 16 ..][0..8], .little);
+                const end_off = std.math.add(u64, file_off, zero_len) catch return VhdxError.CorruptLog;
+                if (file_off < vhdx_mib or end_off > target_file_size) return VhdxError.CorruptLog;
+                if (rangesOverlapChecked(file_off, zero_len, hdr.log_offset, hdr.log_length)) {
+                    return VhdxError.CorruptLog;
+                }
+                const z_secs = zero_len / log_sector_size;
+                total_zero_sectors = std.math.add(u64, total_zero_sectors, z_secs) catch return VhdxError.CorruptLog;
+                if (overlay_out != null and total_zero_sectors > 65536) return VhdxError.CorruptLog;
+            } else {
+                return VhdxError.CorruptLog;
+            }
+        }
+    }
+
+    if (overlay_out == null and target_file_size > actual_file_size) {
+        if (SetFilePointerEx(handle, @intCast(target_file_size), null, FILE_BEGIN) == 0 or
             SetEndOfFile(handle) == 0)
         {
             return VhdxError.IoFailed;
@@ -901,7 +960,7 @@ fn replayVhdxLog(
         readCircular(log_buf, e.start_off, entry_raw);
 
         const desc_bytes: u64 = 64 + @as(u64, e.desc_count) * 32;
-        const desc_sectors: usize = @intCast((desc_bytes + log_sector_size - 1) / log_sector_size);
+        const desc_sectors: usize = @intCast(divCeilU64(desc_bytes, log_sector_size));
         var data_sec_idx: usize = 0;
 
         for (0..e.desc_count) |i| {
@@ -946,7 +1005,7 @@ fn replayVhdxLog(
 
     return .{
         .entries_replayed = best_chain.items.len,
-        .max_file_size = max_file_size,
+        .max_file_size = target_file_size,
     };
 }
 
@@ -1068,6 +1127,7 @@ const WindowsVhdxDevice = struct {
     meta_file_off: u64,
     meta_len: u32,
     bat_entries: []u64,
+    extra_regions: []FileRange = &.{},
     file_end_off: u64,
     leave_alloc: bool,
     has_parent: bool,
@@ -1086,9 +1146,15 @@ const WindowsVhdxDevice = struct {
     // Opt-in metadata log journaling state (default disabled)
     enable_log_journal: bool = false,
     journal_active: bool = false,
+    journal_home_dirty: bool = false,
+    sticky_err: ?blockdev.Error = null,
     journal_guid: [16]u8 = @splat(0),
     journal_seq: u64 = 0,
     journal_head: u32 = 0,
+
+    // Test-only fault-injection hooks (compiled away in non-test builds)
+    inject_home_write_fail: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    inject_checkpoint_flush_fail: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) blockdev.Error!VhdxDevice {
         return openWithOptions(allocator, path, read_only, .{});
@@ -1120,7 +1186,10 @@ const WindowsVhdxDevice = struct {
 
         var access: DWORD = GENERIC_READ;
         if (!read_only) access |= GENERIC_WRITE;
-        const share: DWORD = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        // ZIG-DEVICE-LEASE:
+        // - RW opens deny FILE_SHARE_WRITE to enforce an OS-level single-writer lease across processes & path aliases.
+        // - Differencing parent opens (depth > 0) also deny FILE_SHARE_WRITE so no concurrent writer can mutate the parent chain!
+        const share: DWORD = if (!read_only or depth > 0) FILE_SHARE_READ else (FILE_SHARE_READ | FILE_SHARE_WRITE);
 
         const h = CreateFileW(wpath.ptr, access, share, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
         if (h == INVALID_HANDLE_VALUE) return blockdev.Error.OpenFailed;
@@ -1138,18 +1207,27 @@ const WindowsVhdxDevice = struct {
             return blockdev.Error.IoFailed;
         }
 
-        // 2. Parse both 4 KiB VHDX Headers (0x10000 and 0x20000), strictly requiring Version == 1.
-        var active_hdr: ?VhdxHeader = null;
+        // 2. ZIG-VHDX-HEADER-TIE: Parse both VHDX Headers; per [MS-VHDX] §2.2, a current header exists ONLY
+        //    if exactly one header is valid OR both are valid with strictly unequal SequenceNumbers!
+        var hdr1: ?VhdxHeader = null;
+        var hdr2: ?VhdxHeader = null;
         var hdr_buf: [4096]u8 = undefined;
-        for ([_]u64{ 0x10000, 0x20000 }) |off| {
-            if (!readExactAt(h, &hdr_buf, off)) continue;
-            if (VhdxHeader.parse(&hdr_buf)) |parsed| {
-                if (active_hdr == null or parsed.seq > active_hdr.?.seq) {
-                    active_hdr = parsed;
-                }
+        if (readExactAt(h, &hdr_buf, 0x10000)) hdr1 = VhdxHeader.parse(&hdr_buf);
+        if (readExactAt(h, &hdr_buf, 0x20000)) hdr2 = VhdxHeader.parse(&hdr_buf);
+
+        var hdr: VhdxHeader = blk: {
+            if (hdr1 != null and hdr2 != null) {
+                if (hdr1.?.seq == hdr2.?.seq) return blockdev.Error.IoFailed;
+                break :blk if (hdr1.?.seq > hdr2.?.seq) hdr1.? else hdr2.?;
+            } else if (hdr1) |h1| {
+                break :blk h1;
+            } else if (hdr2) |h2| {
+                break :blk h2;
+            } else {
+                return blockdev.Error.IoFailed;
             }
-        }
-        var hdr = active_hdr orelse return blockdev.Error.IoFailed;
+        };
+        if (hdr.version != 1) return blockdev.Error.IoFailed;
 
         // 3. Replay dirty log if LogGuid != 0 (RW: replay + sync + clear LogGuid; RO: in-memory overlay).
         var log_overlay: std.AutoHashMapUnmanaged(u64, [log_sector_size]u8) = .empty;
@@ -1171,7 +1249,8 @@ const WindowsVhdxDevice = struct {
             }
         }.call;
 
-        // 4. Parse Region Tables (0x30000 and 0x40000), checking IsRequired on unknown GUIDs.
+        // 4. Parse Region Tables (0x30000 and 0x40000), checking IsRequired on unknown GUIDs and recording ALL
+        //    unknown optional regions so overlap validation & compact() preserve them untouched!
         const reg_buf = allocator.alloc(u8, 65536) catch return blockdev.Error.OutOfMemory;
         defer allocator.free(reg_buf);
 
@@ -1180,6 +1259,8 @@ const WindowsVhdxDevice = struct {
         var meta_off: u64 = 0;
         var meta_len: u32 = 0;
         var reg_found = false;
+        var extra_regions_list: std.ArrayList(FileRange) = .empty;
+        defer extra_regions_list.deinit(allocator);
 
         for ([_]u64{ 0x30000, 0x40000 }) |off| {
             if (!readMeta(h, &log_overlay, reg_buf, off)) continue;
@@ -1191,21 +1272,36 @@ const WindowsVhdxDevice = struct {
             const entry_count = std.mem.readInt(u32, reg_buf[8..12], .little);
             if (entry_count > 2047) return blockdev.Error.IoFailed;
 
+            extra_regions_list.clearRetainingCapacity();
+            bat_off = 0;
+            bat_len = 0;
+            meta_off = 0;
+            meta_len = 0;
+
             var i: u32 = 0;
-            while (i < entry_count and 16 + (@as(usize, i) + 1) * 32 <= reg_buf.len) : (i += 1) {
+            while (i < entry_count) : (i += 1) {
                 const base: usize = 16 + @as(usize, i) * 32;
+                if (base + 32 > reg_buf.len) return blockdev.Error.IoFailed;
                 const g = reg_buf[base .. base + 16];
                 const r_off = std.mem.readInt(u64, reg_buf[base + 16 ..][0..8], .little);
                 const r_len = std.mem.readInt(u32, reg_buf[base + 24 ..][0..4], .little);
                 const r_req = std.mem.readInt(u32, reg_buf[base + 28 ..][0..4], .little);
+                const r_len_u64: u64 = r_len;
+                const r_end = std.math.add(u64, r_off, r_len_u64) catch return blockdev.Error.IoFailed;
+                if (r_off < vhdx_mib or (r_off % vhdx_mib) != 0 or r_len_u64 == 0 or (r_len_u64 % vhdx_mib) != 0 or r_end > actual_file_size) {
+                    return blockdev.Error.IoFailed;
+                }
                 if (std.mem.eql(u8, g, &guid_region_bat)) {
+                    if (bat_off != 0) return blockdev.Error.IoFailed;
                     bat_off = r_off;
                     bat_len = r_len;
                 } else if (std.mem.eql(u8, g, &guid_region_metadata)) {
+                    if (meta_off != 0) return blockdev.Error.IoFailed;
                     meta_off = r_off;
                     meta_len = r_len;
-                } else if ((r_req & 1) != 0) {
-                    return blockdev.Error.IoFailed;
+                } else {
+                    if ((r_req & 1) != 0) return blockdev.Error.IoFailed;
+                    extra_regions_list.append(allocator, .{ .start = r_off, .end = r_end }) catch return blockdev.Error.OutOfMemory;
                 }
             }
             reg_found = true;
@@ -1213,8 +1309,42 @@ const WindowsVhdxDevice = struct {
         }
         if (!reg_found or bat_off == 0 or meta_off == 0) return blockdev.Error.IoFailed;
 
-        // 5. Parse Metadata Table, strictly checking IsRequired (bit 2 = 0x04) on unknown items.
-        const eff_meta_len: usize = @max(@as(usize, meta_len), 65536);
+        // ZIG-VHDX-RANGES: Build a unified checked interval list covering Header/Region, Log, ALL regions
+        // (including unknown optional regions), and later ALL active BAT payload & sector bitmap spans.
+        var used_ranges: std.ArrayList(FileRange) = .empty;
+        defer used_ranges.deinit(allocator);
+
+        const bat_len_u64: u64 = bat_len;
+        const meta_len_u64: u64 = meta_len;
+        const log_len_u64: u64 = hdr.log_length;
+        if (meta_len_u64 < 65536) return blockdev.Error.IoFailed;
+
+        used_ranges.append(allocator, .{ .start = 0, .end = vhdx_mib }) catch return blockdev.Error.OutOfMemory;
+        used_ranges.append(allocator, .{ .start = bat_off, .end = bat_off + bat_len_u64 }) catch return blockdev.Error.OutOfMemory;
+        used_ranges.append(allocator, .{ .start = meta_off, .end = meta_off + meta_len_u64 }) catch return blockdev.Error.OutOfMemory;
+        if (log_len_u64 > 0) {
+            const log_end = std.math.add(u64, hdr.log_offset, log_len_u64) catch return blockdev.Error.IoFailed;
+            if (hdr.log_offset < vhdx_mib or (hdr.log_offset % vhdx_mib) != 0 or (log_len_u64 % vhdx_mib) != 0 or log_end > actual_file_size) {
+                return blockdev.Error.IoFailed;
+            }
+            used_ranges.append(allocator, .{ .start = hdr.log_offset, .end = log_end }) catch return blockdev.Error.OutOfMemory;
+        }
+        for (extra_regions_list.items) |er| {
+            used_ranges.append(allocator, er) catch return blockdev.Error.OutOfMemory;
+        }
+        // Validate non-overlap among header/log/regions before trusting metadata region contents.
+        std.mem.sort(FileRange, used_ranges.items, {}, FileRange.lt);
+        if (used_ranges.items.len > 1) {
+            for (1..used_ranges.items.len) |ri| {
+                if (used_ranges.items[ri - 1].end > used_ranges.items[ri].start) {
+                    return blockdev.Error.IoFailed;
+                }
+            }
+        }
+
+        // 5. Parse Metadata Table, strictly checking IsRequired (bit 2 = 0x04), entry bounds, and non-overlap.
+        if (meta_len_u64 > 16 * vhdx_mib) return blockdev.Error.IoFailed;
+        const eff_meta_len: usize = @intCast(meta_len_u64);
         const meta_buf = allocator.alloc(u8, eff_meta_len) catch return blockdev.Error.OutOfMemory;
         defer allocator.free(meta_buf);
         if (!readMeta(h, &log_overlay, meta_buf, meta_off)) return blockdev.Error.IoFailed;
@@ -1223,21 +1353,39 @@ const WindowsVhdxDevice = struct {
         const meta_count = std.mem.readInt(u16, meta_buf[10..12], .little);
         if (meta_count > 2047) return blockdev.Error.IoFailed;
 
+        var meta_ranges: std.ArrayList(FileRange) = .empty;
+        defer meta_ranges.deinit(allocator);
+
+        var has_file_params = false;
+        var has_virtual_size = false;
+        var has_logical_ss = false;
+        var has_physical_ss = false;
         var block_size: u64 = 0;
         var virtual_size: u64 = 0;
-        var logical_sector_size: u32 = 512;
+        var logical_sector_size: u32 = 0;
+        var physical_sector_size: u32 = 0;
         var leave_alloc = false;
         var has_parent = false;
         var parent_loc_slice: ?[]const u8 = null;
 
         var mi: usize = 0;
-        while (mi < meta_count and 32 + (mi + 1) * 32 <= meta_buf.len) : (mi += 1) {
+        while (mi < meta_count) : (mi += 1) {
             const base = 32 + mi * 32;
+            if (base + 32 > 65536 or base + 32 > meta_buf.len) return blockdev.Error.IoFailed;
             const g = meta_buf[base .. base + 16];
-            const item_off: usize = std.mem.readInt(u32, meta_buf[base + 16 ..][0..4], .little);
-            const item_len: usize = std.mem.readInt(u32, meta_buf[base + 20 ..][0..4], .little);
+            const item_off: u64 = std.mem.readInt(u32, meta_buf[base + 16 ..][0..4], .little);
+            const item_len: u64 = std.mem.readInt(u32, meta_buf[base + 20 ..][0..4], .little);
             const item_flags: u32 = std.mem.readInt(u32, meta_buf[base + 24 ..][0..4], .little);
             const is_required = (item_flags & 0x04) != 0;
+
+            // Per [MS-VHDX] §2.6.2, metadata entries must not overlap the 64 KiB header or each other.
+            if (item_len == 0) {
+                if (item_off != 0) return blockdev.Error.IoFailed;
+            } else {
+                const item_end = std.math.add(u64, item_off, item_len) catch return blockdev.Error.IoFailed;
+                if (item_off < 65536 or item_end > meta_buf.len) return blockdev.Error.IoFailed;
+                meta_ranges.append(allocator, .{ .start = item_off, .end = item_end }) catch return blockdev.Error.OutOfMemory;
+            }
 
             const known = std.mem.eql(u8, g, &guid_meta_file_parameters) or
                 std.mem.eql(u8, g, &guid_meta_virtual_disk_size) or
@@ -1250,33 +1398,58 @@ const WindowsVhdxDevice = struct {
                 if (is_required) return blockdev.Error.IoFailed;
                 continue;
             }
-            if (item_off + item_len > meta_buf.len) {
-                if (is_required) return blockdev.Error.IoFailed;
-                continue;
-            }
-            const val = meta_buf[item_off .. item_off + item_len];
+            const val = meta_buf[@intCast(item_off) .. @intCast(item_off + item_len)];
             if (std.mem.eql(u8, g, &guid_meta_file_parameters)) {
                 if (val.len < 8) return blockdev.Error.IoFailed;
                 block_size = std.mem.readInt(u32, val[0..4], .little);
                 const flags_val = std.mem.readInt(u32, val[4..8], .little);
                 leave_alloc = (flags_val & 1) != 0;
                 has_parent = (flags_val & 2) != 0;
+                has_file_params = true;
             } else if (std.mem.eql(u8, g, &guid_meta_virtual_disk_size)) {
                 if (val.len < 8) return blockdev.Error.IoFailed;
                 virtual_size = std.mem.readInt(u64, val[0..8], .little);
+                has_virtual_size = true;
             } else if (std.mem.eql(u8, g, &guid_meta_logical_sector_size)) {
                 if (val.len < 4) return blockdev.Error.IoFailed;
                 logical_sector_size = std.mem.readInt(u32, val[0..4], .little);
+                has_logical_ss = true;
+            } else if (std.mem.eql(u8, g, &guid_meta_physical_sector_size)) {
+                if (val.len < 4) return blockdev.Error.IoFailed;
+                physical_sector_size = std.mem.readInt(u32, val[0..4], .little);
+                has_physical_ss = true;
             } else if (std.mem.eql(u8, g, &guid_meta_parent_locator)) {
                 parent_loc_slice = val;
             }
         }
-        if (block_size == 0 or virtual_size == 0 or logical_sector_size == 0) {
+        std.mem.sort(FileRange, meta_ranges.items, {}, FileRange.lt);
+        if (meta_ranges.items.len > 1) {
+            for (1..meta_ranges.items.len) |ri| {
+                if (meta_ranges.items[ri - 1].end > meta_ranges.items[ri].start) {
+                    return blockdev.Error.IoFailed;
+                }
+            }
+        }
+
+        // ZIG-VHDX-GEOMETRY: Strictly validate required [MS-VHDX] §2.6 geometry fields & protocol bounds
+        // BEFORE any division, chunk_ratio, or BAT allocation!
+        if (!has_file_params or !has_virtual_size or !has_logical_ss or !has_physical_ss) {
             return blockdev.Error.IoFailed;
         }
-        if (block_size % logical_sector_size != 0) return blockdev.Error.IoFailed;
+        if (logical_sector_size != 512 and logical_sector_size != 4096) return blockdev.Error.IoFailed;
+        if (physical_sector_size != 512 and physical_sector_size != 4096) return blockdev.Error.IoFailed;
+        if (physical_sector_size < logical_sector_size) return blockdev.Error.IoFailed;
+        if (block_size < vhdx_mib or block_size > 256 * vhdx_mib or (block_size & (block_size - 1)) != 0) {
+            return blockdev.Error.IoFailed;
+        }
+        const max_virtual_size: u64 = 64 * 1024 * 1024 * 1024 * 1024; // 64 TiB [MS-VHDX] spec limit
+        if (virtual_size == 0 or virtual_size > max_virtual_size or (virtual_size % logical_sector_size) != 0) {
+            return blockdev.Error.IoFailed;
+        }
 
-        // 6. Differencing VHDX: resolve Parent Locator & recursively open RO parent chain, verifying ParentLinkage!
+        // 6. Differencing VHDX: resolve Parent Locator in [MS-VHDX] spec order
+        //    (relative_path -> volume_path -> absolute_win32_path), verifying DataWriteGuid & geometry
+        //    on EACH candidate before accepting it (ZIG-VHDX-PARENT-LOOKUP)!
         var parent_dev: ?*VhdxDevice = null;
         errdefer if (parent_dev) |pd| {
             pd.close();
@@ -1293,61 +1466,106 @@ const WindowsVhdxDevice = struct {
             defer allocator.free(child_abs);
             const child_dir = std.fs.path.dirname(child_abs) orelse ".";
 
-            var opened_parent: ?VhdxDevice = null;
+            var rel_joined: ?[]u8 = null;
+            defer if (rel_joined) |rj| allocator.free(rj);
             if (loc.relative_path) |rel| {
-                const joined = std.fs.path.join(allocator, &.{ child_dir, rel }) catch return blockdev.Error.OutOfMemory;
-                defer allocator.free(joined);
-                if (openInternal(allocator, joined, true, .{}, depth + 1)) |pd| {
+                rel_joined = std.fs.path.join(allocator, &.{ child_dir, rel }) catch return blockdev.Error.OutOfMemory;
+            }
+
+            const candidates = [_]?[]const u8{
+                rel_joined,
+                loc.volume_path,
+                loc.absolute_win32_path,
+            };
+
+            var opened_parent: ?VhdxDevice = null;
+            var saw_mismatch = false;
+            for (candidates) |cand_opt| {
+                const cand = cand_opt orelse continue;
+                var pd = openInternal(allocator, cand, true, .{}, depth + 1) catch continue;
+                const linkage_ok = std.mem.eql(u8, &loc.parent_linkage, &pd.header.data_write_guid);
+                const geom_ok = (pd.virtual_size == virtual_size and pd.sector_size == @as(usize, @intCast(logical_sector_size)));
+                if (linkage_ok and geom_ok) {
                     opened_parent = pd;
-                } else |_| {}
-            }
-            if (opened_parent == null) {
-                if (loc.absolute_win32_path) |abs_p| {
-                    if (openInternal(allocator, abs_p, true, .{}, depth + 1)) |pd| {
-                        opened_parent = pd;
-                    } else |_| {}
+                    break;
                 }
+                saw_mismatch = true;
+                pd.close();
             }
-            if (opened_parent == null) {
-                if (loc.volume_path) |vol_p| {
-                    if (openInternal(allocator, vol_p, true, .{}, depth + 1)) |pd| {
-                        opened_parent = pd;
-                    } else |_| {}
-                }
-            }
-            var pd_val = opened_parent orelse return blockdev.Error.OpenFailed;
+
+            var pd_val = opened_parent orelse return if (saw_mismatch) blockdev.Error.IoFailed else blockdev.Error.OpenFailed;
             errdefer pd_val.close();
 
-            if (!std.mem.eql(u8, &loc.parent_linkage, &pd_val.header.data_write_guid)) {
-                return blockdev.Error.IoFailed;
-            }
             const pd_ptr = allocator.create(VhdxDevice) catch return blockdev.Error.OutOfMemory;
             pd_ptr.* = pd_val;
             parent_dev = pd_ptr;
         }
 
-        // 7. Load Block Allocation Table (BAT).
+        // 7. Load Block Allocation Table (BAT) with overflow-safe geometry arithmetic & global range overlap validation.
         const chunk_ratio: u64 = ((@as(u64, 1) << 23) * @as(u64, logical_sector_size)) / block_size;
-        const total_payload_blocks: u64 = (virtual_size + block_size - 1) / block_size;
+        if (chunk_ratio == 0) return blockdev.Error.IoFailed;
+        const total_payload_blocks: u64 = divCeilU64(virtual_size, block_size);
         const total_bat_entries: u64 = if (total_payload_blocks == 0)
             0
         else if (has_parent) blk: {
-            const num_chunks = (total_payload_blocks + chunk_ratio - 1) / chunk_ratio;
-            break :blk num_chunks * (chunk_ratio + 1);
-        } else total_payload_blocks + (total_payload_blocks - 1) / chunk_ratio;
+            const num_chunks = divCeilU64(total_payload_blocks, chunk_ratio);
+            break :blk std.math.mul(u64, num_chunks, chunk_ratio + 1) catch return blockdev.Error.IoFailed;
+        } else blk: {
+            const sb_slots = (total_payload_blocks - 1) / chunk_ratio;
+            break :blk std.math.add(u64, total_payload_blocks, sb_slots) catch return blockdev.Error.IoFailed;
+        };
 
-        if (@as(u64, bat_len) < total_bat_entries * 8) return blockdev.Error.IoFailed;
+        const required_bat_bytes = std.math.mul(u64, total_bat_entries, 8) catch return blockdev.Error.IoFailed;
+        if (required_bat_bytes > bat_len_u64 or required_bat_bytes > 256 * vhdx_mib) return blockdev.Error.IoFailed;
 
-        const bat_raw = allocator.alloc(u8, @intCast(total_bat_entries * 8)) catch return blockdev.Error.OutOfMemory;
+        const bat_raw = allocator.alloc(u8, @intCast(required_bat_bytes)) catch return blockdev.Error.OutOfMemory;
         defer allocator.free(bat_raw);
         if (!readMeta(h, &log_overlay, bat_raw, bat_off)) return blockdev.Error.IoFailed;
 
         const bat_entries = allocator.alloc(u64, @intCast(total_bat_entries)) catch return blockdev.Error.OutOfMemory;
-        for (0..bat_entries.len) |idx| {
-            bat_entries[idx] = std.mem.readInt(u64, bat_raw[idx * 8 ..][0..8], .little);
+        errdefer allocator.free(bat_entries);
+        var min_safe_end: u64 = actual_file_size;
+        for (used_ranges.items) |ur| {
+            if (ur.end > min_safe_end) min_safe_end = ur.end;
         }
 
-        const file_end_off = ((actual_file_size + vhdx_mib - 1) / vhdx_mib) * vhdx_mib;
+        const chunk_stride: usize = @intCast(chunk_ratio + 1);
+        for (0..bat_entries.len) |idx| {
+            const entry = std.mem.readInt(u64, bat_raw[idx * 8 ..][0..8], .little);
+            bat_entries[idx] = entry;
+            const is_sb_slot = ((idx + 1) % chunk_stride) == 0;
+            const state = entry & 0x7;
+            const has_phys = if (is_sb_slot)
+                (state == sb_block_present)
+            else
+                (state == bat_state_fully_present or state == bat_state_partially_present);
+            if (has_phys) {
+                const phys_off = (entry >> 20) << 20;
+                const span_len: u64 = if (is_sb_slot) vhdx_mib else block_size;
+                const phys_end = std.math.add(u64, phys_off, span_len) catch return blockdev.Error.IoFailed;
+                if (phys_off < vhdx_mib or phys_end > actual_file_size) {
+                    return blockdev.Error.IoFailed;
+                }
+                used_ranges.append(allocator, .{ .start = phys_off, .end = phys_end }) catch return blockdev.Error.OutOfMemory;
+                if (phys_end > min_safe_end) min_safe_end = phys_end;
+            }
+        }
+
+        // ZIG-VHDX-RANGES: Global interval sweep rejects ANY overlap/aliasing between payload blocks,
+        // sector bitmaps, BAT, Metadata, Log, Header, and unknown optional regions!
+        std.mem.sort(FileRange, used_ranges.items, {}, FileRange.lt);
+        if (used_ranges.items.len > 1) {
+            for (1..used_ranges.items.len) |ri| {
+                if (used_ranges.items[ri - 1].end > used_ranges.items[ri].start) {
+                    return blockdev.Error.IoFailed;
+                }
+            }
+        }
+
+        const extra_regions = extra_regions_list.toOwnedSlice(allocator) catch return blockdev.Error.OutOfMemory;
+        errdefer allocator.free(extra_regions);
+
+        const file_end_off = divCeilU64(min_safe_end, vhdx_mib) * vhdx_mib;
 
         return .{
             .allocator = allocator,
@@ -1362,6 +1580,7 @@ const WindowsVhdxDevice = struct {
             .meta_file_off = meta_off,
             .meta_len = meta_len,
             .bat_entries = bat_entries,
+            .extra_regions = extra_regions,
             .file_end_off = file_end_off,
             .leave_alloc = leave_alloc,
             .has_parent = has_parent,
@@ -1377,15 +1596,53 @@ const WindowsVhdxDevice = struct {
         return .{ .ptr = self, .vtable = &vtable };
     }
 
+    /// ZIG-VHDX-CHECKPOINT: Fallible checkpoint that clears LogGuid ONLY when every journaled
+    /// metadata sector has been applied to its home location AND durably flushed!
+    pub fn checkpoint(self: *VhdxDevice) blockdev.Error!void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        return self.checkpointLocked();
+    }
+
+    fn checkpointLocked(self: *VhdxDevice) blockdev.Error!void {
+        if (self.read_only or self.handle == INVALID_HANDLE_VALUE) return;
+        if (self.sticky_err) |e| return e;
+        if (!self.journal_active) return;
+        if (self.journal_home_dirty) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        if (comptime builtin.is_test) {
+            if (self.inject_checkpoint_flush_fail) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
+        }
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        var clean_hdr = self.header;
+        clean_hdr.log_guid = @splat(0);
+        if (!writeDualHeaders(self.handle, &clean_hdr)) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        self.header = clean_hdr;
+        self.journal_active = false;
+    }
+
     pub fn close(self: *VhdxDevice) void {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
-        if (!self.read_only and self.handle != INVALID_HANDLE_VALUE and self.journal_active) {
-            _ = FlushFileBuffers(self.handle);
-            self.header.log_guid = @splat(0);
-            _ = writeDualHeaders(self.handle, &self.header);
-            _ = FlushFileBuffers(self.handle);
-            self.journal_active = false;
+        // Only clear LogGuid during destructor cleanup if NO home write is pending and NO sticky error occurred;
+        // otherwise preserve the dirty header on disk so the next open can safely replay the log!
+        if (!self.read_only and self.handle != INVALID_HANDLE_VALUE and self.journal_active and !self.journal_home_dirty and self.sticky_err == null) {
+            self.checkpointLocked() catch {};
         }
         if (self.parent) |pd| {
             pd.close();
@@ -1400,6 +1657,10 @@ const WindowsVhdxDevice = struct {
         if (self.bat_entries.len > 0) {
             self.allocator.free(self.bat_entries);
             self.bat_entries = &.{};
+        }
+        if (self.extra_regions.len > 0) {
+            self.allocator.free(self.extra_regions);
+            self.extra_regions = &.{};
         }
     }
 
@@ -1456,22 +1717,16 @@ const WindowsVhdxDevice = struct {
             return;
         }
 
-        if (!self.journal_active) {
-            self.journal_guid = generateGuidV4();
-            self.journal_seq = 1;
-            self.journal_head = 0;
-            self.header.log_guid = self.journal_guid;
-            self.header.log_version = 0;
-            if (!writeDualHeaders(self.handle, &self.header)) return blockdev.Error.IoFailed;
-            if (FlushFileBuffers(self.handle) == 0) return blockdev.Error.IoFailed;
-            self.journal_active = true;
-        }
+        const activating_journal = !self.journal_active;
+        const active_guid = if (activating_journal) generateGuidV4() else self.journal_guid;
+        const active_seq: u64 = if (activating_journal) 1 else self.journal_seq;
+        const active_head: u32 = if (activating_journal) 0 else self.journal_head;
 
-        const tail = self.journal_head;
+        const tail = active_head;
         const entry_raw = buildLogEntry(
             self.allocator,
-            self.journal_guid,
-            self.journal_seq,
+            active_guid,
+            active_seq,
             tail,
             self.file_end_off,
             self.file_end_off,
@@ -1479,8 +1734,9 @@ const WindowsVhdxDevice = struct {
         ) catch return blockdev.Error.OutOfMemory;
         defer self.allocator.free(entry_raw);
 
+        // 1. Write & flush the valid log entry to the circular log region BEFORE publishing a dirty LogGuid header!
         const log_len: usize = self.header.log_length;
-        const head: usize = self.journal_head;
+        const head: usize = active_head;
         const first = @min(entry_raw.len, log_len - head);
         if (!writeExactAt(self.handle, entry_raw[0..first], self.header.log_offset + head)) {
             return blockdev.Error.IoFailed;
@@ -1492,13 +1748,39 @@ const WindowsVhdxDevice = struct {
         }
         if (FlushFileBuffers(self.handle) == 0) return blockdev.Error.IoFailed;
 
-        self.journal_head = @intCast((head + entry_raw.len) % log_len);
-        self.journal_seq += 1;
-
-        for (sectors) |s| {
-            if (!writeExactAt(self.handle, &s.data, s.file_off)) return blockdev.Error.IoFailed;
+        // 2. If the log was inactive, now publish the non-zero LogGuid in dual Headers & flush.
+        if (activating_journal) {
+            self.journal_guid = active_guid;
+            self.header.log_guid = active_guid;
+            self.header.log_version = 0;
+            if (!writeDualHeaders(self.handle, &self.header)) return blockdev.Error.IoFailed;
+            if (FlushFileBuffers(self.handle) == 0) return blockdev.Error.IoFailed;
+            self.journal_active = true;
         }
-        if (FlushFileBuffers(self.handle) == 0) return blockdev.Error.IoFailed;
+
+        self.journal_head = @intCast((head + entry_raw.len) % log_len);
+        self.journal_seq = active_seq + 1;
+
+        // 3. ZIG-VHDX-CHECKPOINT: Mark home metadata dirty BEFORE writing home sectors so any failure
+        //    leaves LogGuid intact on disk (preventing close() from discarding the only recovery copy!).
+        self.journal_home_dirty = true;
+        if (comptime builtin.is_test) {
+            if (self.inject_home_write_fail) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
+        }
+        for (sectors) |s| {
+            if (!writeExactAt(self.handle, &s.data, s.file_off)) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
+        }
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        self.journal_home_dirty = false;
     }
 
     fn commitBatEntryLocked(self: *VhdxDevice, bat_idx: usize, new_entry: u64) blockdev.Error!void {
@@ -1542,13 +1824,19 @@ const WindowsVhdxDevice = struct {
         return phys_sb_off;
     }
 
+    fn readAtThreadSafe(self: *VhdxDevice, buf: []u8, off: u64) blockdev.Error!usize {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
+        return self.readAtLocked(buf, off);
+    }
+
     fn readPartialBlockLocked(self: *const VhdxDevice, blk_idx: u64, in_blk: u64, phys_blk_off: u64, dst: []u8) blockdev.Error!void {
         const chunk_idx = blk_idx / self.chunk_ratio;
         const blk_in_chunk = blk_idx % self.chunk_ratio;
         const sb_entry = self.bat_entries[self.sbBatIndex(chunk_idx)];
         if ((sb_entry & 0x7) != sb_block_present) {
             if (self.parent) |p| {
-                _ = try p.readAtLocked(dst, blk_idx * self.block_size + in_blk);
+                _ = try p.readAtThreadSafe(dst, blk_idx * self.block_size + in_blk);
                 return;
             }
             @memset(dst, 0);
@@ -1583,7 +1871,7 @@ const WindowsVhdxDevice = struct {
                     return blockdev.Error.IoFailed;
                 }
             } else if (self.parent) |p| {
-                _ = try p.readAtLocked(dst[done .. done + run_len], blk_idx * self.block_size + cur_in_blk);
+                _ = try p.readAtThreadSafe(dst[done .. done + run_len], blk_idx * self.block_size + cur_in_blk);
             } else {
                 @memset(dst[done .. done + run_len], 0);
             }
@@ -1611,12 +1899,13 @@ const WindowsVhdxDevice = struct {
                         return blockdev.Error.IoFailed;
                     }
                 },
-                bat_state_zero => {
+                bat_state_zero, bat_state_unmapped, bat_state_undefined => {
+                    // Per [MS-VHDX] §2.5.1, ZERO/UNMAPPED/UNDEFINED must read as zeros and NEVER fall back to parent!
                     @memset(buf[done .. done + n], 0);
                 },
-                bat_state_not_present, bat_state_undefined, bat_state_unmapped => {
+                bat_state_not_present => {
                     if (self.parent) |p| {
-                        _ = try p.readAtLocked(buf[done .. done + n], cur_off);
+                        _ = try p.readAtThreadSafe(buf[done .. done + n], cur_off);
                     } else {
                         @memset(buf[done .. done + n], 0);
                     }
@@ -1643,7 +1932,7 @@ const WindowsVhdxDevice = struct {
             return;
         }
 
-        if (state == bat_state_zero) {
+        if (state == bat_state_zero or state == bat_state_unmapped or state == bat_state_undefined) {
             if (simd_bytes.allZero(slice)) return;
             const phys_blk_off = self.file_end_off;
             const new_end = phys_blk_off + self.block_size;
@@ -1701,7 +1990,7 @@ const WindowsVhdxDevice = struct {
                 const sec_buf = self.allocator.alloc(u8, self.sector_size) catch return blockdev.Error.OutOfMemory;
                 defer self.allocator.free(sec_buf);
                 if (self.parent) |p| {
-                    _ = try p.readAtLocked(sec_buf, blk_idx * self.block_size + first_sec * ss);
+                    _ = try p.readAtThreadSafe(sec_buf, blk_idx * self.block_size + first_sec * ss);
                 } else {
                     @memset(sec_buf, 0);
                 }
@@ -1714,7 +2003,7 @@ const WindowsVhdxDevice = struct {
                 const sec_buf = self.allocator.alloc(u8, self.sector_size) catch return blockdev.Error.OutOfMemory;
                 defer self.allocator.free(sec_buf);
                 if (self.parent) |p| {
-                    _ = try p.readAtLocked(sec_buf, blk_idx * self.block_size + last_sec * ss);
+                    _ = try p.readAtThreadSafe(sec_buf, blk_idx * self.block_size + last_sec * ss);
                 } else {
                     @memset(sec_buf, 0);
                 }
@@ -1803,8 +2092,9 @@ const WindowsVhdxDevice = struct {
 
     fn readAtImpl(ctx: *anyopaque, buf: []u8, off: u64) blockdev.Error!usize {
         const self: *VhdxDevice = @ptrCast(@alignCast(ctx));
-        self.lock.lockShared();
-        defer self.lock.unlockShared();
+        // ZIG-VHDX-READ-POS: Synchronous Win32 HANDLE shares file pointer state; serialize all reads exclusively.
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
         return self.readAtLocked(buf, off);
     }
 
@@ -1816,6 +2106,7 @@ const WindowsVhdxDevice = struct {
 
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
+        if (self.sticky_err) |e| return e;
 
         if (!self.write_guid_rotated) {
             try self.ensureWriteGuidRotatedLocked();
@@ -1876,6 +2167,7 @@ const WindowsVhdxDevice = struct {
 
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
+        if (self.sticky_err) |e| return e;
         if (self.leave_alloc) return;
 
         if (!self.write_guid_rotated) {
@@ -1883,8 +2175,8 @@ const WindowsVhdxDevice = struct {
         }
 
         const end = off + len;
-        var pos = ((off + self.block_size - 1) / self.block_size) * self.block_size;
-        while (pos + self.block_size <= end) : (pos += self.block_size) {
+        var pos = divCeilU64(off, self.block_size) * self.block_size;
+        while (pos <= end and self.block_size <= end - pos) : (pos += self.block_size) {
             const blk_idx = pos / self.block_size;
             const bat_idx = self.payloadBatIndex(blk_idx);
             const entry = self.bat_entries[bat_idx];
@@ -1917,7 +2209,11 @@ const WindowsVhdxDevice = struct {
         if (self.read_only) return;
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
-        if (FlushFileBuffers(self.handle) == 0) return blockdev.Error.IoFailed;
+        if (self.sticky_err) |e| return e;
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
     }
 
     fn closeImpl(ctx: *anyopaque) void {
@@ -1928,11 +2224,14 @@ const WindowsVhdxDevice = struct {
 
 /// Compacts a dynamic or differencing VHDX file in-place:
 ///   1. Reclaims all-zero present blocks (converting to NOT_PRESENT / ZERO).
-///   2. Relocates tail blocks into lower-offset free holes, updating BAT entries.
-///   3. Truncates the physical file to reclaim freed space.
+///   2. Relocates tail blocks into lower-offset free holes, flushing payload copies BEFORE updating BAT
+///      through the [MS-VHDX] log (ZIG-VHDX-COMPACT-ORDER).
+///   3. Preserves all unknown optional regions (ZIG-VHDX-RANGES).
+///   4. Checkpoints the log before truncating the physical file and clearing FILE_ATTRIBUTE_SPARSE_FILE.
 pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!CompactReport {
     if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
-    var dev = VhdxDevice.openWithOptions(allocator, path, false, .{}) catch |err| switch (err) {
+    // Enable MS-VHDX metadata log journaling during compaction so every BAT relocation is crash-recoverable!
+    var dev = VhdxDevice.openWithOptions(allocator, path, false, .{ .enable_log_journal = true }) catch |err| switch (err) {
         blockdev.Error.OpenFailed => return VhdxError.OpenFailed,
         blockdev.Error.OutOfMemory => return VhdxError.OutOfMemory,
         blockdev.Error.InvalidPath => return VhdxError.InvalidPath,
@@ -1953,15 +2252,6 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
         };
     }
 
-    const Range = struct {
-        start: u64,
-        end: u64,
-        fn lt(_: void, a: @This(), b: @This()) bool {
-            if (a.start != b.start) return a.start < b.start;
-            return a.end < b.end;
-        }
-    };
-
     const MovableBlock = struct {
         bat_idx: usize,
         phys_off: u64,
@@ -1969,23 +2259,27 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
         state: u64,
     };
 
-    var fixed_ranges: std.ArrayList(Range) = .empty;
+    var fixed_ranges: std.ArrayList(FileRange) = .empty;
     defer fixed_ranges.deinit(allocator);
     fixed_ranges.append(allocator, .{ .start = 0, .end = vhdx_mib }) catch return VhdxError.OutOfMemory;
     if (dev.header.log_length > 0 and dev.header.log_offset > 0) {
         fixed_ranges.append(allocator, .{
             .start = dev.header.log_offset,
-            .end = ((dev.header.log_offset + dev.header.log_length + vhdx_mib - 1) / vhdx_mib) * vhdx_mib,
+            .end = divCeilU64(dev.header.log_offset + dev.header.log_length, vhdx_mib) * vhdx_mib,
         }) catch return VhdxError.OutOfMemory;
     }
     fixed_ranges.append(allocator, .{
         .start = dev.bat_file_off,
-        .end = ((dev.bat_file_off + dev.bat_len + vhdx_mib - 1) / vhdx_mib) * vhdx_mib,
+        .end = divCeilU64(dev.bat_file_off + dev.bat_len, vhdx_mib) * vhdx_mib,
     }) catch return VhdxError.OutOfMemory;
     fixed_ranges.append(allocator, .{
         .start = dev.meta_file_off,
-        .end = ((dev.meta_file_off + dev.meta_len + vhdx_mib - 1) / vhdx_mib) * vhdx_mib,
+        .end = divCeilU64(dev.meta_file_off + dev.meta_len, vhdx_mib) * vhdx_mib,
     }) catch return VhdxError.OutOfMemory;
+    // ZIG-VHDX-RANGES: Preserve all unknown optional regions as immovable fixed ranges!
+    for (dev.extra_regions) |er| {
+        fixed_ranges.append(allocator, er) catch return VhdxError.OutOfMemory;
+    }
 
     var min_data_off: u64 = vhdx_mib;
     for (fixed_ranges.items) |fr| {
@@ -1999,8 +2293,8 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
     defer movables.deinit(allocator);
     var mutated = false;
 
-    const total_payload_blocks: u64 = (dev.virtual_size + dev.block_size - 1) / dev.block_size;
-    const num_chunks: u64 = if (total_payload_blocks == 0) 0 else (total_payload_blocks + dev.chunk_ratio - 1) / dev.chunk_ratio;
+    const total_payload_blocks: u64 = divCeilU64(dev.virtual_size, dev.block_size);
+    const num_chunks: u64 = if (total_payload_blocks == 0) 0 else divCeilU64(total_payload_blocks, dev.chunk_ratio);
 
     var blk_idx: u64 = 0;
     while (blk_idx < total_payload_blocks) : (blk_idx += 1) {
@@ -2027,6 +2321,7 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
                 dev.ensureWriteGuidRotatedLocked() catch return VhdxError.IoFailed;
                 const reclaimed_state: u64 = if (dev.has_parent) bat_state_zero else bat_state_not_present;
                 dev.commitBatEntryLocked(bat_idx, reclaimed_state) catch return VhdxError.IoFailed;
+                if (!dev.enable_log_journal and FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
                 mutated = true;
                 continue;
             }
@@ -2068,7 +2363,7 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
     }
 
     var blocks_moved: usize = 0;
-    var occupied: std.ArrayList(Range) = .empty;
+    var occupied: std.ArrayList(FileRange) = .empty;
     defer occupied.deinit(allocator);
 
     while (movables.items.len > 0) {
@@ -2083,26 +2378,29 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
         for (movables.items) |mb| {
             occupied.append(allocator, .{ .start = mb.phys_off, .end = mb.phys_off + mb.length }) catch return VhdxError.OutOfMemory;
         }
-        std.mem.sort(Range, occupied.items, {}, Range.lt);
+        std.mem.sort(FileRange, occupied.items, {}, FileRange.lt);
 
         var hole_off: ?u64 = null;
         var cursor: u64 = vhdx_mib;
         for (occupied.items) |r| {
             if (r.start > cursor) {
                 const gap = r.start - cursor;
-                if (gap >= highest.length and cursor < highest.phys_off) {
+                // Strictly require destination range [cursor, cursor + highest.length) to stay completely below & disjoint from highest.phys_off.
+                if (gap >= highest.length and cursor <= highest.phys_off and highest.length <= highest.phys_off - cursor) {
                     hole_off = cursor;
                     break;
                 }
             }
-            if (r.end > cursor) cursor = ((r.end + vhdx_mib - 1) / vhdx_mib) * vhdx_mib;
+            if (r.end > cursor) cursor = divCeilU64(r.end, vhdx_mib) * vhdx_mib;
             if (cursor >= highest.phys_off) break;
         }
 
         const dst_off = hole_off orelse break;
+        std.debug.assert(dst_off + highest.length <= highest.phys_off);
 
         dev.ensureWriteGuidRotatedLocked() catch return VhdxError.IoFailed;
 
+        // 1. Copy full block payload to the disjoint destination offset.
         var copied: u64 = 0;
         while (copied < highest.length) {
             const step: usize = @intCast(@min(vhdx_mib, highest.length - copied));
@@ -2110,20 +2408,28 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
             if (!writeExactAt(dev.handle, copy_buf[0..step], dst_off + copied)) return VhdxError.IoFailed;
             copied += step;
         }
+        // 2. ZIG-VHDX-COMPACT-ORDER: Durably flush the copied payload BEFORE publishing the new BAT pointer!
+        if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
 
+        // 3. Publish the updated BAT entry (journaled + flushed when log region is present).
         const new_entry: u64 = ((dst_off / vhdx_mib) << 20) | highest.state;
         dev.commitBatEntryLocked(highest.bat_idx, new_entry) catch return VhdxError.IoFailed;
+        if (!dev.enable_log_journal and FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+
         movables.items[high_i].phys_off = dst_off;
         blocks_moved += 1;
         mutated = true;
     }
+
+    // 4. Checkpoint the journal cleanly BEFORE truncating old space at the tail of the file!
+    dev.checkpoint() catch return VhdxError.IoFailed;
 
     var new_end: u64 = min_data_off;
     for (movables.items) |mb| {
         const end = mb.phys_off + mb.length;
         if (end > new_end) new_end = end;
     }
-    new_end = ((new_end + vhdx_mib - 1) / vhdx_mib) * vhdx_mib;
+    new_end = divCeilU64(new_end, vhdx_mib) * vhdx_mib;
 
     if (mutated or new_end < bytes_before) {
         if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
@@ -2140,11 +2446,20 @@ pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!Compact
         bytes_after = new_end;
     }
 
-    // Clear FILE_ATTRIBUTE_SPARSE_FILE (SetSparse=0) so Windows Mount-DiskImage / vhdmp.sys / Hyper-V
+    // Clear FILE_ATTRIBUTE_SPARSE_FILE (SetSparse=0) and verify it was cleared so Windows Mount-DiskImage / vhdmp.sys / Hyper-V
     // always opens the compacted .vhdx without ERROR_VHD_SPARSE_HEADER_UNSUPPORTED (0xC03A001A).
-    var sparse_clear: FileSetSparseBuffer = .{ .set_sparse = 0 };
-    var br: DWORD = 0;
-    _ = DeviceIoControl(dev.handle, FSCTL_SET_SPARSE, &sparse_clear, @sizeOf(FileSetSparseBuffer), null, 0, &br, null);
+    var pre_info: ByHandleFileInformation = .{};
+    if (GetFileInformationByHandle(dev.handle, &pre_info) != 0 and (pre_info.file_attributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0) {
+        var sparse_clear: FileSetSparseBuffer = .{ .set_sparse = 0 };
+        var br: DWORD = 0;
+        if (DeviceIoControl(dev.handle, FSCTL_SET_SPARSE, &sparse_clear, @sizeOf(FileSetSparseBuffer), null, 0, &br, null) == 0) {
+            return VhdxError.IoFailed;
+        }
+        var post_info: ByHandleFileInformation = .{};
+        if (GetFileInformationByHandle(dev.handle, &post_info) == 0 or (post_info.file_attributes & FILE_ATTRIBUTE_SPARSE_FILE) != 0) {
+            return VhdxError.IoFailed;
+        }
+    }
 
     return .{
         .blocks_moved = blocks_moved,
@@ -2590,4 +2905,415 @@ test "MS-VHDX opt-in -vhdx-log journaling: crash replay recovery & clean close" 
     const clean_hdrs = try readRawHeaderPair(allocator, path);
     try std.testing.expect(std.mem.allEqual(u8, &clean_hdrs.h2.log_guid, 0));
     try verifyVirtDiskCanOpen(allocator, path);
+}
+
+test "MS-VHDX Phase 9 hardening: higher-seq version!=1 header rejected & differencing BAT_STATE_UNMAPPED returns zeros" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9");
+    const parent_path = "..\\tmp\\zig-p9\\vhdx_h_parent.vhdx";
+    const child_path = "..\\tmp\\zig-p9\\vhdx_h_child.avhdx";
+    const ver_path = "..\\tmp\\zig-p9\\vhdx_h_ver2.vhdx";
+    defer std.Io.Dir.cwd().deleteFile(io, parent_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, child_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, ver_path) catch {};
+
+    // 1. Header 1 = seq 10, version 1; Header 2 = seq 99, version 2 (valid CRC) -> MUST reject, NOT fall back to Header 1!
+    try create(allocator, ver_path, 32 * vhdx_mib, false, true);
+    {
+        const wpath = try utf8ToWideZ(allocator, ver_path);
+        defer allocator.free(wpath);
+        const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+        try std.testing.expect(h != INVALID_HANDLE_VALUE);
+        defer _ = CloseHandle(h);
+        var buf: [4096]u8 = undefined;
+        try std.testing.expect(readExactAt(h, &buf, 0x20000));
+        var hdr = VhdxHeader.parse(&buf).?;
+        hdr.seq += 100;
+        hdr.version = 2;
+        hdr.marshal(&buf);
+        try std.testing.expect(writeExactAt(h, &buf, 0x20000));
+    }
+    try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, ver_path, true));
+
+    // 2. Differencing disk: parent has non-zero data at block 0, child sets BAT[0] = BAT_STATE_UNMAPPED (3) -> child MUST read zeros!
+    try create(allocator, parent_path, 32 * vhdx_mib, false, true);
+    {
+        var p = try VhdxDevice.open(allocator, parent_path, false);
+        defer p.close();
+        var pat: [4096]u8 = @splat(0x7E);
+        _ = try p.device().writeAt(&pat, 0);
+        try p.device().sync();
+    }
+    try createDifferencing(allocator, parent_path, child_path, true);
+    {
+        var ch = try VhdxDevice.open(allocator, child_path, false);
+        defer ch.close();
+        try ch.commitBatEntryLocked(0, bat_state_unmapped);
+        try ch.device().sync();
+    }
+    {
+        var ch = try VhdxDevice.open(allocator, child_path, true);
+        defer ch.close();
+        var out: [4096]u8 = @splat(0xFF);
+        _ = try ch.device().readAt(&out, 0);
+        try std.testing.expect(std.mem.allEqual(u8, &out, 0));
+    }
+}
+
+test "MS-VHDX & BlockDev review regressions: lease, header tie, geometry, BAT aliasing, optional region compact, replay, checkpoint, concurrent read, parent lookup" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9");
+
+    // 1. ZIG-DEVICE-LEASE: Second RW open on same raw file (including path alias) or VHDX or differencing parent MUST fail!
+    {
+        const raw_p = "..\\tmp\\zig-p9\\lease_raw.img";
+        const raw_alias = "..\\tmp\\.\\zig-p9\\lease_raw.img";
+        defer std.Io.Dir.cwd().deleteFile(io, raw_p) catch {};
+        {
+            var f = try std.Io.Dir.cwd().createFile(io, raw_p, .{ .truncate = true });
+            defer f.close(io);
+            const zeros: [4096]u8 = @splat(0);
+            try f.writePositionalAll(io, &zeros, 0);
+        }
+        var d1 = try blockdev.FileDevice.open(allocator, raw_p, false);
+        defer d1.close();
+        try std.testing.expectError(blockdev.Error.OpenFailed, blockdev.FileDevice.open(allocator, raw_p, false));
+        try std.testing.expectError(blockdev.Error.OpenFailed, blockdev.FileDevice.open(allocator, raw_alias, false));
+        // RO open still allowed while RW holder exists.
+        var r1 = try blockdev.FileDevice.open(allocator, raw_p, true);
+        r1.close();
+    }
+    {
+        const v_par = "..\\tmp\\zig-p9\\lease_par.vhdx";
+        const v_chi = "..\\tmp\\zig-p9\\lease_chi.avhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, v_par) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, v_chi) catch {};
+        try create(allocator, v_par, 32 * vhdx_mib, false, true);
+        try createDifferencing(allocator, v_par, v_chi, true);
+
+        // Opening child acquires RO-no-write lease on parent -> concurrent RW open on parent MUST fail!
+        var ch = try VhdxDevice.open(allocator, v_chi, false);
+        defer ch.close();
+        try std.testing.expectError(blockdev.Error.OpenFailed, VhdxDevice.open(allocator, v_chi, false));
+        try std.testing.expectError(blockdev.Error.OpenFailed, VhdxDevice.open(allocator, v_par, false));
+        // compact() on already RW-open VHDX must also fail lease acquisition!
+        try std.testing.expectError(VhdxError.OpenFailed, compact(allocator, v_chi));
+    }
+
+    // 2. ZIG-VHDX-HEADER-TIE: Two valid headers with identical SequenceNumber MUST be rejected!
+    {
+        const tie_p = "..\\tmp\\zig-p9\\header_tie.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, tie_p) catch {};
+        try create(allocator, tie_p, 32 * vhdx_mib, false, true);
+        {
+            const wpath = try utf8ToWideZ(allocator, tie_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            var b1: [4096]u8 = undefined;
+            var b2: [4096]u8 = undefined;
+            try std.testing.expect(readExactAt(h, &b1, 0x10000));
+            try std.testing.expect(readExactAt(h, &b2, 0x20000));
+            var h1 = VhdxHeader.parse(&b1).?;
+            var h2 = VhdxHeader.parse(&b2).?;
+            h1.seq = 77;
+            h2.seq = 77;
+            h1.marshal(&b1);
+            h2.marshal(&b2);
+            try std.testing.expect(writeExactAt(h, &b1, 0x10000));
+            try std.testing.expect(writeExactAt(h, &b2, 0x20000));
+        }
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, tie_p, true));
+    }
+
+    // 3. ZIG-VHDX-REPLAY:
+    //    (a) Non-zero LogGuid with ZERO valid log entries MUST fail identically in RO and RW (never clear LogGuid!).
+    //    (b) Active log chain with FlushedFileOffset > actual_file_size (truncated file) MUST fail in RO and RW!
+    {
+        const rep_p = "..\\tmp\\zig-p9\\replay_invalid.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, rep_p) catch {};
+        try create(allocator, rep_p, 32 * vhdx_mib, false, true);
+        const fake_guid = generateGuidV4();
+        var log_off: u64 = 0;
+        var file_sz: u64 = 0;
+        {
+            const wpath = try utf8ToWideZ(allocator, rep_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            var sz_i64: i64 = 0;
+            try std.testing.expect(GetFileSizeEx(h, &sz_i64) != 0);
+            file_sz = @intCast(sz_i64);
+            var b2: [4096]u8 = undefined;
+            try std.testing.expect(readExactAt(h, &b2, 0x20000));
+            var h2 = VhdxHeader.parse(&b2).?;
+            h2.log_guid = fake_guid;
+            log_off = h2.log_offset;
+            try std.testing.expect(writeDualHeaders(h, &h2));
+        }
+        // (a) No valid log entries -> BOTH RO and RW must fail and LogGuid must stay untouched!
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, rep_p, true));
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, rep_p, false));
+        const after_empty = try readRawHeaderPair(allocator, rep_p);
+        try std.testing.expectEqual(fake_guid, after_empty.h2.log_guid);
+
+        // (b) Write valid log entry whose FlushedFileOffset > actual_file_size -> MUST reject in both RO & RW!
+        {
+            const wpath = try utf8ToWideZ(allocator, rep_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            const entry = try buildLogEntry(allocator, fake_guid, 1, 0, file_sz + 2 * vhdx_mib, file_sz + 2 * vhdx_mib, &.{});
+            defer allocator.free(entry);
+            try std.testing.expect(writeExactAt(h, entry, log_off));
+        }
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, rep_p, true));
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, rep_p, false));
+    }
+
+    // 4. ZIG-VHDX-RANGES + ZIG-VHDX-GEOMETRY:
+    //    (a) Two BAT entries aliasing the same physical block offset MUST be rejected!
+    //    (b) Unknown optional Region at EOF MUST be preserved untouched by compact()!
+    //    (c) Invalid block_size (non-power-of-two) MUST be rejected!
+    {
+        const alias_p = "..\\tmp\\zig-p9\\bat_alias.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, alias_p) catch {};
+        try create(allocator, alias_p, 32 * vhdx_mib, false, true);
+        var bat_off: u64 = 0;
+        var meta_off: u64 = 0;
+        var blk0_entry: u64 = 0;
+        {
+            var d = try VhdxDevice.open(allocator, alias_p, false);
+            defer d.close();
+            var pat: [4096]u8 = @splat(0x42);
+            _ = try d.device().writeAt(&pat, 0);
+            try d.device().sync();
+            bat_off = d.bat_file_off;
+            meta_off = d.meta_file_off;
+            blk0_entry = d.bat_entries[0];
+        }
+        // Alias BAT[1] to BAT[0]'s physical offset -> MUST fail open!
+        {
+            const wpath = try utf8ToWideZ(allocator, alias_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            var eb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &eb, blk0_entry, .little);
+            try std.testing.expect(writeExactAt(h, &eb, bat_off + 8));
+        }
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, alias_p, true));
+
+        // Restore BAT[1] = 0 and corrupt FileParameters.block_size to non-power-of-2 (3 MiB) -> MUST fail open!
+        {
+            const wpath = try utf8ToWideZ(allocator, alias_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            const z8: [8]u8 = @splat(0);
+            try std.testing.expect(writeExactAt(h, &z8, bat_off + 8));
+            const mbuf = try allocator.alloc(u8, 128 * 1024);
+            defer allocator.free(mbuf);
+            try std.testing.expect(readExactAt(h, mbuf, meta_off));
+            const mcnt = std.mem.readInt(u16, mbuf[10..12], .little);
+            for (0..mcnt) |mi| {
+                const b = 32 + mi * 32;
+                if (std.mem.eql(u8, mbuf[b .. b + 16], &guid_meta_file_parameters)) {
+                    const ioff = std.mem.readInt(u32, mbuf[b + 16 ..][0..4], .little);
+                    std.mem.writeInt(u32, mbuf[ioff..][0..4], @intCast(3 * vhdx_mib), .little);
+                    try std.testing.expect(writeExactAt(h, mbuf[ioff .. ioff + 4], meta_off + ioff));
+                    break;
+                }
+            }
+        }
+        try std.testing.expectError(blockdev.Error.IoFailed, VhdxDevice.open(allocator, alias_p, true));
+    }
+
+    // 4b. Unknown optional Region at tail MUST NOT be overwritten or truncated by compact()!
+    {
+        const opt_p = "..\\tmp\\zig-p9\\opt_region.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, opt_p) catch {};
+        try create(allocator, opt_p, 32 * vhdx_mib, false, true);
+        var opt_off: u64 = 0;
+        const opt_magic = "OPTREGION_SENTINEL_1234";
+        {
+            const wpath = try utf8ToWideZ(allocator, opt_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            var sz_i64: i64 = 0;
+            try std.testing.expect(GetFileSizeEx(h, &sz_i64) != 0);
+            opt_off = divCeilU64(@intCast(sz_i64), vhdx_mib) * vhdx_mib;
+            const new_sz = opt_off + vhdx_mib;
+            try std.testing.expect(SetFilePointerEx(h, @intCast(new_sz), null, FILE_BEGIN) != 0);
+            try std.testing.expect(SetEndOfFile(h) != 0);
+            try std.testing.expect(writeExactAt(h, opt_magic, opt_off));
+
+            // Add optional (IsRequired = 0) unknown region entry to both Region Tables.
+            const rbuf = try allocator.alloc(u8, 65536);
+            defer allocator.free(rbuf);
+            for ([_]u64{ 0x30000, 0x40000 }) |rt_off| {
+                try std.testing.expect(readExactAt(h, rbuf, rt_off));
+                const cnt = std.mem.readInt(u32, rbuf[8..12], .little);
+                const base = 16 + @as(usize, cnt) * 32;
+                const opt_guid: [16]u8 = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 };
+                @memcpy(rbuf[base .. base + 16], &opt_guid);
+                std.mem.writeInt(u64, rbuf[base + 16 ..][0..8], opt_off, .little);
+                std.mem.writeInt(u32, rbuf[base + 24 ..][0..4], @intCast(vhdx_mib), .little);
+                std.mem.writeInt(u32, rbuf[base + 28 ..][0..4], 0, .little); // optional!
+                std.mem.writeInt(u32, rbuf[8..12], cnt + 1, .little);
+                std.mem.writeInt(u32, rbuf[4..8], 0, .little);
+                const crc = Crc32c.hash(rbuf);
+                std.mem.writeInt(u32, rbuf[4..8], crc, .little);
+                try std.testing.expect(writeExactAt(h, rbuf, rt_off));
+            }
+        }
+        const rep = try compact(allocator, opt_p);
+        try std.testing.expect(rep.bytes_after >= opt_off + vhdx_mib);
+        {
+            const wpath = try utf8ToWideZ(allocator, opt_p);
+            defer allocator.free(wpath);
+            const h = CreateFileW(wpath.ptr, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, null, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, null);
+            try std.testing.expect(h != INVALID_HANDLE_VALUE);
+            defer _ = CloseHandle(h);
+            var check_buf: [opt_magic.len]u8 = undefined;
+            try std.testing.expect(readExactAt(h, &check_buf, opt_off));
+            try std.testing.expectEqualStrings(opt_magic, &check_buf);
+        }
+    }
+
+    // 5. ZIG-VHDX-CHECKPOINT: Home write failure & checkpoint flush failure MUST preserve dirty LogGuid on disk!
+    {
+        const ck_p = "..\\tmp\\zig-p9\\checkpoint_fail.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, ck_p) catch {};
+        try create(allocator, ck_p, 32 * vhdx_mib, false, true);
+        var pat: [4096]u8 = @splat(0x5C);
+        var saved_guid: [16]u8 = @splat(0);
+        {
+            var d = try VhdxDevice.openWithOptions(allocator, ck_p, false, .{ .enable_log_journal = true });
+            defer d.close();
+            d.inject_home_write_fail = true;
+            try std.testing.expectError(blockdev.Error.IoFailed, d.device().writeAt(&pat, 0));
+            // Subsequent writes & checkpoint MUST fail with sticky error, and close() MUST NOT clear LogGuid!
+            try std.testing.expectError(blockdev.Error.IoFailed, d.checkpoint());
+            saved_guid = d.journal_guid;
+            try std.testing.expect(!std.mem.allEqual(u8, &saved_guid, 0));
+        }
+        const after_home_fail = try readRawHeaderPair(allocator, ck_p);
+        try std.testing.expectEqual(saved_guid, after_home_fail.h2.log_guid);
+        // Reopening RW replays the preserved journal and recovers the written block!
+        {
+            var d = try VhdxDevice.open(allocator, ck_p, false);
+            defer d.close();
+            try std.testing.expect(d.replayed_log_entries >= 1);
+            var got: [4096]u8 = undefined;
+            _ = try d.device().readAt(&got, 0);
+            try std.testing.expectEqualSlices(u8, &pat, &got);
+        }
+        // Checkpoint flush failure also preserves LogGuid!
+        {
+            var d = try VhdxDevice.openWithOptions(allocator, ck_p, false, .{ .enable_log_journal = true });
+            defer d.close();
+            var pat2: [4096]u8 = @splat(0x6D);
+            _ = try d.device().writeAt(&pat2, 2 * vhdx_mib);
+            d.inject_checkpoint_flush_fail = true;
+            try std.testing.expectError(blockdev.Error.IoFailed, d.checkpoint());
+            saved_guid = d.journal_guid;
+        }
+        const after_ck_fail = try readRawHeaderPair(allocator, ck_p);
+        try std.testing.expectEqual(saved_guid, after_ck_fail.h2.log_guid);
+    }
+
+    // 6. ZIG-VHDX-READ-POS: Concurrent non-overlapping reads on the same VhdxDevice MUST return exact data!
+    {
+        const conc_p = "..\\tmp\\zig-p9\\concurrent_read.vhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, conc_p) catch {};
+        try create(allocator, conc_p, 32 * vhdx_mib, false, true);
+        {
+            var d = try VhdxDevice.open(allocator, conc_p, false);
+            defer d.close();
+            for (0..4) |bi| {
+                var blk: [4096]u8 = undefined;
+                @memset(&blk, @intCast(0x30 + bi));
+                _ = try d.device().writeAt(&blk, @as(u64, bi) * 2 * vhdx_mib);
+            }
+            try d.device().sync();
+        }
+        var d = try VhdxDevice.open(allocator, conc_p, true);
+        defer d.close();
+        const Ctx = struct {
+            dev: blockdev.Device,
+            blk_idx: usize,
+            failed: std.atomic.Value(bool) = .init(false),
+            fn run(c: *@This()) void {
+                var buf: [4096]u8 = undefined;
+                const expected: u8 = @intCast(0x30 + c.blk_idx);
+                for (0..64) |_| {
+                    _ = c.dev.readAt(&buf, @as(u64, c.blk_idx) * 2 * vhdx_mib) catch {
+                        c.failed.store(true, .release);
+                        return;
+                    };
+                    if (!std.mem.allEqual(u8, &buf, expected)) {
+                        c.failed.store(true, .release);
+                        return;
+                    }
+                }
+            }
+        };
+        var ctxs: [4]Ctx = undefined;
+        var threads: [4]std.Thread = undefined;
+        for (0..4) |i| {
+            ctxs[i] = .{ .dev = d.device(), .blk_idx = i };
+            threads[i] = try std.Thread.spawn(.{}, Ctx.run, .{&ctxs[i]});
+        }
+        for (&threads) |*t| t.join();
+        for (&ctxs) |*c| try std.testing.expect(!c.failed.load(.acquire));
+    }
+
+    // 7. ZIG-VHDX-PARENT-LOOKUP: Mismatched DataWriteGuid at relative_path MUST continue to absolute/volume candidate!
+    {
+        try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9\\pl_a");
+        try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9\\pl_b");
+        const real_par = "..\\tmp\\zig-p9\\pl_a\\parent.vhdx";
+        const child_orig = "..\\tmp\\zig-p9\\pl_a\\child.avhdx";
+        const wrong_par = "..\\tmp\\zig-p9\\pl_b\\parent.vhdx";
+        const child_moved = "..\\tmp\\zig-p9\\pl_b\\child.avhdx";
+        defer std.Io.Dir.cwd().deleteFile(io, real_par) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, child_orig) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, wrong_par) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, child_moved) catch {};
+
+        try create(allocator, real_par, 32 * vhdx_mib, false, true);
+        var real_pat: [4096]u8 = @splat(0x91);
+        {
+            var p = try VhdxDevice.open(allocator, real_par, false);
+            defer p.close();
+            _ = try p.device().writeAt(&real_pat, 0);
+            try p.device().sync();
+        }
+        // Create differencing child in pl_a (its relative_path is ".\parent.vhdx", while volume_path / absolute_win32_path point to pl_a\parent.vhdx!)
+        try createDifferencing(allocator, real_par, child_orig, true);
+        // Create a DIFFERENT valid VHDX with the same relative filename in pl_b (different DataWriteGuid!)
+        try create(allocator, wrong_par, 32 * vhdx_mib, false, true);
+        // Copy child_orig into pl_b\child.avhdx so relative_path resolves to wrong_par, while volume_path/absolute_win32_path resolve to real_par!
+        try std.Io.Dir.cwd().copyFile(child_orig, std.Io.Dir.cwd(), child_moved, io, .{});
+
+        var ch = try VhdxDevice.open(allocator, child_moved, true);
+        defer ch.close();
+        var got: [4096]u8 = undefined;
+        _ = try ch.device().readAt(&got, 0);
+        try std.testing.expectEqualSlices(u8, &real_pat, &got);
+    }
 }

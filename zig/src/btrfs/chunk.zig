@@ -234,7 +234,7 @@ pub const ChunkMap = struct {
         }
     }
 
-    /// Reads one mapped segment with mirror failover and automatic RW self-healing of corrupted mirrors.
+    /// Reads one mapped segment with mirror failover and optional RW self-healing of corrupted mirrors.
     pub fn readSegmentWithHeal(
         pool: DevicePool,
         seg: SegmentMapping,
@@ -242,6 +242,18 @@ pub const ChunkMap = struct {
         seg_buf: []u8,
         ctx: anytype,
         comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
+    ) anyerror!void {
+        return readSegmentWithHealOpt(pool, seg, rel_off, seg_buf, ctx, validateFn, true);
+    }
+
+    pub fn readSegmentWithHealOpt(
+        pool: DevicePool,
+        seg: SegmentMapping,
+        rel_off: usize,
+        seg_buf: []u8,
+        ctx: anytype,
+        comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
+        allow_heal: bool,
     ) anyerror!void {
         var last_err: anyerror = error.IoFailed;
         var failed_mask: u8 = 0;
@@ -271,8 +283,9 @@ pub const ChunkMap = struct {
 
         if (!good_found) return last_err;
 
-        // Read-time self-healing: in RW mode, repair every mirror that failed verification!
-        if (failed_mask != 0 and !pool.read_only) {
+        // Read-time self-healing: in RW mode, repair failed mirrors ONLY when the winning copy passed
+        // authoritative verification (`allow_heal == true`), preventing stale valid-CRC copies from overwriting live replicas!
+        if (allow_heal and failed_mask != 0 and !pool.read_only) {
             for (seg.slice(), 0..) |copy, idx| {
                 const bit: u8 = @as(u8, 1) << @intCast(idx);
                 if ((failed_mask & bit) == 0) continue;
@@ -297,11 +310,23 @@ pub const ChunkMap = struct {
         ctx: anytype,
         comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
     ) anyerror!void {
+        return self.readLogicalOpt(pool, logical, buf, ctx, validateFn, true);
+    }
+
+    pub fn readLogicalOpt(
+        self: *const ChunkMap,
+        pool: DevicePool,
+        logical: u64,
+        buf: []u8,
+        ctx: anytype,
+        comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
+        allow_heal: bool,
+    ) anyerror!void {
         var pos: usize = 0;
         while (pos < buf.len) {
             const seg = try self.mapSegment(logical + pos, buf.len - pos);
             const seg_len: usize = @intCast(seg.length);
-            try readSegmentWithHeal(pool, seg, pos, buf[pos .. pos + seg_len], ctx, validateFn);
+            try readSegmentWithHealOpt(pool, seg, pos, buf[pos .. pos + seg_len], ctx, validateFn, allow_heal);
             pos += seg_len;
         }
     }

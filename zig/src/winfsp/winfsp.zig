@@ -8,6 +8,7 @@ pub const abi = @import("abi.zig");
 const StubHost = struct {
     pub const MountOptions = struct {
         mount_point: []const u8 = "",
+        unc_prefix: []const u8 = "",
         volume_name: []const u8 = "",
         read_only: bool = false,
         writeback: bool = true,
@@ -15,6 +16,10 @@ const StubHost = struct {
         discard: bool = false,
         compress: u8 = btrfs.constants.compress_none,
         flush_interval_ms: u64 = 1000,
+        hide_dot_files: bool = false,
+        case_sensitive: bool = false,
+        enable_streams: bool = false,
+        enable_acl: bool = false,
         debug_log: bool = false,
     };
 
@@ -29,7 +34,7 @@ const StubHost = struct {
         pub fn isStopped(_: *@This()) bool {
             return true;
         }
-        pub fn stop(_: *@This()) void {}
+        pub fn stop(_: *@This()) !void {}
     };
 };
 

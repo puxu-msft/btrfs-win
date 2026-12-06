@@ -4,6 +4,7 @@ pub const superblock_offset_0: u64 = 0x10000; // 64 KiB
 pub const superblock_offset_1: u64 = 0x4000000; // 64 MiB
 pub const superblock_offset_2: u64 = 0x4000000000; // 256 GiB
 pub const superblock_size: usize = 4096;
+pub const max_level: u8 = 8; // BTRFS_MAX_LEVEL
 
 pub const superblock_offsets = [3]u64{
     superblock_offset_0,
@@ -27,6 +28,7 @@ pub const free_space_tree_objectid: u64 = 10;
 pub const block_group_tree_objectid: u64 = 11;
 pub const raid_stripe_tree_objectid: u64 = 12;
 
+pub const orphan_objectid: u64 = ~@as(u64, 4); // -5 (BTRFS_ORPHAN_OBJECTID)
 pub const tree_log_objectid: u64 = ~@as(u64, 5); // -6 (root of log trees)
 pub const data_reloc_tree_objectid: u64 = ~@as(u64, 8); // -9 (DATA_RELOC_TREE)
 
@@ -158,6 +160,11 @@ pub const compat_ro_free_space_tree: u64 = 1 << 0;
 pub const compat_ro_free_space_tree_valid: u64 = 1 << 1;
 pub const compat_ro_verity: u64 = 1 << 2;
 pub const compat_ro_block_group_tree: u64 = 1 << 3;
+pub const compat_ro_flags_known: u64 =
+    compat_ro_free_space_tree |
+    compat_ro_free_space_tree_valid |
+    compat_ro_verity |
+    compat_ro_block_group_tree;
 
 // Superblock incompat_flags.
 pub const incompat_mixed_backref: u64 = 1 << 0;
@@ -176,6 +183,20 @@ pub const incompat_zoned: u64 = 1 << 12;
 pub const incompat_extent_tree_v2: u64 = 1 << 13;
 pub const incompat_raid_stripe_tree: u64 = 1 << 14;
 pub const incompat_simple_quota: u64 = 1 << 16;
+pub const incompat_flags_supported: u64 =
+    incompat_mixed_backref |
+    incompat_default_subvol |
+    incompat_mixed_groups |
+    incompat_compress_lzo |
+    incompat_compress_zstd |
+    incompat_big_metadata |
+    incompat_extended_iref |
+    incompat_skinny_metadata |
+    incompat_no_holes |
+    incompat_metadata_uuid |
+    incompat_raid1c34 |
+    incompat_raid_stripe_tree |
+    incompat_simple_quota;
 
 // Header / superblock flags.
 pub const header_flag_written: u64 = 1 << 0;

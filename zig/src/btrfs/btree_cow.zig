@@ -95,13 +95,64 @@ pub const CowTree = struct {
     };
 
     fn readNodeView(self: *CowTree, bytenr: u64) !NodeView {
-        if (self.tx.dirty_nodes.get(bytenr)) |n| return .{ .mutable = n };
-        const blk = try self.tx.fs.readNode(bytenr);
+        return self.readNodeViewExpected(bytenr, .{});
+    }
+
+    fn readNodeViewExpected(self: *CowTree, bytenr: u64, exp: btree.NodeExpectation) !NodeView {
+        if (self.tx.dirty_nodes.get(bytenr)) |n| {
+            if (n.header.level >= c.max_level) return btree.TreeError.CorruptTreeBlock;
+            if (exp.level) |el| {
+                if (n.header.level != el) return btree.TreeError.CorruptTreeBlock;
+            }
+            return .{ .mutable = n };
+        }
+        const blk = try self.tx.fs.readNodeExpected(bytenr, exp);
         return .{ .immutable = blk };
     }
 
     fn isSubvolTree(owner: u64) bool {
         return owner == c.fs_tree_objectid or (owner >= c.first_free_objectid and owner <= c.last_free_objectid);
+    }
+
+    /// Returns true iff every B-tree block along the path from `self.root` down to the leaf containing `key`
+    /// is owned by `self.owner` and has `EXTENT_TREE` refcount == 1 (so no parent/child/sibling snapshot
+    /// shares any ancestor node or leaf containing the extent).
+    pub fn isKeyPathUnshared(self: *CowTree, key: ondisk.DiskKey) !bool {
+        if (self.root == 0) return false;
+        var cur = self.root;
+        var exp: btree.NodeExpectation = .{ .level = self.level };
+        var depth: u8 = 0;
+        while (depth < c.max_level) : (depth += 1) {
+            const view = try self.readNodeViewExpected(cur, exp);
+            defer view.release();
+            switch (view) {
+                .mutable => |n| {
+                    if (n.header.owner != self.owner) return false;
+                    if (n.header.level == 0) return true;
+                    if (n.key_ptrs.items.len == 0) return false;
+                    var idx: usize = 0;
+                    for (n.key_ptrs.items, 0..) |kp, i| {
+                        if (kp.key.order(key) != .gt) idx = i else break;
+                    }
+                    const kp = n.key_ptrs.items[idx];
+                    cur = kp.blockptr;
+                    exp = .{ .level = n.header.level - 1, .gen = kp.generation, .first_key = kp.key };
+                },
+                .immutable => |blk| {
+                    if (blk.header.owner != self.owner) return false;
+                    const ref_info = try self.tx.queryBlockRefInfo(blk.header.bytenr);
+                    if (ref_info.refs != 1 or ref_info.full_backref) return false;
+                    if (blk.header.level == 0) return true;
+                    if (blk.header.nritems == 0) return false;
+                    const ub = blk.upperBoundKeyPtrs(key);
+                    const idx: usize = if (ub > 0) ub - 1 else 0;
+                    const kp = blk.keyPtr(idx);
+                    cur = kp.blockptr;
+                    exp = .{ .level = blk.header.level - 1, .gen = kp.generation, .first_key = kp.key };
+                },
+            }
+        }
+        return false;
     }
 
     /// Updates child tree-block or leaf data-extent backrefs when COWing a shared/foreign/full-backref node
@@ -444,7 +495,7 @@ pub const CowTree = struct {
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
-        self.scanRangeNode(self.root, min_key, max_key, ctx, callback) catch |err| {
+        self.scanRangeNode(self.root, .{ .level = self.level }, 0, min_key, max_key, ctx, callback) catch |err| {
             if (err == fs_mod.ScanError.StopScan) return;
             return err;
         };
@@ -453,12 +504,15 @@ pub const CowTree = struct {
     fn scanRangeNode(
         self: *CowTree,
         bytenr: u64,
+        exp: btree.NodeExpectation,
+        depth: u8,
         min_key: ondisk.DiskKey,
         max_key: ondisk.DiskKey,
         ctx: anytype,
         comptime callback: fn (@TypeOf(ctx), btree.ConstLeafItem) anyerror!void,
     ) anyerror!void {
-        const view = try self.readNodeView(bytenr);
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
+        const view = try self.readNodeViewExpected(bytenr, exp);
         defer view.release();
         switch (view) {
             .mutable => |node| {
@@ -475,7 +529,11 @@ pub const CowTree = struct {
                 const start: usize = if (ub > 0) ub - 1 else 0;
                 for (node.key_ptrs.items[start..]) |kp| {
                     if (kp.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
-                    try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+                    try self.scanRangeNode(kp.blockptr, .{
+                        .level = node.header.level - 1,
+                        .gen = kp.generation,
+                        .first_key = kp.key,
+                    }, depth + 1, min_key, max_key, ctx, callback);
                 }
             },
             .immutable => |blk| {
@@ -494,7 +552,11 @@ pub const CowTree = struct {
                 for (start..blk.header.nritems) |i| {
                     const kp = blk.keyPtr(i);
                     if (kp.key.order(max_key) == .gt) return fs_mod.ScanError.StopScan;
-                    try self.scanRangeNode(kp.blockptr, min_key, max_key, ctx, callback);
+                    try self.scanRangeNode(kp.blockptr, .{
+                        .level = blk.header.level - 1,
+                        .gen = kp.generation,
+                        .first_key = kp.key,
+                    }, depth + 1, min_key, max_key, ctx, callback);
                 }
             },
         }
@@ -503,8 +565,9 @@ pub const CowTree = struct {
     pub fn put(self: *CowTree, key: ondisk.DiskKey, data: []const u8) !void {
         if (c.item_size + data.len > self.maxLeafPayload()) return btree.TreeError.NodeOverflow;
 
-        const res = try self.putRec(self.root, key, data);
+        const res = try self.putRec(self.root, self.level, 0, key, data);
         if (res.right_count > 0) {
+            if (res.left.header.level + 1 >= c.max_level) return btree.TreeError.CorruptTreeBlock;
             const new_root = try self.allocNewNode(res.left.header.level + 1);
             try new_root.key_ptrs.append(self.tx.allocator, .{
                 .key = res.left.firstKey(),
@@ -533,8 +596,10 @@ pub const CowTree = struct {
         right_count: usize = 0,
     };
 
-    fn putRec(self: *CowTree, bytenr: u64, key: ondisk.DiskKey, data: []const u8) anyerror!PutResult {
+    fn putRec(self: *CowTree, bytenr: u64, expected_level: u8, depth: u8, key: ondisk.DiskKey, data: []const u8) anyerror!PutResult {
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
         const node = try self.cowNode(bytenr);
+        if (node.header.level != expected_level) return btree.TreeError.CorruptTreeBlock;
         if (node.header.level == 0) {
             const owned_data: []u8 = if (data.len > 0) try self.tx.allocator.dupe(u8, data) else &.{};
             const idx = btree.lowerBoundItems(node.items.items, key);
@@ -593,7 +658,7 @@ pub const CowTree = struct {
         const ub = btree.upperBoundKeyPtrs(node.key_ptrs.items, key);
         const idx: usize = if (ub > 0) ub - 1 else 0;
 
-        const child_res = try self.putRec(node.key_ptrs.items[idx].blockptr, key, data);
+        const child_res = try self.putRec(node.key_ptrs.items[idx].blockptr, node.header.level - 1, depth + 1, key, data);
         node.key_ptrs.items[idx] = .{
             .key = child_res.left.firstKey(),
             .blockptr = child_res.left.header.bytenr,
@@ -644,24 +709,29 @@ pub const CowTree = struct {
     }
 
     pub fn delete(self: *CowTree, key: ondisk.DiskKey) !bool {
-        const res = try self.deleteRec(self.root, key);
+        const res = try self.deleteRec(self.root, .{ .level = self.level }, 0, key);
         if (!res.deleted) return false;
 
         var root_node = res.node.?;
         while (root_node.header.level > 0 and root_node.key_ptrs.items.len == 1) {
-            const child_bytenr = root_node.key_ptrs.items[0].blockptr;
+            const kp = root_node.key_ptrs.items[0];
+            const child_bytenr = kp.blockptr;
+            const expected_child_level = root_node.header.level - 1;
             try self.freeNodeView(.{ .mutable = root_node });
-            const child_view = try self.readNodeView(child_bytenr);
-            defer child_view.release();
-            switch (child_view) {
-                .mutable => |cn| {
-                    root_node = cn;
-                },
-                .immutable => |blk| {
-                    self.root = blk.header.bytenr;
-                    self.level = blk.header.level;
-                    return true;
-                },
+            // ZIG-ROOT-TRANSID: If the promoted sole child is an immutable older-generation block,
+            // COW it into the current transaction generation (`self.tx.gen`) so the new root block's
+            // `header.generation` ALWAYS matches `ROOT_ITEM.generation` / `generation_v2` (Linux 6.18 transid check)!
+            if (self.tx.dirty_nodes.get(child_bytenr)) |cn| {
+                if (cn.header.level != expected_child_level) return btree.TreeError.CorruptTreeBlock;
+                root_node = cn;
+            } else {
+                const verify_blk = try self.tx.fs.readNodeExpected(child_bytenr, .{
+                    .level = expected_child_level,
+                    .gen = kp.generation,
+                    .first_key = kp.key,
+                });
+                verify_blk.release();
+                root_node = try self.cowNode(child_bytenr);
             }
         }
         self.root = root_node.header.bytenr;
@@ -674,13 +744,15 @@ pub const CowTree = struct {
         deleted: bool,
     };
 
-    fn deleteRec(self: *CowTree, bytenr: u64, key: ondisk.DiskKey) anyerror!DeleteResult {
+    fn deleteRec(self: *CowTree, bytenr: u64, exp: btree.NodeExpectation, depth: u8, key: ondisk.DiskKey) anyerror!DeleteResult {
+        if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
         // Quick read-only check before COWing the path.
         var child_ptr: u64 = 0;
+        var child_exp: btree.NodeExpectation = .{};
         var child_idx: usize = 0;
         var is_leaf = false;
         {
-            const view = try self.readNodeView(bytenr);
+            const view = try self.readNodeViewExpected(bytenr, exp);
             defer view.release();
             switch (view) {
                 .mutable => |orig| {
@@ -696,7 +768,9 @@ pub const CowTree = struct {
                         const ub = btree.upperBoundKeyPtrs(orig.key_ptrs.items, key);
                         if (ub == 0) return .{ .node = null, .deleted = false };
                         child_idx = ub - 1;
-                        child_ptr = orig.key_ptrs.items[child_idx].blockptr;
+                        const kp = orig.key_ptrs.items[child_idx];
+                        child_ptr = kp.blockptr;
+                        child_exp = .{ .level = orig.header.level - 1, .gen = kp.generation, .first_key = kp.key };
                     }
                 },
                 .immutable => |blk| {
@@ -712,7 +786,9 @@ pub const CowTree = struct {
                         const ub = blk.upperBoundKeyPtrs(key);
                         if (ub == 0) return .{ .node = null, .deleted = false };
                         child_idx = ub - 1;
-                        child_ptr = blk.keyPtr(child_idx).blockptr;
+                        const kp = blk.keyPtr(child_idx);
+                        child_ptr = kp.blockptr;
+                        child_exp = .{ .level = blk.header.level - 1, .gen = kp.generation, .first_key = kp.key };
                     }
                 },
             }
@@ -724,7 +800,7 @@ pub const CowTree = struct {
             return .{ .node = node, .deleted = true };
         }
 
-        const child_res = try self.deleteRec(child_ptr, key);
+        const child_res = try self.deleteRec(child_ptr, child_exp, depth + 1, key);
         if (!child_res.deleted) return .{ .node = null, .deleted = false };
 
         const node = try self.cowNode(bytenr);

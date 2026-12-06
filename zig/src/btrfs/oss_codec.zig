@@ -30,7 +30,7 @@ pub fn decompressZstd(allocator: Allocator, src: []const u8, expected_len: usize
     var out = try std.ArrayList(u8).initCapacity(allocator, expected_len);
     errdefer out.deinit(allocator);
     var rest = src;
-    // Btrfs sector padding is not part of the Zstd frame.
+    // Btrfs sector padding is all-zero bytes following the final Zstd frame.
     while (rest.len != 0) {
         const frame_len = ZSTD_findFrameCompressedSize(rest.ptr, rest.len);
         if (ZSTD_isError(frame_len) != 0 or frame_len == 0) return error.CorruptCompressedData;
@@ -38,8 +38,11 @@ pub fn decompressZstd(allocator: Allocator, src: []const u8, expected_len: usize
         const n = ZSTD_decompress(dest.ptr, dest.len, rest.ptr, frame_len);
         if (ZSTD_isError(n) != 0) return error.CorruptCompressedData;
         out.items.len += n;
-        if (out.items.len == expected_len) return out.toOwnedSlice(allocator);
         rest = rest[frame_len..];
+        if (out.items.len == expected_len) {
+            if (!std.mem.allEqual(u8, rest, 0)) return error.CorruptCompressedData;
+            return out.toOwnedSlice(allocator);
+        }
     }
     return error.CorruptCompressedData;
 }

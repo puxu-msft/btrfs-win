@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const blockdev = @import("../blockdev.zig");
 const vhdx = @import("../vhdx.zig");
+const partition = @import("../partition.zig");
 const c = @import("constants.zig");
 const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
@@ -44,8 +45,22 @@ const Win32Mkfs = struct {
     const FILE_SHARE_READ: DWORD = 0x00000001;
     const FILE_SHARE_WRITE: DWORD = 0x00000002;
     const CREATE_ALWAYS: DWORD = 2;
+    const OPEN_EXISTING: DWORD = 3;
     const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
     const FILE_BEGIN: DWORD = 0;
+
+    const ByHandleFileInformation = extern struct {
+        file_attributes: DWORD = 0,
+        creation_time: [2]DWORD = .{ 0, 0 },
+        last_access_time: [2]DWORD = .{ 0, 0 },
+        last_write_time: [2]DWORD = .{ 0, 0 },
+        volume_serial_number: DWORD = 0,
+        file_size_high: DWORD = 0,
+        file_size_low: DWORD = 0,
+        number_of_links: DWORD = 0,
+        file_index_high: DWORD = 0,
+        file_index_low: DWORD = 0,
+    };
 
     extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
     extern "kernel32" fn CreateDirectoryW(lpPathName: [*:0]const u16, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) BOOL;
@@ -58,10 +73,56 @@ const Win32Mkfs = struct {
         dwFlagsAndAttributes: DWORD,
         hTemplateFile: ?HANDLE,
     ) callconv(.winapi) HANDLE;
+    extern "kernel32" fn GetFileInformationByHandle(hFile: HANDLE, lpFileInformation: *ByHandleFileInformation) callconv(.winapi) BOOL;
     extern "kernel32" fn SetFilePointerEx(hFile: HANDLE, liDistanceToMove: i64, lpNewFilePointer: ?*i64, dwMoveMethod: DWORD) callconv(.winapi) BOOL;
     extern "kernel32" fn SetEndOfFile(hFile: HANDLE) callconv(.winapi) BOOL;
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 };
+
+const FileIdentity = struct {
+    vol_or_dev: u64,
+    file_index_or_ino: u64,
+
+    fn eql(a: FileIdentity, b: FileIdentity) bool {
+        return a.vol_or_dev == b.vol_or_dev and a.file_index_or_ino == b.file_index_or_ino;
+    }
+};
+
+fn queryPathIdentity(allocator: std.mem.Allocator, path: []const u8) ?FileIdentity {
+    if (comptime builtin.os.tag == .windows) {
+        const w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return null;
+        defer allocator.free(w);
+        const h = Win32Mkfs.CreateFileW(
+            w.ptr,
+            0, // metadata-only query works even when leased
+            Win32Mkfs.FILE_SHARE_READ | Win32Mkfs.FILE_SHARE_WRITE,
+            null,
+            Win32Mkfs.OPEN_EXISTING,
+            Win32Mkfs.FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (h == Win32Mkfs.INVALID_HANDLE_VALUE) return null;
+        defer _ = Win32Mkfs.CloseHandle(h);
+        var info: Win32Mkfs.ByHandleFileInformation = .{};
+        if (Win32Mkfs.GetFileInformationByHandle(h, &info) == 0) return null;
+        return .{
+            .vol_or_dev = info.volume_serial_number,
+            .file_index_or_ino = (@as(u64, info.file_index_high) << 32) | info.file_index_low,
+        };
+    } else if (comptime builtin.os.tag == .linux) {
+        const z = allocator.allocSentinel(u8, path.len, 0) catch return null;
+        defer allocator.free(z);
+        @memcpy(z, path);
+        var stx: std.os.linux.Statx = undefined;
+        if (std.os.linux.errno(std.os.linux.statx(std.os.linux.AT.FDCWD, z.ptr, 0, .{ .INO = true }, &stx)) != .SUCCESS) return null;
+        return .{
+            .vol_or_dev = (@as(u64, stx.dev_major) << 32) | stx.dev_minor,
+            .file_index_or_ino = stx.ino,
+        };
+    } else {
+        return null;
+    }
+}
 
 fn generateRandomUuidV4() [16]u8 {
     return ondisk.randomUuidV4("mkfs");
@@ -73,7 +134,7 @@ pub const MkfsOptions = struct {
     data_profile: ?u64 = null,
     metadata_profile: ?u64 = null,
     sector_size: u32 = 4096,
-    node_size: u32 = 16384,
+    node_size: u32 = 0, // 0 => auto (@max(16384, sector_size), or sector_size for mixed-bg)
     free_space_tree: bool = true,
     block_group_tree: bool = false,
     simple_quota: bool = false,
@@ -213,6 +274,32 @@ fn hasValidSuperblock(dev: blockdev.Device) bool {
     return false;
 }
 
+/// ZIG-MKFS-PREFLIGHT: Checks for raw Btrfs superblocks, GPT/MBR partition tables (including any
+/// Btrfs partition or corrupt GPT signature), AND fails closed if probe I/O errors prevent confirming
+/// the device is unformatted.
+fn hasExistingSignatureOrPartitions(allocator: std.mem.Allocator, dev: blockdev.Device) !bool {
+    const dev_sz = dev.size();
+    if (dev_sz == 0) return false;
+
+    // 1. Raw Btrfs superblock check (fail closed on unexpected I/O error on readable span).
+    var buf: [c.superblock_size]u8 = undefined;
+    for (c.superblock_offsets) |off| {
+        if (off + c.superblock_size > dev_sz) continue;
+        _ = dev.readAt(&buf, off) catch return MkfsError.IoFailed;
+        if (std.mem.eql(u8, buf[0x40..0x48], &c.superblock_magic)) return true;
+        if (ondisk.Superblock.parse(&buf, off)) |_| return true else |_| {}
+    }
+
+    // 2. Partition table scan (GPT primary/backup, MBR 512B/4Kn, corrupt GPT, or Btrfs inside any partition).
+    var scan = try partition.scanPartitions(allocator, dev);
+    defer scan.deinit(allocator);
+    if (scan.raw_btrfs or scan.corrupt_gpt or scan.table_kind != .none) return true;
+    for (scan.partitions) |part| {
+        if (part.is_btrfs) return true;
+    }
+    return false;
+}
+
 fn fileExistsWin(allocator: std.mem.Allocator, path: []const u8) bool {
     if (comptime builtin.os.tag == .windows) {
         const w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, path) catch return false;
@@ -329,6 +416,70 @@ pub fn prepareAndFormatPaths(
     return prepareAndFormatPathsWithOptions(allocator, paths, size_bytes_in, use_vhdx, vhdx_fixed, false, force, opts);
 }
 
+    const ResolvedProfileLayout = struct {
+        opts: MkfsOptions,
+        data_prof: u64,
+        meta_prof: u64,
+        sys_prof: u64,
+    };
+
+    fn validateMkfsOptions(num_devs: usize, opts_in: MkfsOptions) MkfsError!ResolvedProfileLayout {
+        if (num_devs == 0) return MkfsError.InvalidArguments;
+        var opts = opts_in;
+        _ = csum.csumSize(opts.csum_type) catch return MkfsError.InvalidCsumType;
+        if (opts.sector_size == 0) opts.sector_size = 4096;
+        if (opts.sector_size != 4096 and opts.sector_size != 16384 and opts.sector_size != 65536) {
+            return MkfsError.InvalidSectorSize;
+        }
+        if (opts.node_size == 0) opts.node_size = @max(@as(u32, 16384), opts.sector_size);
+        if (opts.mixed_bg) opts.node_size = opts.sector_size;
+        if (opts.node_size < opts.sector_size or opts.node_size > 65536 or (opts.node_size & (opts.node_size - 1)) != 0) {
+            return MkfsError.InvalidNodeSize;
+        }
+        if (opts.label.len > 255) return MkfsError.LabelTooLong;
+
+        var data_prof: u64 = if (opts.data_profile) |dp|
+            (dp & c.block_group_profile_mask)
+        else if (num_devs == 1 or opts.mixed_bg)
+            0
+        else
+            c.block_group_raid0;
+
+        var meta_prof: u64 = if (opts.metadata_profile) |mp|
+            (mp & c.block_group_profile_mask)
+        else if (opts.mixed_bg)
+            data_prof
+        else if (num_devs == 1)
+            c.block_group_dup
+        else
+            c.block_group_raid1;
+
+        if (opts.mixed_bg) {
+            if (opts.data_profile != null and opts.metadata_profile != null and data_prof != meta_prof) {
+                return MkfsError.MixedProfileMismatch;
+            }
+            if (opts.metadata_profile != null and opts.data_profile == null) {
+                data_prof = meta_prof;
+            } else {
+                meta_prof = data_prof;
+            }
+        }
+
+        if (num_devs < minDevicesForProfile(data_prof)) return MkfsError.InsufficientDevices;
+        if (num_devs < minDevicesForProfile(meta_prof)) return MkfsError.InsufficientDevices;
+
+        var sys_prof = meta_prof;
+        if (sys_prof == c.block_group_raid0 or sys_prof == c.block_group_raid10) {
+            sys_prof = if (num_devs >= 2) c.block_group_raid1 else 0;
+        }
+        return .{
+            .opts = opts,
+            .data_prof = data_prof,
+            .meta_prof = meta_prof,
+            .sys_prof = sys_prof,
+        };
+    }
+
 pub fn prepareAndFormatPathsWithOptions(
     allocator: std.mem.Allocator,
     paths: []const []const u8,
@@ -341,11 +492,86 @@ pub fn prepareAndFormatPathsWithOptions(
 ) !MkfsReport {
     if (paths.len == 0) return MkfsError.InvalidArguments;
     const one_mib: u64 = 1024 * 1024;
+    const min_dev_bytes: u64 = 16 * one_mib;
     const size_bytes: u64 = if (size_bytes_in > 0)
         alloc_mod.alignUp(size_bytes_in, one_mib)
     else
         0;
 
+    // Phase 1 (Preflight): validate ALL options, device count, duplicate paths, size bounds, and
+    // Phase 1 (Preflight): validate options, deduplicate by path AND underlying file identity,
+    // verify minimum sizes, and probe existing raw Btrfs + GPT/MBR partitions across EVERY device
+    // BEFORE creating, truncating, or wiping anything! (ZIG-MKFS-PREFLIGHT)
+    _ = try validateMkfsOptions(paths.len, opts);
+    if (size_bytes > 0 and size_bytes < min_dev_bytes) return MkfsError.DeviceTooSmall;
+
+    var seen_identities: std.ArrayList(FileIdentity) = .empty;
+    defer seen_identities.deinit(allocator);
+
+    for (paths, 0..) |p, idx| {
+        if (p.len == 0) return MkfsError.InvalidArguments;
+        for (paths[0..idx]) |prev| {
+            const same = if (comptime builtin.os.tag == .windows)
+                std.ascii.eqlIgnoreCase(prev, p)
+            else
+                std.mem.eql(u8, prev, p);
+            if (same) return MkfsError.InvalidArguments;
+        }
+        if (queryPathIdentity(allocator, p)) |fid| {
+            for (seen_identities.items) |prev_id| {
+                if (prev_id.eql(fid)) return MkfsError.InvalidArguments;
+            }
+            try seen_identities.append(allocator, fid);
+        }
+
+        const is_raw = blockdev.isRawDevicePath(p);
+        const is_vhdx = use_vhdx or vhdx_fixed or vhdx.isVhdxPath(p);
+        if (is_raw) {
+            var probe = try blockdev.OpenedDevice.open(allocator, p, false);
+            defer probe.close();
+            if (!force and try hasExistingSignatureOrPartitions(allocator, probe.device())) {
+                return MkfsError.AlreadyFormatted;
+            }
+            if ((probe.device().size() / one_mib) * one_mib < min_dev_bytes) return MkfsError.DeviceTooSmall;
+            continue;
+        }
+
+        const exists = fileExistsWin(allocator, p);
+        if (!exists) {
+            if (size_bytes == 0) return MkfsError.MissingSize;
+            continue;
+        }
+
+        if (is_vhdx) {
+            // Acquire write lease & probe existing VHDX without modifying it; fail closed if unreadable when !force!
+            var probe = vhdx.VhdxDevice.open(allocator, p, false) catch {
+                if (!force) return MkfsError.IoFailed;
+                if (size_bytes == 0) return MkfsError.IoFailed;
+                continue;
+            };
+            defer probe.close();
+            if (!force and try hasExistingSignatureOrPartitions(allocator, probe.device())) {
+                return MkfsError.AlreadyFormatted;
+            }
+            if (size_bytes == 0 and (probe.device().size() / one_mib) * one_mib < min_dev_bytes) {
+                return MkfsError.DeviceTooSmall;
+            }
+        } else {
+            // Open existing image with exclusive RW lease to verify no concurrent writer & no existing Btrfs/partitions!
+            var probe = blockdev.OpenedDevice.open(allocator, p, false) catch {
+                return MkfsError.IoFailed;
+            };
+            defer probe.close();
+            if (!force and try hasExistingSignatureOrPartitions(allocator, probe.device())) {
+                return MkfsError.AlreadyFormatted;
+            }
+            if (size_bytes == 0 and (probe.device().size() / one_mib) * one_mib < min_dev_bytes) {
+                return MkfsError.DeviceTooSmall;
+            }
+        }
+    }
+
+    // Phase 2 (Commit): all preflight checks passed; now safely create/resize/open and format.
     const holders = try allocator.alloc(blockdev.OpenedDevice, paths.len);
     defer allocator.free(holders);
     var opened: usize = 0;
@@ -358,13 +584,6 @@ pub fn prepareAndFormatPathsWithOptions(
         const is_vhdx = use_vhdx or vhdx_fixed or vhdx.isVhdxPath(p);
 
         if (is_raw) {
-            if (!force) {
-                if (blockdev.OpenedDevice.open(allocator, p, true)) |probe_val| {
-                    var probe = probe_val;
-                    defer probe.close();
-                    if (hasValidSuperblock(probe.device())) return MkfsError.AlreadyFormatted;
-                } else |_| {}
-            }
             holders[i] = try blockdev.OpenedDevice.open(allocator, p, false);
             opened += 1;
             continue;
@@ -374,13 +593,6 @@ pub fn prepareAndFormatPathsWithOptions(
         const exists = fileExistsWin(allocator, p);
 
         if (is_vhdx) {
-            if (exists and !force and size_bytes == 0) {
-                if (vhdx.VhdxDevice.open(allocator, p, true)) |probe_val| {
-                    var probe = probe_val;
-                    defer probe.close();
-                    if (hasValidSuperblock(probe.device())) return MkfsError.AlreadyFormatted;
-                } else |_| {}
-            }
             if (!exists or size_bytes > 0) {
                 if (size_bytes == 0) return MkfsError.MissingSize;
                 try vhdx.create(allocator, p, size_bytes, vhdx_fixed, force);
@@ -391,18 +603,7 @@ pub fn prepareAndFormatPathsWithOptions(
         }
 
         // Regular raw image file (.img)
-        if (exists) {
-            if (!force) {
-                if (blockdev.OpenedDevice.open(allocator, p, true)) |probe_val| {
-                    var probe = probe_val;
-                    defer probe.close();
-                    if (hasValidSuperblock(probe.device())) return MkfsError.AlreadyFormatted;
-                } else |_| {}
-            }
-            if (size_bytes > 0) {
-                try createOrResizeRawImageFile(allocator, p, size_bytes);
-            }
-        } else {
+        if (!exists or size_bytes > 0) {
             if (size_bytes == 0) return MkfsError.MissingSize;
             try createOrResizeRawImageFile(allocator, p, size_bytes);
         }
@@ -465,10 +666,12 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     var opts = opts_in;
     _ = csum.csumSize(opts.csum_type) catch return MkfsError.InvalidCsumType;
     if (opts.sector_size == 0) opts.sector_size = 4096;
-    if (opts.sector_size != 4096) return MkfsError.InvalidSectorSize;
-    if (opts.node_size == 0) opts.node_size = 16384;
+    if (opts.sector_size != 4096 and opts.sector_size != 16384 and opts.sector_size != 65536) {
+        return MkfsError.InvalidSectorSize;
+    }
+    if (opts.node_size == 0) opts.node_size = @max(@as(u32, 16384), opts.sector_size);
     if (opts.mixed_bg) opts.node_size = opts.sector_size;
-    if (opts.node_size < 4096 or opts.node_size > 65536 or (opts.node_size & (opts.node_size - 1)) != 0) {
+    if (opts.node_size < opts.sector_size or opts.node_size > 65536 or (opts.node_size & (opts.node_size - 1)) != 0) {
         return MkfsError.InvalidNodeSize;
     }
     if (opts.label.len > 255) return MkfsError.LabelTooLong;

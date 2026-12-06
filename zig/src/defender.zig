@@ -19,10 +19,21 @@ pub const risk_warning_text =
 ;
 
 const HANDLE = if (builtin.os.tag == .windows) std.os.windows.HANDLE else *anyopaque;
+const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
 const DWORD = u32;
 const BOOL = i32;
 const TOKEN_QUERY: DWORD = 0x0008;
 const TOKEN_INFORMATION_CLASS_ELEVATION: DWORD = 20;
+const FILE_SHARE_READ: DWORD = 0x00000001;
+const FILE_SHARE_WRITE: DWORD = 0x00000002;
+const FILE_SHARE_DELETE: DWORD = 0x00000004;
+const OPEN_EXISTING: DWORD = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
+const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x00200000;
+const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x00000010;
+const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x00000400;
+const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFFFFFF;
+const VOLUME_NAME_DOS: DWORD = 0x0;
 
 const TokenElevation = extern struct {
     token_is_elevated: DWORD = 0,
@@ -30,6 +41,22 @@ const TokenElevation = extern struct {
 
 extern "kernel32" fn GetCurrentProcess() callconv(.winapi) HANDLE;
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+extern "kernel32" fn CreateFileW(
+    lpFileName: [*:0]const u16,
+    dwDesiredAccess: DWORD,
+    dwShareMode: DWORD,
+    lpSecurityAttributes: ?*anyopaque,
+    dwCreationDisposition: DWORD,
+    dwFlagsAndAttributes: DWORD,
+    hTemplateFile: ?HANDLE,
+) callconv(.winapi) HANDLE;
+extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
+extern "kernel32" fn GetFinalPathNameByHandleW(
+    hFile: HANDLE,
+    lpszFilePath: [*]u16,
+    cchFilePath: DWORD,
+    dwFlags: DWORD,
+) callconv(.winapi) DWORD;
 extern "kernel32" fn GetFullPathNameW(
     lpFileName: [*:0]const u16,
     nBufferLength: DWORD,
@@ -138,26 +165,40 @@ pub fn buildStatusScript() []const u8 {
         "}\n";
 }
 
-pub fn buildAddExclusionScript(allocator: std.mem.Allocator, target: []const u8, is_process: bool) DefenderError![]u8 {
-    const quoted = try escapePowerShellSingleQuoted(allocator, target);
-    defer allocator.free(quoted);
-    const param = if (is_process) "-ExclusionProcess" else "-ExclusionPath";
-    return std.fmt.allocPrint(
-        allocator,
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ErrorActionPreference = 'Stop'\nAdd-MpPreference {s} {s}\n",
-        .{ param, quoted },
-    ) catch return DefenderError.OutOfMemory;
+pub const defender_target_env_var = "BTRFS_DEFENDER_TARGET";
+
+/// Returns a static, interpolation-free PowerShell script reading the target from `$env:BTRFS_DEFENDER_TARGET`.
+/// Because user input is never interpolated into PowerShell syntax, ASCII quotes, Unicode curly/smart quotes
+/// (`U+2018`, `U+2019`, `U+201A`, `U+201B`), backticks, and `$()` expansions cannot inject commands.
+pub fn buildAddExclusionScript(is_process: bool) []const u8 {
+    return if (is_process)
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" ++
+            "$ErrorActionPreference = 'Stop'\n" ++
+            "$t = $env:BTRFS_DEFENDER_TARGET\n" ++
+            "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" ++
+            "Add-MpPreference -ExclusionProcess $t\n"
+    else
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" ++
+            "$ErrorActionPreference = 'Stop'\n" ++
+            "$t = $env:BTRFS_DEFENDER_TARGET\n" ++
+            "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" ++
+            "Add-MpPreference -ExclusionPath $t\n";
 }
 
-pub fn buildRemoveExclusionScript(allocator: std.mem.Allocator, target: []const u8, is_process: bool) DefenderError![]u8 {
-    const quoted = try escapePowerShellSingleQuoted(allocator, target);
-    defer allocator.free(quoted);
-    const param = if (is_process) "-ExclusionProcess" else "-ExclusionPath";
-    return std.fmt.allocPrint(
-        allocator,
-        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n$ErrorActionPreference = 'Stop'\nRemove-MpPreference {s} {s}\n",
-        .{ param, quoted },
-    ) catch return DefenderError.OutOfMemory;
+/// Returns a static, interpolation-free PowerShell script for removing an exclusion via `$env:BTRFS_DEFENDER_TARGET`.
+pub fn buildRemoveExclusionScript(is_process: bool) []const u8 {
+    return if (is_process)
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" ++
+            "$ErrorActionPreference = 'Stop'\n" ++
+            "$t = $env:BTRFS_DEFENDER_TARGET\n" ++
+            "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" ++
+            "Remove-MpPreference -ExclusionProcess $t\n"
+    else
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n" ++
+            "$ErrorActionPreference = 'Stop'\n" ++
+            "$t = $env:BTRFS_DEFENDER_TARGET\n" ++
+            "if ([string]::IsNullOrEmpty($t)) { throw 'Missing BTRFS_DEFENDER_TARGET' }\n" ++
+            "Remove-MpPreference -ExclusionPath $t\n";
 }
 
 fn readWinEnvUtf8(allocator: std.mem.Allocator, name_utf8: []const u8) ?[]u8 {
@@ -365,8 +406,8 @@ pub fn checkNormalizedPathSafe(allocator: std.mem.Allocator, norm: []const u8) D
     }
 }
 
-/// Validates and normalizes a path target for `defender add`.
-pub fn validateExclusionPath(allocator: std.mem.Allocator, raw_path: []const u8) DefenderError![]u8 {
+/// Syntactic-only validation and normalization of a Windows path (checks syntax, wildcards, roots, and protected prefixes).
+pub fn validateExclusionPathSyntax(allocator: std.mem.Allocator, raw_path: []const u8) DefenderError![]u8 {
     const trimmed = std.mem.trim(u8, raw_path, " \t\r\n");
     if (trimmed.len == 0) return DefenderError.EmptyTarget;
 
@@ -397,7 +438,6 @@ pub fn validateExclusionPath(allocator: std.mem.Allocator, raw_path: []const u8)
     if (trimmed.len >= 3 and std.ascii.isAlphabetic(trimmed[0]) and trimmed[1] == ':' and
         (trimmed[2] == '\\' or trimmed[2] == '/'))
     {
-        // Check pure syntactic normalization first (works even for drives that don't exist).
         const syn = try normalizeWindowsPath(allocator, trimmed);
         errdefer allocator.free(syn);
         try checkNormalizedPathSafe(allocator, syn);
@@ -419,13 +459,91 @@ pub fn validateExclusionPath(allocator: std.mem.Allocator, raw_path: []const u8)
         return syn;
     }
 
-    // Relative path (e.g. "zig\bin\btrfs-win-zig.exe") -> resolve to absolute path and check safety.
+    // Relative path -> resolve to absolute path and check safety.
     const full = try resolveFullPathUtf8(allocator, trimmed);
     defer allocator.free(full);
     const norm = try normalizeWindowsPath(allocator, full);
     errdefer allocator.free(norm);
     try checkNormalizedPathSafe(allocator, norm);
     return norm;
+}
+
+/// ZIG-DEFENDER-TARGET-IDENTITY: Verifies the real underlying local OS object identity by handle:
+/// - Rejects UNC/non-local paths and non-existent targets (cannot verify real identity).
+/// - Rejects targets or any ancestor directory bearing `FILE_ATTRIBUTE_REPARSE_POINT` (junction/symlink bypass).
+/// - Resolves the kernel's canonical final volume+path via `GetFinalPathNameByHandleW` and re-validates it
+///   against all protected system roots, returning the verified canonical path!
+fn verifyLocalTargetIdentity(allocator: std.mem.Allocator, syn_norm: []const u8, require_regular_file: bool) DefenderError![]u8 {
+    if (comptime builtin.os.tag != .windows) {
+        return allocator.dupe(u8, syn_norm) catch return DefenderError.OutOfMemory;
+    }
+    // Conservatively reject UNC paths since local handle identity cannot be verified against local protected roots.
+    if (std.mem.startsWith(u8, syn_norm, "\\\\")) return DefenderError.UnsafeTarget;
+    if (syn_norm.len < 4 or !std.ascii.isAlphabetic(syn_norm[0]) or syn_norm[1] != ':' or syn_norm[2] != '\\') {
+        return DefenderError.UnsafeTarget;
+    }
+
+    // Walk every ancestor prefix from drive root down to `syn_norm` and reject ANY reparse point (junction/symlink).
+    var scan_pos: usize = 3;
+    while (scan_pos <= syn_norm.len) {
+        const next_sep = std.mem.indexOfScalarPos(u8, syn_norm, scan_pos, '\\') orelse syn_norm.len;
+        const prefix = syn_norm[0..next_sep];
+        const wpref = std.unicode.wtf8ToWtf16LeAllocZ(allocator, prefix) catch return DefenderError.OutOfMemory;
+        defer allocator.free(wpref);
+        const attrs = GetFileAttributesW(wpref.ptr);
+        if (attrs == INVALID_FILE_ATTRIBUTES) return DefenderError.UnsafeTarget;
+        if ((attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return DefenderError.UnsafeTarget;
+        if (next_sep == syn_norm.len) {
+            if (require_regular_file and (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                return DefenderError.UnsafeTarget;
+            }
+            break;
+        }
+        scan_pos = next_sep + 1;
+    }
+
+    // Open handle (without following reparse points, and without requiring read/write permissions) to query final path!
+    const wpath = std.unicode.wtf8ToWtf16LeAllocZ(allocator, syn_norm) catch return DefenderError.OutOfMemory;
+    defer allocator.free(wpath);
+    const h = CreateFileW(
+        wpath.ptr,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        null,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        null,
+    );
+    if (h == INVALID_HANDLE_VALUE) return DefenderError.UnsafeTarget;
+    defer _ = CloseHandle(h);
+
+    var dummy_w: [1]u16 = .{0};
+    const needed = GetFinalPathNameByHandleW(h, &dummy_w, 0, VOLUME_NAME_DOS);
+    if (needed == 0) return DefenderError.UnsafeTarget;
+    const wbuf = allocator.alloc(u16, needed) catch return DefenderError.OutOfMemory;
+    defer allocator.free(wbuf);
+    const written = GetFinalPathNameByHandleW(h, wbuf.ptr, needed, VOLUME_NAME_DOS);
+    if (written == 0 or written >= needed) return DefenderError.UnsafeTarget;
+
+    const final_utf8 = std.unicode.wtf16LeToWtf8Alloc(allocator, wbuf[0..written]) catch return DefenderError.OutOfMemory;
+    defer allocator.free(final_utf8);
+
+    // Reject UNC final targets (e.g. mapped network drive -> \\?\UNC\...) or unmapped volume GUID paths.
+    if (std.mem.startsWith(u8, final_utf8, "\\\\?\\UNC\\") or std.mem.startsWith(u8, final_utf8, "\\\\?\\Volume{")) {
+        return DefenderError.UnsafeTarget;
+    }
+
+    const final_norm = try normalizeWindowsPath(allocator, final_utf8);
+    errdefer allocator.free(final_norm);
+    try checkNormalizedPathSafe(allocator, final_norm);
+    return final_norm;
+}
+
+/// Validates and normalizes a path target for `defender add`, verifying real local target identity by handle.
+pub fn validateExclusionPath(allocator: std.mem.Allocator, raw_path: []const u8) DefenderError![]u8 {
+    const syn = try validateExclusionPathSyntax(allocator, raw_path);
+    defer allocator.free(syn);
+    return verifyLocalTargetIdentity(allocator, syn, false);
 }
 
 const blocked_process_names = [_][]const u8{
@@ -463,7 +581,9 @@ fn isBlockedProcessBasename(name: []const u8) bool {
     return false;
 }
 
-/// Validates a process name or full executable path for `defender add -process`.
+/// Validates a full executable path for `defender add -process` (ZIG-DEFENDER-TARGET-IDENTITY).
+/// Strictly requires a verified existing local `.exe` file path (rejects bare process names, directories,
+/// reparse points, and system binaries/directories).
 pub fn validateExclusionProcess(allocator: std.mem.Allocator, raw_proc: []const u8) DefenderError![]u8 {
     const trimmed = std.mem.trim(u8, raw_proc, " \t\r\n");
     if (trimmed.len == 0) return DefenderError.EmptyTarget;
@@ -476,25 +596,24 @@ pub fn validateExclusionProcess(allocator: std.mem.Allocator, raw_proc: []const 
         }
     }
 
-    const has_sep = std.mem.indexOfAny(u8, trimmed, "\\/:") != null;
-    if (has_sep) {
-        const norm = try validateExclusionPath(allocator, trimmed);
-        errdefer allocator.free(norm);
-        const base = std.fs.path.basenameWindows(norm);
-        if (base.len == 0 or isBlockedProcessBasename(base)) {
-            return DefenderError.UnsafeTarget;
-        }
-        return norm;
-    }
-
-    if (std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..") or
-        trimmed[0] == '.' or trimmed[trimmed.len - 1] == '.')
-    {
+    // Require an explicit path (never bare basename) so process exclusion is bound to a verified executable identity!
+    if (std.mem.indexOfAny(u8, trimmed, "\\/:") == null) {
         return DefenderError.UnsafeTarget;
     }
-    if (isBlockedProcessBasename(trimmed)) return DefenderError.UnsafeTarget;
 
-    return allocator.dupe(u8, trimmed) catch return DefenderError.OutOfMemory;
+    const syn = try validateExclusionPathSyntax(allocator, trimmed);
+    defer allocator.free(syn);
+    const verified = try verifyLocalTargetIdentity(allocator, syn, true);
+    errdefer allocator.free(verified);
+
+    const base = std.fs.path.basenameWindows(verified);
+    if (base.len < 5 or !std.ascii.eqlIgnoreCase(base[base.len - 4 ..], ".exe")) {
+        return DefenderError.UnsafeTarget;
+    }
+    if (isBlockedProcessBasename(base)) {
+        return DefenderError.UnsafeTarget;
+    }
+    return verified;
 }
 
 /// Validates target for `defender remove` (blocks empty and control characters while allowing removal of any existing entry).
@@ -609,10 +728,26 @@ const PsRunResult = struct {
     }
 };
 
-fn runPowerShellEncoded(allocator: std.mem.Allocator, io: std.Io, script_utf8: []const u8) DefenderError!PsRunResult {
+fn runPowerShellEncoded(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    script_utf8: []const u8,
+    target_env: ?[]const u8,
+) DefenderError!PsRunResult {
     if (comptime builtin.os.tag != .windows) return DefenderError.UnsupportedPlatform;
     const b64 = try encodePowerShellCommand(allocator, script_utf8);
     defer allocator.free(b64);
+
+    var env_map_opt: ?std.process.Environ.Map = null;
+    defer if (env_map_opt) |*m| m.deinit();
+
+    if (target_env) |tgt| {
+        const cur_env: std.process.Environ = .{ .block = .{ .use_global = true } };
+        var m = cur_env.createMap(allocator) catch return DefenderError.OutOfMemory;
+        errdefer m.deinit();
+        m.put(defender_target_env_var, tgt) catch return DefenderError.OutOfMemory;
+        env_map_opt = m;
+    }
 
     const res = std.process.run(allocator, io, .{
         .argv = &.{
@@ -624,6 +759,7 @@ fn runPowerShellEncoded(allocator: std.mem.Allocator, io: std.Io, script_utf8: [
             "-EncodedCommand",
             b64,
         },
+        .environ_map = if (env_map_opt) |*m| m else null,
         .stdout_limit = .limited(2 * 1024 * 1024),
         .stderr_limit = .limited(1 * 1024 * 1024),
     }) catch return DefenderError.CommandFailed;
@@ -639,7 +775,7 @@ fn runPowerShellEncoded(allocator: std.mem.Allocator, io: std.Io, script_utf8: [
 pub fn getStatus(allocator: std.mem.Allocator, io: std.Io) DefenderError!Status {
     if (comptime builtin.os.tag != .windows) return DefenderError.UnsupportedPlatform;
     const admin = isAdmin();
-    var res = try runPowerShellEncoded(allocator, io, buildStatusScript());
+    var res = try runPowerShellEncoded(allocator, io, buildStatusScript(), null);
     defer res.deinit(allocator);
     if (!res.success) return DefenderError.CommandFailed;
     return parseStatusOutput(allocator, admin, res.stdout);
@@ -660,10 +796,8 @@ pub fn addExclusion(
 
     if (!isAdmin()) return DefenderError.AdminRequired;
 
-    const script = try buildAddExclusionScript(allocator, validated, is_process);
-    defer allocator.free(script);
-
-    var res = try runPowerShellEncoded(allocator, io, script);
+    const script = buildAddExclusionScript(is_process);
+    var res = try runPowerShellEncoded(allocator, io, script, validated);
     defer res.deinit(allocator);
     if (!res.success) return DefenderError.CommandFailed;
     return validated;
@@ -683,10 +817,8 @@ pub fn removeExclusion(
 
     if (!isAdmin()) return DefenderError.AdminRequired;
 
-    const script = try buildRemoveExclusionScript(allocator, validated, is_process);
-    defer allocator.free(script);
-
-    var res = try runPowerShellEncoded(allocator, io, script);
+    const script = buildRemoveExclusionScript(is_process);
+    var res = try runPowerShellEncoded(allocator, io, script, validated);
     defer res.deinit(allocator);
     if (!res.success) return DefenderError.CommandFailed;
     return validated;
@@ -742,25 +874,66 @@ test "defender: path safety guard rejects system roots, drive roots, traversal, 
         "F:\\bad\x00path",
     };
     for (unsafe_paths) |bad| {
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPathSyntax(allocator, bad));
         try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPath(allocator, bad));
     }
     try std.testing.expectError(DefenderError.EmptyTarget, validateExclusionPath(allocator, "   "));
 
-    // Valid specific working paths MUST be accepted and normalized cleanly.
-    const ok1 = try validateExclusionPath(allocator, "f:/src/btrfs-win/tmp/");
+    // Pure syntactic normalization accepts valid specific working paths:
+    const ok1 = try validateExclusionPathSyntax(allocator, "f:/src/btrfs-win/tmp/");
     defer allocator.free(ok1);
     try std.testing.expectEqualStrings("F:\\src\\btrfs-win\\tmp", ok1);
 
-    const ok2 = try validateExclusionPath(allocator, "C:\\Users\\alice\\btrfs-work");
+    const ok2 = try validateExclusionPathSyntax(allocator, "C:\\Users\\alice\\btrfs-work");
     defer allocator.free(ok2);
     try std.testing.expectEqualStrings("C:\\Users\\alice\\btrfs-work", ok2);
 
-    const ok3 = try validateExclusionPath(allocator, "D:\\O'Brien\\btrfs;test");
+    const ok3 = try validateExclusionPathSyntax(allocator, "D:\\O'Brien\\btrfs;test");
     defer allocator.free(ok3);
     try std.testing.expectEqualStrings("D:\\O'Brien\\btrfs;test", ok3);
+
+    // ZIG-DEFENDER-TARGET-IDENTITY: On Windows, verify real local handle identity, reject non-existent & junction-to-Windows!
+    if (comptime builtin.os.tag == .windows) {
+        const io = std.testing.io;
+        try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9\\def_ok");
+        const real_dir = try validateExclusionPath(allocator, "..\\tmp\\zig-p9\\def_ok");
+        defer allocator.free(real_dir);
+        try std.testing.expect(std.mem.endsWith(u8, real_dir, "\\tmp\\zig-p9\\def_ok"));
+
+        // Non-existent path & UNC path MUST be rejected conservatively!
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPath(allocator, "..\\tmp\\zig-p9\\definitely_nonexistent_xyz_999"));
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPath(allocator, "\\\\server\\share\\dir"));
+
+        // Create a real NTFS junction pointing to C:\Windows (unprivileged via cmd mklink /J) -> MUST be rejected!
+        const junc_rel = "..\\tmp\\zig-p9\\win_junc";
+        const junc_abs = try resolveFullPathUtf8(allocator, junc_rel);
+        defer allocator.free(junc_abs);
+        // Clean any stale junction first.
+        if (std.process.run(allocator, io, .{ .argv = &.{ "cmd.exe", "/c", "rmdir", junc_abs } })) |stale| {
+            allocator.free(stale.stdout);
+            allocator.free(stale.stderr);
+        } else |_| {}
+        const mk = std.process.run(allocator, io, .{ .argv = &.{ "cmd.exe", "/c", "mklink", "/J", junc_abs, "C:\\Windows" } }) catch null;
+        if (mk) |m| {
+            allocator.free(m.stdout);
+            allocator.free(m.stderr);
+            defer {
+                if (std.process.run(allocator, io, .{ .argv = &.{ "cmd.exe", "/c", "rmdir", junc_abs } })) |rm| {
+                    allocator.free(rm.stdout);
+                    allocator.free(rm.stderr);
+                } else |_| {}
+            }
+            if (m.term.success()) {
+                try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPath(allocator, junc_abs));
+                const under_junc = try std.fmt.allocPrint(allocator, "{s}\\System32", .{junc_abs});
+                defer allocator.free(under_junc);
+                try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionPath(allocator, under_junc));
+            }
+        }
+    }
 }
 
-test "defender: process safety guard blocks system interpreters and allows specific binaries" {
+test "defender: process safety guard blocks bare names, system interpreters, dirs, and allows verified local executables" {
     const allocator = std.testing.allocator;
 
     for ([_][]const u8{
@@ -768,6 +941,7 @@ test "defender: process safety guard blocks system interpreters and allows speci
         "POWERSHELL.EXE",
         "cmd.exe",
         "svchost.exe",
+        "btrfs-win-zig.exe", // bare basename rejected: must provide verified full executable path!
         "C:\\Windows\\System32\\cmd.exe",
         "C:\\Windows\\notepad.exe",
         "btrfs*.exe",
@@ -778,39 +952,58 @@ test "defender: process safety guard blocks system interpreters and allows speci
         try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionProcess(allocator, bad));
     }
 
-    const p1 = try validateExclusionProcess(allocator, "btrfs-win-zig.exe");
-    defer allocator.free(p1);
-    try std.testing.expectEqualStrings("btrfs-win-zig.exe", p1);
+    if (comptime builtin.os.tag == .windows) {
+        const io = std.testing.io;
+        try std.Io.Dir.cwd().createDirPath(io, "..\\tmp\\zig-p9\\def_proc");
+        const fake_exe = "..\\tmp\\zig-p9\\def_proc\\my-btrfs-tool.exe";
+        const fake_sys = "..\\tmp\\zig-p9\\def_proc\\cmd.exe";
+        const fake_txt = "..\\tmp\\zig-p9\\def_proc\\not_exe.txt";
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fake_exe, .data = "MZ" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fake_sys, .data = "MZ" });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = fake_txt, .data = "hi" });
+        defer std.Io.Dir.cwd().deleteFile(io, fake_exe) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, fake_sys) catch {};
+        defer std.Io.Dir.cwd().deleteFile(io, fake_txt) catch {};
 
-    const p2 = try validateExclusionProcess(allocator, "F:/src/btrfs-win/zig/bin/btrfs-win-zig.exe");
-    defer allocator.free(p2);
-    try std.testing.expectEqualStrings("F:\\src\\btrfs-win\\zig\\bin\\btrfs-win-zig.exe", p2);
+        // Directory or non-.exe or blocked system basename MUST be rejected!
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionProcess(allocator, "..\\tmp\\zig-p9\\def_proc"));
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionProcess(allocator, fake_txt));
+        try std.testing.expectError(DefenderError.UnsafeTarget, validateExclusionProcess(allocator, fake_sys));
+
+        const p2 = try validateExclusionProcess(allocator, fake_exe);
+        defer allocator.free(p2);
+        try std.testing.expect(std.mem.endsWith(u8, p2, "\\tmp\\zig-p9\\def_proc\\my-btrfs-tool.exe"));
+    }
 }
 
-test "defender: single-quote escaping and UTF-16LE Base64 EncodedCommand construction" {
+test "defender: constant env-var scripts resist Unicode typographic quote injection and UTF-16LE Base64 roundtrip" {
     const allocator = std.testing.allocator;
-
-    const escaped = try escapePowerShellSingleQuoted(allocator, "D:\\O'Brien\\$(calc);rm -rf");
-    defer allocator.free(escaped);
-    try std.testing.expectEqualStrings("'D:\\O''Brien\\$(calc);rm -rf'", escaped);
-
-    try std.testing.expectError(DefenderError.UnsafeTarget, escapePowerShellSingleQuoted(allocator, "line1\nline2"));
-    try std.testing.expectError(DefenderError.UnsafeTarget, escapePowerShellSingleQuoted(allocator, "line1\rline2"));
 
     // Verify exact UTF-16LE Base64 encoding of "AB" -> [0x41, 0x00, 0x42, 0x00] -> "QQBCAA=="
     const b64_ab = try encodePowerShellCommand(allocator, "AB");
     defer allocator.free(b64_ab);
     try std.testing.expectEqualStrings("QQBCAA==", b64_ab);
 
-    const add_script = try buildAddExclusionScript(allocator, "D:\\O'Brien\\work", false);
-    defer allocator.free(add_script);
-    try std.testing.expect(std.mem.indexOf(u8, add_script, "Add-MpPreference -ExclusionPath 'D:\\O''Brien\\work'") != null);
+    // Unicode curly/typographic quotes (U+2018 ‘, U+2019 ’, U+201A ‚, U+201B ‛) in a path are valid NTFS chars
+    // that PowerShell treats as single-quote delimiters when interpolated, so scripts MUST be constant env-var lookups.
+    const tricky_path = "D:\\O\xe2\x80\x98Brien\xe2\x80\x99s\\$(calc);work";
+    const validated = try validateExclusionPathSyntax(allocator, tricky_path);
+    defer allocator.free(validated);
+    try std.testing.expectEqualStrings(tricky_path, validated);
 
-    const rm_script = try buildRemoveExclusionScript(allocator, "btrfs-win-zig.exe", true);
-    defer allocator.free(rm_script);
-    try std.testing.expect(std.mem.indexOf(u8, rm_script, "Remove-MpPreference -ExclusionProcess 'btrfs-win-zig.exe'") != null);
+    const add_path_script = buildAddExclusionScript(false);
+    const add_proc_script = buildAddExclusionScript(true);
+    const rm_path_script = buildRemoveExclusionScript(false);
+    const rm_proc_script = buildRemoveExclusionScript(true);
 
-    const enc_add = try encodePowerShellCommand(allocator, add_script);
+    try std.testing.expect(std.mem.indexOf(u8, add_path_script, "$env:BTRFS_DEFENDER_TARGET") != null);
+    try std.testing.expect(std.mem.indexOf(u8, add_path_script, "Add-MpPreference -ExclusionPath $t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, add_proc_script, "Add-MpPreference -ExclusionProcess $t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rm_path_script, "Remove-MpPreference -ExclusionPath $t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rm_proc_script, "Remove-MpPreference -ExclusionProcess $t") != null);
+    try std.testing.expect(std.mem.indexOf(u8, add_path_script, "Brien") == null);
+
+    const enc_add = try encodePowerShellCommand(allocator, add_path_script);
     defer allocator.free(enc_add);
     // Decode Base64 back to UTF-16LE and verify byte-for-byte roundtrip to UTF-8.
     const dec_len = try std.base64.standard.Decoder.calcSizeForSlice(enc_add);
@@ -825,7 +1018,7 @@ test "defender: single-quote escaping and UTF-16LE Base64 EncodedCommand constru
     }
     const roundtrip = try std.unicode.wtf16LeToWtf8Alloc(allocator, u16_slice);
     defer allocator.free(roundtrip);
-    try std.testing.expectEqualStrings(add_script, roundtrip);
+    try std.testing.expectEqualStrings(add_path_script, roundtrip);
 }
 
 test "defender: parseStatusOutput parses values and lists without leaks" {

@@ -141,13 +141,38 @@ pub fn buildFsVerityMerkle(allocator: std.mem.Allocator, data: []const u8) std.m
         }
     }
 
-    var cur_digests = try allocator.alloc([32]u8, num_data_blocks);
+    const cur_digests = try allocator.alloc([32]u8, num_data_blocks);
     defer allocator.free(cur_digests);
     csum.sha256Pages(pages, cur_digests);
 
-    if (num_data_blocks == 1) {
-        return .{ .root_hash = cur_digests[0], .merkle_bytes = &.{} };
+    return buildMerkleFromLeafDigests(allocator, cur_digests);
+}
+
+/// Computes the standard Linux fs-verity file measurement (`"sha256:<64-hex>"`) for `data`.
+pub fn computeFsVerityDigest(allocator: std.mem.Allocator, data: []const u8) std.mem.Allocator.Error!DigestString {
+    var built = try buildFsVerityMerkle(allocator, data);
+    defer built.deinit(allocator);
+    const desc_raw = FsVerityDescriptor.marshal(data.len, built.root_hash);
+    var file_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(&desc_raw, &file_digest, .{});
+    return formatSha256Digest(file_digest);
+}
+
+const batch_blocks: usize = 256; // 1 MiB bounded sliding window (prevents OOM on huge sparse files!)
+const max_verity_file_size: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB sanity cap on leaf digest buffer
+
+/// Builds the SHA-256 4 KiB Merkle tree from leaf data-block digests using 8-way AVX2 `csum.sha256Pages`.
+fn buildMerkleFromLeafDigests(allocator: std.mem.Allocator, initial_digests: [][32]u8) std.mem.Allocator.Error!MerkleBuildResult {
+    if (initial_digests.len == 0) {
+        return .{ .root_hash = @splat(0), .merkle_bytes = &.{} };
     }
+    if (initial_digests.len == 1) {
+        return .{ .root_hash = initial_digests[0], .merkle_bytes = &.{} };
+    }
+
+    var owned_cur = false;
+    var cur_digests: [][32]u8 = initial_digests;
+    defer if (owned_cur) allocator.free(cur_digests);
 
     var bottom_up_levels: std.ArrayList([][fs_verity_block_size]u8) = .empty;
     defer {
@@ -159,15 +184,18 @@ pub fn buildFsVerityMerkle(allocator: std.mem.Allocator, data: []const u8) std.m
     while (true) {
         const num_blocks = (cur_digests.len + fs_verity_hashes_per_block - 1) / fs_verity_hashes_per_block;
         const level_pages = try allocator.alloc([fs_verity_block_size]u8, num_blocks);
-        errdefer allocator.free(level_pages);
-        @memset(std.mem.sliceAsBytes(level_pages), 0);
+        // ZIG-VERITY-OWNERSHIP: release local errdefer ownership immediately upon transferring to bottom_up_levels!
+        {
+            errdefer allocator.free(level_pages);
+            @memset(std.mem.sliceAsBytes(level_pages), 0);
 
-        for (cur_digests, 0..) |d, i| {
-            const blk_idx = i / fs_verity_hashes_per_block;
-            const slot = i % fs_verity_hashes_per_block;
-            @memcpy(level_pages[blk_idx][slot * fs_verity_digest_size ..][0..fs_verity_digest_size], &d);
+            for (cur_digests, 0..) |d, i| {
+                const blk_idx = i / fs_verity_hashes_per_block;
+                const slot = i % fs_verity_hashes_per_block;
+                @memcpy(level_pages[blk_idx][slot * fs_verity_digest_size ..][0..fs_verity_digest_size], &d);
+            }
+            try bottom_up_levels.append(allocator, level_pages);
         }
-        try bottom_up_levels.append(allocator, level_pages);
 
         if (num_blocks == 1) {
             std.crypto.hash.sha2.Sha256.hash(&level_pages[0], &root_hash, .{});
@@ -176,8 +204,9 @@ pub fn buildFsVerityMerkle(allocator: std.mem.Allocator, data: []const u8) std.m
 
         const next_digests = try allocator.alloc([32]u8, num_blocks);
         csum.sha256Pages(level_pages, next_digests);
-        allocator.free(cur_digests);
+        if (owned_cur) allocator.free(cur_digests);
         cur_digests = next_digests;
+        owned_cur = true;
     }
 
     var total_bytes: usize = 0;
@@ -196,15 +225,45 @@ pub fn buildFsVerityMerkle(allocator: std.mem.Allocator, data: []const u8) std.m
     return .{ .root_hash = root_hash, .merkle_bytes = merkle_bytes };
 }
 
-/// Computes the standard Linux fs-verity file measurement (`"sha256:<64-hex>"`) for `data`.
-pub fn computeFsVerityDigest(allocator: std.mem.Allocator, data: []const u8) std.mem.Allocator.Error!DigestString {
-    var built = try buildFsVerityMerkle(allocator, data);
-    defer built.deinit(allocator);
-    const desc_raw = FsVerityDescriptor.marshal(data.len, built.root_hash);
-    var file_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(&desc_raw, &file_digest, .{});
-    return formatSha256Digest(file_digest);
-}
+    /// Streams file data in bounded 1 MiB chunks to build the SHA-256 4 KiB Merkle tree without loading
+    /// the entire file into memory (safe against multi-GiB sparse files).
+    fn buildFsVerityMerkleStreamingLocked(
+        fs: *FS,
+        subvol_id: u64,
+        ino: u64,
+        inode: ondisk.InodeItem,
+    ) !MerkleBuildResult {
+        if (inode.size == 0) {
+            return .{ .root_hash = @splat(0), .merkle_bytes = &.{} };
+        }
+        if (inode.size > max_verity_file_size) return fs_mod.FsError.NoSpace;
+
+        const total_blocks: usize = @intCast((inode.size + fs_verity_block_size - 1) / fs_verity_block_size);
+        const leaf_digests = try fs.allocator.alloc([32]u8, total_blocks);
+        defer fs.allocator.free(leaf_digests);
+
+        const win_blocks = @min(batch_blocks, total_blocks);
+        const pages = try fs.allocator.alloc([fs_verity_block_size]u8, win_blocks);
+        defer fs.allocator.free(pages);
+
+        var done_blocks: usize = 0;
+        while (done_blocks < total_blocks) {
+            const take_blocks = @min(win_blocks, total_blocks - done_blocks);
+            const byte_off: u64 = @as(u64, done_blocks) * fs_verity_block_size;
+            const max_read: u64 = @as(u64, take_blocks) * fs_verity_block_size;
+            const read_len: usize = @intCast(@min(max_read, inode.size - byte_off));
+
+            const raw_win = std.mem.sliceAsBytes(pages[0..take_blocks]);
+            @memset(raw_win, 0);
+            if (read_len > 0) {
+                try fs.readDiskExtentsLocked(subvol_id, ino, inode, raw_win[0..read_len], byte_off);
+            }
+            csum.sha256Pages(pages[0..take_blocks], leaf_digests[done_blocks .. done_blocks + take_blocks]);
+            done_blocks += take_blocks;
+        }
+
+        return buildMerkleFromLeafDigests(fs.allocator, leaf_digests);
+    }
 
 /// Builds the SHA-256 4 KiB Merkle tree & 256B `fsverity_descriptor` for regular file `p`,
 /// writes `VERITY_DESC_ITEM (36)` / `VERITY_MERKLE_ITEM (37)`, sets `InodeROVerity` & `CompatROVerity`,
@@ -212,6 +271,7 @@ pub fn computeFsVerityDigest(allocator: std.mem.Allocator, data: []const u8) std
 pub fn enableVerity(fs: *FS, p: []const u8) !DigestString {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
+    try fs.checkStickyErrorLocked();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
     if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
 
@@ -223,16 +283,7 @@ pub fn enableVerity(fs: *FS, p: []const u8) !DigestString {
         return measureVerityLocked(fs, r.subvol_id, r.ino, r.item);
     }
 
-    const file_data = if (r.item.size > 0) blk: {
-        const buf = try fs.allocator.alloc(u8, @intCast(r.item.size));
-        errdefer fs.allocator.free(buf);
-        @memset(buf, 0);
-        try fs.readDiskExtentsLocked(r.subvol_id, r.ino, r.item, buf, 0);
-        break :blk buf;
-    } else &.{};
-    defer if (file_data.len > 0) fs.allocator.free(file_data);
-
-    var built = try buildFsVerityMerkle(fs.allocator, file_data);
+    var built = try buildFsVerityMerkleStreamingLocked(fs, r.subvol_id, r.ino, r.item);
     defer built.deinit(fs.allocator);
 
     const desc_raw = FsVerityDescriptor.marshal(r.item.size, built.root_hash);
@@ -460,13 +511,27 @@ pub fn measureVerityLocked(fs: *FS, subvol_id: u64, ino: u64, inode: ondisk.Inod
     if (desc.data_size != inode.size) return VerityError.VerityCorrupt;
 
     if (desc.data_size > 0) {
-        const num_blocks: usize = @intCast((desc.data_size + fs_verity_block_size - 1) / fs_verity_block_size);
-        const pages = try fs.allocator.alloc([fs_verity_block_size]u8, num_blocks);
+        if (desc.data_size > max_verity_file_size) return VerityError.VerityCorrupt;
+        const total_blocks: usize = @intCast((desc.data_size + fs_verity_block_size - 1) / fs_verity_block_size);
+        const win_blocks = @min(batch_blocks, total_blocks);
+        const pages = try fs.allocator.alloc([fs_verity_block_size]u8, win_blocks);
         defer fs.allocator.free(pages);
-        @memset(std.mem.sliceAsBytes(pages), 0);
-        const data_slice = std.mem.sliceAsBytes(pages)[0..@intCast(desc.data_size)];
-        try fs.readDiskExtentsLocked(subvol_id, ino, inode, data_slice, 0);
-        try verifyVerityBlocksLocked(fs, subvol_id, ino, inode, 0, pages);
+
+        var done_blocks: usize = 0;
+        while (done_blocks < total_blocks) {
+            const take_blocks = @min(win_blocks, total_blocks - done_blocks);
+            const byte_off: u64 = @as(u64, done_blocks) * fs_verity_block_size;
+            const max_read: u64 = @as(u64, take_blocks) * fs_verity_block_size;
+            const read_len: usize = @intCast(@min(max_read, desc.data_size - byte_off));
+
+            const raw_win = std.mem.sliceAsBytes(pages[0..take_blocks]);
+            @memset(raw_win, 0);
+            if (read_len > 0) {
+                try fs.readDiskExtentsLocked(subvol_id, ino, inode, raw_win[0..read_len], byte_off);
+            }
+            try verifyVerityBlocksLocked(fs, subvol_id, ino, inode, done_blocks, pages[0..take_blocks]);
+            done_blocks += take_blocks;
+        }
     } else {
         if (!std.mem.allEqual(u8, &desc.root_hash, 0)) return VerityError.VerityCorrupt;
     }
@@ -475,3 +540,25 @@ pub fn measureVerityLocked(fs: *FS, subvol_id: u64, ino: u64, inode: ondisk.Inod
     std.crypto.hash.sha2.Sha256.hash(&desc.raw, &file_digest, .{});
     return formatSha256Digest(file_digest);
 }
+
+test "ZIG-VERITY-OWNERSHIP: OOM at every allocation point during multi-level Merkle build has zero double-free or leak" {
+    const base_alloc = std.testing.allocator;
+    // 130 blocks (> 128 hashes per 4 KiB block) forces a 2-level Merkle tree so `next_digests` is allocated after `level_pages`!
+    const data = try base_alloc.alloc(u8, 130 * fs_verity_block_size);
+    defer base_alloc.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
+
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(base_alloc, .{ .fail_index = fail_index });
+        const res = buildFsVerityMerkle(failing.allocator(), data);
+        if (res) |built_val| {
+            var built = built_val;
+            built.deinit(failing.allocator());
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+

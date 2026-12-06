@@ -42,32 +42,70 @@ pub const DiscardReport = struct {
 
 // --- Online Scrub & Repair ---
 
+const ScrubMetaTarget = struct {
+    logical: u64,
+    exp: btree.NodeExpectation,
+};
+
 fn collectTreeBlocksForScrub(
     fs: *FS,
     bytenr: u64,
+    exp: btree.NodeExpectation,
+    depth: u8,
     visited: *std.AutoHashMapUnmanaged(u64, void),
-    out_list: *std.ArrayList(u64),
+    out_list: *std.ArrayList(ScrubMetaTarget),
 ) anyerror!void {
-    if (bytenr == 0 or visited.contains(bytenr)) return;
+    if (bytenr == 0 or depth >= c.max_level or visited.contains(bytenr)) return;
     try visited.put(fs.allocator, bytenr, {});
-    try out_list.append(fs.allocator, bytenr);
+    try out_list.append(fs.allocator, .{ .logical = bytenr, .exp = exp });
 
-    // Read using normal failover so we can traverse even when mirror 0 is corrupt!
-    const blk = fs.readNode(bytenr) catch return;
+    // Read using expected generation/level/first_key so stale valid-CRC copies are never trusted or traversed!
+    const blk = fs.readNodeExpected(bytenr, exp) catch return;
     defer blk.release();
     if (blk.header.level > 0) {
         for (0..blk.header.nritems) |i| {
-            try collectTreeBlocksForScrub(fs, blk.keyPtr(i).blockptr, visited, out_list);
+            const kp = blk.keyPtr(i);
+            try collectTreeBlocksForScrub(fs, kp.blockptr, .{
+                .level = blk.header.level - 1,
+                .gen = kp.generation,
+                .first_key = kp.key,
+            }, depth + 1, visited, out_list);
         }
     }
 }
 
-fn validateRawTreeBlock(raw: []const u8, csum_type: u16, expected_meta_uuid: [16]u8, expected_logical: u64) bool {
+fn validateRawTreeBlock(
+    raw: []const u8,
+    csum_type: u16,
+    expected_meta_uuid: [16]u8,
+    expected_logical: u64,
+    exp: btree.NodeExpectation,
+) bool {
     if (raw.len < c.header_size) return false;
     const hdr = ondisk.Header.parse(raw) catch return false;
+    if (hdr.level >= c.max_level) return false;
     if (hdr.bytenr != expected_logical) return false;
     if (!std.mem.eql(u8, &hdr.fsid, &expected_meta_uuid)) return false;
+    if (exp.level) |el| {
+        if (hdr.level != el) return false;
+    }
+    if (exp.gen) |eg| {
+        if (hdr.generation != eg) return false;
+    }
     csum.verifyCsum(csum_type, raw[0x20..], &hdr.csum) catch return false;
+    if (exp.first_key) |ek| {
+        if (hdr.nritems > 0) {
+            if (hdr.level == 0) {
+                if (c.header_size + c.item_size > raw.len) return false;
+                const fk = ondisk.DiskKey.parse(raw[c.header_size .. c.header_size + c.disk_key_size]);
+                if (!fk.eql(ek)) return false;
+            } else {
+                if (c.header_size + c.key_ptr_size > raw.len) return false;
+                const fk = ondisk.KeyPtr.parse(raw[c.header_size .. c.header_size + c.key_ptr_size]).key;
+                if (!fk.eql(ek)) return false;
+            }
+        }
+    }
     return true;
 }
 
@@ -100,6 +138,12 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
 
+    // Suppress implicit read-time self-healing while scrub collects blocks so dry-run scrub
+    // never modifies disk and repair mode accurately counts every corrupt/repaired mirror.
+    const prev_disable_heal = fs.disable_read_heal;
+    fs.disable_read_heal = true;
+    defer fs.disable_read_heal = prev_disable_heal;
+
     var report: ScrubReport = .{};
     const alloc = fs.allocator;
     const node_size: usize = fs.sb.nodesize;
@@ -109,29 +153,43 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     const meta_uuid = fs.sb.effectiveMetadataUuid();
     const pool = fs.devicePool();
 
-    // 1. Collect all active metadata tree blocks across ALL roots (including DATA_RELOC_TREE / RAID_STRIPE_TREE / subvols).
+    // 1. Collect all active metadata tree blocks across ALL roots with authoritative `(level, gen, first_key)` expectations.
     var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer visited.deinit(alloc);
-    var meta_blocks: std.ArrayList(u64) = .empty;
+    var meta_blocks: std.ArrayList(ScrubMetaTarget) = .empty;
     defer meta_blocks.deinit(alloc);
 
-    try collectTreeBlocksForScrub(fs, fs.sb.root, &visited, &meta_blocks);
-    try collectTreeBlocksForScrub(fs, fs.sb.chunk_root, &visited, &meta_blocks);
+    try collectTreeBlocksForScrub(fs, fs.sb.root, .{
+        .level = fs.sb.root_level,
+        .gen = if (fs.sb.generation != 0) fs.sb.generation else null,
+    }, 0, &visited, &meta_blocks);
+    try collectTreeBlocksForScrub(fs, fs.sb.chunk_root, .{
+        .level = fs.sb.chunk_root_level,
+        .gen = if (fs.sb.chunk_root_generation != 0) fs.sb.chunk_root_generation else null,
+    }, 0, &visited, &meta_blocks);
 
     // Scan every ROOT_ITEM in ROOT_TREE so no auxiliary tree is missed.
-    var all_root_bytenrs: std.ArrayList(u64) = .empty;
-    defer all_root_bytenrs.deinit(alloc);
+    var all_root_targets: std.ArrayList(ScrubMetaTarget) = .empty;
+    defer all_root_targets.deinit(alloc);
     {
         const ScanRoots = struct {
             alloc: std.mem.Allocator,
-            list: *std.ArrayList(u64),
+            list: *std.ArrayList(ScrubMetaTarget),
             fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type != c.root_item_key) return;
                 const ri = try ondisk.RootItem.parse(item.data);
-                if (ri.bytenr != 0) try ctx.list.append(ctx.alloc, ri.bytenr);
+                if (ri.bytenr != 0) {
+                    try ctx.list.append(ctx.alloc, .{
+                        .logical = ri.bytenr,
+                        .exp = .{
+                            .level = ri.level,
+                            .gen = if (ri.generation != 0) ri.generation else null,
+                        },
+                    });
+                }
             }
         };
-        var sr: ScanRoots = .{ .alloc = alloc, .list = &all_root_bytenrs };
+        var sr: ScanRoots = .{ .alloc = alloc, .list = &all_root_targets };
         try fs.scanRange(
             fs.sb.root,
             .{ .objectid = 0, .key_type = 0, .offset = 0 },
@@ -140,8 +198,8 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
             ScanRoots.onItem,
         );
     }
-    for (all_root_bytenrs.items) |rb| {
-        try collectTreeBlocksForScrub(fs, rb, &visited, &meta_blocks);
+    for (all_root_targets.items) |rt| {
+        try collectTreeBlocksForScrub(fs, rt.logical, rt.exp, 0, &visited, &meta_blocks);
     }
 
     // 2. Scrub every physical mirror of every metadata block directly from disk (bypassing cache!).
@@ -150,7 +208,8 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     const good_buf = try alloc.alloc(u8, node_size);
     defer alloc.free(good_buf);
 
-    for (meta_blocks.items) |logical| {
+    for (meta_blocks.items) |target| {
+        const logical = target.logical;
         report.meta_blocks_checked += 1;
         const seg = try fs.chunks.mapSegment(logical, node_size);
         var bad_mask: u8 = 0;
@@ -164,7 +223,7 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
                 continue;
             };
             const ok_read = if (dev.readAt(raw_buf, copy.offset)) |_| true else |_| false;
-            if (ok_read and validateRawTreeBlock(raw_buf, csum_type, meta_uuid, logical)) {
+            if (ok_read and validateRawTreeBlock(raw_buf, csum_type, meta_uuid, logical, target.exp)) {
                 if (!has_good) {
                     @memcpy(good_buf, raw_buf);
                     has_good = true;
@@ -175,7 +234,8 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
         }
 
         if (bad_mask != 0) {
-            if (!has_good) {
+            if (!has_good or target.exp.gen == null) {
+                // ZIG-META-REPLICA: Never overwrite mirrors without authoritative expected generation!
                 report.unrepairable_errors += 1;
             } else {
                 for (seg.slice(), 0..) |copy, idx| {
@@ -236,10 +296,20 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
         const expected_csums = try alloc.alloc(u8, num_sectors * csum_sz);
         defer alloc.free(expected_csums);
 
-        const has_csum = if (fs.csum_root.bytenr != 0)
-            (if (fs.lookupDataCsumsIntoLocked(ext.bytenr, num_sectors, csum_sz, expected_csums)) true else |_| false)
-        else
-            false;
+        // ZIG-REPAIR-UNVERIFIED: Distinguish true MissingCsum (NODATASUM) from CSUM_TREE I/O or corruption errors!
+        const CsumStatus = enum { verified, missing, lookup_failed };
+        const csum_status: CsumStatus = if (fs.csum_root.bytenr != 0) blk: {
+            fs.lookupDataCsumsIntoLocked(ext.bytenr, num_sectors, csum_sz, expected_csums) catch |err| {
+                if (err == fs_mod.FsError.MissingCsum) break :blk .missing;
+                break :blk .lookup_failed;
+            };
+            break :blk .verified;
+        } else .missing;
+
+        if (csum_status == .lookup_failed) {
+            report.unrepairable_errors += 1;
+            continue;
+        }
 
         var pos: usize = 0;
         const total_len: usize = @intCast(ext.length);
@@ -258,6 +328,7 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
 
             var bad_mask: u8 = 0;
             var has_good = false;
+            var unverified_divergence = false;
 
             for (seg.slice(), 0..) |copy, idx| {
                 report.mirrors_checked += 1;
@@ -271,7 +342,7 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
                     bad_mask |= @as(u8, 1) << @intCast(idx);
                     continue;
                 }
-                if (has_csum) {
+                if (csum_status == .verified) {
                     if (validateDataSegmentCsums(seg_raw, csum_type, sector_size, csum_sz, expected_csums, pos)) {
                         if (!has_good) {
                             @memcpy(seg_good, seg_raw);
@@ -281,18 +352,21 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
                         bad_mask |= @as(u8, 1) << @intCast(idx);
                     }
                 } else {
-                    // NODATASUM extent: compare redundant copies byte-for-byte against first readable copy.
+                    // ZIG-REPAIR-UNVERIFIED: Without checksum evidence, NEVER overwrite readable replicas!
+                    // Report divergence as unrepairable so a silent error on mirror 0 cannot clobber mirror 1.
                     if (!has_good) {
                         @memcpy(seg_good, seg_raw);
                         has_good = true;
                     } else if (!std.mem.eql(u8, seg_good, seg_raw)) {
-                        bad_mask |= @as(u8, 1) << @intCast(idx);
+                        unverified_divergence = true;
                     }
                 }
             }
 
-            if (bad_mask != 0) {
-                if (!has_good) {
+            if (unverified_divergence) {
+                report.unrepairable_errors += 1;
+            } else if (bad_mask != 0) {
+                if (!has_good or csum_status != .verified) {
                     report.unrepairable_errors += 1;
                 } else {
                     for (seg.slice(), 0..) |copy, idx| {
@@ -354,6 +428,17 @@ pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
 
     const bgs = try fs.loadBlockGroupsLocked(alloc);
     defer alloc.free(bgs);
+
+    // Reject conflicting DATA vs METADATA target profiles on mixed-bg filesystems.
+    if (opts.data_profile != null and opts.meta_profile != null and
+        (opts.data_profile.? & c.block_group_profile_mask) != (opts.meta_profile.? & c.block_group_profile_mask))
+    {
+        for (bgs) |bg| {
+            if ((bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0) {
+                return fs_mod.FsError.Unsupported;
+            }
+        }
+    }
 
     for (bgs) |bg| {
         const cur_prof = bg.flags & c.block_group_profile_mask;

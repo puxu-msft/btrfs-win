@@ -314,23 +314,25 @@ fn builtinDecompressZlib(allocator: std.mem.Allocator, src: []const u8, expected
 
     var in: std.Io.Reader = .fixed(src);
     var flate_stream: std.compress.flate.Decompress = .init(&in, .zlib, &.{});
-    _ = flate_stream.reader.streamRemaining(&out.writer) catch |err| switch (err) {
-        error.WriteFailed => return DecompressError.OutOfMemory,
-        error.ReadFailed => {
-            if (out.written().len == 0) return DecompressError.CorruptCompressedData;
-        },
-    };
-
-    const full = out.toOwnedSlice() catch return DecompressError.OutOfMemory;
-    if (full.len > expected_len) {
-        const trimmed = allocator.realloc(full, expected_len) catch full[0..expected_len];
-        return trimmed;
+    while (true) {
+        const cap_left = (expected_len + 1) -| out.written().len;
+        if (cap_left == 0) return DecompressError.CorruptCompressedData;
+        const n = flate_stream.reader.stream(&out.writer, .limited(cap_left)) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.WriteFailed => return DecompressError.OutOfMemory,
+            error.ReadFailed => return DecompressError.CorruptCompressedData,
+        };
+        if (out.written().len > expected_len) return DecompressError.CorruptCompressedData;
+        if (n == 0) break;
     }
-    return full;
+
+    if (out.written().len != expected_len) return DecompressError.CorruptCompressedData;
+    return out.toOwnedSlice() catch return DecompressError.OutOfMemory;
 }
 
 fn builtinDecompressZstd(allocator: std.mem.Allocator, src: []const u8, expected_len: usize) DecompressError![]u8 {
-    // Btrfs zstd extents use max window 128 KiB (ZSTD_BTRFS_MAX_WINDOWLOG=17); fall back to 8 MiB if needed.
+    // Btrfs zstd extents use max window 128 KiB (ZSTD_BTRFS_MAX_WINDOWLOG=17); fall back to 8 MiB only if
+    // the 128 KiB window cannot fit the frame header's window size.
     return decompressZstdWithWindow(allocator, src, expected_len, 128 * 1024) catch |err| {
         if (err == DecompressError.CorruptCompressedData) {
             return decompressZstdWithWindow(allocator, src, expected_len, std.compress.zstd.default_window_len);
@@ -340,7 +342,7 @@ fn builtinDecompressZstd(allocator: std.mem.Allocator, src: []const u8, expected
 }
 
 fn decompressZstdWithWindow(allocator: std.mem.Allocator, src: []const u8, expected_len: usize, window_len: u32) DecompressError![]u8 {
-    const cap = @max(expected_len, @as(usize, window_len) + std.compress.zstd.block_size_max);
+    const cap = @max(expected_len + 1, @as(usize, window_len) + std.compress.zstd.block_size_max);
     var out = std.Io.Writer.Allocating.initCapacity(allocator, cap) catch return DecompressError.OutOfMemory;
     errdefer out.deinit();
 
@@ -349,30 +351,48 @@ fn decompressZstdWithWindow(allocator: std.mem.Allocator, src: []const u8, expec
         .window_len = window_len,
     });
 
-    // Btrfs pads compressed extents with trailing zeroes to sector alignment.
-    // Decode frames until EndOfStream, expected_len reached, or trailing zero padding after a complete frame.
-    while (out.written().len < expected_len) {
-        const n = zstd_stream.reader.stream(&out.writer, .unlimited) catch |err| switch (err) {
+    // ZIG-CODEC-EXACT-OUTPUT: Stream strictly up to expected_len + 1 so over-long streams and trailing
+    // frame corruption are never silently truncated. After hitting expected_len, keep streaming until
+    // EndOfStream or BadMagic on all-zero Btrfs sector padding.
+    while (true) {
+        const cap_left = (expected_len + 1) -| out.written().len;
+        if (cap_left == 0) return DecompressError.CorruptCompressedData;
+        const n = zstd_stream.reader.stream(&out.writer, .limited(cap_left)) catch |err| switch (err) {
             error.EndOfStream => break,
             error.WriteFailed => return DecompressError.OutOfMemory,
             error.ReadFailed => {
                 if (zstd_stream.err) |zerr| {
-                    if (zerr == error.BadMagic and out.written().len > 0) {
-                        break;
+                    if (zerr == error.BadMagic and out.written().len == expected_len) {
+                        // Verify the remaining unconsumed bytes (including the 4-byte magic just read) are all zero sector padding.
+                        const pad_start = in.seek -| 4;
+                        if (std.mem.allEqual(u8, src[pad_start..], 0)) break;
                     }
                 }
                 return DecompressError.CorruptCompressedData;
             },
         };
-        if (n == 0 and out.written().len >= expected_len) break;
+        if (out.written().len > expected_len) return DecompressError.CorruptCompressedData;
+        if (n == 0 and out.written().len == expected_len) {
+            // Probe for frame end / checksum / unexpected extra output.
+            var probe: [1]u8 = undefined;
+            const pn = zstd_stream.reader.readSliceShort(&probe) catch |err| switch (err) {
+                error.ReadFailed => {
+                    if (zstd_stream.err) |zerr| {
+                        if (zerr == error.BadMagic) {
+                            const pad_start = in.seek -| 4;
+                            if (std.mem.allEqual(u8, src[pad_start..], 0)) break;
+                        }
+                    }
+                    return DecompressError.CorruptCompressedData;
+                },
+            };
+            if (pn != 0) return DecompressError.CorruptCompressedData;
+            break;
+        }
     }
 
-    const full = out.toOwnedSlice() catch return DecompressError.OutOfMemory;
-    if (full.len > expected_len) {
-        const trimmed = allocator.realloc(full, expected_len) catch full[0..expected_len];
-        return trimmed;
-    }
-    return full;
+    if (out.written().len != expected_len) return DecompressError.CorruptCompressedData;
+    return out.toOwnedSlice() catch return DecompressError.OutOfMemory;
 }
 
 /// Decodes Btrfs-framed LZO1X-1 streams:
@@ -399,9 +419,14 @@ fn decompressBtrfsLzo(
     while (pos < total_len) {
         const rem_in_page = sector_size - (pos % sector_size);
         if (rem_in_page < 4) {
+            if (pos + rem_in_page >= total_len) {
+                // Only trailing < 4-byte alignment padding at end of frame is allowed.
+                if (!std.mem.allEqual(u8, src[pos..total_len], 0)) return DecompressError.CorruptCompressedData;
+                pos = total_len;
+                break;
+            }
             pos += rem_in_page;
         }
-        if (pos >= total_len) break;
         if (pos + 4 > total_len) return DecompressError.CorruptCompressedData;
         const seg_len: usize = std.mem.readInt(u32, src[pos..][0..4], .little);
         pos += 4;
@@ -409,14 +434,13 @@ fn decompressBtrfsLzo(
 
         const seg_out = try Backend.decompressLzoPage(allocator, src[pos .. pos + seg_len], sector_size);
         defer allocator.free(seg_out);
+        if (out.items.len + seg_out.len > expected_len) return DecompressError.CorruptCompressedData;
         try out.appendSlice(allocator, seg_out);
         pos += seg_len;
-        if (out.items.len >= expected_len) break;
     }
 
-    if (out.items.len > expected_len) {
-        out.shrinkRetainingCapacity(expected_len);
-    }
+    // ZIG-CODEC-EXACT-OUTPUT: Require exact expected_len after validating every segment in total_len.
+    if (out.items.len != expected_len) return DecompressError.CorruptCompressedData;
     return out.toOwnedSlice(allocator);
 }
 
@@ -552,6 +576,7 @@ pub fn decompressLzo1x(allocator: std.mem.Allocator, src: []const u8, max_out: u
                 ip += 2;
                 dist += next2 >> 2;
                 if (dist == 0) {
+                    if (ip != in_len) return DecompressError.CorruptCompressedData;
                     return out.toOwnedSlice(allocator);
                 }
                 dist += 0x4000;
@@ -597,6 +622,65 @@ test "OSS and builtin codecs read each other's sector-padded extents" {
                 try decompressExtent(allocator, algo, padded, input.len, 4096);
             defer allocator.free(decoded);
             try std.testing.expectEqualSlices(u8, &input, decoded);
+        }
+    }
+}
+
+test "ZIG-CODEC-EXACT-OUTPUT: both OSS and builtin decoders enforce exact output length and reject corruption" {
+    const allocator = std.testing.allocator;
+    var plain: [8192]u8 = undefined;
+    for (&plain, 0..) |*b, i| b.* = @truncate((i *% 31) +% 7);
+
+    for ([_]u8{ c.compress_zlib, c.compress_lzo, c.compress_zstd }) |algo| {
+        const encoded = try compressExtent(allocator, algo, &plain, 4096);
+        defer allocator.free(encoded);
+
+        // Sector-aligned zero padding MUST succeed on active backend AND BuiltinCodec!
+        const padded = try allocator.alloc(u8, std.mem.alignForward(usize, encoded.len, 4096));
+        defer allocator.free(padded);
+        @memcpy(padded[0..encoded.len], encoded);
+        @memset(padded[encoded.len..], 0);
+
+        const ok_active = try decompressExtent(allocator, algo, padded, plain.len, 4096);
+        defer allocator.free(ok_active);
+        try std.testing.expectEqualSlices(u8, &plain, ok_active);
+
+        const ok_builtin = try decompressExtentWith(BuiltinCodec, allocator, algo, padded, plain.len, 4096);
+        defer allocator.free(ok_builtin);
+        try std.testing.expectEqualSlices(u8, &plain, ok_builtin);
+
+        // 1. Truncated stream MUST fail on BOTH backends!
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, encoded[0 .. encoded.len - 1], plain.len, 4096));
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtentWith(BuiltinCodec, allocator, algo, encoded[0 .. encoded.len - 1], plain.len, 4096));
+
+        // 2. Output LONGER than expected_len (undersized expected_len) MUST fail (no silent truncation)!
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, padded, plain.len - 1, 4096));
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtentWith(BuiltinCodec, allocator, algo, padded, plain.len - 1, 4096));
+
+        // 3. Output SHORTER than expected_len (oversized expected_len) MUST fail (no silent zero-fill)!
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, padded, plain.len + 1, 4096));
+        try std.testing.expectError(error.CorruptCompressedData, decompressExtentWith(BuiltinCodec, allocator, algo, padded, plain.len + 1, 4096));
+
+        // 4. Non-zero trailing garbage after Zstd frame MUST fail on both backends!
+        if (algo == c.compress_zstd and padded.len > encoded.len) {
+            var dirty = try allocator.dupe(u8, padded);
+            defer allocator.free(dirty);
+            dirty[encoded.len] = 0xAA;
+            try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, dirty, plain.len, 4096));
+            try std.testing.expectError(error.CorruptCompressedData, decompressExtentWith(BuiltinCodec, allocator, algo, dirty, plain.len, 4096));
+        }
+
+        // 5. LZO trailing corrupted segment past expected_len MUST fail instead of breaking early!
+        if (algo == c.compress_lzo) {
+            const extra = try allocator.alloc(u8, encoded.len + 8);
+            defer allocator.free(extra);
+            @memcpy(extra[0..encoded.len], encoded);
+            const new_total: u32 = @intCast(encoded.len + 8);
+            std.mem.writeInt(u32, extra[0..4], new_total, .little);
+            std.mem.writeInt(u32, extra[encoded.len..][0..4], 4, .little);
+            @memcpy(extra[encoded.len + 4 ..][0..4], &[_]u8{ 0xFF, 0xFE, 0xFD, 0xFC });
+            try std.testing.expectError(error.CorruptCompressedData, decompressExtent(allocator, algo, extra, plain.len, 4096));
+            try std.testing.expectError(error.CorruptCompressedData, decompressExtentWith(BuiltinCodec, allocator, algo, extra, plain.len, 4096));
         }
     }
 }

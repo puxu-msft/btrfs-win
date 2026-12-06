@@ -239,6 +239,62 @@ fn detachSubvolLinkInParentDirTx(
     try t.recordDirCacheOp(parent_tree.owner, parent_dir_ino, name, false);
 }
 
+/// Atomically renames a subvolume's directory entry and ROOT_REF/ROOT_BACKREF within the same parent
+/// directory inside an open transaction (used by atomic staging publish in `sendrecv.zig`).
+pub fn renameSubvolSameDirInTx(
+    t: *Tx,
+    subvol_id: u64,
+    updated_ri: ondisk.RootItem,
+    staging_path: []const u8,
+    final_name: []const u8,
+    now: ondisk.Timespec,
+) !void {
+    const parent = try write.resolveParent(t, t.fs.default_subvol, staging_path);
+    const parent_sv = parent.parent.subvol_id;
+    const parent_dir_ino = parent.parent.ino;
+    const old_name = parent.name;
+    const parent_tree = try t.tree(parent_sv);
+
+    if (try write.lookupInDirTx(t, parent_tree, parent_dir_ino, final_name) != null) {
+        return fs_mod.FsError.AlreadyExists;
+    }
+
+    const root_tree = try t.tree(c.root_tree_objectid);
+    const rr_key: ondisk.DiskKey = .{ .objectid = parent_sv, .key_type = c.root_ref_key, .offset = subvol_id };
+    const old_rr_hit = (try root_tree.get(rr_key)) orelse return fs_mod.FsError.NotFound;
+    const old_rr_raw = blk: {
+        defer old_rr_hit.deinit();
+        break :blk try t.allocator.dupe(u8, old_rr_hit.data);
+    };
+    const old_rr = try ondisk.RootRef.parse(old_rr_raw);
+
+    // 1. Detach old staging directory entry and attach final name entry in the same parent dir.
+    try detachSubvolLinkInParentDirTx(t, parent_tree, parent_dir_ino, old_name, old_rr.sequence, now);
+    const new_seq = try attachSubvolLinkInParentDirTx(
+        t,
+        parent_tree,
+        parent_dir_ino,
+        final_name,
+        subvol_id,
+        std.math.maxInt(u64),
+        now,
+    );
+
+    // 2. Update ROOT_REF & ROOT_BACKREF in ROOT_TREE with new name and sequence.
+    const new_rr: ondisk.RootRef = .{
+        .dirid = parent_dir_ino,
+        .sequence = new_seq,
+        .name = final_name,
+    };
+    const new_rr_bytes = try new_rr.marshal(t.allocator);
+    try root_tree.put(rr_key, new_rr_bytes);
+    try root_tree.put(.{ .objectid = subvol_id, .key_type = c.root_backref_key, .offset = parent_sv }, new_rr_bytes);
+
+    // 3. Queue atomic in-memory subvol_links + subvols update (pre-reserved before SB write!).
+    try t.recordSubvolDeleted(subvol_id, parent_sv, parent_dir_ino, old_name);
+    try t.recordSubvolAdded(subvol_id, updated_ri, parent_sv, parent_dir_ino, final_name);
+}
+
 // --- Public Subvolume & Snapshot Operations ---
 
 /// Creates a new empty Btrfs subvolume at `p`, returning its assigned subvolume ID.
@@ -752,6 +808,29 @@ pub fn setDefaultSubvol(fs: *FS, id_or_path: []const u8) !u64 {
     return target_id;
 }
 
+/// Atomically updates the filesystem volume label across all member devices and all superblock copies,
+/// keeping `sb.generation == ROOT_TREE.generation`.
+pub fn setVolumeLabel(fs: *FS, new_label: []const u8) !void {
+    if (new_label.len > 255) return fs_mod.FsError.InvalidPath;
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    try fs.checkStickyErrorLocked();
+    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+
+    var lbl_buf: [256]u8 = @splat(0);
+    @memcpy(lbl_buf[0..new_label.len], new_label);
+
+    const Ctx = struct { lbl: [256]u8 };
+    try write.runTxLocked(fs, true, Ctx{ .lbl = lbl_buf }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const root_tree = try t.tree(c.root_tree_objectid);
+            if (!root_tree.dirty) try root_tree.touchRoot();
+            t.label_override = ctx.lbl;
+        }
+    }.exec);
+}
+
 // --- Zero-Copy Reflink Cloning (cloneFile / cloneRange / cloneRangeByIno) ---
 
 /// Zero-copy clones the entire file `src_path` to `dst_path` (creating or replacing `dst_path`).
@@ -1058,13 +1137,29 @@ fn cloneRangeTx(
 
 // --- Dirty Log Tree (sb.log_root != 0) Detection, Safe Replay & Cleanup ---
 
-fn collectLogBlockAddrs(fs: *FS, alloc: std.mem.Allocator, bytenr: u64, addrs: *std.ArrayList(u64)) anyerror!void {
-    const blk = try fs.readNode(bytenr);
+fn collectLogBlockAddrs(
+    fs: *FS,
+    alloc: std.mem.Allocator,
+    bytenr: u64,
+    exp: btree.NodeExpectation,
+    depth: u8,
+    visited: *std.AutoHashMapUnmanaged(u64, void),
+    addrs: *std.ArrayList(u64),
+) anyerror!void {
+    if (depth >= c.max_level) return btree.TreeError.CorruptTreeBlock;
+    if (visited.contains(bytenr)) return btree.TreeError.CorruptTreeBlock;
+    const blk = try fs.readNodeExpected(bytenr, exp);
     defer blk.release();
+    try visited.put(alloc, bytenr, {});
     try addrs.append(alloc, bytenr);
     if (blk.header.level > 0) {
         for (0..blk.header.nritems) |i| {
-            try collectLogBlockAddrs(fs, alloc, blk.keyPtr(i).blockptr, addrs);
+            const kp = blk.keyPtr(i);
+            try collectLogBlockAddrs(fs, alloc, kp.blockptr, .{
+                .level = blk.header.level - 1,
+                .gen = kp.generation,
+                .first_key = kp.key,
+            }, depth + 1, visited, addrs);
         }
     }
 }
@@ -1073,8 +1168,8 @@ fn collectLogBlockAddrs(fs: *FS, alloc: std.mem.Allocator, bytenr: u64, addrs: *
 /// 1. Walks `sb.log_root` + per-subvolume log trees, pinning all log tree block addresses in SpaceAllocator
 ///    so new COW metadata never overwrites them before commit (automatically reclaimed on `onTxCommitted()`).
 /// 2. Replays valid fsync'd inodes, inode refs / dir entries, xattrs, file extents, and CSUM_TREE entries.
-/// 3. If the log tree is corrupt/unreadable (e.g. torn power-loss write), safely falls back to clearing
-///    `sb.log_root`, `sb.log_root_transid`, and `sb.log_root_level` so the image recovers cleanly.
+/// 3. If the log tree is corrupt/unreadable (e.g. torn power-loss write), returns an error WITHOUT mutating
+///    disk state so `FS.openMulti` degrades cleanly to forced read-only mode (`read_only_forced = true`).
 pub fn recoverLogTreeLocked(fs: *FS) !void {
     if (fs.read_only or fs.sb.log_root == 0) return;
 
@@ -1087,8 +1182,7 @@ pub fn recoverLogTreeLocked(fs: *FS) !void {
     defer t.deinit();
     t.clear_log_root = true;
 
-    // Best-effort log tree parse & replay (any corrupt log block gracefully falls back to clean log zeroing).
-    replayLogTreesBestEffort(t, fs.sb.log_root) catch {};
+    try replayLogTreesBestEffort(t, fs.sb.log_root);
 
     // Ensure ROOT_TREE root block is COWed at `t.gen` so `sb.root` header.generation == `new_sb.generation`!
     const root_tree = try t.tree(c.root_tree_objectid);
@@ -1102,12 +1196,16 @@ pub fn recoverLogTreeLocked(fs: *FS) !void {
 fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
     const node_size: u64 = t.fs.sb.nodesize;
     var log_blocks: std.ArrayList(u64) = .empty;
+    var visited_log: std.AutoHashMapUnmanaged(u64, void) = .empty;
 
-    // 1. Collect & pin root-of-log-trees blocks.
-    try collectLogBlockAddrs(t.fs, t.allocator, log_root_bytenr, &log_blocks);
+    // 1. Collect & pin root-of-log-trees blocks with strict level/generation/depth bounds.
+    try collectLogBlockAddrs(t.fs, t.allocator, log_root_bytenr, .{
+        .level = t.fs.sb.log_root_level,
+        .gen = if (t.fs.sb.log_root_transid != 0) t.fs.sb.log_root_transid else null,
+    }, 0, &visited_log, &log_blocks);
 
     // 2. Discover per-subvolume log ROOT_ITEMs.
-    const SubvolLog = struct { subvol_id: u64, log_bytenr: u64 };
+    const SubvolLog = struct { subvol_id: u64, log_bytenr: u64, level: u8, gen: u64 };
     var sv_logs: std.ArrayList(SubvolLog) = .empty;
     const RootScanCtx = struct {
         alloc: std.mem.Allocator,
@@ -1116,7 +1214,12 @@ fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
             if (item.key.key_type != c.root_item_key) return;
             const ri = try ondisk.RootItem.parse(item.data);
             if (ri.bytenr != 0) {
-                try ctx.list.append(ctx.alloc, .{ .subvol_id = item.key.objectid, .log_bytenr = ri.bytenr });
+                try ctx.list.append(ctx.alloc, .{
+                    .subvol_id = item.key.objectid,
+                    .log_bytenr = ri.bytenr,
+                    .level = ri.level,
+                    .gen = ri.generation,
+                });
             }
         }
     };
@@ -1130,17 +1233,19 @@ fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
     );
 
     for (sv_logs.items) |sl| {
-        try collectLogBlockAddrs(t.fs, t.allocator, sl.log_bytenr, &log_blocks);
+        try collectLogBlockAddrs(t.fs, t.allocator, sl.log_bytenr, .{
+            .level = sl.level,
+            .gen = if (sl.gen != 0) sl.gen else null,
+        }, 0, &visited_log, &log_blocks);
     }
     for (log_blocks.items) |addr| {
         try t.space.pinRange(addr, node_size);
     }
 
-    // 3. Replay each subvolume's fsync log items.
+    // 3. Replay each subvolume's fsync log items strictly (fail without clearing log_root if any item cannot be replayed 100%).
     for (sv_logs.items) |sl| {
-        if (!t.fs.subvols.contains(sl.subvol_id)) continue;
-        const sv_ri = t.fs.subvols.get(sl.subvol_id).?;
-        if ((sv_ri.flags & c.root_subvol_readonly) != 0) continue;
+        const sv_ri = t.fs.subvols.get(sl.subvol_id) orelse return error.LogReplayIncomplete;
+        if ((sv_ri.flags & c.root_subvol_readonly) != 0) return error.LogReplayIncomplete;
 
         var items: std.ArrayList(btree.LeafItem) = .empty;
         const LogScanCtx = struct {
@@ -1163,18 +1268,25 @@ fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
         const fs_tree = try t.tree(sl.subvol_id);
         const now = ondisk.Timespec.nowUtc();
 
-        // Pass A: Replay logged EXTENT_CSUM items and reserve any new logged regular data extents BEFORE COWing!
+        // Pass A: Validate all log item types & replay logged EXTENT_CSUM / reserve new logged data extents BEFORE COWing!
         for (items.items) |it| {
             if (it.key.objectid == c.extent_csum_objectid and it.key.key_type == c.extent_csum_key) {
                 try t.queueRawCsumWrite(it.key.offset, it.data);
             } else if (it.key.key_type == c.extent_data_key) {
-                const fe = ondisk.FileExtent.parse(it.key.offset, it.data) catch continue;
+                const fe = ondisk.FileExtent.parse(it.key.offset, it.data) catch return error.LogReplayIncomplete;
                 if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
                     const existing_refs = try t.queryDataExtentRefs(fe.disk_bytenr, fe.disk_num_bytes);
                     if (existing_refs == 0) {
                         try t.space.reserveRange(fe.disk_bytenr, fe.disk_num_bytes);
                     }
                 }
+            } else switch (it.key.key_type) {
+                c.inode_item_key, c.xattr_item_key, c.inode_ref_key => {},
+                else => {
+                    // Reject any log item type we cannot replay with 100% fidelity so sb.log_root is preserved
+                    // and the volume degrades cleanly to read-only without losing fsync'd data!
+                    return error.LogReplayIncomplete;
+                },
             }
         }
 
@@ -1184,7 +1296,7 @@ fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
         for (items.items) |it| {
             switch (it.key.key_type) {
                 c.inode_item_key => {
-                    var in = ondisk.InodeItem.parse(it.data) catch continue;
+                    var in = ondisk.InodeItem.parse(it.data) catch return error.LogReplayIncomplete;
                     in.transid = t.gen;
                     const ib = in.toBytes();
                     try fs_tree.put(it.key, &ib);
@@ -1196,24 +1308,39 @@ fn replayLogTreesBestEffort(t: *Tx, log_root_bytenr: u64) !void {
                 c.inode_ref_key => {
                     const child_ino = it.key.objectid;
                     const parent_ino = it.key.offset;
-                    const refs = ondisk.InodeRef.parseAll(t.allocator, it.data) catch continue;
+                    const refs = ondisk.InodeRef.parseAll(t.allocator, it.data) catch return error.LogReplayIncomplete;
                     for (refs) |r| {
                         if (std.mem.eql(u8, r.name, "..")) continue;
-                        if ((try write.lookupInDirTx(t, fs_tree, parent_ino, r.name)) == null) {
-                            const child_in = write.getInodeTx(fs_tree, child_ino) catch continue;
-                            const ftype: u8 = if (child_in.isDir())
-                                c.ft_dir
-                            else if (child_in.isSymlink())
-                                c.ft_symlink
-                            else
-                                c.ft_reg_file;
+                        const child_in = write.getInodeTx(fs_tree, child_ino) catch return error.LogReplayIncomplete;
+                        const ftype: u8 = if (child_in.isDir())
+                            c.ft_dir
+                        else if (child_in.isSymlink())
+                            c.ft_symlink
+                        else
+                            c.ft_reg_file;
+
+                        if (try write.lookupInDirTx(t, fs_tree, parent_ino, r.name)) |existing| {
+                            if (existing.location.key_type == c.inode_item_key and existing.location.objectid == child_ino) {
+                                // Already linked to the exact same inode -> idempotent no-op.
+                                continue;
+                            }
+                            // ZIG-LOG-NAME-CONFLICT: Name collides with a DIFFERENT inode or subvolume!
+                            // Per Linux 6.18 tree-log semantics, non-directory conflicts are resolved by unlinking the
+                            // old non-directory dentry first; directory/subvolume conflicts cannot be resolved here so
+                            // fail replay strictly to preserve sb.log_root and force read-only!
+                            if (existing.location.key_type != c.inode_item_key or existing.file_type == c.ft_dir or child_in.isDir()) {
+                                return error.LogReplayIncomplete;
+                            }
+                            try write.unlinkInDirTx(t, sl.subvol_id, fs_tree, parent_ino, r.name, now);
+                            try write.attachDirEntryTx(t, fs_tree, parent_ino, r.name, child_ino, ftype, now);
+                        } else {
                             try write.attachDirEntryTx(t, fs_tree, parent_ino, r.name, child_ino, ftype, now);
                         }
                     }
                 },
                 c.extent_data_key => {
                     const ino = it.key.objectid;
-                    const fe = ondisk.FileExtent.parse(it.key.offset, it.data) catch continue;
+                    const fe = ondisk.FileExtent.parse(it.key.offset, it.data) catch return error.LogReplayIncomplete;
 
                     // Drop/trim any old extents in fs_tree overlapping [fe.file_offset, fe.file_offset + fe.num_bytes).
                     if (fe.extent_type == c.file_extent_inline) {

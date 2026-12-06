@@ -7,18 +7,68 @@ pub const BOOLEAN = u8;
 
 // NTSTATUS constants used by WinFsp callbacks.
 pub const status_success: NTSTATUS = 0x00000000;
+pub const status_reparse: NTSTATUS = 0x00000104;
 pub const status_buffer_overflow: NTSTATUS = 0x80000005;
 pub const status_invalid_parameter: NTSTATUS = 0xC000000D;
 pub const status_invalid_device_request: NTSTATUS = 0xC0000010;
 pub const status_end_of_file: NTSTATUS = 0xC0000011;
 pub const status_access_denied: NTSTATUS = 0xC0000022;
 pub const status_buffer_too_small: NTSTATUS = 0xC0000023;
+pub const status_eas_not_supported: NTSTATUS = 0xC000004F;
+pub const status_no_eas_on_file: NTSTATUS = 0xC0000052;
+pub const status_ea_corrupt_error: NTSTATUS = 0xC0000053;
+pub const file_need_ea: u8 = 0x80;
+pub const status_invalid_security_descr: NTSTATUS = 0xC0000079;
+pub const status_cannot_delete: NTSTATUS = 0xC0000121;
+pub const status_not_a_reparse_point: NTSTATUS = 0xC0000275;
+pub const status_io_reparse_tag_invalid: NTSTATUS = 0xC0000276;
+pub const status_io_reparse_tag_mismatch: NTSTATUS = 0xC0000277;
+pub const status_io_reparse_data_invalid: NTSTATUS = 0xC0000278;
+
+// Reparse point constants (NT symbolic link reparse point).
+pub const file_attribute_reparse_point: u32 = 0x00000400;
+pub const io_reparse_tag_symlink: u32 = 0xA000000C;
+pub const symlink_flag_relative: u32 = 0x00000001;
+
+// Win32 access rights masks (used for Clone IOCTL access checks).
+pub const file_read_data: u32 = 0x00000001;
+pub const file_write_data: u32 = 0x00000002;
+pub const file_append_data: u32 = 0x00000004;
+pub const generic_write: u32 = 0x40000000;
+pub const generic_read: u32 = 0x80000000;
+pub const generic_all: u32 = 0x10000000;
+
+pub const ads_xattr_prefix = "user.ads.";
+pub const nt_acl_xattr_name = "security.NTACL";
 
 // Windows FSCTL / WinFsp IOCTL codes for zero-copy Reflink extent cloning.
 pub const fsctl_duplicate_extents_to_file: u32 = 0x00098344;
 // Custom METHOD_BUFFERED DeviceControl codes (DeviceType bit 0x8000 set so WinFsp FSD forwards them).
 pub const ioctl_btrfs_duplicate_extents: u32 = 0x80098344;
 pub const ioctl_btrfs_clone_range: u32 = 0x80422004;
+
+/// WinFsp `FSP_FSCTL_TRANSACT_FULL_CONTEXT` (16 bytes) used when `UmFileContextIsFullContext = 1`.
+/// `user_context` carries the shared inode/FCB identity (for Windows Cache Manager sharing) while
+/// `user_context2` carries the per-open handle descriptor (per-open path, granted_access, delete state).
+pub const FullContext = extern struct {
+    user_context: u64 = 0,
+    user_context2: u64 = 0,
+
+    // WinFsp 2.2 FSP_FSCTL_TRANSACT_FULL_CONTEXT (16 bytes)
+    comptime {
+        std.debug.assert(@sizeOf(FullContext) == 16);
+        std.debug.assert(@offsetOf(FullContext, "user_context") == 0);
+        std.debug.assert(@offsetOf(FullContext, "user_context2") == 8);
+    }
+
+    pub inline fn asOutPtr(self: *FullContext) *?*anyopaque {
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub inline fn asCtx(self: *FullContext) ?*anyopaque {
+        return @ptrCast(self);
+    }
+};
 
 /// Windows DUPLICATE_EXTENTS_DATA (32 bytes on x64).
 pub const DuplicateExtentsData = extern struct {
@@ -47,6 +97,8 @@ pub const file_attribute_directory: u32 = 0x00000010;
 pub const file_attribute_archive: u32 = 0x00000020;
 pub const file_attribute_normal: u32 = 0x00000080;
 pub const invalid_file_attributes: u32 = 0xFFFFFFFF;
+pub const dos_attrib_persist_mask: u32 =
+    file_attribute_readonly | file_attribute_hidden | file_attribute_system | file_attribute_archive;
 
 // NtCreateFile CreateOptions flags.
 pub const file_directory_file: u32 = 0x00000001;
@@ -97,7 +149,23 @@ pub const vol_flag_v1_stream_info_timeout_valid: u32 = 1 << 3;
 pub const vol_flag_v1_ea_timeout_valid: u32 = 1 << 4;
 
 pub const disk_device_name_w = std.unicode.utf8ToUtf16LeStringLiteral("WinFsp.Disk");
+pub const net_device_name_w = std.unicode.utf8ToUtf16LeStringLiteral("WinFsp.Net");
 pub const fsp_fsctl_transact_kind_count: usize = 22;
+
+/// NT IO_STATUS_BLOCK (16 bytes on 64-bit Windows).
+pub const IoStatusBlock = extern struct {
+    status: usize = 0,
+    information: usize = 0,
+};
+
+/// FSP_FSCTL_STREAM_INFO fixed 24-byte header (x64 / arm64).
+/// Variable-length UTF-16LE `StreamNameBuf` immediately follows at offset 24.
+pub const StreamInfoHeader = extern struct {
+    size: u16 = 0,
+    _pad: [3]u16 = @splat(0),
+    stream_size: u64 = 0,
+    stream_allocation_size: u64 = 0,
+};
 
 /// FSP_FSCTL_VOLUME_PARAMS (504 bytes on x64).
 pub const VolumeParams = extern struct {
@@ -167,10 +235,264 @@ pub const DirInfoHeader = extern struct {
     padding: [24]u8 = @splat(0),
 };
 
+/// Windows FILE_FULL_EA_INFORMATION fixed 8-byte header.
+/// Followed immediately by `EaName[ea_name_length + 1]` (NUL-terminated) and `EaValue[ea_value_length]`.
+pub const FileFullEaInformation = extern struct {
+    next_entry_offset: u32 = 0,
+    flags: u8 = 0,
+    ea_name_length: u8 = 0,
+    ea_value_length: u16 = 0,
+};
+
+pub const ParsedEa = struct {
+    flags: u8,
+    name: []const u8,
+    value: []const u8,
+};
+
+/// Safely parses a Windows `FILE_FULL_EA_INFORMATION` chain into slices referencing `raw`.
+pub fn parseEaBuffer(allocator: std.mem.Allocator, raw: []const u8) ![]ParsedEa {
+    var out: std.ArrayList(ParsedEa) = .empty;
+    errdefer out.deinit(allocator);
+    if (raw.len == 0) return out.toOwnedSlice(allocator);
+
+    var off: usize = 0;
+    while (off < raw.len) {
+        if (raw.len - off < @sizeOf(FileFullEaInformation)) return error.InvalidEaBuffer;
+        const next_off = std.mem.readInt(u32, raw[off..][0..4], .little);
+        const flags = raw[off + 4];
+        const name_len: usize = raw[off + 5];
+        const val_len: usize = std.mem.readInt(u16, raw[off + 6 ..][0..2], .little);
+        const entry_limit: usize = if (next_off == 0) raw.len - off else next_off;
+        if (next_off != 0 and (next_off < @sizeOf(FileFullEaInformation) or off + entry_limit > raw.len)) {
+            return error.InvalidEaBuffer;
+        }
+        const need = @sizeOf(FileFullEaInformation) + name_len + 1 + val_len;
+        if (name_len == 0 or need > entry_limit) return error.InvalidEaBuffer;
+        const name_start = off + @sizeOf(FileFullEaInformation);
+        const nul_pos = name_start + name_len;
+        if (raw[nul_pos] != 0) return error.InvalidEaBuffer;
+        const val_start = nul_pos + 1;
+        try out.append(allocator, .{
+            .flags = flags,
+            .name = raw[name_start..nul_pos],
+            .value = raw[val_start .. val_start + val_len],
+        });
+        if (next_off == 0) break;
+        off += next_off;
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+/// Pure-Zig WinFsp-compatible `FspFileSystemAddEa` implementation (used as fallback & unit-test helper).
+/// Appends one `FILE_FULL_EA_INFORMATION` record to `buf_ptr[0..length]` with 4-byte alignment and updates
+/// the previous record's `NextEntryOffset`. Passing `ea_opt == null` finalizes the buffer and returns 1.
+pub fn appendEaToBuffer(ea_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(.winapi) BOOLEAN {
+    const ea_raw = ea_opt orelse return 1;
+    const src: [*]const u8 = @ptrCast(ea_raw);
+    const name_len: usize = src[5];
+    const val_len: usize = std.mem.readInt(u16, src[6..8], .little);
+    const rec_len: usize = @sizeOf(FileFullEaInformation) + name_len + 1 + val_len;
+
+    const cur_len: usize = p_transferred.*;
+    var write_off: usize = cur_len;
+    var prev_off: ?usize = null;
+
+    if (cur_len > 0) {
+        // Walk to the last record so we can patch its `next_entry_offset` when appending.
+        var scan: usize = 0;
+        while (scan + @sizeOf(FileFullEaInformation) <= cur_len) {
+            const nxt = std.mem.readInt(u32, buf_ptr[scan..][0..4], .little);
+            if (nxt == 0) {
+                prev_off = scan;
+                break;
+            }
+            scan += nxt;
+        }
+        write_off = std.mem.alignForward(usize, cur_len, 4);
+    }
+
+    if (write_off + rec_len > length) return 0;
+
+    if (write_off > cur_len) {
+        @memset(buf_ptr[cur_len..write_off], 0);
+    }
+    @memcpy(buf_ptr[write_off .. write_off + rec_len], src[0..rec_len]);
+    std.mem.writeInt(u32, buf_ptr[write_off..][0..4], 0, .little);
+
+    if (prev_off) |po| {
+        std.mem.writeInt(u32, buf_ptr[po..][0..4], @intCast(write_off - po), .little);
+    }
+    p_transferred.* = @intCast(write_off + rec_len);
+    return 1;
+}
+
+/// Pure-Zig WinFsp-compatible `FspFileSystemAddStreamInfo` implementation (fallback & unit-test helper).
+pub fn appendStreamInfoToBuffer(info_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(.winapi) BOOLEAN {
+    const info_raw = info_opt orelse return 1;
+    const hdr: *const StreamInfoHeader = @ptrCast(@alignCast(info_raw));
+    const entry_size: usize = hdr.size;
+    const aligned_size: usize = (entry_size + 7) & ~@as(usize, 7);
+    const cur: usize = p_transferred.*;
+    if (cur + aligned_size > length) return 0;
+    const src: [*]const u8 = @ptrCast(info_raw);
+    @memcpy(buf_ptr[cur .. cur + entry_size], src[0..entry_size]);
+    if (aligned_size > entry_size) @memset(buf_ptr[cur + entry_size .. cur + aligned_size], 0);
+    p_transferred.* = @intCast(cur + aligned_size);
+    return 1;
+}
+
+/// Normalizes a UNC prefix into `\server\share` form and strictly rejects prefixes exceeding 191 UTF-16 code units
+/// so `VolumeParams.prefix[192]` can never silently truncate.
+pub fn normalizeUncPrefix(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return allocator.alloc(u8, 0);
+
+    const buf = try allocator.dupe(u8, trimmed);
+    defer allocator.free(buf);
+    for (buf) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    var s: []const u8 = buf;
+    while (std.mem.startsWith(u8, s, "\\\\")) s = s[1..];
+    s = std.mem.trimEnd(u8, s, "\\");
+    if (s.len == 0) return error.InvalidUncPrefix;
+    const no_lead = if (s[0] == '\\') s[1..] else s;
+    const sep = std.mem.indexOfScalar(u8, no_lead, '\\') orelse return error.InvalidUncPrefix;
+    const server = no_lead[0..sep];
+    const share = no_lead[sep + 1 ..];
+    if (server.len == 0 or share.len == 0 or std.mem.indexOfScalar(u8, share, '\\') != null) {
+        return error.InvalidUncPrefix;
+    }
+
+    const out = try std.fmt.allocPrint(allocator, "\\{s}\\{s}", .{ server, share });
+    errdefer allocator.free(out);
+    const u16_check = std.unicode.wtf8ToWtf16LeAlloc(allocator, out) catch return error.InvalidUncPrefix;
+    defer allocator.free(u16_check);
+    if (u16_check.len > 191) return error.UncPrefixTooLong;
+    return out;
+}
+
+/// Encodes a POSIX Btrfs symlink target into a Windows `REPARSE_DATA_BUFFER` (`IO_REPARSE_TAG_SYMLINK`).
+pub fn encodeSymlinkReparseData(allocator: std.mem.Allocator, posix_target: []const u8) ![]u8 {
+    const win_target = try allocator.dupe(u8, posix_target);
+    defer allocator.free(win_target);
+    for (win_target) |*ch| {
+        if (ch.* == '/') ch.* = '\\';
+    }
+    const flags: u32 = if (win_target.len > 0 and win_target[0] == '\\') 0 else symlink_flag_relative;
+    const u16_target = try std.unicode.wtf8ToWtf16LeAlloc(allocator, win_target);
+    defer allocator.free(u16_target);
+
+    const name_bytes = u16_target.len * 2;
+    const path_buf_len = name_bytes * 2;
+    if (12 + path_buf_len > std.math.maxInt(u16)) return error.InvalidReparseData;
+
+    const out = try allocator.alloc(u8, 20 + path_buf_len);
+    std.mem.writeInt(u32, out[0..4], io_reparse_tag_symlink, .little);
+    std.mem.writeInt(u16, out[4..6], @intCast(12 + path_buf_len), .little);
+    std.mem.writeInt(u16, out[6..8], 0, .little);
+    std.mem.writeInt(u16, out[8..10], 0, .little); // SubstituteNameOffset
+    std.mem.writeInt(u16, out[10..12], @intCast(name_bytes), .little); // SubstituteNameLength
+    std.mem.writeInt(u16, out[12..14], @intCast(name_bytes), .little); // PrintNameOffset
+    std.mem.writeInt(u16, out[14..16], @intCast(name_bytes), .little); // PrintNameLength
+    std.mem.writeInt(u32, out[16..20], flags, .little);
+    for (u16_target, 0..) |cu, idx| {
+        std.mem.writeInt(u16, out[20 + idx * 2 ..][0..2], cu, .little);
+        std.mem.writeInt(u16, out[20 + name_bytes + idx * 2 ..][0..2], cu, .little);
+    }
+    return out;
+}
+
+/// Decodes a Windows `REPARSE_DATA_BUFFER` (`IO_REPARSE_TAG_SYMLINK`) into a normalized POSIX target.
+/// Uses `SubstituteName` as the authoritative target (falling back to `PrintName` only if empty).
+pub fn decodeSymlinkReparseData(allocator: std.mem.Allocator, buf: []const u8) ![]u8 {
+    if (buf.len < 8) return error.InvalidReparseData;
+    const tag = std.mem.readInt(u32, buf[0..4], .little);
+    if (tag != io_reparse_tag_symlink) return error.UnsupportedReparseTag;
+    if (buf.len < 20) return error.InvalidReparseData;
+    const data_len: usize = std.mem.readInt(u16, buf[4..6], .little);
+    if (data_len < 12 or 8 + data_len > buf.len) return error.InvalidReparseData;
+
+    const sub_off: usize = std.mem.readInt(u16, buf[8..10], .little);
+    const sub_len: usize = std.mem.readInt(u16, buf[10..12], .little);
+    const print_off: usize = std.mem.readInt(u16, buf[12..14], .little);
+    const print_len: usize = std.mem.readInt(u16, buf[14..16], .little);
+    const flags = std.mem.readInt(u32, buf[16..20], .little);
+
+    const path_buf = buf[20 .. 8 + data_len];
+    const decodeSlice = struct {
+        fn call(alloc: std.mem.Allocator, pb: []const u8, off: usize, len: usize) ![]u8 {
+            if (len == 0) return alloc.alloc(u8, 0);
+            if ((len & 1) != 0 or off > pb.len or len > pb.len - off) return error.InvalidReparseData;
+            const n = len / 2;
+            const u16s = try alloc.alloc(u16, n);
+            defer alloc.free(u16s);
+            for (0..n) |i| {
+                u16s[i] = std.mem.readInt(u16, pb[off + i * 2 ..][0..2], .little);
+            }
+            var trimmed = u16s;
+            while (trimmed.len > 0 and trimmed[trimmed.len - 1] == 0) trimmed = trimmed[0 .. trimmed.len - 1];
+            return std.unicode.wtf16LeToWtf8Alloc(alloc, trimmed) catch return error.InvalidReparseData;
+        }
+    }.call;
+
+    // Authoritative target is SubstituteName per Windows/NT reparse point semantics!
+    var raw = try decodeSlice(allocator, path_buf, sub_off, sub_len);
+    if (raw.len == 0) {
+        allocator.free(raw);
+        raw = try decodeSlice(allocator, path_buf, print_off, print_len);
+    }
+    defer allocator.free(raw);
+    if (raw.len == 0) return error.InvalidReparseData;
+
+    var t: []const u8 = raw;
+    if (std.mem.startsWith(u8, t, "\\??\\")) t = t[4..];
+    if (t.len >= 3 and std.ascii.isAlphabetic(t[0]) and t[1] == ':' and (t[2] == '\\' or t[2] == '/')) {
+        t = t[2..];
+    }
+
+    const need_lead_slash = (flags & symlink_flag_relative) == 0 and (t.len == 0 or (t[0] != '\\' and t[0] != '/'));
+    const out = try allocator.alloc(u8, t.len + @as(usize, if (need_lead_slash) 1 else 0));
+    var pos: usize = 0;
+    if (need_lead_slash) {
+        out[0] = '/';
+        pos = 1;
+    }
+    for (t) |ch| {
+        out[pos] = if (ch == '\\') '/' else ch;
+        pos += 1;
+    }
+    return out;
+}
+
+pub const SplitStreamResult = struct {
+    base_win_path: []const u8,
+    stream_name: []const u8,
+    is_named_stream: bool,
+};
+
+/// Splits a WinFsp path such as `\dir\file.txt:Zone.Identifier:$DATA` into base path + stream name.
+/// Default stream (`::$DATA` or no colon) returns `is_named_stream = false`.
+pub fn splitStreamPath(win_path: []const u8) SplitStreamResult {
+    const colon = std.mem.indexOfScalar(u8, win_path, ':') orelse {
+        return .{ .base_win_path = win_path, .stream_name = "", .is_named_stream = false };
+    };
+    const base = win_path[0..colon];
+    var rest = win_path[colon + 1 ..];
+    if (std.mem.indexOfScalar(u8, rest, ':')) |type_colon| {
+        rest = rest[0..type_colon];
+    }
+    if (rest.len == 0) {
+        return .{ .base_win_path = base, .stream_name = "", .is_named_stream = false };
+    }
+    return .{ .base_win_path = base, .stream_name = rest, .is_named_stream = true };
+}
+
 /// FSP_FILE_SYSTEM_INTERFACE (64 function pointers = 512 bytes on x64).
 pub const FileSystemInterface = extern struct {
     get_volume_info: ?*const fn (*FileSystem, *VolumeInfo) callconv(.winapi) NTSTATUS = null, // 0
-    set_volume_label: ?*const anyopaque = null, // 1
+    set_volume_label: ?*const fn (*FileSystem, [*:0]const u16, *VolumeInfo) callconv(.winapi) NTSTATUS = null, // 1
     get_security_by_name: ?*const fn (*FileSystem, [*:0]const u16, ?*u32, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 2
     create: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 3
     open: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 4
@@ -188,18 +510,18 @@ pub const FileSystemInterface = extern struct {
     get_security: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 16
     set_security: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*anyopaque) callconv(.winapi) NTSTATUS = null, // 17
     read_directory: ?*const fn (*FileSystem, ?*anyopaque, ?[*:0]const u16, ?[*:0]const u16, [*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 18
-    resolve_reparse_points: ?*const anyopaque = null, // 19
-    get_reparse_point: ?*const anyopaque = null, // 20
-    set_reparse_point: ?*const anyopaque = null, // 21
-    delete_reparse_point: ?*const anyopaque = null, // 22
-    get_stream_info: ?*const anyopaque = null, // 23
-    get_dir_info_by_name: ?*const anyopaque = null, // 24
+    resolve_reparse_points: ?*const fn (*FileSystem, [*:0]const u16, u32, BOOLEAN, *IoStatusBlock, ?*anyopaque, ?*usize) callconv(.winapi) NTSTATUS = null, // 19
+    get_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 20
+    set_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(.winapi) NTSTATUS = null, // 21
+    delete_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(.winapi) NTSTATUS = null, // 22
+    get_stream_info: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 23
+    get_dir_info_by_name: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, *DirInfoHeader) callconv(.winapi) NTSTATUS = null, // 24
     control: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32) callconv(.winapi) NTSTATUS = null, // 25
-    set_delete: ?*const anyopaque = null, // 26
-    create_ex: ?*const anyopaque = null, // 27
-    overwrite_ex: ?*const anyopaque = null, // 28
-    get_ea: ?*const anyopaque = null, // 29
-    set_ea: ?*const anyopaque = null, // 30
+    set_delete: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, BOOLEAN) callconv(.winapi) NTSTATUS = null, // 26
+    create_ex: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, ?*const anyopaque, u32, BOOLEAN, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 27
+    overwrite_ex: ?*const fn (*FileSystem, ?*anyopaque, u32, BOOLEAN, u64, ?*const anyopaque, u32, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 28
+    get_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 29
+    set_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]const u8, u32, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 30
     obsolete0: ?*const anyopaque = null, // 31
     dispatcher_stopped: ?*const fn (*FileSystem, BOOLEAN) callconv(.winapi) void = null, // 32
     reserved: [31]?*const anyopaque = @splat(null), // 33..63
@@ -251,14 +573,36 @@ comptime {
     std.debug.assert(@offsetOf(DirInfoHeader, "file_info") == 8);
     std.debug.assert(@offsetOf(DirInfoHeader, "padding") == 80);
 
+    std.debug.assert(@sizeOf(StreamInfoHeader) == 24);
+    std.debug.assert(@offsetOf(StreamInfoHeader, "stream_size") == 8);
+    std.debug.assert(@offsetOf(StreamInfoHeader, "stream_allocation_size") == 16);
+
+    std.debug.assert(@sizeOf(FileFullEaInformation) == 8);
+    std.debug.assert(@offsetOf(FileFullEaInformation, "flags") == 4);
+    std.debug.assert(@offsetOf(FileFullEaInformation, "ea_name_length") == 5);
+    std.debug.assert(@offsetOf(FileFullEaInformation, "ea_value_length") == 6);
+
     if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(IoStatusBlock) == 16);
         std.debug.assert(@sizeOf(OpenFileInfo) == 88);
         std.debug.assert(@offsetOf(OpenFileInfo, "normalized_name") == 72);
         std.debug.assert(@offsetOf(OpenFileInfo, "normalized_name_size") == 80);
 
         std.debug.assert(@sizeOf(FileSystemInterface) == 512);
+        std.debug.assert(@offsetOf(FileSystemInterface, "set_volume_label") == 1 * 8);
         std.debug.assert(@offsetOf(FileSystemInterface, "read_directory") == 18 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "resolve_reparse_points") == 19 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "get_reparse_point") == 20 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "set_reparse_point") == 21 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "delete_reparse_point") == 22 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "get_stream_info") == 23 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "get_dir_info_by_name") == 24 * 8);
         std.debug.assert(@offsetOf(FileSystemInterface, "control") == 25 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "set_delete") == 26 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "create_ex") == 27 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "overwrite_ex") == 28 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "get_ea") == 29 * 8);
+        std.debug.assert(@offsetOf(FileSystemInterface, "set_ea") == 30 * 8);
         std.debug.assert(@offsetOf(FileSystemInterface, "dispatcher_stopped") == 32 * 8);
         std.debug.assert(@sizeOf(DuplicateExtentsData) == 32);
         std.debug.assert(@offsetOf(DuplicateExtentsData, "source_file_offset") == 8);
@@ -350,24 +694,52 @@ pub fn btrfsPathToWin(allocator: std.mem.Allocator, btrfs_path: []const u8) std.
     return out.toOwnedSlice(allocator);
 }
 
-pub fn fillFileInfoFromStat(dst: ?*FileInfo, src: btrfs.StatInfo, name_hint: []const u8, sector_size_in: u64) void {
+pub fn fillFileInfoFull(
+    dst: ?*FileInfo,
+    src: btrfs.StatInfo,
+    name_hint: []const u8,
+    sector_size_in: u64,
+    xattr_meta: btrfs.XattrMeta,
+    hide_dot_files: bool,
+    is_dir_symlink: bool,
+) void {
     const out = dst orelse return;
     var attrs: u32 = 0;
-    if (src.isDir()) {
-        attrs |= file_attribute_directory;
+    var reparse_tag: u32 = 0;
+    const is_sym = src.isSymlink();
+
+    if (is_sym) {
+        attrs = file_attribute_reparse_point;
+        reparse_tag = io_reparse_tag_symlink;
+        if (is_dir_symlink or (xattr_meta.has_dos_attrib and (xattr_meta.dos_attrib & file_attribute_directory) != 0)) {
+            attrs |= file_attribute_directory;
+        }
+        if (xattr_meta.has_dos_attrib) {
+            attrs |= xattr_meta.dos_attrib & dos_attrib_persist_mask;
+        }
+    } else if (src.isDir()) {
+        attrs = file_attribute_directory;
+        if (xattr_meta.has_dos_attrib) {
+            attrs |= xattr_meta.dos_attrib & dos_attrib_persist_mask;
+        }
     } else {
-        attrs |= file_attribute_archive;
+        if (xattr_meta.has_dos_attrib) {
+            attrs = xattr_meta.dos_attrib & dos_attrib_persist_mask;
+        } else {
+            attrs = file_attribute_archive;
+        }
+        if ((src.mode & 0o222) == 0) {
+            attrs |= file_attribute_readonly;
+        }
     }
-    if (!src.isDir() and (src.mode & 0o222) == 0) {
-        attrs |= file_attribute_readonly;
-    }
-    if (name_hint.len > 0 and name_hint[0] == '.' and !std.mem.eql(u8, name_hint, ".") and !std.mem.eql(u8, name_hint, "..")) {
+    if (hide_dot_files and name_hint.len > 0 and name_hint[0] == '.' and !std.mem.eql(u8, name_hint, ".") and !std.mem.eql(u8, name_hint, "..")) {
         attrs |= file_attribute_hidden;
     }
     if (attrs == 0) attrs = file_attribute_normal;
 
+    const zero_size = src.isDir() or is_sym;
     var alloc_size: u64 = 0;
-    if (!src.isDir() and src.size > 0) {
+    if (!zero_size and src.size > 0) {
         const ss = if (sector_size_in == 0) 4096 else sector_size_in;
         alloc_size = ((src.size + ss - 1) / ss) * ss;
     }
@@ -375,17 +747,32 @@ pub fn fillFileInfoFromStat(dst: ?*FileInfo, src: btrfs.StatInfo, name_hint: []c
     const cr_time = if (src.otime.isZero()) src.ctime else src.otime;
     out.* = .{
         .file_attributes = attrs,
-        .reparse_tag = 0,
-        .allocation_size = if (src.isDir()) 0 else alloc_size,
-        .file_size = if (src.isDir()) 0 else src.size,
+        .reparse_tag = reparse_tag,
+        .allocation_size = if (zero_size) 0 else alloc_size,
+        .file_size = if (zero_size) 0 else src.size,
         .creation_time = timespecToFileTime(cr_time),
         .last_access_time = timespecToFileTime(src.atime),
         .last_write_time = timespecToFileTime(src.mtime),
         .change_time = timespecToFileTime(src.ctime),
         .index_number = (src.subvol_id << 48) | (src.ino & 0x0000FFFFFFFFFFFF),
         .hard_links = 0,
-        .ea_size = 0,
+        .ea_size = xattr_meta.ea_size,
     };
+}
+
+pub fn fillFileInfoEx(
+    dst: ?*FileInfo,
+    src: btrfs.StatInfo,
+    name_hint: []const u8,
+    sector_size_in: u64,
+    xattr_meta: btrfs.XattrMeta,
+    hide_dot_files: bool,
+) void {
+    fillFileInfoFull(dst, src, name_hint, sector_size_in, xattr_meta, hide_dot_files, false);
+}
+
+pub fn fillFileInfoFromStat(dst: ?*FileInfo, src: btrfs.StatInfo, name_hint: []const u8, sector_size_in: u64) void {
+    fillFileInfoEx(dst, src, name_hint, sector_size_in, .{}, false);
 }
 
 pub fn fillFileInfo(dst: ?*FileInfo, src: btrfs.FileInfo, sector_size_in: u64) void {

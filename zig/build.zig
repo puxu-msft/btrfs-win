@@ -72,6 +72,8 @@ pub fn build(b: *std.Build) void {
         .root_module = lib_mod,
     });
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // Force test binary re-execution even on warm Zig cache hits so CI test-floor verification always observes output.
+    run_mod_tests.has_side_effects = true;
     if (b.option([]const u8, "test_cwd", "Test working directory for isolated fixtures and scratch images")) |path| {
         run_mod_tests.setCwd(.{ .cwd_relative = path });
     }

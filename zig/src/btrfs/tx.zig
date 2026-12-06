@@ -85,6 +85,12 @@ pub const DirCacheOp = struct {
     is_add: bool,
 };
 
+pub const CommitState = enum {
+    uncommitted,
+    uncertain,
+    committed,
+};
+
 pub const TxError = error{
     CommitConvergenceFailed,
     MissingExtentItem,
@@ -124,8 +130,10 @@ pub const Tx = struct {
     incompat_flags_or: u64 = 0,
     compat_ro_flags_or: u64 = 0,
     clear_log_root: bool = false,
+    label_override: ?[256]u8 = null,
     chunk_tree_dirty: bool = false,
-    committed: bool = false,
+    is_dirty_flush: bool = false,
+    commit_state: CommitState = .uncommitted,
 
     // Simple quota (squota) transaction state (zero allocations when simple_quota_enabled == false).
     quota_deltas: std.AutoHashMapUnmanaged(u64, i64) = .empty,
@@ -164,22 +172,36 @@ pub const Tx = struct {
 
     pub fn deinit(self: *Tx) void {
         const backing = self.fs.allocator;
-        if (!self.committed) {
-            // Invalidate resident SpaceAllocator on aborted tx so next tx rebuilds cleanly from disk.
-            self.fs.invalidateSpaceAllocatorLocked();
-            if (self.chunk_tree_dirty) {
-                for (self.fs.devices.items) |*slot| {
-                    if (self.orig_dev_bytes_used.get(slot.devid)) |orig| {
-                        slot.dev_item.bytes_used = orig;
+        switch (self.commit_state) {
+            .uncommitted => {
+                // Safe to roll back in-memory allocator/chunk state only before any superblock write began.
+                self.fs.invalidateSpaceAllocatorLocked();
+                if (self.chunk_tree_dirty) {
+                    for (self.fs.devices.items) |*slot| {
+                        if (self.orig_dev_bytes_used.get(slot.devid)) |orig| {
+                            slot.dev_item.bytes_used = orig;
+                        }
                     }
+                    if (self.fs.devices.items.len > 0) {
+                        self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+                    }
+                    self.fs.chunks.clear();
+                    self.fs.chunks.loadSysChunkArray(self.fs.sb.sys_chunk_array[0..self.fs.sb.sys_chunk_array_size]) catch {};
+                    self.fs.loadChunkTreeLocked() catch {};
                 }
-                if (self.fs.devices.items.len > 0) {
-                    self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+            },
+            .uncertain => {
+                // ZIG-TX-PUBLISH: Once any superblock write was attempted, NEVER roll back to stale roots
+                // or permit subsequent writes! Latch forced read-only & sticky error and require reopen.
+                self.fs.invalidateSpaceAllocatorLocked();
+                if (!self.fs.read_only_forced) {
+                    self.fs.setForcedReadOnlyFmt("uncertain superblock publish at gen {d}; reopen required", .{self.gen});
                 }
-                self.fs.chunks.clear();
-                self.fs.chunks.loadSysChunkArray(self.fs.sb.sys_chunk_array[0..self.fs.sb.sys_chunk_array_size]) catch {};
-                self.fs.loadChunkTreeLocked() catch {};
-            }
+                if (self.fs.sticky_write_err == null) {
+                    self.fs.recordWriteErrorLocked(error.IoFailed);
+                }
+            },
+            .committed => {},
         }
         self.arena.deinit();
         backing.destroy(self);
@@ -839,8 +861,10 @@ pub const Tx = struct {
         }
 
         // owned_stripes transfers to fs.chunks (outlives Tx arena), so allocate with fs.allocator!
+        // ZIG-CHUNK-OWNERSHIP: disarm local errdefer immediately once ownership transfers to fs.chunks!
         const owned_stripes = try self.fs.allocator.dupe(ondisk.Stripe, stripes_list.items);
-        errdefer self.fs.allocator.free(owned_stripes);
+        var stripes_transferred = false;
+        errdefer if (!stripes_transferred) self.fs.allocator.free(owned_stripes);
 
         const new_chunk: ondisk.ChunkItem = .{
             .logical = new_logical,
@@ -860,6 +884,7 @@ pub const Tx = struct {
         // so COWing DEV_TREE during a metadata chunk allocation can allocate directly from the new chunk without recursing!
         const chunk_bytes = try extent_ondisk.marshalChunkItem(self.allocator, new_chunk);
         try self.fs.chunks.addOwned(new_chunk);
+        stripes_transferred = true;
         self.chunk_tree_dirty = true;
         _ = try self.space.addBg(.{
             .start = new_logical,
@@ -1008,6 +1033,7 @@ pub const Tx = struct {
     ///   7. Final barrier sync on ALL member devices (`do_sync`).
     ///   8. Incrementally update in-memory FS roots, subvols, SpaceAllocator, and ShardedNodeCache.
     pub fn commit(self: *Tx, do_sync: bool) !void {
+        try self.fs.checkStickyErrorLocked();
         const pool = self.fs.devicePool();
         for (self.pending_data_io.items) |dw| {
             try self.fs.chunks.writeLogical(pool, dw.logical, dw.data);
@@ -1085,8 +1111,11 @@ pub const Tx = struct {
                 }
             }
 
+            // ZIG-BG-ITER: Snapshot `space.groups.items` before calling B-tree mutations that may allocate
+            // a new metadata chunk and reallocate `space.groups` (newly added dirty BGs are processed next iter).
             const bg_tree_id: u64 = if (has_bgt) c.block_group_tree_objectid else c.extent_tree_objectid;
-            for (self.space.groups.items) |bg| {
+            const bg_snap = try self.allocator.dupe(*alloc_mod.BgState, self.space.groups.items);
+            for (bg_snap) |bg| {
                 if (!bg.dirty) continue;
                 if (written_bg_used.get(bg.item.start)) |prev_used| {
                     if (prev_used == bg.item.used) continue;
@@ -1103,7 +1132,8 @@ pub const Tx = struct {
             }
 
             if (has_fst) {
-                for (self.space.groups.items) |bg| {
+                const fst_bg_snap = try self.allocator.dupe(*alloc_mod.BgState, self.space.groups.items);
+                for (fst_bg_snap) |bg| {
                     if (!bg.dirty) continue;
                     const free_ivs = try alloc_mod.freeSpaceIntervals(self.allocator, bg);
                     const fp = intervalsHash(free_ivs);
@@ -1139,6 +1169,13 @@ pub const Tx = struct {
                 }
                 try self.updateRootItem(owner, ct);
                 try written_roots.put(self.allocator, owner, snap);
+                changed = true;
+            }
+
+            // Ensure ROOT_TREE root block is COWed at `self.gen` so `sb.root` header.generation == `new_sb.generation`!
+            const root_ct = try self.tree(c.root_tree_objectid);
+            if (!root_ct.dirty) {
+                try root_ct.touchRoot();
                 changed = true;
             }
 
@@ -1186,8 +1223,44 @@ pub const Tx = struct {
             staged.appendAssumeCapacity(.{ .bytenr = e.key_ptr.*, .blk = blk });
         }
 
-        // 5. Barrier sync on ALL member devices before writing Superblocks.
-        if (do_sync) try self.fs.syncAllDevices();
+        // 4.5. ZIG-TX-PUBLISH: Pre-allocate ALL in-memory FS table capacity & owned buffers BEFORE writing
+        //      any Superblock so post-publish state transitions are 100% infallible (no split-generation state)!
+        const PreparedSubvolAdd = struct {
+            op_idx: usize,
+            name_dup: []u8,
+        };
+        var prepared_sv_adds: std.ArrayList(PreparedSubvolAdd) = .empty;
+        var sv_adds_transferred = false;
+        errdefer if (!sv_adds_transferred) {
+            for (prepared_sv_adds.items) |pa| self.fs.allocator.free(pa.name_dup);
+        };
+
+        var sv_add_count: u32 = 0;
+        for (self.subvol_ops.items, 0..) |op, idx| {
+            if (op == .add) {
+                const dup = try self.fs.allocator.dupe(u8, op.add.name);
+                errdefer self.fs.allocator.free(dup);
+                try prepared_sv_adds.append(self.allocator, .{ .op_idx = idx, .name_dup = dup });
+                sv_add_count += 1;
+            }
+        }
+        if (sv_add_count > 0) {
+            try self.fs.subvols.ensureUnusedCapacity(self.fs.allocator, sv_add_count);
+            try self.fs.subvol_links.ensureUnusedCapacity(self.fs.allocator, sv_add_count);
+        }
+        const qinfo_need: u32 = @intCast(self.quota_info_updates.count() + applied_quota_deltas.count());
+        const qlimit_need: u32 = @intCast(self.quota_limit_updates.count() + applied_quota_deltas.count());
+        if (qinfo_need > 0) try self.fs.qgroup_infos.ensureUnusedCapacity(self.fs.allocator, qinfo_need);
+        if (qlimit_need > 0) try self.fs.qgroup_limits.ensureUnusedCapacity(self.fs.allocator, qlimit_need);
+        if (!do_sync) {
+            try self.space.preparePendingSyncPins();
+        }
+
+        // 5. ZIG-TX-ORDER: Mandatory pre-Superblock barrier sync on ALL member devices regardless of `do_sync`!
+        //    Ensures every new data/tree block is durable BEFORE the new Superblock is written, and also confirms
+        //    any previous async Superblock is now durable so older `pinned_awaiting_sync` extents may be released.
+        try self.fs.syncAllDevices();
+        self.space.onDevicesSynced();
 
         // 6. Prepare updated Superblock and atomically write per-device Superblocks to ALL member devices!
         var new_sb = self.fs.sb;
@@ -1204,6 +1277,9 @@ pub const Tx = struct {
             new_sb.log_root = 0;
             new_sb.log_root_transid = 0;
             new_sb.log_root_level = 0;
+        }
+        if (self.label_override) |lbl| {
+            new_sb.label = lbl;
         }
         if (self.trees.get(c.root_tree_objectid)) |rt| {
             if (rt.dirty) {
@@ -1235,15 +1311,27 @@ pub const Tx = struct {
             for (c.superblock_offsets) |sb_off| {
                 if (sb_off + c.superblock_size > slot.dev.size()) continue;
                 try dev_sb.marshal(sb_off, &raw_sb);
-                _ = try slot.dev.writeAt(&raw_sb, sb_off);
+                // Once we attempt to write ANY superblock copy, outcome is at least `.uncertain` (never roll back to stale roots!).
+                self.commit_state = .uncertain;
+                _ = slot.dev.writeAt(&raw_sb, sb_off) catch |err| {
+                    self.fs.setForcedReadOnlyFmt("partial superblock commit at gen {d} ({s})", .{ self.gen, @errorName(err) });
+                    self.fs.recordWriteErrorLocked(err);
+                    return err;
+                };
             }
             slot.sb_gen = self.gen;
         }
 
-        // 7. Final barrier sync on ALL member devices.
-        if (do_sync) try self.fs.syncAllDevices();
+        // 7. Final post-Superblock barrier sync on ALL member devices when `do_sync == true`.
+        if (do_sync) {
+            self.fs.syncAllDevices() catch |err| {
+                self.fs.setForcedReadOnlyFmt("superblock barrier sync failed at gen {d} ({s})", .{ self.gen, @errorName(err) });
+                self.fs.recordWriteErrorLocked(err);
+                return err;
+            };
+        }
 
-        // 8. Incrementally update in-memory FS roots & cache (zero ROOT_TREE rescan!).
+        // 8. Infallible in-memory FS root, cache, subvol & quota publication (ZERO fallible allocations past this point!).
         new_sb.bytenr = c.superblock_offset_0;
         if (self.fs.devices.items.len > 0) new_sb.dev_item = self.fs.devices.items[0].dev_item;
         self.fs.sb = new_sb;
@@ -1253,12 +1341,17 @@ pub const Tx = struct {
         }
         staged.clearRetainingCapacity();
 
-        // Replay subvolume additions/deletions/flags before applying root updates
-        for (self.subvol_ops.items) |op| {
+        // Replay subvolume additions/deletions/flags using pre-reserved capacity & pre-duplicated names (infallible!).
+        sv_adds_transferred = true;
+        var add_cursor: usize = 0;
+        for (self.subvol_ops.items, 0..) |op, idx| {
             switch (op) {
                 .add => |a| {
-                    try self.fs.subvols.put(self.fs.allocator, a.subvol_id, a.root_item);
-                    try self.fs.putSubvolLinkLocked(a.parent_subvol, a.parent_dir_ino, a.name, a.subvol_id);
+                    std.debug.assert(add_cursor < prepared_sv_adds.items.len and prepared_sv_adds.items[add_cursor].op_idx == idx);
+                    const name_dup = prepared_sv_adds.items[add_cursor].name_dup;
+                    add_cursor += 1;
+                    self.fs.subvols.putAssumeCapacity(a.subvol_id, a.root_item);
+                    self.fs.putSubvolLinkAssumeCapacityLocked(a.parent_subvol, a.parent_dir_ino, name_dup, a.subvol_id);
                 },
                 .delete => |d| {
                     _ = self.fs.subvols.remove(d.subvol_id);
@@ -1309,7 +1402,7 @@ pub const Tx = struct {
             }
         }
 
-        // Sync committed simple-quota state into FS memory (only after superblock commit succeeded!).
+        // Sync committed simple-quota state into FS memory (infallible via pre-reserved capacity!).
         if (self.quota_root_created) |qri| {
             if (!self.fs.has_quota_tree) {
                 self.fs.quota_root = qri;
@@ -1328,11 +1421,11 @@ pub const Tx = struct {
         }
         var qi_it = self.quota_info_updates.iterator();
         while (qi_it.next()) |e| {
-            try self.fs.qgroup_infos.put(self.fs.allocator, e.key_ptr.*, e.value_ptr.*);
+            self.fs.qgroup_infos.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
         }
         var ql_it = self.quota_limit_updates.iterator();
         while (ql_it.next()) |e| {
-            try self.fs.qgroup_limits.put(self.fs.allocator, e.key_ptr.*, e.value_ptr.*);
+            self.fs.qgroup_limits.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
         }
         var qa_it = applied_quota_deltas.iterator();
         while (qa_it.next()) |e| {
@@ -1343,9 +1436,9 @@ pub const Tx = struct {
             updated.generation = self.gen;
             updated.referenced = quota.applySignedDelta(base.referenced, delta);
             updated.exclusive = quota.applySignedDelta(base.exclusive, delta);
-            try self.fs.qgroup_infos.put(self.fs.allocator, id, updated);
+            self.fs.qgroup_infos.putAssumeCapacity(id, updated);
             if (!self.fs.qgroup_limits.contains(id)) {
-                try self.fs.qgroup_limits.put(self.fs.allocator, id, .{});
+                self.fs.qgroup_limits.putAssumeCapacity(id, .{});
             }
         }
 
@@ -1357,8 +1450,8 @@ pub const Tx = struct {
             }
         }
 
-        self.space.onTxCommitted();
-        self.committed = true;
+        self.space.onTxCommitted(do_sync);
+        self.commit_state = .committed;
     }
 
     fn applyRootUpdate(ri: *ondisk.RootItem, ct: *const CowTree, gen: u64, is_subvol: bool) void {
@@ -2007,7 +2100,8 @@ pub const Tx = struct {
         self.csum_writes.clearRetainingCapacity();
     }
 
-    /// Writes Linux 6.7+ RAID_STRIPE_KEY (230) entries into RAID_STRIPE_TREE (12) for newly allocated DATA extents.
+    /// Writes Linux 6.18 UAPI headerless RAID_STRIPE_KEY (230) entries into RAID_STRIPE_TREE (12)
+    /// for newly allocated non-mixed DATA extents (ZIG-RST-LAYOUT).
     fn flushRstWrites(self: *Tx) !void {
         if (self.rst_writes.items.len == 0 or !self.fs.has_raid_stripe) return;
         const rst_tree = try self.tree(c.raid_stripe_tree_objectid);
@@ -2018,6 +2112,11 @@ pub const Tx = struct {
                 const ch = try self.fs.chunks.findChunk(pos, iv.end - pos);
                 const seg = try self.fs.chunks.mapSegment(pos, iv.end - pos);
                 if (seg.length == 0) break;
+                // Exclude mixed-bg (DATA|METADATA) chunks from RAID_STRIPE_TREE per Linux 6.18 semantics.
+                if ((ch.chunk_type & c.block_group_metadata) != 0) {
+                    pos += seg.length;
+                    continue;
+                }
 
                 var strides_buf: [4]ondisk.RaidStride = undefined;
                 for (seg.slice(), 0..) |copy, i| {
@@ -2088,6 +2187,7 @@ pub const Tx = struct {
 
                 _ = try rst_tree.delete(it.key);
                 const se = try ondisk.StripeExtent.parse(self.allocator, it.data);
+                if (se.legacy_header) return fs_mod.FsError.Unsupported;
 
                 if (s_start < rem.start) {
                     const left_len = rem.start - s_start;

@@ -791,7 +791,7 @@ test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_roo
     }
     try verifyBtrfsCheckOnly(alloc, io, img_valid);
 
-    // Case B: Corrupt/torn log_root -> must gracefully clear log_root without failing mount!
+    // Case B: Corrupt/torn log_root -> must gracefully degrade to forced read-only mode without mutating disk!
     const img_corrupt = try copyFixtureToP4Tmp(alloc, io, "rw_base_default.img", "p4_log_corrupt.img");
     defer alloc.free(img_corrupt);
     {
@@ -818,10 +818,14 @@ test "Phase 4.5: dirty log_root detection, fsync log replay, and corrupt log_roo
         const fs = try FS.open(alloc, dev_holder.device());
         defer fs.close();
 
-        try std.testing.expect(fs.recovered_dirty_log);
-        try std.testing.expectEqual(@as(u64, 0), fs.superblock().log_root);
-        try std.testing.expectEqual(@as(u64, 0), fs.superblock().log_root_transid);
-        _ = try fs.verify();
+        try std.testing.expect(!fs.recovered_dirty_log);
+        try std.testing.expect(fs.isReadOnly());
+        try std.testing.expect(fs.isReadOnlyForced());
+        try std.testing.expect(std.mem.indexOf(u8, fs.readOnlyReason(), "log_root") != null);
+        // Existing files remain readable while writes are safely rejected with ReadOnlyFs.
+        const init_txt = try fs.readFile(alloc, "/init.txt");
+        defer alloc.free(init_txt);
+        try std.testing.expect(init_txt.len > 0);
+        try std.testing.expectError(fs_mod.FsError.ReadOnlyFs, fs.writeFile("/should_fail.txt", "no", 0o644));
     }
-    try verifyBtrfsCheckOnly(alloc, io, img_corrupt);
 }
