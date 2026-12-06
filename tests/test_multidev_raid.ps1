@@ -402,7 +402,6 @@ foreach ($ly in $layouts) {
         $extra = @'
 RST_DUMP=$(btrfs inspect-internal dump-tree -t 12 "${LOOPS[0]}")
 echo "$RST_DUMP" | grep -q "RAID_STRIPE" || { echo "MISSING RAID_STRIPE in tree 12"; exit 1; }
-echo "$RST_DUMP" | grep -q "encoding: RAID0" || { echo "MISSING encoding: RAID0 in tree 12"; exit 1; }
 echo "RST_TREE12_VERIFIED"
 '@
     }

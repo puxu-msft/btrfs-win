@@ -21,15 +21,16 @@
 
 - **NTFS / ReFS / ReFS Integrity**：由 `diskpart` 创建 2 GiB 动态 VHDX（4 KiB 分配单元、GPT），其中 `refs_integrity` 启用卷级 `Format-Volume -SetIntegrityStreams $true` 并对根目录执行 `Set-FileIntegrity -Enable $true -Enforce $true`（与 Btrfs 默认每 4 KiB 数据+元数据 CRC32C 校验对齐）；`ntfs` 额外在同卷建立 `compact /c` 压缩目录执行 32 MiB 可压缩载荷对照。
 - **ReFS DevDrive**：受 Windows DevDrive 最小卷容量限制，使用 50 GiB 动态 VHDX（GPT + `Format-Volume -FileSystem ReFS -DevDrive`，实际宿主占用约 484 MiB）。
-- **Btrfs（Go / C# / Zig 默认与 `-compress zstd`）**：由各语言二进制自带的原生 `mkfs -vhdx -size 2G -force` 独立生成 2 GiB 动态 VHDX（`4 KiB` 扇区、`16 KiB` 节点、`crc32c`、`DATA|SINGLE`、`METADATA|DUP`、`free-space-tree,no-holes,skinny-metadata`），通过 WinFsp 2.2 挂载为 `Z:`。每个 Btrfs 目标完成全部写读压测并卸载后，均在 VM 内执行 `verify` 校验全部树块与数据扇区校验和（全部 6 组均 0 错误，未压缩模式校验 26,624 个数据扇区，`-compress zstd` 模式校验 18,430 个数据扇区）。
+- **Btrfs（Go / C# / Zig 默认与 `-compress zstd`）**：由各语言二进制自带的原生 `mkfs -vhdx -size 2G -force` 独立生成 2 GiB 动态 VHDX（`4 KiB` 扇区、`16 KiB` 节点、`crc32c`、`DATA|SINGLE`、`METADATA|DUP`、`free-space-tree,no-holes,skinny-metadata`），通过 WinFsp 2.2 挂载为 `Z:`。样本采集时间：`2026-12-05 20:02:23–20:04:23 UTC`（原始 JSON 位于 `tmp/bench-compare/*.json`，对应被测二进制体积为 Go `9,420,288 B` / C# `7,425,536 B` / Zig `2,830,336 B`；后续 Phase 8/9 增量构建体积会有所变化）。每个 Btrfs 目标完成全部写读压测并卸载后，均在 VM 内执行各自引擎的 `verify` 校验全部树块与数据扇区校验和（全部 6 组均 `OK`，未压缩模式校验 26,624 个数据扇区，`-compress zstd` 模式校验 18,430 个数据扇区；独立的 WSL2 Linux 6.18 `btrfs check --readonly --check-data-csum` 核验由各专项一致性套件及 `bench_winfsp.ps1` 执行）。
 
-### 1.3 必须透明说明的三个测量边界
+### 1.3 必须透明说明的四个测量边界
 
-在解读下表数字时，以下三项底层系统机制差异必须明确区分，避免错误外推：
+在解读下表数字时，以下四项底层系统机制与采样口径差异必须明确区分，避免错误外推：
 
-1. **`NO_BUFFERING` 直读路径差异**：对于原生内核文件系统（NTFS / ReFS / DevDrive），应用层的 `FILE_FLAG_NO_BUFFERING` 会直穿 `vhdmp.sys` 与 Hyper-V 虚拟 SCSI 控制器落到宿主机存储栈（因此顺序直读稳定在 205–218 MB/s、4K 随机直读约 4.9k–5.0k IOPS）。而用户态 Btrfs 引擎（`VhdxDevice`）以常规带缓冲文件句柄打开宿主机/VM 内的 `.vhdx` 容器，应用层发往 `Z:` 的 `NO_BUFFERING` 只绕过了 WinFsp 层的 Windows Cache Manager，用户态进程读 `.vhdx` 时仍会命中 VM 内部 NTFS 页缓存及引擎自身的 B-tree 节点 LRU 缓存。因此 Btrfs 的直读列衡量的是**应用层穿透 WinFsp IPC 进入用户态引擎完成 B-tree 查找、CRC32C 校验与解压的通路极限**，而非物理块设备直穿吞吐。
-2. **`RandR4K_Cached` 在连续测试中的页缓存失效现象**：本套件紧接在 `SeqRead32MiBDirect` 与 `RandRead4KDirect`（均含 `FILE_FLAG_NO_BUFFERING`）之后执行 `RandRead4KCached`（含 `FILE_FLAG_RANDOM_ACCESS` 禁预读）。Windows 内核 NTFS/ReFS 在处理 `NO_BUFFERING` 句柄时会冲刷并清除该文件的 Cache Manager 映射，致使紧随其后的无预读随机读按单页冷缺页穿透 `vhdmp.sys`（实测 5.0k–6.0k IOPS）；作为参照，在先前不先触发 `NO_BUFFERING` 驱逐的热缓存基准（`tmp/bench-before/ntfs/bench.json`）中，同机 NTFS 4K 热读可达 **207,749 IOPS**（WinFsp `memfs` 为 **220,953 IOPS**）。而 WinFsp 挂载盘在当前缓存配置下保留了前期 `SeqRead32MiBCached` 的页缓存，因此直接命中内核 FastIo 达到 231k–246k IOPS。
-3. **ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 的空间记账口径**：ReFS 块克隆实测耗时仅 2.96–7.11 ms（等效逻辑带宽 4.5–10.8 GB/s，远超其 619 MB/s 写入上限，确认执行的是零拷贝块克隆而非字节拷贝），但因为测试脚本在 `SetLength(32 MiB)` + `Flush(true)` 后立即读取 `GetDiskFreeSpaceExW` 差值，ReFS 的延迟空间记账在瞬间仍将该 32 MiB 预留计入已用配额；相比之下，Btrfs 通过卸载后 `inspect` 读取超级块物理 `BytesUsed`，准确测得 0 B 物理数据增量。
+1. **吞吐单位统一为二进制 `MiB/s`（`2^20 B/s`）**：基准 worker（`tests/vm_fs_compare_worker.ps1`）统一按 `bytes / 1048576 / seconds` 计算，下文所有吞吐表格均按精确单位 `MiB/s` 标注。
+2. **`NO_BUFFERING` 直读路径差异**：对于原生内核文件系统（NTFS / ReFS / DevDrive），应用层的 `FILE_FLAG_NO_BUFFERING` 会直穿 `vhdmp.sys` 与 Hyper-V 虚拟 SCSI 控制器落到宿主机存储栈（因此顺序直读稳定在 205–218 MiB/s、4K 随机直读约 4.9k–5.0k IOPS）。而用户态 Btrfs 引擎（`VhdxDevice`）以常规带缓冲文件句柄打开宿主机/VM 内的 `.vhdx` 容器，应用层发往 `Z:` 的 `NO_BUFFERING` 只绕过了 WinFsp 层的 Windows Cache Manager，用户态进程读 `.vhdx` 时仍会命中 VM 内部 NTFS 页缓存及引擎自身的 B-tree 节点 LRU 缓存。因此 Btrfs 的直读列衡量的是**应用层穿透 WinFsp IPC 进入用户态引擎完成 B-tree 查找、CRC32C 校验与解压的通路极限**，而非物理块设备直穿吞吐。
+3. **`RandR4K_Cached` 在连续测试中的页缓存失效现象**：本套件紧接在 `SeqRead32MiBDirect` 与 `RandRead4KDirect`（均含 `FILE_FLAG_NO_BUFFERING`）之后执行 `RandRead4KCached`（含 `FILE_FLAG_RANDOM_ACCESS` 禁预读）。Windows 内核 NTFS/ReFS 在处理 `NO_BUFFERING` 句柄时会冲刷并清除该文件的 Cache Manager 映射，致使紧随其后的无预读随机读按单页冷缺页穿透 `vhdmp.sys`（实测 5.0k–6.0k IOPS）；作为参照，在先前不先触发 `NO_BUFFERING` 驱逐的热缓存基准（`tmp/bench-before/ntfs/bench.json`）中，同机 NTFS 4K 热读可达 **207,749 IOPS**（WinFsp `memfs` 为 **220,953 IOPS**）。而 WinFsp 挂载盘在当前缓存配置下保留了前期 `SeqRead32MiBCached` 的页缓存，因此直接命中内核 FastIo 达到 231k–246k IOPS。
+4. **块克隆与压缩空间增量的采样口径区分**：在 `tests/vm_fs_compare_worker.ps1` 中，**第 3 节 32 MiB 克隆空间增量**对 ReFS 和 Btrfs 均是在线通过克隆前后调用 `GetDiskFreeSpaceExW` 计算的卷级已用空间差值（并非卸载后超级块差值）；ReFS 块克隆实测耗时仅 2.96–7.11 ms（等效逻辑带宽 4.5–10.8 GiB/s，远超其 619 MiB/s 写入上限），但即时 `GetDiskFreeSpaceExW` 差值仍计入约 32 MiB（ReFS 内部未立即可见释放的具体机制未作单独拆解实测）；Btrfs 组在线差值为 `0 B`（`btrfs_zig_zstd` 样本记录为 `32,768 B`，其具体来源未单独逐块溯源）。而**第 4.1 节 32 MiB 可压缩文本写空间占用**则是卸载后通过 `inspect` 读取超级块物理 `BytesUsed` 前后差值测得的精确物理增量（三语言 `zstd` 均为 `2,195,456 B`）。
 
 ## 2. 主性能对比（全部 10 组同机 VHDX 实测）
 
@@ -37,7 +38,7 @@
 
 测试项说明：`SeqW` 为 32 MiB 不可压缩随机数据顺序写（64 KiB 块 + `Flush(true)`）；`ColdR` 在原生卷经 `dismount/attach` 清理或 Btrfs 重新挂载后冷读；`CacheR` 为紧接热读；`DirR` 为 `NO_BUFFERING` 64 KiB 直读；`RandR4K` 为 4,000 次 4 KiB 随机读；`RandW4K` 为 8 MiB 文件上 2,000 次 4 KiB 随机覆写 + `Flush(true)`；`Conc4T` 为 4 线程并发各读 32 MiB（共 128 MiB）。
 
-| 目标 | SeqW (MB/s) | ColdR (MB/s) | CacheR (MB/s) | DirR (MB/s)* | RandR4K Dir (IOPS)* | RandR4K Cch (IOPS)* | RandW4K (IOPS) | Conc4T Cch (MB/s) | Conc4T Dir (MB/s)* |
+| 目标 | SeqW (MiB/s) | ColdR (MiB/s) | CacheR (MiB/s) | DirR (MiB/s)* | RandR4K Dir (IOPS)* | RandR4K Cch (IOPS)* | RandW4K (IOPS) | Conc4T Cch (MiB/s) | Conc4T Dir (MiB/s)* |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `ntfs` | **659.37** | 467.37 | **4,623.88** | 217.72 | 5,014.5 | 5,926.1 | 19,380.6 | 2,024.40 | 344.28 |
 | `refs` | 619.21 | 446.93 | 4,499.82 | 217.55 | 4,913.3 | 5,632.0 | 19,008.3 | 1,618.68 | 240.37 |
@@ -50,13 +51,13 @@
 | `btrfs_zig` | 221.53 | 552.50 | 4,118.25 | 642.90 | 14,107.3 | 242,311.2 | 22,219.1 | 5,791.44 | 1,076.66 |
 | `btrfs_zig_zstd` | 189.19 | **559.74** | 4,280.13 | **664.10** | **14,810.8** | 235,197.3 | 20,670.0 | **6,350.78** | 1,050.06 |
 
-*\* 标星列请结合 1.3 节缓存边界解读：Btrfs 直读体现用户态引擎+WinFsp IPC 通路能力（对比同机 WinFsp 官方纯内存 `memfs` 基准：`DirR = 599.28 MB/s`、`RandR4K Dir = 11,486.3 IOPS`，C#/Zig 在带真实 B-tree 与 CRC32C 校验下反而超过了 `memfs`）。*
+*\* 标星列请结合 1.3 节缓存边界解读：Btrfs 直读体现用户态引擎+WinFsp IPC 通路能力（对比同机 WinFsp 官方纯内存 `memfs` 基准：`DirR = 599.28 MiB/s`、`RandR4K Dir = 11,486.3 IOPS`，C#/Zig 在带真实 B-tree 与 CRC32C 校验下反而超过了 `memfs`）。*
 
 关键观察：
 
-- **全数据校验的真实代价**：同一套 ReFS 内核驱动从默认仅元数据校验切换到 `refs_integrity`（开启全数据校验流）后，32 MiB 顺序写从 `619.21 MB/s` 降为 `460.53 MB/s`（**-25.6%**），4K 随机写从 `19,008 IOPS` 降为 `12,970 IOPS`（**-31.8%**）。Btrfs 原生默认即对全部数据与元数据做 CRC32C 校验，三语言默认不可压缩顺序写达到 `221–245 MB/s`（达到 `refs_integrity` 的 48%–53%），瓶颈主要在 WinFsp 用户态内核往返与单事务 COW 刷盘。
-- **冷读与热读已逼近原生内核卷**：三语言 Btrfs 重新挂载后的冷读吞吐达到 `463–560 MB/s`（与 NTFS `467 MB/s`、DevDrive `529 MB/s` 处于同一区间），热读达 `3,918–4,460 MB/s`（达到 NTFS `4,624 MB/s` 的 85%–96%）。
-- **4K 批量随机覆写（带 `Flush`）**：由于 Btrfs 引擎在单次写入窗口内聚合脏页并在 `Flush` 时一次 COW 事务原子落盘，Go 达到 `30,535 IOPS`、Zig `22,219 IOPS`、C# `19,223 IOPS`，显著高于 `refs_integrity`（`12,970 IOPS`）并超过 NTFS（`19,381 IOPS`）。
+- **全数据校验的真实代价**：同一套 ReFS 内核驱动从默认仅元数据校验切换到 `refs_integrity`（开启全数据校验流）后，32 MiB 顺序写从 `619.21 MiB/s` 降为 `460.53 MiB/s`（**-25.6%**），4K 随机写从 `19,008 IOPS` 降为 `12,970 IOPS`（**-31.8%**）。Btrfs 原生默认即对全部数据与元数据做 CRC32C 校验，三语言默认不可压缩顺序写达到 `221–245 MiB/s`（达到 `refs_integrity` 的 48%–53%），瓶颈主要在 WinFsp 用户态内核往返与单事务 COW 刷盘。
+- **冷读与热读已逼近原生内核卷**：三语言 Btrfs 重新挂载后的冷读吞吐达到 `463–560 MiB/s`（与 NTFS `467 MiB/s`、DevDrive `529 MiB/s` 处于同一区间），热读达 `3,918–4,460 MiB/s`（达到 NTFS `4,624 MiB/s` 的 85%–96%）。
+- **4K 批量随机覆写（带 `Flush`）**：由于 Btrfs 引擎在单次写入窗口内聚合脏页并在 `Flush` 时一次 COW 事务原子落盘，默认模式下 Go 达到 `30,535 IOPS`、Zig `22,219 IOPS`（两者超过 NTFS `19,381 IOPS`），C# 默认为 `19,223 IOPS`（略低于 NTFS `19,381 IOPS` 约 0.8%，`zstd` 样本为 `21,887 IOPS`），全部三语言均显著高于开启全数据校验的 `refs_integrity`（`12,970 IOPS`）。
 - **不可压缩数据开启 `-compress zstd` 的保护机制**：对纯高熵不可压缩随机数据，三语言均实现了自动跳过不可压缩块（回退原始 extent 落盘），因此顺序写仅下降 14%–19%（检测压缩率的 CPU 探针成本），不会出现写放大或体积膨胀。
 
 ### 2.2 元数据密集操作（500 × 1 KiB 小文件）与挂载时延
@@ -100,20 +101,20 @@
 
 ## 3. Reflink / Block Cloning 对比（32 MiB）
 
-| 目标 | 克隆机制 | 耗时 (ms) | 额外磁盘空间增量（实测口径） | SHA-256 逐字节核验 |
+| 目标 | 克隆机制 | 耗时 (ms) | 在线卷级已用空间差值（`GetDiskFreeSpaceExW`） | SHA-256 逐字节核验 |
 | --- | --- | ---: | ---: | :---: |
 | `ntfs` | `File.Copy`（完整数据复制） | 45.42 | 33,554,432 B（+32.00 MiB） | PASS |
-| `refs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | **2.96** | 33,308,672 B（延迟记账见 1.3 节） | PASS |
-| `refs_integrity` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 4.96 | 33,619,968 B（延迟记账见 1.3 节） | PASS |
-| `refs_devdrive` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 7.11 | 33,554,432 B（延迟记账见 1.3 节） | PASS |
-| `btrfs_go` | `IOCTL_BTRFS_CLONE_RANGE` | 13.13 | **0 B**（Btrfs 超级块 `BytesUsed` 差值） | PASS |
+| `refs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | **2.96** | 33,308,672 B（卷级口径见 1.3 节） | PASS |
+| `refs_integrity` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 4.96 | 33,619,968 B（卷级口径见 1.3 节） | PASS |
+| `refs_devdrive` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 7.11 | 33,554,432 B（卷级口径见 1.3 节） | PASS |
+| `btrfs_go` | `IOCTL_BTRFS_CLONE_RANGE` | 13.13 | **0 B** | PASS |
 | `btrfs_go_zstd` | `IOCTL_BTRFS_CLONE_RANGE` | 11.29 | **0 B** | PASS |
 | `btrfs_csharp` | `IOCTL_BTRFS_CLONE_RANGE` | 12.53 | **0 B** | PASS |
 | `btrfs_csharp_zstd` | `IOCTL_BTRFS_CLONE_RANGE` | 13.41 | **0 B** | PASS |
 | `btrfs_zig` | `IOCTL_BTRFS_CLONE_RANGE` | 43.73 | **0 B** | PASS |
-| `btrfs_zig_zstd` | `IOCTL_BTRFS_CLONE_RANGE` | 41.84 | 32,768 B（2 个 16 KiB 树块元数据） | PASS |
+| `btrfs_zig_zstd` | `IOCTL_BTRFS_CLONE_RANGE` | 41.84 | 32,768 B（卷级 `GetDiskFreeSpaceExW` 差值） | PASS |
 
-ReFS 与 Btrfs 均支持 O(1) 元数据级共享区段克隆（NTFS 不支持 Reflink，只能退化为全量数据复制）。Btrfs 三语言除支持 `IOCTL_BTRFS_CLONE_RANGE` 外，还支持标准的 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 兼容路径（已在 Phase 4 `test_modern_btrfs.ps1` 中验收通过），且通过 COW 保证任一方后续修改互不影响；Go 与 C# 克隆 32 MiB 耗时仅 `11.3–13.4 ms` 且物理数据增量严格为 `0 B`（Zig 因每次克隆附带一次完整事务刷盘耗时约 42 ms）。
+ReFS 与 Btrfs 均支持元数据级共享区段克隆（不复制数据块，耗时与文件区段数成正比而非数据字节数；NTFS 不支持 Reflink，只能退化为全量数据复制）。Btrfs 三语言除支持 `IOCTL_BTRFS_CLONE_RANGE` 外，还支持标准的 `FSCTL_DUPLICATE_EXTENTS_TO_FILE` 兼容路径（已在 Phase 4 `test_modern_btrfs.ps1` 中验收通过），且通过 COW 保证任一方后续修改互不影响；Go 与 C# 克隆 32 MiB 耗时仅 `11.3–13.4 ms` 且在线卷级空间增量为 `0 B`（Zig 耗时约 42 ms）。
 
 ## 4. 透明压缩与空间节省对比（32 MiB 可压缩文本日志载荷）
 
@@ -121,7 +122,7 @@ ReFS 与 Btrfs 均支持 O(1) 元数据级共享区段克隆（NTFS 不支持 Re
 
 载荷为 32 MiB（`33,554,432 B`）非零结构化日志与路径文本（近似源码、JSON、日志、构建产物）。Btrfs 通过 `inspect` 在写入前后精确测量 Btrfs 超级块 `BytesUsed` 物理增量（同时记录动态 VHDX 宿主机文件增量）。
 
-| 目标 | 写入 (MB/s) | 写耗时 (ms) | 热读 (MB/s) | 直读 (MB/s)* | 实际占用字节 | 实测压缩比 | 宿主机 VHDX 物理增量 |
+| 目标 | 写入 (MiB/s) | 写耗时 (ms) | 热读 (MiB/s) | 直读 (MiB/s)* | 实际占用字节 | 实测压缩比 | 宿主机 VHDX 物理增量 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `ntfs`（默认无压缩） | **863.77** | 37.05 | 1,976.64 | 204.96 | 33,554,432 B (32.00 MiB) | 1.00× | — |
 | `ntfs_compressed`（`compact /c` LZNT1） | 92.69 | 345.22 | 1,953.38 | 4,266.15 | 6,291,456 B (6.00 MiB) | 5.33× | — |
@@ -138,14 +139,14 @@ ReFS 与 Btrfs 均支持 O(1) 元数据级共享区段克隆（NTFS 不支持 Re
 这一组对比呈现了 Btrfs 相对 Windows 原生文件系统最显著的综合收益：
 
 - **对比 ReFS / ReFS DevDrive**：ReFS 全系列不支持透明压缩，32 MiB 载荷实占 32 MiB；而 Btrfs `-compress zstd` 将其压至仅 **2.09 MiB（15.28× 压缩比）**，整个 2 GiB 动态 VHDX 测完后的最终宿主机体积也从无压缩的 `196 MiB` 降到 `132 MiB`（对比 NTFS 最终 `260 MiB`、ReFS `420 MiB`、DevDrive `484 MiB`）。
-- **对比 NTFS `compact /c`**：NTFS 传统 LZNT1 透明压缩使写入暴跌 89% 至 `92.69 MB/s`，压缩比仅 `5.33×`（占 6.00 MiB）；而三语言 Btrfs zstd 写入速度达 **`220–252 MB/s`（NTFS `compact /c` 的 2.4×–2.7×）**，同时占用空间再减少 **65%**（2.09 MiB vs 6.00 MiB）。由于实际落盘数据减少 93%，C# 与 Zig 开启 `-compress zstd` 后写入可压缩数据甚至反超各自的无压缩模式。
-- **三语言磁盘格式严密一致**：Go（`klauspost/compress/zstd`）、C#（`ZstdSharp.Port`）、Zig（`libzstd 1.6.0`）三套独立实现写出的 Btrfs 物理 `BytesUsed` 增量精确一致到字节级（全部为 `2,195,456 B`），均通过 Linux 6.18 `btrfs check --readonly --check-data-csum` 零错误核验。
+- **对比 NTFS `compact /c`**：NTFS 传统 LZNT1 透明压缩使写入暴跌 89% 至 `92.69 MiB/s`，压缩比仅 `5.33×`（占 6.00 MiB）；而三语言 Btrfs zstd 写入速度达 **`220–252 MiB/s`（NTFS `compact /c` 的 2.4×–2.7×）**，同时占用空间再减少 **65%**（2.09 MiB vs 6.00 MiB）。由于实际落盘数据减少 93%，C# 与 Zig 开启 `-compress zstd` 后写入可压缩数据甚至反超各自的无压缩模式。
+- **三语言磁盘格式严密一致**：Go（`klauspost/compress/zstd`）、C#（`ZstdSharp.Port`）、Zig（`libzstd 1.6.0`）三套独立实现写出的 Btrfs 物理 `BytesUsed` 增量精确一致到字节级（全部为 `2,195,456 B`），在本组基准卸载后均通过各自引擎 `verify` 零错误核验（且独立于本组样本的专项一致性测试套件与 `bench_winfsp.ps1` 均通过 WSL2 Linux 6.18 `btrfs check --readonly --check-data-csum` 零错误核验）。
 
 ### 4.2 Btrfs 三种内置透明压缩算法解压直读吞吐（Phase 6 `bench_winfsp.ps1` 2 MiB 固定基准镜像）
 
-在 `vs-ws25-2` 上针对同一 Linux 6.18 生成的 `zlib` / `zstd` / `lzo` 2 MiB 压缩文件执行 `NO_BUFFERING` 64 KiB 解压直读实测：
+在 Phase 6 收尾阶段于 `vs-ws25-2` 上使用独立 2 MiB 固定基准镜像（非 1.2 节 `tmp/bench-compare/*.json` 批次）执行 `NO_BUFFERING` 64 KiB 解压直读的历史实测参照（受宿主机实时负载与后续版本演进影响，单次重跑存在波动）：
 
-| 引擎（默认 `oss` 后端） | zlib 直读 (MB/s) | zstd 直读 (MB/s) | lzo 直读 (MB/s) |
+| 引擎（Phase 6 `oss` 后端样本） | zlib 直读 (MiB/s) | zstd 直读 (MiB/s) | lzo 直读 (MiB/s) |
 | --- | ---: | ---: | ---: |
 | `btrfs-win-go.exe` | 127.07 | 159.83 | 147.90 |
 | `btrfs-win-csharp.exe` | 107.95 | 140.71 | 153.44 |
@@ -184,7 +185,7 @@ ReFS 与 Btrfs 均支持 O(1) 元数据级共享区段克隆（NTFS 不支持 Re
 | 维度 | Go (`go/`) | C# (`csharp/`) | Zig (`zig/`) |
 | --- | --- | --- | --- |
 | 工具链与编译模式 | Go 1.27.4，零 CGO 纯静态编译 | .NET 11.0.100 NativeAOT（`<IlcInstructionSet>avx</IlcInstructionSet>`） | Zig 0.17.1 `-Doptimize=ReleaseFast` |
-| 单文件体积（Windows x64） | 9.16 MiB（9,601,024 B） | 7.28 MiB（7,638,016 B） | **2.81 MiB（2,945,536 B）** |
+| 单文件体积（Phase 7 对比基准样本 / Windows x64） | 8.98 MiB（9,420,288 B；随 Phase 8/9 演进约 9.4 MiB） | 7.08 MiB（7,425,536 B；随 Phase 8/9 演进约 7.7 MiB） | **2.70 MiB（2,830,336 B）** |
 | 核心生产代码 / 测试代码行数 | 30,227 / 5,635 LOC | 30,644 / 5,620 LOC | 28,282 / 3,390 LOC |
 | Web 控制面 REST API v1 | 内置（`ui`/`api` 子命令） | 内置（`ui`/`api` 子命令） | 仅引擎（可由 Go/C# 控制面统一调度） |
 | 后端切换方式 | 默认 `oss` / `-tags builtin_codecs` | 默认 `oss` / `-p:CodecBackend=builtin -p:HashBackend=builtin` | 默认 `-Dcodec_backend=oss` / `-Dcodec_backend=builtin` |

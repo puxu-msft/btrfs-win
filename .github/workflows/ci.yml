@@ -47,13 +47,76 @@ jobs:
         working-directory: go
         env:
           CGO_ENABLED: "1"
-        run: go test -race -count=1 ./...
+        run: |
+          set -euo pipefail
+          go test -json -race -count=1 ./... | tee /tmp/go-test-oss.json | python3 -c '
+          import json, sys
+          pkgs_ok, passed, skipped, failed = set(), set(), set(), set()
+          for line in sys.stdin:
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              ev = json.loads(line)
+              act, pkg, test = ev.get("Action"), ev.get("Package", ""), ev.get("Test", "")
+              if act == "pass" and not test:
+                  pkgs_ok.add(pkg)
+              elif act == "fail" and not test:
+                  failed.add(pkg)
+              elif act == "pass" and test:
+                  passed.add((pkg, test))
+              elif act == "skip" and test:
+                  skipped.add((pkg, test))
+              elif act == "fail" and test:
+                  failed.add((pkg, test))
+                  print(f"FAIL: {pkg} {test}", file=sys.stderr)
+          parents = {(pk, tn.split("/")[0]) for (pk, tn) in (passed | skipped) if "/" in tn}
+          leaf_passed = sorted(t for t in passed if t not in parents)
+          required = [
+              ("github.com/puxu/btrfs-win/go/pkg/btrfs", "TestPhase8CheckAndRepairAllDimensions"),
+              ("github.com/puxu/btrfs-win/go/pkg/btrfs", "TestBatch1_MultiLevelSnapshotDeleteAndNoCOW"),
+              ("github.com/puxu/btrfs-win/go/pkg/blockdev", "TestBatch2_SliceOverflowAnd4KnMBRAndBackupGPT"),
+              ("github.com/puxu/btrfs-win/go/pkg/webui", "TestBatch3_WebUIHardeningAndSubvolSink"),
+          ]
+          missing = [r for r in required if r not in passed]
+          print(f"Go Linux oss guard: ok_pkgs={len(pkgs_ok)}/7, leaf_passed={len(leaf_passed)} (min 55), skipped={len(skipped)}")
+          if failed or len(pkgs_ok) < 7 or len(leaf_passed) < 55 or missing:
+              print(f"GUARD FAILED: failed={failed} missing={missing}", file=sys.stderr)
+              sys.exit(1)
+          '
 
       - name: Go race tests (builtin_codecs backend)
         working-directory: go
         env:
           CGO_ENABLED: "1"
-        run: go test -race -tags builtin_codecs -count=1 ./...
+        run: |
+          set -euo pipefail
+          go test -json -race -tags builtin_codecs -count=1 ./... | tee /tmp/go-test-builtin.json | python3 -c '
+          import json, sys
+          pkgs_ok, passed, skipped, failed = set(), set(), set(), set()
+          for line in sys.stdin:
+              line = line.strip()
+              if not line.startswith("{"):
+                  continue
+              ev = json.loads(line)
+              act, pkg, test = ev.get("Action"), ev.get("Package", ""), ev.get("Test", "")
+              if act == "pass" and not test:
+                  pkgs_ok.add(pkg)
+              elif act == "fail" and not test:
+                  failed.add(pkg)
+              elif act == "pass" and test:
+                  passed.add((pkg, test))
+              elif act == "skip" and test:
+                  skipped.add((pkg, test))
+              elif act == "fail" and test:
+                  failed.add((pkg, test))
+                  print(f"FAIL: {pkg} {test}", file=sys.stderr)
+          parents = {(pk, tn.split("/")[0]) for (pk, tn) in (passed | skipped) if "/" in tn}
+          leaf_passed = sorted(t for t in passed if t not in parents)
+          print(f"Go Linux builtin guard: ok_pkgs={len(pkgs_ok)}/7, leaf_passed={len(leaf_passed)} (min 55), skipped={len(skipped)}")
+          if failed or len(pkgs_ok) < 7 or len(leaf_passed) < 55:
+              print(f"GUARD FAILED: failed={failed}", file=sys.stderr)
+              sys.exit(1)
+          '
 
       - name: Cross-compile Windows amd64 & arm64 (oss + builtin_codecs)
         working-directory: go
@@ -91,8 +154,81 @@ jobs:
         env:
           BTRFS_SKIP_WSL: "1"
         run: |
+          $ErrorActionPreference = "Stop"
           go vet ./...
-          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet failed (exit=$LASTEXITCODE)" }
+          $jsonLines = go test -json -count=1 ./... 2>&1
+          $rc = $LASTEXITCODE
+          $pkgsOk = [System.Collections.Generic.HashSet[string]]::new()
+          $failedPkgs = [System.Collections.Generic.HashSet[string]]::new()
+          $failedTests = [System.Collections.Generic.HashSet[string]]::new()
+          $passed = [System.Collections.Generic.HashSet[string]]::new()
+          $skipped = [System.Collections.Generic.HashSet[string]]::new()
+          $outputByKey = @{}
+          $nonJsonLines = [System.Collections.Generic.List[string]]::new()
+          foreach ($rawLine in $jsonLines) {
+            $ln = [string]$rawLine
+            if (-not $ln.StartsWith("{")) {
+              if (-not [string]::IsNullOrWhiteSpace($ln)) { $nonJsonLines.Add($ln) }
+              continue
+            }
+            $ev = $ln | ConvertFrom-Json
+            if ($ev.Action -eq "output" -or $ev.Action -eq "build-output") {
+              $k = if ($ev.Test) { "$($ev.Package)::$($ev.Test)" } elseif ($ev.Package) { $ev.Package } else { "<global>" }
+              if (-not $outputByKey.ContainsKey($k)) { $outputByKey[$k] = [System.Collections.Generic.List[string]]::new() }
+              $outputByKey[$k].Add([string]$ev.Output)
+            }
+            if ($ev.Action -eq "pass" -and -not $ev.Test) { [void]$pkgsOk.Add($ev.Package) }
+            elseif (($ev.Action -eq "fail" -or $ev.Action -eq "build-fail") -and -not $ev.Test) { [void]$failedPkgs.Add($ev.Package) }
+            elseif ($ev.Action -eq "pass" -and $ev.Test) { [void]$passed.Add("$($ev.Package)::$($ev.Test)") }
+            elseif ($ev.Action -eq "skip" -and $ev.Test) { [void]$skipped.Add("$($ev.Package)::$($ev.Test)") }
+            elseif ($ev.Action -eq "fail" -and $ev.Test) {
+              [void]$failedTests.Add("$($ev.Package)::$($ev.Test)")
+              [void]$failedPkgs.Add($ev.Package)
+            }
+          }
+          if ($rc -ne 0) {
+            Write-Host "=== GO WINDOWS TEST FAILURES SUMMARY ==="
+            Write-Host ("Failed packages ({0}): {1}" -f $failedPkgs.Count, (($failedPkgs | Sort-Object) -join ", "))
+            Write-Host ("Failed tests    ({0}): {1}" -f $failedTests.Count, (($failedTests | Sort-Object) -join ", "))
+            foreach ($ft in ($failedTests | Sort-Object)) {
+              Write-Host "`n--- FAILED TEST: $ft ---"
+              if ($outputByKey.ContainsKey($ft)) {
+                ($outputByKey[$ft] -join "").TrimEnd() | Write-Host
+              }
+            }
+            foreach ($fp in ($failedPkgs | Sort-Object)) {
+              Write-Host "`n--- FAILED PACKAGE OUTPUT: $fp ---"
+              if ($outputByKey.ContainsKey($fp)) {
+                ($outputByKey[$fp] -join "").TrimEnd() | Write-Host
+              }
+            }
+            if ($nonJsonLines.Count -gt 0) {
+              Write-Host "`n--- NON-JSON STDERR/STDOUT ---"
+              $nonJsonLines | ForEach-Object { Write-Host $_ }
+            }
+            throw "go test failed (exit=$rc)"
+          }
+          $parents = [System.Collections.Generic.HashSet[string]]::new()
+          foreach ($k in $passed) {
+            $parts = $k.Split("::", 2)
+            if ($parts[1].Contains("/")) { [void]$parents.Add("$($parts[0])::$($parts[1].Split('/')[0])") }
+          }
+          foreach ($k in $skipped) {
+            $parts = $k.Split("::", 2)
+            if ($parts[1].Contains("/")) { [void]$parents.Add("$($parts[0])::$($parts[1].Split('/')[0])") }
+          }
+          $leafCount = 0
+          foreach ($k in $passed) { if (-not $parents.Contains($k)) { $leafCount++ } }
+          Write-Host "Go Windows guard: ok_pkgs=$($pkgsOk.Count)/7, leaf_passed=$leafCount (min 65), skipped=$($skipped.Count)"
+          $reqWin = @(
+            "github.com/puxu/btrfs-win/go/pkg/vhdx::TestBatch2_VHDXActiveHeaderAndDirtyLogFailOpen",
+            "github.com/puxu/btrfs-win/go/pkg/webui::TestBatch3_WebUIHardeningAndSubvolSink"
+          )
+          $missingWin = @($reqWin | Where-Object { -not $passed.Contains($_) })
+          if ($pkgsOk.Count -lt 7 -or $leafCount -lt 65 -or $missingWin.Count -gt 0) {
+            throw "Go Windows minimum test floor violated: ok_pkgs=$($pkgsOk.Count), leaf_passed=$leafCount, missing=$($missingWin -join ',')"
+          }
 
       - name: Native build (oss + builtin_codecs) & inspect -backends smoke
         working-directory: go
@@ -100,10 +236,22 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item -Force -ErrorAction SilentlyContinue .\bin\btrfs-win-go.exe, .\bin\btrfs-win-go-builtin.exe
           go build -trimpath -ldflags="-s -w" -o .\bin\btrfs-win-go.exe .\cmd\btrfs-win-go
+          if ($LASTEXITCODE -ne 0) { throw "go build (oss) failed (exit=$LASTEXITCODE)" }
           go build -trimpath -tags builtin_codecs -ldflags="-s -w" -o .\bin\btrfs-win-go-builtin.exe .\cmd\btrfs-win-go
-          .\bin\btrfs-win-go.exe inspect -backends
-          .\bin\btrfs-win-go-builtin.exe inspect -backends
+          if ($LASTEXITCODE -ne 0) { throw "go build (builtin_codecs) failed (exit=$LASTEXITCODE)" }
+          $ossOut = (.\bin\btrfs-win-go.exe inspect -backends | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $ossOut -notmatch 'CodecBackend:\s*oss') {
+            throw "Go oss inspect -backends smoke failed (exit=$LASTEXITCODE): $ossOut"
+          }
+          Write-Host $ossOut.Trim()
+          $biOut = (.\bin\btrfs-win-go-builtin.exe inspect -backends | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $biOut -notmatch 'CodecBackend:\s*builtin') {
+            throw "Go builtin inspect -backends smoke failed (exit=$LASTEXITCODE): $biOut"
+          }
+          Write-Host $biOut.Trim()
 
   csharp-test-build:
     name: C# NativeAOT (${{ matrix.rid }})
@@ -123,25 +271,65 @@ jobs:
         with:
           dotnet-version: "11.0.x"
 
-      - name: Test C# (oss backend)
+      - name: Build & test C# (oss backend)
         shell: pwsh
         env:
           BTRFS_SKIP_WSL: "1"
         run: |
-          dotnet test csharp/btrfs-win-csharp.sln -c Release --filter "Category!=WslOracle" /p:TreatWarningsAsErrors=true
+          $ErrorActionPreference = "Stop"
+          dotnet build csharp/btrfs-win-csharp.sln -c Release /p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { throw "C# oss dotnet build failed (exit=$LASTEXITCODE)" }
+          $out = dotnet test csharp/btrfs-win-csharp.sln -c Release --no-build --filter "Category!=WslOracle" -v minimal 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "C# oss dotnet test failed (exit=$rc)" }
+          $summary = ($out | Out-String)
+          if ($summary -notmatch 'Passed:\s*(\d+)') {
+            throw "C# oss guard: could not parse Passed count from dotnet test output"
+          }
+          $passed = [int]$Matches[1]
+          Write-Host "C# oss guard: passed=$passed (min 70)"
+          if ($passed -lt 70) {
+            throw "C# oss minimum test floor violated: passed=$passed < 70"
+          }
 
-      - name: Test C# (builtin backend)
+      - name: Build & test C# (builtin backend)
         shell: pwsh
         env:
           BTRFS_SKIP_WSL: "1"
         run: |
-          dotnet test csharp/btrfs-win-csharp.sln -c Release --filter "Category!=WslOracle" /p:CodecBackend=builtin /p:HashBackend=builtin /p:TreatWarningsAsErrors=true
+          $ErrorActionPreference = "Stop"
+          # Clean shared bin/obj before building builtin backend so stale oss binaries cannot mask a build failure.
+          dotnet clean csharp/btrfs-win-csharp.sln -c Release
+          if ($LASTEXITCODE -ne 0) { throw "C# clean failed (exit=$LASTEXITCODE)" }
+          dotnet build csharp/btrfs-win-csharp.sln -c Release /p:CodecBackend=builtin /p:HashBackend=builtin /p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { throw "C# builtin dotnet build failed (exit=$LASTEXITCODE)" }
+          $out = dotnet test csharp/btrfs-win-csharp.sln -c Release --no-build --filter "Category!=WslOracle" /p:CodecBackend=builtin /p:HashBackend=builtin -v minimal 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) { throw "C# builtin dotnet test failed (exit=$rc)" }
+          $summary = ($out | Out-String)
+          if ($summary -notmatch 'Passed:\s*(\d+)') {
+            throw "C# builtin guard: could not parse Passed count from dotnet test output"
+          }
+          $passed = [int]$Matches[1]
+          Write-Host "C# builtin guard: passed=$passed (min 70)"
+          if ($passed -lt 70) {
+            throw "C# builtin minimum test floor violated: passed=$passed < 70"
+          }
 
       - name: NativeAOT publish & inspect -backends smoke
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "csharp\publish-${{ matrix.rid }}"
           dotnet publish csharp/src/BtrfsWin.Cli/BtrfsWin.Cli.csproj -c Release -r ${{ matrix.rid }} -o csharp/publish-${{ matrix.rid }} /p:TreatWarningsAsErrors=true
-          & ".\csharp\publish-${{ matrix.rid }}\btrfs-win-csharp.exe" inspect -backends
+          if ($LASTEXITCODE -ne 0) { throw "C# NativeAOT publish failed (exit=$LASTEXITCODE)" }
+          $smoke = (& ".\csharp\publish-${{ matrix.rid }}\btrfs-win-csharp.exe" inspect -backends | Out-String)
+          if ($LASTEXITCODE -ne 0 -or $smoke -notmatch 'CodecBackend:\s*oss') {
+            throw "C# NativeAOT inspect -backends smoke failed (exit=$LASTEXITCODE): $smoke"
+          }
+          Write-Host $smoke.Trim()
 
   zig-test-build:
     name: Zig (${{ matrix.label }})
@@ -162,6 +350,17 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: "0.17.1"
+          use-cache: false
+
+      - name: Cache Zig packages & build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/AppData/Local/zig
+            zig/.zig-cache
+          key: zig-win-${{ matrix.label }}-0.17.1-${{ hashFiles('zig/build.zig', 'zig/build.zig.zon') }}
+          restore-keys: |
+            zig-win-${{ matrix.label }}-0.17.1-
 
       - name: Zig unit tests (oss & builtin backends)
         working-directory: zig
@@ -169,28 +368,92 @@ jobs:
         env:
           BTRFS_SKIP_WSL: "1"
         run: |
-          zig build test -Doptimize=ReleaseSafe -Dcodec_backend=oss
-          zig build test -Doptimize=ReleaseSafe -Dcodec_backend=builtin
+          $ErrorActionPreference = "Stop"
+          $zigDir = (Get-Location).Path
+          $tmpBase = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+          foreach ($backend in @("oss", "builtin")) {
+            # Unique per-run junction path guarantees Zig keeps 100% of C-library/object compile cache
+            # while ALWAYS executing run_mod_tests fresh (never silently hitting Run-step cache, CI-ZIG-CACHE-FLOOR).
+            $nonce = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+            $junc = Join-Path $tmpBase "zig-test-cwd-$backend-$nonce"
+            cmd /c mklink /J "$junc" "$zigDir" | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "mklink /J failed for $junc" }
+            try {
+              $out = zig build test -Doptimize=ReleaseSafe "-Dcodec_backend=$backend" "-Dtest_cwd=$junc" --summary new 2>&1
+              $rc = $LASTEXITCODE
+              $out | ForEach-Object { Write-Host $_ }
+              if ($rc -ne 0) { throw "Zig $backend unit tests failed (exit=$rc)" }
+              $txt = ($out | Out-String)
+              if ($txt -match '(\d+)/(\d+)\s+tests\s+passed') {
+                $passed = [int]$Matches[1]
+              } elseif ($txt -match 'run test\s+(\d+)\s+pass') {
+                $passed = [int]$Matches[1]
+              } else {
+                throw "Zig $backend guard: could not parse passed test count from zig build test output"
+              }
+              Write-Host "Zig $backend guard: passed=$passed (min 34)"
+              if ($passed -lt 34) {
+                throw "Zig $backend minimum test floor violated: passed=$passed < 34"
+              }
+            } finally {
+              cmd /c rmdir "$junc" | Out-Null
+            }
+          }
 
       - name: Native ReleaseFast build (oss & builtin) & inspect -backends smoke
         working-directory: zig
         shell: pwsh
         run: |
-          zig build -Doptimize=ReleaseFast -Dcodec_backend=builtin
-          .\zig-out\bin\btrfs-win-zig.exe inspect -backends
-          zig build -Doptimize=ReleaseFast -Dcodec_backend=oss
-          .\zig-out\bin\btrfs-win-zig.exe inspect -backends
+          $ErrorActionPreference = "Stop"
+          foreach ($backend in @("builtin", "oss")) {
+            $prefix = Join-Path (Get-Location).Path "zig-out-$backend"
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $prefix
+            zig build -Doptimize=ReleaseFast "-Dcodec_backend=$backend" --prefix "$prefix"
+            if ($LASTEXITCODE -ne 0) { throw "Zig ReleaseFast build ($backend) failed (exit=$LASTEXITCODE)" }
+            $exe = Join-Path $prefix "bin\btrfs-win-zig.exe"
+            $smoke = (& $exe inspect -backends | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $smoke -notmatch "(?:CodecBackend|codec_backend):\s*$backend") {
+              throw "Zig $backend inspect -backends smoke failed (exit=$LASTEXITCODE): $smoke"
+            }
+            Write-Host $smoke.Trim()
+          }
 
-      - name: Cross-compile Windows/Linux x86_64 & aarch64 + arm64 test-build
+      - name: Cross-compile aarch64-windows-gnu (oss)
         if: matrix.cross_check
         working-directory: zig
         shell: pwsh
         run: |
-          zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dcodec_backend=oss
+          $ErrorActionPreference = "Stop"
           zig build -Doptimize=ReleaseFast -Dtarget=aarch64-windows-gnu -Dcodec_backend=oss
-          zig build -Doptimize=ReleaseFast -Dtarget=aarch64-windows-gnu -Dcodec_backend=builtin
+          if ($LASTEXITCODE -ne 0) { throw "Zig aarch64-windows-gnu cross-compile failed (exit=$LASTEXITCODE)" }
+
+  zig-linux-cross:
+    name: Zig (linux-cross)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+          use-cache: false
+
+      - name: Cache Zig packages & build cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/zig
+            zig/.zig-cache
+          key: zig-linux-cross-0.17.1-${{ hashFiles('zig/build.zig', 'zig/build.zig.zon') }}
+          restore-keys: |
+            zig-linux-cross-0.17.1-
+
+      - name: Cross-compile Linux x86_64/aarch64 & Windows arm64 test-build
+        working-directory: zig
+        run: |
           zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu -Dcodec_backend=oss
           zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu -Dcodec_backend=oss
+          zig build -Doptimize=ReleaseFast -Dtarget=aarch64-windows-gnu -Dcodec_backend=builtin
           zig build test-build -Dtarget=aarch64-windows-gnu -Doptimize=ReleaseSafe -Dcodec_backend=oss
 
   web-test-build:

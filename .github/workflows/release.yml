@@ -4,10 +4,9 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -53,35 +52,47 @@ jobs:
           GOOS: windows
           GOARCH: ${{ matrix.arch }}
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force ..\dist-release | Out-Null
           $out = "..\dist-release\btrfs-win-go-windows-${{ matrix.arch }}.exe"
           go build -trimpath -ldflags="-s -w" -o $out .\cmd\btrfs-win-go
+          if ($LASTEXITCODE -ne 0) { throw "Go release build failed (exit=$LASTEXITCODE)" }
           & $out inspect -backends
+          if ($LASTEXITCODE -ne 0) { throw "Go release smoke failed (exit=$LASTEXITCODE)" }
 
       - name: Build C# NativeAOT engine (${{ matrix.rid }})
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist-release | Out-Null
           dotnet publish csharp/src/BtrfsWin.Cli/BtrfsWin.Cli.csproj -c Release -r ${{ matrix.rid }} -o csharp/publish-${{ matrix.rid }} /p:TreatWarningsAsErrors=true
+          if ($LASTEXITCODE -ne 0) { throw "C# NativeAOT publish failed (exit=$LASTEXITCODE)" }
           $out = "dist-release\btrfs-win-csharp-windows-${{ matrix.arch }}.exe"
           Copy-Item -Force "csharp\publish-${{ matrix.rid }}\btrfs-win-csharp.exe" $out
           & $out inspect -backends
+          if ($LASTEXITCODE -ne 0) { throw "C# release smoke failed (exit=$LASTEXITCODE)" }
 
       - name: Build Zig ReleaseFast engine (${{ matrix.zig_target }})
         working-directory: zig
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force ..\dist-release | Out-Null
           zig build -Doptimize=ReleaseFast -Dtarget=${{ matrix.zig_target }} -Dcodec_backend=oss
+          if ($LASTEXITCODE -ne 0) { throw "Zig release build failed (exit=$LASTEXITCODE)" }
           $out = "..\dist-release\btrfs-win-zig-windows-${{ matrix.arch }}.exe"
           Copy-Item -Force ".\zig-out\bin\btrfs-win-zig.exe" $out
           & $out inspect -backends
+          if ($LASTEXITCODE -ne 0) { throw "Zig release smoke failed (exit=$LASTEXITCODE)" }
 
       - name: Upload Windows ${{ matrix.arch }} binaries
         uses: actions/upload-artifact@v7
         with:
           name: btrfs-win-windows-${{ matrix.arch }}
-          path: dist-release/btrfs-win-*-windows-${{ matrix.arch }}.exe
+          path: |
+            dist-release/btrfs-win-go-windows-${{ matrix.arch }}.exe
+            dist-release/btrfs-win-csharp-windows-${{ matrix.arch }}.exe
+            dist-release/btrfs-win-zig-windows-${{ matrix.arch }}.exe
           if-no-files-found: error
 
   build-web:
@@ -97,6 +108,7 @@ jobs:
       - name: Build and verify web/
         working-directory: web
         run: |
+          set -euo pipefail
           bun install --frozen-lockfile
           bun run typecheck
           bun run test
@@ -104,6 +116,7 @@ jobs:
 
       - name: Package btrfs-win-web-dist.zip (dist/ + Caddyfile)
         run: |
+          set -euo pipefail
           mkdir -p dist-release/web-stage
           cp -r web/dist dist-release/web-stage/dist
           cp web/Caddyfile dist-release/web-stage/Caddyfile
@@ -119,10 +132,12 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     needs:
       - build-windows
       - build-web
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     steps:
       - name: Download all release artifacts
         uses: actions/download-artifact@v8
@@ -130,20 +145,116 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify strict tag gate, asset manifest, PE architectures, ZIP contents, and SHA256SUMS
         working-directory: release-assets
+        env:
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          ls -lh
-          sha256sum btrfs-win-* | sort -k2 > SHA256SUMS.txt
+          set -euo pipefail
+          # Case-sensitive v* tag gate (RELEASE-STRICT-TAG-GATE)
+          if [[ "$RELEASE_REF" != refs/tags/v* ]] || [[ ! "$RELEASE_TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: refusing release for non-v* or malformed tag ref='$RELEASE_REF' tag='$RELEASE_TAG'" >&2
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import os, struct, sys, zipfile
+
+          expected_exes = {
+              "btrfs-win-go-windows-amd64.exe": 0x8664,
+              "btrfs-win-csharp-windows-amd64.exe": 0x8664,
+              "btrfs-win-zig-windows-amd64.exe": 0x8664,
+              "btrfs-win-go-windows-arm64.exe": 0xAA64,
+              "btrfs-win-csharp-windows-arm64.exe": 0xAA64,
+              "btrfs-win-zig-windows-arm64.exe": 0xAA64,
+          }
+          expected_zip = "btrfs-win-web-dist.zip"
+          expected_all = set(expected_exes.keys()) | {expected_zip}
+          actual = {f for f in os.listdir(".") if os.path.isfile(f)}
+          if actual != expected_all:
+              print(f"ERROR: release asset manifest mismatch!\n  expected={sorted(expected_all)}\n  actual={sorted(actual)}", file=sys.stderr)
+              sys.exit(1)
+
+          for name, want_machine in expected_exes.items():
+              sz = os.path.getsize(name)
+              if sz < 65536:
+                  print(f"ERROR: {name} suspiciously small ({sz} bytes)", file=sys.stderr)
+                  sys.exit(1)
+              with open(name, "rb") as f:
+                  mz = f.read(64)
+                  if mz[:2] != b"MZ":
+                      print(f"ERROR: {name} missing MZ header", file=sys.stderr)
+                      sys.exit(1)
+                  pe_off = struct.unpack_from("<I", mz, 0x3C)[0]
+                  f.seek(pe_off)
+                  pe_hdr = f.read(6)
+                  if pe_hdr[:4] != b"PE\x00\x00":
+                      print(f"ERROR: {name} missing PE signature", file=sys.stderr)
+                      sys.exit(1)
+                  machine = struct.unpack_from("<H", pe_hdr, 4)[0]
+                  if machine != want_machine:
+                      print(f"ERROR: {name} PE machine=0x{machine:04x}, want 0x{want_machine:04x}", file=sys.stderr)
+                      sys.exit(1)
+
+          with zipfile.ZipFile(expected_zip, "r") as zf:
+              if zf.testzip() is not None:
+                  print(f"ERROR: {expected_zip} corrupted", file=sys.stderr)
+                  sys.exit(1)
+              names = set(zf.namelist())
+              if "dist/index.html" not in names or "Caddyfile" not in names:
+                  print(f"ERROR: {expected_zip} missing dist/index.html or Caddyfile: {sorted(names)}", file=sys.stderr)
+                  sys.exit(1)
+
+          print("Verified all 6 Windows PE executables (3x amd64, 3x arm64) and Web UI ZIP cleanly.")
+          PY
+
+          MANIFEST=(
+            btrfs-win-csharp-windows-amd64.exe
+            btrfs-win-csharp-windows-arm64.exe
+            btrfs-win-go-windows-amd64.exe
+            btrfs-win-go-windows-arm64.exe
+            btrfs-win-web-dist.zip
+            btrfs-win-zig-windows-amd64.exe
+            btrfs-win-zig-windows-arm64.exe
+          )
+          sha256sum "${MANIFEST[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Create GitHub Release
+        working-directory: release-assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
-          TAG="${{ github.ref_name }}"
-          ARGS=("$TAG" "--title" "btrfs-win $TAG" "--generate-notes")
-          if [[ "$TAG" == *-* ]]; then
+          set -euo pipefail
+          # Verify tag exists remotely and resolves to the exact built commit SHA before publishing.
+          TAG_OBJ_SHA=$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq '.object.sha')
+          TAG_OBJ_TYPE=$(gh api "repos/${GH_REPO}/git/ref/tags/${RELEASE_TAG}" --jq '.object.type')
+          RESOLVED_SHA="$TAG_OBJ_SHA"
+          if [[ "$TAG_OBJ_TYPE" == "tag" ]]; then
+            RESOLVED_SHA=$(gh api "repos/${GH_REPO}/git/tags/${TAG_OBJ_SHA}" --jq '.object.sha')
+          fi
+          if [[ "$RESOLVED_SHA" != "$RELEASE_SHA" ]]; then
+            echo "ERROR: remote tag ${RELEASE_TAG} resolves to ${RESOLVED_SHA}, expected ${RELEASE_SHA}" >&2
+            exit 1
+          fi
+
+          ASSETS=(
+            btrfs-win-csharp-windows-amd64.exe
+            btrfs-win-csharp-windows-arm64.exe
+            btrfs-win-go-windows-amd64.exe
+            btrfs-win-go-windows-arm64.exe
+            btrfs-win-web-dist.zip
+            btrfs-win-zig-windows-amd64.exe
+            btrfs-win-zig-windows-arm64.exe
+            SHA256SUMS.txt
+          )
+          ARGS=("--repo" "$GH_REPO" "$RELEASE_TAG" "--verify-tag" "--title" "btrfs-win $RELEASE_TAG" "--generate-notes")
+          if [[ "$RELEASE_TAG" == *-* ]]; then
             ARGS+=("--prerelease")
           fi
-          gh release create "${ARGS[@]}" release-assets/*
+          gh release create "${ARGS[@]}" "${ASSETS[@]}"

@@ -85,6 +85,18 @@ for dirpath, dirnames, filenames in os.walk(mnt_dir, followlinks=False):
     rel_dir = os.path.relpath(dirpath, mnt_dir)
     if rel_dir != ".":
         actual[rel_dir.replace("\\", "/")] = {"type": "dir"}
+    # TEST-ORACLE-DIR-SYMLINK: symlinks pointing to directories appear in dirnames when
+    # followlinks=False; record them via lstat and prune from dirnames so os.walk does not descend.
+    real_subdirs = []
+    for dn in dirnames:
+        full = os.path.join(dirpath, dn)
+        st = os.lstat(full)
+        if stat.S_ISLNK(st.st_mode):
+            rel = os.path.relpath(full, mnt_dir).replace("\\", "/")
+            actual[rel] = {"type": "symlink", "target": os.readlink(full)}
+        else:
+            real_subdirs.append(dn)
+    dirnames[:] = real_subdirs
     for fn in filenames:
         full = os.path.join(dirpath, fn)
         rel = os.path.relpath(full, mnt_dir).replace("\\", "/")
