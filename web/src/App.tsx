@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle } from "lucide-react";
-import { api } from "./api/client";
+import { ApiError, api } from "./api/client";
 import type {
   CreateVolumeRequest,
   DefenderExclusionRequest,
@@ -14,18 +14,26 @@ import type {
   VolumeSummary,
 } from "./api/types";
 import { formatDefenderErrorMessage } from "./lib/defender";
+import { formatMountTarget } from "./lib/format";
 import { type AppRoute, parseRoute, routeToPath } from "./lib/route";
 import { TopBar } from "./components/layout/TopBar";
 import { Sidebar } from "./components/layout/Sidebar";
 import { JobsDrawer } from "./components/layout/JobsDrawer";
 import { OverviewPage } from "./components/overview/OverviewPage";
-import { CreateVolumeWizard } from "./components/wizard/CreateVolumeWizard";
+import {
+  type CreateVolumeOutcome,
+  CreateVolumeWizard,
+} from "./components/wizard/CreateVolumeWizard";
 import { VolumeWorkspace } from "./components/workspace/VolumeWorkspace";
 import {
   type MountedConflictState,
   MountedRetryModal,
 } from "./components/ui/MountedRetryModal";
-import { type ToastItem, ToastStack } from "./components/ui/ToastStack";
+import {
+  type ToastItem,
+  type ToastTone,
+  ToastStack,
+} from "./components/ui/ToastStack";
 import { Button } from "./components/ui/Primitives";
 
 function getInitialTheme(): "dark" | "light" {
@@ -61,12 +69,12 @@ export function App() {
     useState<MountedConflictState | null>(null);
 
   const pushToast = useCallback(
-    (tone: "ok" | "error" | "info", title: string, detail?: string) => {
+    (tone: ToastTone, title: string, detail?: string) => {
       const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
       setToasts((prev) => [{ id, tone, title, detail }, ...prev].slice(0, 5));
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 5000);
+      }, 6000);
     },
     [],
   );
@@ -179,7 +187,7 @@ export function App() {
   async function handleMount(req: MountRequest) {
     try {
       const mnt = await api.createMount(req);
-      pushToast("ok", `已挂载至 ${mnt.mountPoint}`, `引擎：${mnt.engine} · PID ${mnt.pid}`);
+      pushToast("ok", `已挂载至 ${formatMountTarget(mnt)}`, `引擎：${mnt.engine} · PID ${mnt.pid}`);
       await refreshAll(true);
     } catch (err) {
       pushToast("error", "挂载失败", err instanceof Error ? err.message : String(err));
@@ -190,7 +198,7 @@ export function App() {
   async function handleUnmount(mount: MountInfo) {
     try {
       await api.unmount(mount.id);
-      pushToast("ok", `已安全卸载 ${mount.mountPoint}`);
+      pushToast("ok", `已安全卸载 ${formatMountTarget(mount)}`);
       await refreshAll(true);
     } catch (err) {
       pushToast("error", "卸载失败", err instanceof Error ? err.message : String(err));
@@ -215,12 +223,43 @@ export function App() {
 
   async function handleDeleteVolume(vol: VolumeSummary, deleteFiles: boolean) {
     try {
-      await api.deleteVolume(vol.id, deleteFiles);
-      pushToast(
-        "ok",
-        deleteFiles ? `已删除卷与底层镜像 ${vol.label || vol.name}` : `已移出登记表 ${vol.label || vol.name}`,
-      );
-      if (route.page === "volume" && route.volumeId === vol.id) {
+      const res = await api.deleteVolume(vol.id, deleteFiles);
+      const displayName = vol.label || vol.name || vol.id;
+
+      if (res.failedFiles.length > 0) {
+        const failureLines = res.failedFiles
+          .map((f) => `${f.path}: ${f.error}`)
+          .join("\n");
+        const partialTitle = res.deleted
+          ? `卷 ${displayName} 已移出登记表，但部分底层镜像删除失败`
+          : `删除卷 ${displayName} 的底层镜像失败`;
+        pushToast(
+          res.deleted ? "warn" : "error",
+          partialTitle,
+          res.warning ? `${res.warning}\n${failureLines}` : failureLines,
+        );
+      } else if (deleteFiles && (!res.filesDeleted || !res.ok)) {
+        pushToast(
+          "warn",
+          `卷 ${displayName} 已移出登记表，但底层镜像文件未确认全部删除`,
+          res.warning || "请检查宿主机磁盘上是否存在残留的 .img / .vhdx 文件。",
+        );
+      } else if (!res.ok) {
+        pushToast(
+          "warn",
+          `移除卷 ${displayName} 未完全成功`,
+          res.warning || "请刷新确认卷状态。",
+        );
+      } else {
+        pushToast(
+          "ok",
+          deleteFiles
+            ? `已删除卷与底层镜像 ${displayName}`
+            : `已移出登记表 ${displayName}`,
+        );
+      }
+
+      if (res.deleted && route.page === "volume" && route.volumeId === vol.id) {
         navigate({ page: "overview" });
       }
       await refreshAll(true);
@@ -230,17 +269,66 @@ export function App() {
     }
   }
 
-  async function handleCreateVolume(req: CreateVolumeRequest) {
+  async function handleCreateVolume(
+    req: CreateVolumeRequest,
+  ): Promise<CreateVolumeOutcome | void> {
     try {
       const res = await api.createVolume(req);
+      const displayName = res.volume.label || res.volume.name || req.label || req.name;
+      const mountErr = res.mountError || res.autoMountError;
+      const autoMountIncomplete = Boolean(req.autoMount && (!res.mount || mountErr));
+
+      await refreshAll(true);
+
+      if (autoMountIncomplete) {
+        const reason =
+          mountErr ||
+          res.warning ||
+          "卷已创建并登记，但自动挂载未能完成；请检查 WinFsp 或盘符占用后手动挂载。";
+        pushToast("warn", `卷 ${displayName} 已创建成功，但自动挂载失败`, reason);
+        return { volume: res.volume, mountError: reason };
+      }
+
       pushToast(
         "ok",
-        `已创建 Btrfs 卷 ${res.volume.label || res.volume.name}`,
-        res.mount ? `并自动挂载至 ${res.mount.mountPoint}` : undefined,
+        `已创建 Btrfs 卷 ${displayName}`,
+        res.mount ? `并自动挂载至 ${formatMountTarget(res.mount)}` : undefined,
       );
-      await refreshAll(true);
       navigate({ page: "volume", volumeId: res.volume.id, tab: "overview" });
+      return { volume: res.volume };
     } catch (err) {
+      const isPartialAutoMountFailure =
+        err instanceof ApiError &&
+        (err.code === "AUTO_MOUNT_FAILED" ||
+          (req.autoMount && err.code === "ENGINE_NOT_AVAILABLE") ||
+          Boolean(err.volume));
+
+      if (isPartialAutoMountFailure) {
+        let createdVolume = err.volume;
+        await refreshAll(true);
+        if (!createdVolume) {
+          try {
+            const latestVols = await api.getVolumes();
+            setVolumes(latestVols);
+            createdVolume = latestVols.find(
+              (v) =>
+                v.label === req.label ||
+                v.name === req.name ||
+                (req.paths.length > 0 &&
+                  v.devices.some(
+                    (d) => d.toLowerCase() === req.paths[0].toLowerCase(),
+                  )),
+            );
+          } catch {
+            // keep refreshed state
+          }
+        }
+        const displayName =
+          createdVolume?.label || createdVolume?.name || req.label || req.name;
+        pushToast("warn", `卷 ${displayName} 已创建成功，但自动挂载失败`, err.message);
+        return { volume: createdVolume, mountError: err.message };
+      }
+
       pushToast("error", "创建卷失败", err instanceof Error ? err.message : String(err));
       throw err;
     }
@@ -268,9 +356,33 @@ export function App() {
     }
   }
 
-  async function handleUnmountAndRetry(conflict: MountedConflictState) {
-    if (!conflict.mount) return;
-    await handleUnmount(conflict.mount);
+  async function handleUnmountAndRetry(
+    conflict: MountedConflictState,
+    resolvedMountId: string,
+    resolvedMount?: MountInfo,
+  ) {
+    if (!resolvedMountId) {
+      throw new Error("缺少有效的冲突挂载 ID，无法执行自动卸载。");
+    }
+    const targetLabel = resolvedMount
+      ? formatMountTarget(resolvedMount)
+      : conflict.mountPoint || resolvedMountId;
+    try {
+      const unmountRes = await api.unmount(resolvedMountId);
+      if (unmountRes && unmountRes.ok === false) {
+        throw new Error(`卸载 ${targetLabel} 未确认成功，已中止离线重试`);
+      }
+      pushToast("ok", `已安全卸载 ${targetLabel}`);
+      await refreshAll(true);
+    } catch (err) {
+      pushToast(
+        "error",
+        `卸载 ${targetLabel} 失败，已中止重试`,
+        err instanceof Error ? err.message : String(err),
+      );
+      throw err;
+    }
+
     setMountedConflict(null);
     await conflict.retry();
   }
@@ -351,6 +463,9 @@ export function App() {
                 system={system}
                 preferredEngine={preferredEngine}
                 onCreate={handleCreateVolume}
+                onOpenVolume={(volumeId) =>
+                  navigate({ page: "volume", volumeId, tab: "overview" })
+                }
                 onCancel={() => navigate({ page: "overview" })}
               />
             )}

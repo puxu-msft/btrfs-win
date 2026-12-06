@@ -101,7 +101,7 @@ export function buildDefenderCandidates(
   const seenProcKeys = new Set<string>();
 
   for (const m of mounts) {
-    if (!m.mountPoint?.trim()) continue;
+    if (!m.mountPoint?.trim() || m.mountPoint.trim().startsWith("\\\\")) continue;
     const target = formatMountExclusionTarget(m.mountPoint);
     const key = normalizeWindowsPathForCompare(target);
     if (!key || seenPathKeys.has(key)) continue;

@@ -4,6 +4,7 @@
 #include <ntdddisk.h>
 #include <ntddstor.h>
 #include <ntstrsafe.h>
+#include <wdmsec.h>
 
 /* Pool tags (little-endian 4-byte ASCII) */
 #define BTRFS_TAG_VCB    'VrtB'
@@ -21,19 +22,20 @@
 #define BTRFS_NODE_TYPE_FCB 0x4246
 #define BTRFS_NODE_TYPE_CCB 0x4243
 
-/* Device names & control IOCTL for clean unload */
+/* Device names & control IOCTL for privileged management */
 #define BTRFSKM_DEVICE_NAME  L"\\Device\\BtrfsKm"
 #define BTRFSKM_FS_DEV_NAME  L"\\Device\\BtrfsKmFs"
 #define BTRFSKM_SYMLINK_NAME L"\\DosDevices\\BtrfsKm"
 
+/* Mutating management IOCTLs require FILE_WRITE_DATA; queries require FILE_READ_DATA */
 #define IOCTL_BTRFSKM_UNREGISTER \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x801, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_BTRFSKM_STATUS \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_BTRFSKM_SET_DEVDRV_MODE \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_BTRFSKM_GET_TELEMETRY \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x804, METHOD_BUFFERED, FILE_READ_DATA)
 
 /* DevDrive experiment modes (strictly OFF by default) */
 #define BTRFSKM_DEVDRV_MODE_OFF       0U
@@ -102,7 +104,7 @@ typedef struct _BTRFSKM_STATUS_INFO {
 
 typedef struct _BTRFSKM_DEVDRV_CONFIG {
     ULONG Mode;
-    ULONG Trusted;
+    ULONG ReservedFlags; /* Must be 0; per-volume trust is never set globally */
     ULONG ResetTelemetry;
     ULONG Reserved;
 } BTRFSKM_DEVDRV_CONFIG, *PBTRFSKM_DEVDRV_CONFIG;
@@ -120,7 +122,7 @@ typedef struct _BTRFSKM_TELEMETRY_EVENT {
 
 typedef struct _BTRFSKM_TELEMETRY_SNAPSHOT {
     ULONG DevDriveMode;
-    ULONG DevDriveTrusted;
+    ULONG LastMountedTrusted;
     ULONG QueryPersistentCount;
     ULONG SetPersistentCount;
     ULONG LastQueryFlagMask;
@@ -198,22 +200,44 @@ typedef struct _BTRFSKM_TELEMETRY_SNAPSHOT {
     BTRFS_BLOCK_GROUP_RAID5   | BTRFS_BLOCK_GROUP_RAID6   | \
     BTRFS_BLOCK_GROUP_RAID1C3 | BTRFS_BLOCK_GROUP_RAID1C4)
 
+#define BTRFS_INCOMPAT_MIXED_BACKREF    (1ULL << 0)
+#define BTRFS_INCOMPAT_DEFAULT_SUBVOL   (1ULL << 1)
+#define BTRFS_INCOMPAT_MIXED_GROUPS     (1ULL << 2)
+#define BTRFS_INCOMPAT_COMPRESS_LZO     (1ULL << 3)
+#define BTRFS_INCOMPAT_COMPRESS_ZSTD    (1ULL << 4)
+#define BTRFS_INCOMPAT_BIG_METADATA     (1ULL << 5)
+#define BTRFS_INCOMPAT_EXTENDED_IREF    (1ULL << 6)
 #define BTRFS_INCOMPAT_RAID56           (1ULL << 7)
+#define BTRFS_INCOMPAT_SKINNY_METADATA  (1ULL << 8)
+#define BTRFS_INCOMPAT_NO_HOLES         (1ULL << 9)
 #define BTRFS_INCOMPAT_METADATA_UUID    (1ULL << 10)
 #define BTRFS_INCOMPAT_RAID1C34         (1ULL << 11)
 #define BTRFS_INCOMPAT_ZONED            (1ULL << 12)
 #define BTRFS_INCOMPAT_EXTENT_TREE_V2   (1ULL << 13)
 #define BTRFS_INCOMPAT_RAID_STRIPE_TREE (1ULL << 14)
 
-#define BTRFS_UNSUPPORTED_INCOMPAT ( \
-    BTRFS_INCOMPAT_RAID56 | BTRFS_INCOMPAT_RAID1C34 | \
-    BTRFS_INCOMPAT_ZONED  | BTRFS_INCOMPAT_EXTENT_TREE_V2 | \
-    BTRFS_INCOMPAT_RAID_STRIPE_TREE)
+/* Strict allowlist of incompat features supported by this read-only driver */
+#define BTRFS_SUPPORTED_INCOMPAT ( \
+    BTRFS_INCOMPAT_MIXED_BACKREF   | \
+    BTRFS_INCOMPAT_DEFAULT_SUBVOL  | \
+    BTRFS_INCOMPAT_MIXED_GROUPS    | \
+    BTRFS_INCOMPAT_BIG_METADATA    | \
+    BTRFS_INCOMPAT_EXTENDED_IREF   | \
+    BTRFS_INCOMPAT_SKINNY_METADATA | \
+    BTRFS_INCOMPAT_NO_HOLES        | \
+    BTRFS_INCOMPAT_METADATA_UUID)
 
-#define BTRFS_MAX_TREE_DEPTH 8U
-#define BTRFS_NODE_CACHE_CAPACITY 256U
-#define BTRFS_NODE_CACHE_BUCKETS  256U
-#define BTRFS_FCB_HASH_BUCKETS    128U
+/* Memory and traversal safety budgets */
+#define BTRFS_MAX_TREE_DEPTH         8U
+#define BTRFS_NODE_CACHE_CAPACITY    256U
+#define BTRFS_NODE_CACHE_HARD_LIMIT  384U
+#define BTRFS_NODE_CACHE_BUCKETS     256U
+#define BTRFS_FCB_HASH_BUCKETS       128U
+#define BTRFS_MAX_CHUNKS             4096U
+#define BTRFS_MAX_SUBVOLS            1024U
+#define BTRFS_MAX_FILE_EXTENTS       65536U
+#define BTRFS_MAX_READ_CHUNK_BYTES   (1024U * 1024U)
+#define BTRFS_MAX_SEARCH_PATTERN_BYTES 4096U
 
 /* ===================== Btrfs Packed On-Disk Structures ===================== */
 
@@ -508,14 +532,14 @@ typedef struct _BTRFS_CCB {
     USHORT               NodeByteSize;
     PBTRFS_FCB           Fcb;
 
-    /* Directory enumeration state */
+    /* Streaming directory enumeration cursor (O(1) memory per open handle) */
     ERESOURCE            DirLock;
     BOOLEAN              DirQueryStarted;
     BOOLEAN              HasWildCard;
-    UNICODE_STRING       SearchPattern; /* Uppercase for case-insensitive match */
-    ULONG                DirIndex;      /* 0='.', 1='..', >=2 index in DirItems */
-    ULONG                DirItemCount;
-    PBTRFS_DIR_ENUM_ITEM DirItems;
+    BOOLEAN              ExactLookupMode;
+    UNICODE_STRING       SearchPattern;      /* Uppercase pattern in PagedPool */
+    ULONG                DirPhase;           /* 0='.', 1='..', 2=DIR_INDEX stream, 3=EOF */
+    ULONGLONG            NextBtrfsDirIndex;  /* Next Btrfs DIR_INDEX key offset */
 } BTRFS_CCB, *PBTRFS_CCB;
 
 typedef struct _BTRFS_VCB {
@@ -529,7 +553,15 @@ typedef struct _BTRFS_VCB {
     PVPB               Vpb;
 
     ERESOURCE          VcbResource;
+    EX_RUNDOWN_REF     VcbRundown;
+    volatile LONG      RundownStarted;
+    volatile LONG      RundownDone;
+    KEVENT             RundownCompletedEvent;
     BOOLEAN            Dismounted;
+
+    /* Exclusive volume lock state (FSCTL_LOCK_VOLUME / FSCTL_UNLOCK_VOLUME) */
+    BOOLEAN            VolumeLocked;
+    PFILE_OBJECT       LockFileObject;
 
     ULONGLONG          DiskSize;
     ULONG              DeviceSectorSize;
@@ -579,7 +611,7 @@ typedef struct _BTRFS_VCB {
     volatile LONG      OpenHandleCount;
     volatile LONG      FcbRefTotal;
 
-    /* Experimental DevDrive volume state (0 = OFF by default) */
+    /* Experimental DevDrive volume state (0 = OFF by default; trust is strictly per-volume) */
     ULONG              DevDriveMode;
     ULONG              PersistentVolumeFlags;
     GUID               VolumeGuid;
@@ -596,7 +628,6 @@ extern LIST_ENTRY              g_VcbList;
 extern ULONG                   g_MountedVolumeCount;
 extern BOOLEAN                 g_FsRegistered;
 extern ULONG                   g_DevDriveMode;
-extern BOOLEAN                 g_DevDriveTrusted;
 extern CACHE_MANAGER_CALLBACKS g_CacheManagerCallbacks;
 extern FAST_IO_DISPATCH        g_FastIoDispatch;
 
@@ -705,12 +736,22 @@ NTSTATUS BtrfsReadFileData(
     _In_  ULONG      Length,
     _Out_ PULONG     BytesRead);
 
-NTSTATUS BtrfsEnumerateDirectory(
-    _In_  PBTRFS_VCB           Vcb,
-    _In_  PBTRFS_FCB           DirFcb,
-    _In_opt_ PCUNICODE_STRING  ExactNameOpt,
-    _Out_ PBTRFS_DIR_ENUM_ITEM* OutItems,
-    _Out_ PULONG               OutCount);
+typedef NTSTATUS (*BTRFS_DIR_ENTRY_CALLBACK)(
+    _In_     const BTRFS_DIR_ENUM_ITEM* Item,
+    _In_opt_ PVOID                      Context,
+    _Out_    PBOOLEAN                   StopScan);
+
+NTSTATUS BtrfsStreamDirectoryEntries(
+    _In_     PBTRFS_VCB               Vcb,
+    _In_     PBTRFS_FCB               DirFcb,
+    _In_     ULONGLONG                StartDirIndex,
+    _In_     BTRFS_DIR_ENTRY_CALLBACK Callback,
+    _In_opt_ PVOID                    Context);
+
+NTSTATUS BtrfsProbeSuperblockDevice(
+    _In_ PDEVICE_OBJECT TargetDevice,
+    _In_ ULONG          DeviceSectorSize,
+    _In_ ULONGLONG      DiskSize);
 
 /* fcb.c */
 LARGE_INTEGER BtrfsTimespecToFileTime(_In_ const BTRFS_TIMESPEC* Ts);
@@ -735,11 +776,15 @@ NTSTATUS BtrfsGetOrCreateFcb(
     _Out_ PBTRFS_FCB*             OutFcb);
 
 VOID       BtrfsReferenceFcb(_Inout_ PBTRFS_FCB Fcb);
-VOID       BtrfsDereferenceFcb(_Inout_ PBTRFS_FCB Fcb);
+VOID       BtrfsDereferenceFcb(_Inout_ PBTRFS_FCB Fcb, _In_ BOOLEAN AllowVcbCleanup);
 PBTRFS_CCB BtrfsAllocateCcb(_In_ PBTRFS_FCB Fcb);
 VOID       BtrfsFreeCcb(_Inout_ PBTRFS_CCB Ccb);
-VOID       BtrfsPurgeAllVolumeCaches(_Inout_ PBTRFS_VCB Vcb);
+BOOLEAN    BtrfsPurgeAllVolumeCaches(_Inout_ PBTRFS_VCB Vcb);
+VOID       BtrfsWaitVcbRundown(_Inout_ PBTRFS_VCB Vcb);
 VOID       BtrfsTryCleanupVcb(_Inout_ PBTRFS_VCB Vcb);
+
+/* driver.c helpers */
+BOOLEAN    BtrfsCallerIsAdminOrSystem(_In_ PIRP Irp);
 
 /* dispatch.c */
 NTSTATUS BtrfsDispatchCreate(_In_ PDEVICE_OBJECT DeviceObject, _Inout_ PIRP Irp);

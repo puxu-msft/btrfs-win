@@ -100,13 +100,80 @@ export interface CreateVolumeRequest {
   discard?: boolean;
 }
 
+export type PartitionScheme = "none" | "raw" | "mbr" | "gpt";
+
+export interface ProbedPartition {
+  index: number;
+  startOffset: number;
+  length: number;
+  isBtrfs: boolean;
+  name?: string;
+  label?: string;
+  fsid?: string;
+}
+
+export interface ProbeVolumeResponse {
+  scheme: PartitionScheme;
+  partitions: ProbedPartition[];
+}
+
+export type PartitionProbeResult = ProbeVolumeResponse;
+
+export interface CheckOpRequest {
+  repair: boolean;
+  data: boolean;
+  engine?: EngineName;
+}
+
+export interface SubvolTarget {
+  subvolId?: number;
+  subvol?: string;
+}
+
+export interface DeleteVolumeFileFailure {
+  path: string;
+  error: string;
+}
+
+export interface DeleteVolumeRawResponse {
+  ok?: boolean;
+  deleted?: boolean;
+  id?: string;
+  filesDeleted?: boolean;
+  deletedFiles?: string[] | null;
+  failedFiles?:
+    | Array<string | DeleteVolumeFileFailure>
+    | Record<string, string>
+    | null;
+  warning?: string;
+  error?: string;
+}
+
+export interface DeleteVolumeResult {
+  ok: boolean;
+  deleted: boolean;
+  filesDeleted: boolean;
+  deletedFiles: string[];
+  failedFiles: DeleteVolumeFileFailure[];
+  warning?: string;
+}
+
 export interface MountInfo {
   id: string;
   volumeId: string;
   devices: string[];
   mountPoint: string;
+  uncPrefix?: string;
+  subvol?: string;
+  part?: number;
+  hideDotFiles?: boolean;
+  caseSensitive?: boolean;
+  enableStreams?: boolean;
+  enableAcl?: boolean;
   engine: EngineName | string;
   readOnly: boolean;
+  readOnlyForced?: boolean;
+  readOnlyReason?: string;
   sync: boolean;
   compress: string;
   discard: boolean;
@@ -120,7 +187,14 @@ export interface MountInfo {
 export interface MountRequest {
   volumeId?: string;
   devices?: string[];
-  mountPoint: string;
+  mountPoint?: string;
+  uncPrefix?: string;
+  subvol?: string;
+  part?: number;
+  hideDotFiles?: boolean;
+  caseSensitive?: boolean;
+  enableStreams?: boolean;
+  enableAcl?: boolean;
   engine: EngineName;
   readOnly: boolean;
   sync: boolean;
@@ -132,6 +206,9 @@ export interface MountRequest {
 export interface CreateVolumeResponse {
   volume: VolumeSummary;
   mount?: MountInfo;
+  mountError?: string;
+  autoMountError?: string;
+  warning?: string;
 }
 
 export interface SuperblockInfo {
@@ -218,6 +295,12 @@ export interface OpResult {
   ok: boolean;
   output: string;
   durationMs: number;
+  engine?: string;
+  repair?: boolean;
+  data?: boolean;
+  errors?: number | null;
+  repaired?: number | null;
+  remaining?: number | null;
 }
 
 export interface FileEntry {
@@ -311,4 +394,8 @@ export interface DefenderExclusionResponse {
 export interface ApiErrorPayload {
   error: string;
   code?: string;
+  mountId?: string;
+  canUnmount?: boolean;
+  mountPoint?: string;
+  volume?: VolumeSummary;
 }

@@ -8,13 +8,13 @@
 #include <stdint.h>
 
 #define IOCTL_BTRFSKM_UNREGISTER \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x801, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_BTRFSKM_STATUS \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_BTRFSKM_SET_DEVDRV_MODE \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x803, METHOD_BUFFERED, FILE_WRITE_DATA)
 #define IOCTL_BTRFSKM_GET_TELEMETRY \
-    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x804, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_DISK_FILE_SYSTEM, 0x804, METHOD_BUFFERED, FILE_READ_DATA)
 
 #define BTRFSKM_TELEMETRY_RING_CAP 64U
 
@@ -31,7 +31,7 @@ typedef struct _BTRFSKM_STATUS_INFO {
 
 typedef struct _BTRFSKM_DEVDRV_CONFIG {
     ULONG Mode;
-    ULONG Trusted;
+    ULONG ReservedFlags;
     ULONG ResetTelemetry;
     ULONG Reserved;
 } BTRFSKM_DEVDRV_CONFIG;
@@ -49,7 +49,7 @@ typedef struct _BTRFSKM_TELEMETRY_EVENT {
 
 typedef struct _BTRFSKM_TELEMETRY_SNAPSHOT {
     ULONG DevDriveMode;
-    ULONG DevDriveTrusted;
+    ULONG LastMountedTrusted;
     ULONG QueryPersistentCount;
     ULONG SetPersistentCount;
     ULONG LastQueryFlagMask;
@@ -736,14 +736,14 @@ static const char* DecodeVolInfoClass(ULONG cls) {
     }
 }
 
-static int CmdSetDevDrv(ULONG mode, ULONG trusted, ULONG resetTelemetry) {
+static int CmdSetDevDrv(ULONG mode, ULONG resetTelemetry) {
     HANDLE h = CreateFileW(L"\\\\.\\BtrfsKm", GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         fprintf(stderr, "Open \\\\.\\BtrfsKm failed: err=%lu\n", GetLastError());
         return 1;
     }
-    BTRFSKM_DEVDRV_CONFIG cfg = { mode, trusted, resetTelemetry, 0 };
+    BTRFSKM_DEVDRV_CONFIG cfg = { mode, 0, resetTelemetry, 0 };
     DWORD ret = 0;
     BOOL ok = DeviceIoControl(h, IOCTL_BTRFSKM_SET_DEVDRV_MODE, &cfg, sizeof(cfg), NULL, 0, &ret, NULL);
     DWORD err = GetLastError();
@@ -752,7 +752,7 @@ static int CmdSetDevDrv(ULONG mode, ULONG trusted, ULONG resetTelemetry) {
         fprintf(stderr, "IOCTL_BTRFSKM_SET_DEVDRV_MODE failed: err=%lu\n", err);
         return 1;
     }
-    printf("{\"setDevDriveMode\":%lu,\"trusted\":%lu,\"resetTelemetry\":%lu}\n", mode, trusted, resetTelemetry);
+    printf("{\"setDevDriveMode\":%lu,\"resetTelemetry\":%lu}\n", mode, resetTelemetry);
     return 0;
 }
 
@@ -773,8 +773,8 @@ static int CmdDiag(void) {
         fprintf(stderr, "IOCTL_BTRFSKM_GET_TELEMETRY failed: err=%lu\n", err);
         return 1;
     }
-    printf("SUMMARY: mode=%lu trusted=%lu queryPVS=%lu(lastMask=0x%08lX,lastRet=0x%08lX) setPVS=%lu(lastMask=0x%08lX,lastFlags=0x%08lX) totalEv=%lu\n",
-           snap.DevDriveMode, snap.DevDriveTrusted,
+    printf("SUMMARY: mode=%lu lastMountedTrusted=%lu queryPVS=%lu(lastMask=0x%08lX,lastRet=0x%08lX) setPVS=%lu(lastMask=0x%08lX,lastFlags=0x%08lX) totalEv=%lu\n",
+           snap.DevDriveMode, snap.LastMountedTrusted,
            snap.QueryPersistentCount, snap.LastQueryFlagMask, snap.LastQueryReturnedFlags,
            snap.SetPersistentCount, snap.LastSetFlagMask, snap.LastSetVolumeFlags,
            snap.TotalEvents);
@@ -920,10 +920,209 @@ static int CmdSmallFiles(const wchar_t* root, const char* label, int iters) {
     return 0;
 }
 
+static int CmdSelfTest(const wchar_t* root) {
+    int failures = 0;
+    wchar_t seqPath[1024], inlinePath[1024], volDev[32];
+    JoinPath(seqPath, 1024, root, "bench/seq32m.bin");
+    JoinPath(inlinePath, 1024, root, "func/inline.txt");
+    swprintf(volDev, 32, L"\\\\.\\%c:", root[0]);
+
+    /* 1. Management IOCTL access-rights check (read-only handle must reject mutating IOCTLs) */
+    {
+        HANDLE hRo = CreateFileW(L"\\\\.\\BtrfsKm", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 NULL, OPEN_EXISTING, 0, NULL);
+        if (hRo == INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "SELFTEST FAIL: open \\\\.\\BtrfsKm RO err=%lu\n", GetLastError());
+            failures++;
+        } else {
+            BTRFSKM_DEVDRV_CONFIG cfg = { 0, 0, 0, 0 };
+            DWORD ret = 0;
+            BOOL okSet = DeviceIoControl(hRo, IOCTL_BTRFSKM_SET_DEVDRV_MODE, &cfg, sizeof(cfg), NULL, 0, &ret, NULL);
+            DWORD errSet = GetLastError();
+            BOOL okUnreg = DeviceIoControl(hRo, IOCTL_BTRFSKM_UNREGISTER, NULL, 0, NULL, 0, &ret, NULL);
+            DWORD errUnreg = GetLastError();
+            BTRFSKM_STATUS_INFO stInfo = { 0 };
+            BOOL okSt = DeviceIoControl(hRo, IOCTL_BTRFSKM_STATUS, NULL, 0, &stInfo, sizeof(stInfo), &ret, NULL);
+            CloseHandle(hRo);
+            if (okSet || errSet != ERROR_ACCESS_DENIED) {
+                fprintf(stderr, "SELFTEST FAIL: RO handle SET_DEVDRV_MODE ok=%d err=%lu\n", okSet, errSet);
+                failures++;
+            }
+            if (okUnreg || errUnreg != ERROR_ACCESS_DENIED) {
+                fprintf(stderr, "SELFTEST FAIL: RO handle UNREGISTER ok=%d err=%lu\n", okUnreg, errUnreg);
+                failures++;
+            }
+            if (!okSt) {
+                fprintf(stderr, "SELFTEST FAIL: RO handle STATUS failed\n");
+                failures++;
+            }
+        }
+    }
+
+    /* 2. Byte-range lock enforcement on both cached/FastIo reads and NO_BUFFERING direct reads */
+    {
+        HANDLE h1 = CreateFileW(seqPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE h2 = CreateFileW(seqPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE h3 = CreateFileW(seqPath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING, NULL);
+        BYTE* buf = (BYTE*)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (h1 == INVALID_HANDLE_VALUE || h2 == INVALID_HANDLE_VALUE || h3 == INVALID_HANDLE_VALUE || !buf) {
+            fprintf(stderr, "SELFTEST FAIL: open seq32m handles err=%lu\n", GetLastError());
+            failures++;
+        } else {
+            DWORD rd = 0;
+            /* Warm cache so h2 hits FastIoRead path */
+            ReadFile(h2, buf, 4096, &rd, NULL);
+
+            OVERLAPPED lockOv;
+            ZeroMemory(&lockOv, sizeof(lockOv));
+            if (!LockFileEx(h1, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 4096, 0, &lockOv)) {
+                fprintf(stderr, "SELFTEST FAIL: LockFileEx failed err=%lu\n", GetLastError());
+                failures++;
+            } else {
+                /* Owner h1 must still read locked range */
+                OVERLAPPED ov;
+                ZeroMemory(&ov, sizeof(ov));
+                if (!ReadFile(h1, buf, 4096, &rd, &ov) || rd != 4096) {
+                    fprintf(stderr, "SELFTEST FAIL: owner h1 read failed err=%lu\n", GetLastError());
+                    failures++;
+                }
+                /* Conflicting cached/FastIo read on h2 must fail with ERROR_LOCK_VIOLATION */
+                ZeroMemory(&ov, sizeof(ov));
+                BOOL ok2 = ReadFile(h2, buf, 4096, &rd, &ov);
+                DWORD err2 = GetLastError();
+                if (ok2 || err2 != ERROR_LOCK_VIOLATION) {
+                    fprintf(stderr, "SELFTEST FAIL: cached h2 read not blocked by lock (ok=%d err=%lu)\n", ok2, err2);
+                    failures++;
+                }
+                /* Conflicting NO_BUFFERING read on h3 must fail with ERROR_LOCK_VIOLATION */
+                ZeroMemory(&ov, sizeof(ov));
+                BOOL ok3 = ReadFile(h3, buf, 4096, &rd, &ov);
+                DWORD err3 = GetLastError();
+                if (ok3 || err3 != ERROR_LOCK_VIOLATION) {
+                    fprintf(stderr, "SELFTEST FAIL: direct h3 read not blocked by lock (ok=%d err=%lu)\n", ok3, err3);
+                    failures++;
+                }
+                /* Non-overlapping range [4096, 8192) on h2 must succeed */
+                ZeroMemory(&ov, sizeof(ov));
+                ov.Offset = 4096;
+                if (!ReadFile(h2, buf, 4096, &rd, &ov) || rd != 4096) {
+                    fprintf(stderr, "SELFTEST FAIL: non-overlapping h2 read failed err=%lu\n", GetLastError());
+                    failures++;
+                }
+                UnlockFileEx(h1, 0, 4096, 0, &lockOv);
+                /* After unlock, [0, 4096) on h2 must succeed again */
+                ZeroMemory(&ov, sizeof(ov));
+                if (!ReadFile(h2, buf, 4096, &rd, &ov) || rd != 4096) {
+                    fprintf(stderr, "SELFTEST FAIL: post-unlock h2 read failed err=%lu\n", GetLastError());
+                    failures++;
+                }
+            }
+        }
+        if (buf) VirtualFree(buf, 0, MEM_RELEASE);
+        if (h1 != INVALID_HANDLE_VALUE) CloseHandle(h1);
+        if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+        if (h3 != INVALID_HANDLE_VALUE) CloseHandle(h3);
+    }
+
+    /* 3. Exclusive FSCTL_LOCK_VOLUME / FSCTL_UNLOCK_VOLUME semantics */
+    {
+        HANDLE hFile = CreateFileW(inlinePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE hVol = CreateFileW(volDev, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (hFile == INVALID_HANDLE_VALUE || hVol == INVALID_HANDLE_VALUE) {
+            fprintf(stderr, "SELFTEST FAIL: open inline/vol for lock test err=%lu\n", GetLastError());
+            failures++;
+        } else {
+            DWORD ret = 0;
+            /* Must fail while hFile is open */
+            BOOL okLockBusy = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
+            DWORD errBusy = GetLastError();
+            if (okLockBusy || errBusy != ERROR_ACCESS_DENIED) {
+                fprintf(stderr, "SELFTEST FAIL: FSCTL_LOCK_VOLUME succeeded while file open (ok=%d err=%lu)\n", okLockBusy, errBusy);
+                failures++;
+            }
+            /* Unlock while unlocked must fail */
+            BOOL okUnlockBad = DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
+            if (okUnlockBad) {
+                fprintf(stderr, "SELFTEST FAIL: FSCTL_UNLOCK_VOLUME succeeded when not locked\n");
+                failures++;
+            }
+            CloseHandle(hFile);
+            hFile = INVALID_HANDLE_VALUE;
+
+            /* Now lock should succeed */
+            BOOL okLock = DeviceIoControl(hVol, FSCTL_LOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL);
+            DWORD errLock = GetLastError();
+            if (!okLock) {
+                fprintf(stderr, "SELFTEST FAIL: FSCTL_LOCK_VOLUME failed when volume idle (err=%lu)\n", errLock);
+                failures++;
+            } else {
+                /* New open while volume is locked must fail with ERROR_ACCESS_DENIED */
+                HANDLE hBlocked = CreateFileW(inlinePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                DWORD errBlk = GetLastError();
+                if (hBlocked != INVALID_HANDLE_VALUE || errBlk != ERROR_ACCESS_DENIED) {
+                    fprintf(stderr, "SELFTEST FAIL: open succeeded during volume lock (h=%p err=%lu)\n", hBlocked, errBlk);
+                    if (hBlocked != INVALID_HANDLE_VALUE) CloseHandle(hBlocked);
+                    failures++;
+                }
+                /* Unlock by owner must succeed */
+                if (!DeviceIoControl(hVol, FSCTL_UNLOCK_VOLUME, NULL, 0, NULL, 0, &ret, NULL)) {
+                    fprintf(stderr, "SELFTEST FAIL: FSCTL_UNLOCK_VOLUME failed err=%lu\n", GetLastError());
+                    failures++;
+                }
+                /* Post-unlock open must succeed */
+                HANDLE hAfter = CreateFileW(inlinePath, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hAfter == INVALID_HANDLE_VALUE) {
+                    fprintf(stderr, "SELFTEST FAIL: post-unlock open failed err=%lu\n", GetLastError());
+                    failures++;
+                } else {
+                    CloseHandle(hAfter);
+                }
+            }
+        }
+        if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
+        if (hVol != INVALID_HANDLE_VALUE) CloseHandle(hVol);
+    }
+
+    /* 4. Streaming directory enumeration completeness (500 files + wildcard + exact match) */
+    {
+        wchar_t patAll[1024], patWc[1024], patExact[1024];
+        JoinPath(patAll, 1024, root, "many/*");
+        JoinPath(patWc, 1024, root, "many/file_049*.txt");
+        JoinPath(patExact, 1024, root, "func/casetest_mixed.txt");
+
+        WIN32_FIND_DATAW fd;
+        int cAll = 0, cWc = 0, cEx = 0;
+        HANDLE hf = FindFirstFileW(patAll, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) cAll++;
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        hf = FindFirstFileW(patWc, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do { cWc++; } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        hf = FindFirstFileW(patExact, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do { cEx++; } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        if (cAll != 500 || cWc != 10 || cEx != 1) {
+            fprintf(stderr, "SELFTEST FAIL: dir stream counts all=%d(want 500) wc=%d(want 10) exact=%d(want 1)\n", cAll, cWc, cEx);
+            failures++;
+        }
+    }
+
+    printf("{\"selftestFailures\":%d}\n", failures);
+    return (failures == 0) ? 0 : 1;
+}
+
 int wmain(int argc, wchar_t** argv) {
     InitTimer();
     if (argc < 2) {
-        fprintf(stderr, "Usage: btrfs_bench <status|unregister|dismount X:|setdevdrv MODE TRUSTED [RESET]|diag|querypvs X:|verify ROOT MANIFEST|bench ROOT LABEL|smallfiles ROOT LABEL [ITERS]|rawbench \\\\.\\PhysicalDriveN OFFSET_MIB>\n");
+        fprintf(stderr, "Usage: btrfs_bench <status|unregister|dismount X:|setdevdrv MODE [RESET]|diag|querypvs X:|verify ROOT MANIFEST|selftest ROOT|bench ROOT LABEL|smallfiles ROOT LABEL [ITERS]|rawbench \\\\.\\PhysicalDriveN OFFSET_MIB>\n");
         return 1;
     }
     if (wcscmp(argv[1], L"status") == 0) {
@@ -935,11 +1134,10 @@ int wmain(int argc, wchar_t** argv) {
     if (wcscmp(argv[1], L"dismount") == 0 && argc >= 3) {
         return CmdDismount(argv[2]);
     }
-    if (wcscmp(argv[1], L"setdevdrv") == 0 && argc >= 4) {
+    if (wcscmp(argv[1], L"setdevdrv") == 0 && argc >= 3) {
         ULONG mode = wcstoul(argv[2], NULL, 10);
-        ULONG trusted = wcstoul(argv[3], NULL, 10);
-        ULONG reset = (argc >= 5) ? wcstoul(argv[4], NULL, 10) : 0;
-        return CmdSetDevDrv(mode, trusted, reset);
+        ULONG reset = (argc >= 4) ? wcstoul(argv[3], NULL, 10) : 0;
+        return CmdSetDevDrv(mode, reset);
     }
     if (wcscmp(argv[1], L"diag") == 0) {
         return CmdDiag();
@@ -949,6 +1147,9 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (wcscmp(argv[1], L"verify") == 0 && argc >= 4) {
         return CmdVerify(argv[2], argv[3]);
+    }
+    if (wcscmp(argv[1], L"selftest") == 0 && argc >= 3) {
+        return CmdSelfTest(argv[2]);
     }
     if (wcscmp(argv[1], L"bench") == 0 && argc >= 4) {
         char label[128] = { 0 };

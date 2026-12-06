@@ -86,8 +86,12 @@ BtrfsQueryDiskGeometry(
             KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
             status = iosb.Status;
         }
-        if (NT_SUCCESS(status) && IsPowerOfTwoUlong(geom.BytesPerSector) &&
-            geom.BytesPerSector >= 512 && geom.BytesPerSector <= 65536) {
+        if (NT_SUCCESS(status)) {
+            if (!IsPowerOfTwoUlong(geom.BytesPerSector) ||
+                geom.BytesPerSector < 512U ||
+                geom.BytesPerSector > 32768U) {
+                return STATUS_UNRECOGNIZED_VOLUME;
+            }
             *BytesPerSector = geom.BytesPerSector;
         }
     }
@@ -295,6 +299,8 @@ static NTSTATUS
 BtrfsParseSuperblockBuffer(
     _In_reads_bytes_(BTRFS_SUPER_SIZE) const UCHAR* Raw,
     _In_  ULONGLONG ExpectedBytenr,
+    _In_  ULONG     DeviceSectorSize,
+    _In_  ULONGLONG DiskSize,
     _Out_ BTRFS_SUPER_BLOCK* OutSb
     )
 {
@@ -321,81 +327,121 @@ BtrfsParseSuperblockBuffer(
     if (sb->NumDevices != 1ULL) {
         return STATUS_NOT_SUPPORTED;
     }
-    if ((sb->IncompatFlags & BTRFS_UNSUPPORTED_INCOMPAT) != 0) {
+    /* Strict allowlist: reject any unknown or unsupported incompat feature bits */
+    if ((sb->IncompatFlags & ~BTRFS_SUPPORTED_INCOMPAT) != 0) {
         return STATUS_NOT_SUPPORTED;
     }
     if (!IsPowerOfTwoUlong(sb->SectorSize) || sb->SectorSize < 512U || sb->SectorSize > 65536U) {
         return STATUS_UNRECOGNIZED_VOLUME;
     }
-    if (!IsPowerOfTwoUlong(sb->NodeSize) || sb->NodeSize < sizeof(BTRFS_HEADER) || sb->NodeSize > 65536U) {
+    if (sb->SectorSize < DeviceSectorSize || (sb->SectorSize % DeviceSectorSize) != 0) {
+        return STATUS_UNRECOGNIZED_VOLUME;
+    }
+    if (!IsPowerOfTwoUlong(sb->NodeSize) ||
+        sb->NodeSize < sizeof(BTRFS_HEADER) ||
+        sb->NodeSize < sb->SectorSize ||
+        sb->NodeSize > 65536U) {
         return STATUS_UNRECOGNIZED_VOLUME;
     }
     if (sb->SysChunkArraySize > sizeof(sb->SysChunkArray)) {
         return STATUS_UNRECOGNIZED_VOLUME;
+    }
+    if (sb->Root == 0ULL || sb->ChunkRoot == 0ULL) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    if (sb->TotalBytes < BTRFS_SUPER_OFFSET_0 + BTRFS_SUPER_SIZE || sb->TotalBytes > DiskSize) {
+        return STATUS_DISK_CORRUPT_ERROR;
     }
 
     RtlCopyMemory(OutSb, sb, sizeof(BTRFS_SUPER_BLOCK));
     return STATUS_SUCCESS;
 }
 
+/*
+ * Heap-only superblock reader: keeps zero 4 KiB BTRFS_SUPER_BLOCK structures
+ * on the kernel stack. Caller frees *OutSb with ExFreePoolWithTag(BTRFS_TAG_BUF).
+ */
 static NTSTATUS
 BtrfsReadBestSuperblock(
-    _In_  PDEVICE_OBJECT     TargetDevice,
-    _In_  ULONG              DeviceSectorSize,
-    _In_  ULONGLONG          DiskSize,
-    _Out_ BTRFS_SUPER_BLOCK* OutSb
+    _In_  PDEVICE_OBJECT      TargetDevice,
+    _In_  ULONG               DeviceSectorSize,
+    _In_  ULONGLONG           DiskSize,
+    _Out_ PBTRFS_SUPER_BLOCK* OutSb
     )
 {
     static const ULONGLONG offsets[2] = { BTRFS_SUPER_OFFSET_0, BTRFS_SUPER_OFFSET_1 };
-    PUCHAR buf;
+    PUCHAR rawBuf = NULL;
+    PBTRFS_SUPER_BLOCK cand = NULL;
+    PBTRFS_SUPER_BLOCK best = NULL;
     BOOLEAN found = FALSE;
-    BTRFS_SUPER_BLOCK best;
     NTSTATUS lastErr = STATUS_UNRECOGNIZED_VOLUME;
     ULONG i;
+
+    *OutSb = NULL;
 
     if (DiskSize < BTRFS_SUPER_OFFSET_0 + BTRFS_SUPER_SIZE) {
         return STATUS_UNRECOGNIZED_VOLUME;
     }
 
-    buf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, BTRFS_SUPER_SIZE, BTRFS_TAG_BUF);
-    if (buf == NULL) {
+    rawBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, BTRFS_SUPER_SIZE, BTRFS_TAG_BUF);
+    cand = (PBTRFS_SUPER_BLOCK)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(BTRFS_SUPER_BLOCK), BTRFS_TAG_BUF);
+    best = (PBTRFS_SUPER_BLOCK)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(BTRFS_SUPER_BLOCK), BTRFS_TAG_BUF);
+    if (rawBuf == NULL || cand == NULL || best == NULL) {
+        if (rawBuf != NULL) ExFreePoolWithTag(rawBuf, BTRFS_TAG_BUF);
+        if (cand != NULL) ExFreePoolWithTag(cand, BTRFS_TAG_BUF);
+        if (best != NULL) ExFreePoolWithTag(best, BTRFS_TAG_BUF);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    RtlZeroMemory(&best, sizeof(best));
     for (i = 0; i < ARRAYSIZE(offsets); i++) {
-        BTRFS_SUPER_BLOCK cand;
         NTSTATUS st;
 
-        if (offsets[i] + BTRFS_SUPER_SIZE > DiskSize) {
+        if (DiskSize < offsets[i] || DiskSize - offsets[i] < BTRFS_SUPER_SIZE) {
             continue;
         }
-        st = BtrfsReadDevice(TargetDevice, DeviceSectorSize, offsets[i], buf, BTRFS_SUPER_SIZE);
+        st = BtrfsReadDevice(TargetDevice, DeviceSectorSize, offsets[i], rawBuf, BTRFS_SUPER_SIZE);
         if (!NT_SUCCESS(st)) {
             lastErr = st;
             continue;
         }
-        st = BtrfsParseSuperblockBuffer(buf, offsets[i], &cand);
+        st = BtrfsParseSuperblockBuffer(rawBuf, offsets[i], DeviceSectorSize, DiskSize, cand);
         if (!NT_SUCCESS(st)) {
             if (st != STATUS_UNRECOGNIZED_VOLUME) {
                 lastErr = st;
             }
             continue;
         }
-        if (!found || cand.Generation > best.Generation) {
-            best = cand;
+        if (!found || cand->Generation > best->Generation) {
+            RtlCopyMemory(best, cand, sizeof(BTRFS_SUPER_BLOCK));
             found = TRUE;
         }
     }
 
-    ExFreePoolWithTag(buf, BTRFS_TAG_BUF);
+    ExFreePoolWithTag(rawBuf, BTRFS_TAG_BUF);
+    ExFreePoolWithTag(cand, BTRFS_TAG_BUF);
 
     if (!found) {
+        ExFreePoolWithTag(best, BTRFS_TAG_BUF);
         return lastErr;
     }
 
     *OutSb = best;
     return STATUS_SUCCESS;
+}
+
+NTSTATUS
+BtrfsProbeSuperblockDevice(
+    _In_ PDEVICE_OBJECT TargetDevice,
+    _In_ ULONG          DeviceSectorSize,
+    _In_ ULONGLONG      DiskSize
+    )
+{
+    PBTRFS_SUPER_BLOCK sb = NULL;
+    NTSTATUS st = BtrfsReadBestSuperblock(TargetDevice, DeviceSectorSize, DiskSize, &sb);
+    if (sb != NULL) {
+        ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
+    }
+    return st;
 }
 
 /* ===================== Chunk Mapping ===================== */
@@ -407,6 +453,12 @@ BtrfsAddChunkEntry(
     )
 {
     ULONG lo = 0, hi = Vcb->ChunkCount;
+    ULONGLONG entryEnd;
+
+    if (Entry->Length == 0 || Entry->Logical > MAXULONGLONG - Entry->Length) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    entryEnd = Entry->Logical + Entry->Length;
 
     while (lo < hi) {
         ULONG mid = lo + (hi - lo) / 2;
@@ -418,13 +470,36 @@ BtrfsAddChunkEntry(
     }
 
     if (lo < Vcb->ChunkCount && Vcb->Chunks[lo].Logical == Entry->Logical) {
+        /* Replacing bootstrap sys_chunk entry: still ensure no overlap with neighbor */
+        if (lo + 1 < Vcb->ChunkCount && entryEnd > Vcb->Chunks[lo + 1].Logical) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
         Vcb->Chunks[lo] = *Entry;
         return STATUS_SUCCESS;
     }
 
+    /* Check overlap with predecessor and successor */
+    if (lo > 0) {
+        const BTRFS_CHUNK_ENTRY* prev = &Vcb->Chunks[lo - 1];
+        if (prev->Logical > MAXULONGLONG - prev->Length || prev->Logical + prev->Length > Entry->Logical) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+    }
+    if (lo < Vcb->ChunkCount && entryEnd > Vcb->Chunks[lo].Logical) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+
+    if (Vcb->ChunkCount >= BTRFS_MAX_CHUNKS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     if (Vcb->ChunkCount == Vcb->ChunkCapacity) {
         ULONG newCap = (Vcb->ChunkCapacity == 0) ? 32U : (Vcb->ChunkCapacity * 2U);
-        PBTRFS_CHUNK_ENTRY newArr = (PBTRFS_CHUNK_ENTRY)ExAllocatePool2(
+        PBTRFS_CHUNK_ENTRY newArr;
+        if (newCap > BTRFS_MAX_CHUNKS) {
+            newCap = BTRFS_MAX_CHUNKS;
+        }
+        newArr = (PBTRFS_CHUNK_ENTRY)ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
             (SIZE_T)newCap * sizeof(BTRFS_CHUNK_ENTRY),
             BTRFS_TAG_CHUNK);
@@ -470,6 +545,9 @@ BtrfsParseAndAddChunkItem(
     }
 
     raw = (const BTRFS_CHUNK_RAW*)Data;
+    if (raw->Length == 0 || Logical > MAXULONGLONG - raw->Length) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
     if (raw->NumStripes == 0 || raw->NumStripes > 2) {
         return STATUS_NOT_SUPPORTED;
     }
@@ -494,6 +572,9 @@ BtrfsParseAndAddChunkItem(
         if (Vcb->DevId != 0 && st->DevId != Vcb->DevId) {
             return STATUS_NOT_SUPPORTED;
         }
+        if (st->Offset > Vcb->DiskSize || raw->Length > Vcb->DiskSize - st->Offset) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
         entry.PhysicalOffsets[i] = st->Offset;
     }
 
@@ -516,7 +597,7 @@ BtrfsLoadSysChunkArray(
         ULONG consumed = 0;
         NTSTATUS st;
 
-        if (pos + sizeof(BTRFS_DISK_KEY) > ArraySize) {
+        if (ArraySize - pos < sizeof(BTRFS_DISK_KEY)) {
             return STATUS_DISK_CORRUPT_ERROR;
         }
         RtlCopyMemory(&key, Array + pos, sizeof(BTRFS_DISK_KEY));
@@ -547,7 +628,7 @@ BtrfsMapLogical(
     ULONGLONG rel;
     ULONG i;
 
-    if (Vcb->ChunkCount == 0 || Length == 0 || Logical + Length < Logical) {
+    if (Vcb->ChunkCount == 0 || Length == 0 || Logical > MAXULONGLONG - Length) {
         return STATUS_DISK_CORRUPT_ERROR;
     }
 
@@ -564,14 +645,21 @@ BtrfsMapLogical(
         return STATUS_DISK_CORRUPT_ERROR;
     }
     c = &Vcb->Chunks[lo - 1];
-    if (Logical < c->Logical || (Logical - c->Logical) + Length > c->Length) {
+    if (Logical < c->Logical) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    rel = Logical - c->Logical;
+    if (rel >= c->Length || Length > c->Length - rel) {
         return STATUS_DISK_CORRUPT_ERROR;
     }
 
-    rel = Logical - c->Logical;
     for (i = 0; i < c->NumStripes && i < 2; i++) {
-        PhysOffsets[i] = c->PhysicalOffsets[i] + rel;
-        if (PhysOffsets[i] + Length > Vcb->DiskSize) {
+        ULONGLONG base = c->PhysicalOffsets[i];
+        if (base > Vcb->DiskSize || rel > Vcb->DiskSize - base) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        PhysOffsets[i] = base + rel;
+        if (Length > Vcb->DiskSize - PhysOffsets[i]) {
             return STATUS_DISK_CORRUPT_ERROR;
         }
     }
@@ -750,7 +838,12 @@ BtrfsPinNode(
             }
         }
         if (victim == NULL) {
-            break; /* All nodes currently pinned; allow temporary overshoot */
+            if (Vcb->NodeCacheCount >= BTRFS_NODE_CACHE_HARD_LIMIT) {
+                BTRFS_RELEASE(&Vcb->NodeCacheResource);
+                ExFreePoolWithTag(rawBuf, BTRFS_TAG_NODE);
+                return STATUS_INSUFFICIENT_RESOURCES;
+            }
+            break; /* All nodes currently pinned; allow bounded overshoot up to hard limit */
         }
         RemoveEntryList(&victim->HashLink);
         RemoveEntryList(&victim->LruLink);
@@ -1176,9 +1269,17 @@ BtrfsAddSubvol(
         }
     }
 
+    if (Vcb->SubvolCount >= BTRFS_MAX_SUBVOLS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     if (Vcb->SubvolCount == Vcb->SubvolCapacity) {
         ULONG newCap = (Vcb->SubvolCapacity == 0) ? 8U : (Vcb->SubvolCapacity * 2U);
-        PBTRFS_SUBVOL_ENTRY newArr = (PBTRFS_SUBVOL_ENTRY)ExAllocatePool2(
+        PBTRFS_SUBVOL_ENTRY newArr;
+        if (newCap > BTRFS_MAX_SUBVOLS) {
+            newCap = BTRFS_MAX_SUBVOLS;
+        }
+        newArr = (PBTRFS_SUBVOL_ENTRY)ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
             (SIZE_T)newCap * sizeof(BTRFS_SUBVOL_ENTRY),
             BTRFS_TAG_VCB);
@@ -1254,7 +1355,7 @@ BtrfsMountParseVolume(
     _Inout_ PBTRFS_VCB Vcb
     )
 {
-    BTRFS_SUPER_BLOCK sb;
+    PBTRFS_SUPER_BLOCK sb = NULL;
     NTSTATUS st;
     ULONG i;
     BTRFS_DISK_KEY minKey, maxKey;
@@ -1276,38 +1377,40 @@ BtrfsMountParseVolume(
         return st;
     }
 
-    Vcb->SectorSize = sb.SectorSize;
-    Vcb->NodeSize = sb.NodeSize;
-    Vcb->TotalBytes = sb.TotalBytes;
-    Vcb->BytesUsed = sb.BytesUsed;
-    Vcb->DevId = sb.DevItem.DevId;
-    Vcb->RootTreeBytenr = sb.Root;
-    Vcb->ChunkTreeBytenr = sb.ChunkRoot;
+    Vcb->SectorSize = sb->SectorSize;
+    Vcb->NodeSize = sb->NodeSize;
+    Vcb->TotalBytes = sb->TotalBytes;
+    Vcb->BytesUsed = sb->BytesUsed;
+    Vcb->DevId = sb->DevItem.DevId;
+    Vcb->RootTreeBytenr = sb->Root;
+    Vcb->ChunkTreeBytenr = sb->ChunkRoot;
+    Vcb->CsumTreeBytenr = 0;
     Vcb->DefaultSubvolId = BTRFS_FS_TREE_OBJECTID;
 
-    RtlCopyMemory(Vcb->Fsid, sb.Fsid, 16);
-    if ((sb.IncompatFlags & BTRFS_INCOMPAT_METADATA_UUID) != 0) {
-        RtlCopyMemory(Vcb->EffectiveMetadataUuid, sb.MetadataUuid, 16);
+    RtlCopyMemory(Vcb->Fsid, sb->Fsid, 16);
+    if ((sb->IncompatFlags & BTRFS_INCOMPAT_METADATA_UUID) != 0) {
+        RtlCopyMemory(Vcb->EffectiveMetadataUuid, sb->MetadataUuid, 16);
     } else {
-        RtlCopyMemory(Vcb->EffectiveMetadataUuid, sb.Fsid, 16);
+        RtlCopyMemory(Vcb->EffectiveMetadataUuid, sb->Fsid, 16);
     }
-    RtlCopyMemory(&Vcb->SerialNumber, sb.Fsid, sizeof(ULONG));
+    RtlCopyMemory(&Vcb->SerialNumber, sb->Fsid, sizeof(ULONG));
 
     /* Decode volume label (NUL-terminated UTF-8 in 256-byte field) */
     labelLen = 0;
-    while (labelLen < sizeof(sb.Label) && sb.Label[labelLen] != '\0') {
+    while (labelLen < sizeof(sb->Label) && sb->Label[labelLen] != '\0') {
         labelLen++;
     }
     if (labelLen > 0) {
-        st = BtrfsUtf8ToUnicode(sb.Label, labelLen, &Vcb->VolumeLabel, BTRFS_TAG_STR);
+        st = BtrfsUtf8ToUnicode(sb->Label, labelLen, &Vcb->VolumeLabel, BTRFS_TAG_STR);
         if (!NT_SUCCESS(st)) {
             RtlInitEmptyUnicodeString(&Vcb->VolumeLabel, NULL, 0);
         }
     }
 
     /* Bootstrap system chunks from superblock */
-    st = BtrfsLoadSysChunkArray(Vcb, sb.SysChunkArray, sb.SysChunkArraySize);
+    st = BtrfsLoadSysChunkArray(Vcb, sb->SysChunkArray, sb->SysChunkArraySize);
     if (!NT_SUCCESS(st)) {
+        ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
         return st;
     }
 
@@ -1321,6 +1424,7 @@ BtrfsMountParseVolume(
 
     st = BtrfsTreeScanRange(Vcb, Vcb->ChunkTreeBytenr, &minKey, &maxKey, BtrfsChunkTreeScanCb, Vcb);
     if (!NT_SUCCESS(st)) {
+        ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
         return st;
     }
 
@@ -1334,7 +1438,14 @@ BtrfsMountParseVolume(
 
     st = BtrfsTreeScanRange(Vcb, Vcb->RootTreeBytenr, &minKey, &maxKey, BtrfsRootTreeScanCb, Vcb);
     if (!NT_SUCCESS(st)) {
+        ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
         return st;
+    }
+
+    /* Require a valid CSUM_TREE root so normal data checksums can never be silently bypassed */
+    if (Vcb->CsumTreeBytenr == 0) {
+        ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
+        return STATUS_DISK_CORRUPT_ERROR;
     }
 
     /* Check default subvolume override in ROOT_TREE_DIR ("default") */
@@ -1342,7 +1453,7 @@ BtrfsMountParseVolume(
         BTRFS_DISK_KEY defKey;
         PUCHAR defData = NULL;
         ULONG defLen = 0;
-        defKey.ObjectId = sb.RootDirObjectId ? sb.RootDirObjectId : BTRFS_ROOT_TREE_DIR_OBJECTID;
+        defKey.ObjectId = sb->RootDirObjectId ? sb->RootDirObjectId : BTRFS_ROOT_TREE_DIR_OBJECTID;
         defKey.Type = BTRFS_DIR_ITEM_KEY;
         defKey.Offset = BtrfsNameHash("default", 7);
         if (NT_SUCCESS(BtrfsTreeSearchExact(Vcb, Vcb->RootTreeBytenr, &defKey, &defData, &defLen))) {
@@ -1364,6 +1475,8 @@ BtrfsMountParseVolume(
         }
     }
 
+    ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
+
     /* Ensure default subvolume exists */
     {
         ULONGLONG rootBytenr = 0, rootDirId = 0;
@@ -1381,15 +1494,14 @@ BtrfsVerifySuperblockStillMatches(
     _In_ PBTRFS_VCB Vcb
     )
 {
-    BTRFS_SUPER_BLOCK sb;
+    PBTRFS_SUPER_BLOCK sb = NULL;
     NTSTATUS st = BtrfsReadBestSuperblock(Vcb->TargetDeviceObject, Vcb->DeviceSectorSize, Vcb->DiskSize, &sb);
-    if (!NT_SUCCESS(st)) {
+    if (!NT_SUCCESS(st) || sb == NULL) {
         return STATUS_WRONG_VOLUME;
     }
-    if (RtlCompareMemory(sb.Fsid, Vcb->Fsid, 16) != 16) {
-        return STATUS_WRONG_VOLUME;
-    }
-    return STATUS_SUCCESS;
+    st = (RtlCompareMemory(sb->Fsid, Vcb->Fsid, 16) == 16) ? STATUS_SUCCESS : STATUS_WRONG_VOLUME;
+    ExFreePoolWithTag(sb, BTRFS_TAG_BUF);
+    return st;
 }
 
 VOID
@@ -1769,77 +1881,15 @@ BtrfsLookupComponentInDir(
     return STATUS_OBJECT_NAME_NOT_FOUND;
 }
 
-typedef struct _DIR_ENUM_COLLECT_CTX {
-    PBTRFS_VCB           Vcb;
-    ULONGLONG            CurSubvolId;
-    PBTRFS_DIR_ENUM_ITEM Items;
-    ULONG                Count;
-    ULONG                Capacity;
-} DIR_ENUM_COLLECT_CTX;
+typedef struct _DIR_STREAM_CTX {
+    PBTRFS_VCB               Vcb;
+    ULONGLONG                CurSubvolId;
+    BTRFS_DIR_ENTRY_CALLBACK Callback;
+    PVOID                    UserContext;
+} DIR_STREAM_CTX;
 
 static NTSTATUS
-BtrfsAppendDirEnumItem(
-    _Inout_ DIR_ENUM_COLLECT_CTX* Ctx,
-    _In_    ULONGLONG             DirIndex,
-    _In_    const BTRFS_DISK_KEY* Loc,
-    _In_    const CHAR*           NameUtf8,
-    _In_    ULONG                 NameLen
-    )
-{
-    ULONGLONG targetSubvol = 0, targetIno = 0;
-    BTRFS_INODE_ITEM inode;
-    UNICODE_STRING uName;
-    PBTRFS_DIR_ENUM_ITEM item;
-    NTSTATUS st;
-
-    ResolveDirEntryTarget(Ctx->Vcb, Ctx->CurSubvolId, Loc, &targetSubvol, &targetIno);
-
-    st = BtrfsReadInode(Ctx->Vcb, targetSubvol, targetIno, &inode);
-    if (!NT_SUCCESS(st)) {
-        RtlZeroMemory(&inode, sizeof(inode));
-    }
-
-    RtlInitEmptyUnicodeString(&uName, NULL, 0);
-    st = BtrfsUtf8ToUnicode(NameUtf8, NameLen, &uName, BTRFS_TAG_DIR);
-    if (!NT_SUCCESS(st)) {
-        return st;
-    }
-
-    if (Ctx->Count == Ctx->Capacity) {
-        ULONG newCap = (Ctx->Capacity == 0) ? 32U : (Ctx->Capacity * 2U);
-        PBTRFS_DIR_ENUM_ITEM newArr = (PBTRFS_DIR_ENUM_ITEM)ExAllocatePool2(
-            POOL_FLAG_NON_PAGED,
-            (SIZE_T)newCap * sizeof(BTRFS_DIR_ENUM_ITEM),
-            BTRFS_TAG_DIR);
-        if (newArr == NULL) {
-            if (uName.Buffer != NULL) ExFreePoolWithTag(uName.Buffer, BTRFS_TAG_DIR);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if (Ctx->Items != NULL) {
-            RtlCopyMemory(newArr, Ctx->Items, (SIZE_T)Ctx->Count * sizeof(BTRFS_DIR_ENUM_ITEM));
-            ExFreePoolWithTag(Ctx->Items, BTRFS_TAG_DIR);
-        }
-        Ctx->Items = newArr;
-        Ctx->Capacity = newCap;
-    }
-
-    item = &Ctx->Items[Ctx->Count++];
-    item->Ino = targetIno;
-    item->SubvolId = targetSubvol;
-    item->DirIndex = DirIndex;
-    item->Size = ((inode.Mode & BTRFS_MODE_TYPE_MASK) == BTRFS_MODE_DIR) ? 0ULL : inode.Size;
-    item->NBytes = inode.NBytes;
-    item->FileAttributes = BtrfsModeToWinAttributes(inode.Mode);
-    item->CreationTime = BtrfsTimespecToFileTime(inode.OTime.Sec ? &inode.OTime : &inode.CTime);
-    item->LastAccessTime = BtrfsTimespecToFileTime(&inode.ATime);
-    item->LastWriteTime = BtrfsTimespecToFileTime(&inode.MTime);
-    item->ChangeTime = BtrfsTimespecToFileTime(&inode.CTime);
-    item->Name = uName;
-    return STATUS_SUCCESS;
-}
-
-static NTSTATUS
-BtrfsDirEnumScanCb(
+BtrfsDirStreamScanCb(
     _In_ const BTRFS_DISK_KEY* Key,
     _In_reads_bytes_(DataLen) const UCHAR* Data,
     _In_ ULONG DataLen,
@@ -1847,21 +1897,75 @@ BtrfsDirEnumScanCb(
     _Out_ PBOOLEAN StopScan
     )
 {
-    DIR_ENUM_COLLECT_CTX* ctx = (DIR_ENUM_COLLECT_CTX*)Context;
+    DIR_STREAM_CTX* ctx = (DIR_STREAM_CTX*)Context;
     ULONG pos = 0;
 
     *StopScan = FALSE;
     while (pos + sizeof(BTRFS_DIR_ITEM) <= DataLen) {
         const BTRFS_DIR_ITEM* di = (const BTRFS_DIR_ITEM*)(Data + pos);
-        ULONG end = pos + sizeof(BTRFS_DIR_ITEM) + di->NameLen + di->DataLen;
+        ULONG end = pos + sizeof(BTRFS_DIR_ITEM) + (ULONG)di->NameLen + (ULONG)di->DataLen;
+        ULONGLONG targetSubvol = 0, targetIno = 0;
+        BTRFS_INODE_ITEM inode;
+        WCHAR stackName[260];
+        PWCHAR nameBuf = stackName;
+        BOOLEAN heapName = FALSE;
+        ULONG outBytes = 0;
+        BTRFS_DIR_ENUM_ITEM item;
         NTSTATUS st;
-        if (end > DataLen) {
-            break;
+
+        if (end > DataLen || end < pos) {
+            return STATUS_DISK_CORRUPT_ERROR;
         }
-        st = BtrfsAppendDirEnumItem(
-            ctx, Key->Offset, &di->Location,
-            (const CHAR*)(Data + pos + sizeof(BTRFS_DIR_ITEM)), di->NameLen);
+
+        ResolveDirEntryTarget(ctx->Vcb, ctx->CurSubvolId, &di->Location, &targetSubvol, &targetIno);
+
+        st = BtrfsReadInode(ctx->Vcb, targetSubvol, targetIno, &inode);
         if (!NT_SUCCESS(st)) {
+            RtlZeroMemory(&inode, sizeof(inode));
+        }
+
+        if (di->NameLen > 0) {
+            const CHAR* nameUtf8 = (const CHAR*)(Data + pos + sizeof(BTRFS_DIR_ITEM));
+            st = RtlUTF8ToUnicodeN(stackName, (sizeof(stackName) - sizeof(WCHAR)), &outBytes, nameUtf8, di->NameLen);
+            if (st == STATUS_BUFFER_TOO_SMALL) {
+                UNICODE_STRING heapStr;
+                st = BtrfsUtf8ToUnicode(nameUtf8, di->NameLen, &heapStr, BTRFS_TAG_DIR);
+                if (!NT_SUCCESS(st)) {
+                    return st;
+                }
+                nameBuf = heapStr.Buffer;
+                outBytes = heapStr.Length;
+                heapName = TRUE;
+            } else if (!NT_SUCCESS(st) && st != STATUS_SOME_NOT_MAPPED) {
+                return st;
+            } else {
+                stackName[outBytes / sizeof(WCHAR)] = L'\0';
+            }
+        } else {
+            stackName[0] = L'\0';
+            outBytes = 0;
+        }
+
+        RtlZeroMemory(&item, sizeof(item));
+        item.Ino = targetIno;
+        item.SubvolId = targetSubvol;
+        item.DirIndex = Key->Offset;
+        item.Size = ((inode.Mode & BTRFS_MODE_TYPE_MASK) == BTRFS_MODE_DIR) ? 0ULL : inode.Size;
+        item.NBytes = inode.NBytes;
+        item.FileAttributes = BtrfsModeToWinAttributes(inode.Mode);
+        item.CreationTime = BtrfsTimespecToFileTime(inode.OTime.Sec ? &inode.OTime : &inode.CTime);
+        item.LastAccessTime = BtrfsTimespecToFileTime(&inode.ATime);
+        item.LastWriteTime = BtrfsTimespecToFileTime(&inode.MTime);
+        item.ChangeTime = BtrfsTimespecToFileTime(&inode.CTime);
+        item.Name.Buffer = nameBuf;
+        item.Name.Length = (USHORT)outBytes;
+        item.Name.MaximumLength = (USHORT)(outBytes + sizeof(WCHAR));
+
+        st = ctx->Callback(&item, ctx->UserContext, StopScan);
+        if (heapName && nameBuf != NULL) {
+            ExFreePoolWithTag(nameBuf, BTRFS_TAG_DIR);
+        }
+        if (!NT_SUCCESS(st) || *StopScan) {
             return st;
         }
         pos = end;
@@ -1870,78 +1974,20 @@ BtrfsDirEnumScanCb(
 }
 
 NTSTATUS
-BtrfsEnumerateDirectory(
-    _In_  PBTRFS_VCB            Vcb,
-    _In_  PBTRFS_FCB            DirFcb,
-    _In_opt_ PCUNICODE_STRING   ExactNameOpt,
-    _Out_ PBTRFS_DIR_ENUM_ITEM* OutItems,
-    _Out_ PULONG                OutCount
+BtrfsStreamDirectoryEntries(
+    _In_     PBTRFS_VCB               Vcb,
+    _In_     PBTRFS_FCB               DirFcb,
+    _In_     ULONGLONG                StartDirIndex,
+    _In_     BTRFS_DIR_ENTRY_CALLBACK Callback,
+    _In_opt_ PVOID                    Context
     )
 {
     ULONGLONG rootBytenr = 0, rootDirId = 0;
-    DIR_ENUM_COLLECT_CTX ctx;
+    DIR_STREAM_CTX ctx;
+    BTRFS_DISK_KEY minKey, maxKey;
     NTSTATUS st;
 
-    *OutItems = NULL;
-    *OutCount = 0;
-
     if (DirFcb->Ino == BTRFS_EMPTY_SUBVOL_DIR_OBJECTID) {
-        return STATUS_SUCCESS;
-    }
-
-    /* Single exact entry optimization when search pattern has no wildcards */
-    if (ExactNameOpt != NULL && ExactNameOpt->Length > 0) {
-        ULONGLONG childSubvol = 0, childIno = 0;
-        UNICODE_STRING actualName;
-        BTRFS_INODE_ITEM inode;
-        PBTRFS_DIR_ENUM_ITEM single;
-
-        RtlInitEmptyUnicodeString(&actualName, NULL, 0);
-        st = BtrfsLookupComponentInDir(Vcb, DirFcb->SubvolId, DirFcb->Ino, ExactNameOpt, &childSubvol, &childIno, &actualName);
-        if (st == STATUS_OBJECT_NAME_NOT_FOUND) {
-            return STATUS_SUCCESS;
-        }
-        if (!NT_SUCCESS(st)) {
-            return st;
-        }
-        st = BtrfsReadInode(Vcb, childSubvol, childIno, &inode);
-        if (!NT_SUCCESS(st)) {
-            if (actualName.Buffer != NULL) ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
-            return st;
-        }
-
-        single = (PBTRFS_DIR_ENUM_ITEM)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(BTRFS_DIR_ENUM_ITEM), BTRFS_TAG_DIR);
-        if (single == NULL) {
-            if (actualName.Buffer != NULL) ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        single->Ino = childIno;
-        single->SubvolId = childSubvol;
-        single->DirIndex = 2;
-        single->Size = ((inode.Mode & BTRFS_MODE_TYPE_MASK) == BTRFS_MODE_DIR) ? 0ULL : inode.Size;
-        single->NBytes = inode.NBytes;
-        single->FileAttributes = BtrfsModeToWinAttributes(inode.Mode);
-        single->CreationTime = BtrfsTimespecToFileTime(inode.OTime.Sec ? &inode.OTime : &inode.CTime);
-        single->LastAccessTime = BtrfsTimespecToFileTime(&inode.ATime);
-        single->LastWriteTime = BtrfsTimespecToFileTime(&inode.MTime);
-        single->ChangeTime = BtrfsTimespecToFileTime(&inode.CTime);
-        /* Re-copy name under BTRFS_TAG_DIR for consistent free tag */
-        if (actualName.Length > 0 && actualName.Buffer != NULL) {
-            PWCHAR copy = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, actualName.Length + sizeof(WCHAR), BTRFS_TAG_DIR);
-            if (copy == NULL) {
-                ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
-                ExFreePoolWithTag(single, BTRFS_TAG_DIR);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            RtlCopyMemory(copy, actualName.Buffer, actualName.Length);
-            copy[actualName.Length / sizeof(WCHAR)] = L'\0';
-            single->Name.Buffer = copy;
-            single->Name.Length = actualName.Length;
-            single->Name.MaximumLength = actualName.Length + sizeof(WCHAR);
-            ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
-        }
-        *OutItems = single;
-        *OutCount = 1;
         return STATUS_SUCCESS;
     }
 
@@ -1950,45 +1996,30 @@ BtrfsEnumerateDirectory(
         return st;
     }
 
-    RtlZeroMemory(&ctx, sizeof(ctx));
     ctx.Vcb = Vcb;
     ctx.CurSubvolId = DirFcb->SubvolId;
+    ctx.Callback = Callback;
+    ctx.UserContext = Context;
 
-    {
-        BTRFS_DISK_KEY minKey, maxKey;
-        minKey.ObjectId = DirFcb->Ino;
-        minKey.Type = BTRFS_DIR_INDEX_KEY;
-        minKey.Offset = 0;
-        maxKey.ObjectId = DirFcb->Ino;
-        maxKey.Type = BTRFS_DIR_INDEX_KEY;
-        maxKey.Offset = MAXULONGLONG;
+    minKey.ObjectId = DirFcb->Ino;
+    minKey.Type = BTRFS_DIR_INDEX_KEY;
+    minKey.Offset = StartDirIndex;
+    maxKey.ObjectId = DirFcb->Ino;
+    maxKey.Type = BTRFS_DIR_INDEX_KEY;
+    maxKey.Offset = MAXULONGLONG;
 
-        st = BtrfsTreeScanRange(Vcb, rootBytenr, &minKey, &maxKey, BtrfsDirEnumScanCb, &ctx);
-        if (!NT_SUCCESS(st)) {
-            ULONG i;
-            for (i = 0; i < ctx.Count; i++) {
-                if (ctx.Items[i].Name.Buffer != NULL) {
-                    ExFreePoolWithTag(ctx.Items[i].Name.Buffer, BTRFS_TAG_DIR);
-                }
-            }
-            if (ctx.Items != NULL) {
-                ExFreePoolWithTag(ctx.Items, BTRFS_TAG_DIR);
-            }
-            return st;
-        }
-    }
-
-    *OutItems = ctx.Items;
-    *OutCount = ctx.Count;
-    return STATUS_SUCCESS;
+    return BtrfsTreeScanRange(Vcb, rootBytenr, &minKey, &maxKey, BtrfsDirStreamScanCb, &ctx);
 }
 
 /* ===================== File Extent Loading & Verified Reads ===================== */
 
 typedef struct _EXTENT_COLLECT_CTX {
+    PBTRFS_VCB           Vcb;
     PBTRFS_CACHED_EXTENT Items;
     ULONG                Count;
     ULONG                Capacity;
+    BOOLEAN              HasPrev;
+    ULONGLONG            LastEnd;
 } EXTENT_COLLECT_CTX;
 
 static NTSTATUS
@@ -2003,6 +2034,12 @@ BtrfsExtentScanCb(
     EXTENT_COLLECT_CTX* ctx = (EXTENT_COLLECT_CTX*)Context;
     const BTRFS_FILE_EXTENT_HEAD* head;
     PBTRFS_CACHED_EXTENT ext;
+    ULONGLONG sectorMask = (ULONGLONG)ctx->Vcb->SectorSize - 1ULL;
+    ULONGLONG extNumBytes = 0;
+    ULONGLONG diskBytenr = 0;
+    ULONGLONG diskNumBytes = 0;
+    ULONGLONG extOffset = 0;
+    ULONG inlineLen = 0;
 
     *StopScan = FALSE;
     if (DataLen < sizeof(BTRFS_FILE_EXTENT_HEAD)) {
@@ -2010,9 +2047,81 @@ BtrfsExtentScanCb(
     }
     head = (const BTRFS_FILE_EXTENT_HEAD*)Data;
 
+    if (head->Type == BTRFS_FILE_EXTENT_INLINE) {
+        inlineLen = DataLen - sizeof(BTRFS_FILE_EXTENT_HEAD);
+        if (Key->Offset != 0ULL || ctx->HasPrev) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if (head->RamBytes > ctx->Vcb->NodeSize || inlineLen > ctx->Vcb->NodeSize) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if (head->Compression == BTRFS_COMPRESS_NONE && inlineLen > head->RamBytes) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        extNumBytes = head->RamBytes;
+    } else if (head->Type == BTRFS_FILE_EXTENT_REG || head->Type == BTRFS_FILE_EXTENT_PREALLOC) {
+        const BTRFS_FILE_EXTENT_REG_ITEM* reg;
+        if (DataLen < sizeof(BTRFS_FILE_EXTENT_REG_ITEM)) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        reg = (const BTRFS_FILE_EXTENT_REG_ITEM*)Data;
+        diskBytenr = reg->DiskBytenr;
+        diskNumBytes = reg->DiskNumBytes;
+        extOffset = reg->Offset;
+        extNumBytes = reg->NumBytes;
+
+        if (extNumBytes == 0ULL) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if ((Key->Offset & sectorMask) != 0ULL || (extNumBytes & sectorMask) != 0ULL) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if (diskBytenr == 0ULL) {
+            /* Explicit sparse hole extent */
+            if (diskNumBytes != 0ULL || extOffset != 0ULL) {
+                return STATUS_DISK_CORRUPT_ERROR;
+            }
+        } else {
+            if (diskNumBytes == 0ULL) {
+                return STATUS_DISK_CORRUPT_ERROR;
+            }
+            if ((diskBytenr & sectorMask) != 0ULL ||
+                (diskNumBytes & sectorMask) != 0ULL ||
+                (extOffset & sectorMask) != 0ULL) {
+                return STATUS_DISK_CORRUPT_ERROR;
+            }
+            if (diskBytenr > MAXULONGLONG - diskNumBytes) {
+                return STATUS_DISK_CORRUPT_ERROR;
+            }
+            if (head->Compression == BTRFS_COMPRESS_NONE) {
+                if (extOffset > diskNumBytes || extNumBytes > diskNumBytes - extOffset) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+            }
+        }
+    } else {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+
+    /* Validate strictly monotonic non-overlapping logical file offset range */
+    if (Key->Offset > MAXULONGLONG - extNumBytes) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    if (ctx->HasPrev && Key->Offset < ctx->LastEnd) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+
+    if (ctx->Count >= BTRFS_MAX_FILE_EXTENTS) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
     if (ctx->Count == ctx->Capacity) {
         ULONG newCap = (ctx->Capacity == 0) ? 8U : (ctx->Capacity * 2U);
-        PBTRFS_CACHED_EXTENT newArr = (PBTRFS_CACHED_EXTENT)ExAllocatePool2(
+        PBTRFS_CACHED_EXTENT newArr;
+        if (newCap > BTRFS_MAX_FILE_EXTENTS) {
+            newCap = BTRFS_MAX_FILE_EXTENTS;
+        }
+        newArr = (PBTRFS_CACHED_EXTENT)ExAllocatePool2(
             POOL_FLAG_NON_PAGED,
             (SIZE_T)newCap * sizeof(BTRFS_CACHED_EXTENT),
             BTRFS_TAG_EXTENT);
@@ -2030,35 +2139,25 @@ BtrfsExtentScanCb(
     ext = &ctx->Items[ctx->Count];
     RtlZeroMemory(ext, sizeof(*ext));
     ext->FileOffset = Key->Offset;
+    ext->NumBytes = extNumBytes;
     ext->RamBytes = head->RamBytes;
     ext->Type = head->Type;
     ext->Compression = head->Compression;
+    ext->DiskBytenr = diskBytenr;
+    ext->DiskNumBytes = diskNumBytes;
+    ext->ExtentOffset = extOffset;
+    ext->InlineDataLen = inlineLen;
 
-    if (head->Type == BTRFS_FILE_EXTENT_INLINE) {
-        ULONG inlineLen = DataLen - sizeof(BTRFS_FILE_EXTENT_HEAD);
-        ext->NumBytes = head->RamBytes;
-        ext->InlineDataLen = inlineLen;
-        if (inlineLen > 0) {
-            ext->InlineData = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, inlineLen, BTRFS_TAG_EXTENT);
-            if (ext->InlineData == NULL) {
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            RtlCopyMemory(ext->InlineData, Data + sizeof(BTRFS_FILE_EXTENT_HEAD), inlineLen);
+    if (head->Type == BTRFS_FILE_EXTENT_INLINE && inlineLen > 0) {
+        ext->InlineData = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, inlineLen, BTRFS_TAG_EXTENT);
+        if (ext->InlineData == NULL) {
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
-    } else if (head->Type == BTRFS_FILE_EXTENT_REG || head->Type == BTRFS_FILE_EXTENT_PREALLOC) {
-        const BTRFS_FILE_EXTENT_REG_ITEM* reg;
-        if (DataLen < sizeof(BTRFS_FILE_EXTENT_REG_ITEM)) {
-            return STATUS_DISK_CORRUPT_ERROR;
-        }
-        reg = (const BTRFS_FILE_EXTENT_REG_ITEM*)Data;
-        ext->DiskBytenr = reg->DiskBytenr;
-        ext->DiskNumBytes = reg->DiskNumBytes;
-        ext->ExtentOffset = reg->Offset;
-        ext->NumBytes = reg->NumBytes;
-    } else {
-        return STATUS_DISK_CORRUPT_ERROR;
+        RtlCopyMemory(ext->InlineData, Data + sizeof(BTRFS_FILE_EXTENT_HEAD), inlineLen);
     }
 
+    ctx->HasPrev = TRUE;
+    ctx->LastEnd = Key->Offset + extNumBytes;
     ctx->Count++;
     return STATUS_SUCCESS;
 }
@@ -2091,6 +2190,7 @@ BtrfsLoadFileExtents(
     }
 
     RtlZeroMemory(&ctx, sizeof(ctx));
+    ctx.Vcb = Vcb;
     minKey.ObjectId = Fcb->Ino;
     minKey.Type = BTRFS_EXTENT_DATA_KEY;
     minKey.Offset = 0;
@@ -2140,6 +2240,7 @@ BtrfsFillCsumsFromItem(
 {
     ULONGLONG itemStart;
     ULONGLONG itemSectors;
+    ULONGLONG itemBytes;
     ULONGLONG itemEnd;
     ULONGLONG ovStart;
     ULONGLONG ovEnd;
@@ -2150,7 +2251,14 @@ BtrfsFillCsumsFromItem(
     }
     itemStart = Key->Offset;
     itemSectors = DataLen / sizeof(ULONG);
-    itemEnd = itemStart + itemSectors * Ctx->SectorSize;
+    if (itemSectors == 0 || itemSectors > MAXULONGLONG / Ctx->SectorSize) {
+        return;
+    }
+    itemBytes = itemSectors * Ctx->SectorSize;
+    if (itemStart > MAXULONGLONG - itemBytes) {
+        return;
+    }
+    itemEnd = itemStart + itemBytes;
     if (itemEnd <= Ctx->LogicalStart || itemStart >= Ctx->EndAddr) {
         return;
     }
@@ -2161,7 +2269,7 @@ BtrfsFillCsumsFromItem(
     for (addr = ovStart; addr < ovEnd; addr += Ctx->SectorSize) {
         ULONG srcIdx = (ULONG)((addr - itemStart) / Ctx->SectorSize);
         ULONG dstIdx = (ULONG)((addr - Ctx->LogicalStart) / Ctx->SectorSize);
-        if (dstIdx < Ctx->NumSectors) {
+        if (dstIdx < Ctx->NumSectors && ((SIZE_T)srcIdx + 1) * sizeof(ULONG) <= DataLen) {
             RtlCopyMemory(&Ctx->OutCsums[dstIdx], Data + (SIZE_T)srcIdx * sizeof(ULONG), sizeof(ULONG));
             Ctx->Filled[dstIdx] = TRUE;
         }
@@ -2194,7 +2302,7 @@ BtrfsReadLogicalVerified(
     ULONGLONG phys[2] = { 0, 0 };
     ULONG stripes = 0;
     ULONG sectorSize = Vcb->SectorSize;
-    ULONG numSectors = AlignedLen / sectorSize;
+    ULONG numSectors;
     ULONG stackCsums[64];
     BOOLEAN stackFilled[64];
     PULONG expectedCsums = NULL;
@@ -2203,16 +2311,29 @@ BtrfsReadLogicalVerified(
     NTSTATUS st;
     ULONG i;
 
+    if (sectorSize == 0 || AlignedLen == 0 || (AlignedLen % sectorSize) != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (AlignedLogical > MAXULONGLONG - AlignedLen) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    numSectors = AlignedLen / sectorSize;
+
     st = BtrfsMapLogical(Vcb, AlignedLogical, AlignedLen, phys, &stripes);
     if (!NT_SUCCESS(st)) {
         return st;
     }
 
-    if (VerifyCsum && Vcb->CsumTreeBytenr != 0 && numSectors > 0) {
+    if (VerifyCsum && numSectors > 0) {
         CSUM_FILL_CTX ctx;
         BTRFS_DISK_KEY target, prevKey;
         PUCHAR prevData = NULL;
         ULONG prevLen = 0;
+
+        /* Never downgrade checksum-required reads to unverified if CSUM_TREE is missing */
+        if (Vcb->CsumTreeBytenr == 0) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
 
         if (numSectors <= ARRAYSIZE(stackCsums)) {
             expectedCsums = stackCsums;
@@ -2332,6 +2453,7 @@ BtrfsReadFileData(
     )
 {
     ULONGLONG fileSize = Fcb->Inode.Size;
+    ULONGLONG avail;
     ULONG toRead;
     ULONGLONG endOff;
     ULONGLONG covered;
@@ -2348,9 +2470,10 @@ BtrfsReadFileData(
         return STATUS_END_OF_FILE;
     }
 
-    toRead = Length;
-    if ((ULONGLONG)toRead > fileSize - FileOffset) {
-        toRead = (ULONG)(fileSize - FileOffset);
+    avail = fileSize - FileOffset;
+    toRead = ((ULONGLONG)Length < avail) ? Length : (ULONG)avail;
+    if (FileOffset > MAXULONGLONG - toRead) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     st = BtrfsLoadFileExtents(Vcb, Fcb);
@@ -2373,7 +2496,11 @@ BtrfsReadFileData(
     hi = Fcb->ExtentCount;
     while (lo < hi) {
         ULONG mid = lo + (hi - lo) / 2;
-        if (Fcb->Extents[mid].FileOffset + Fcb->Extents[mid].NumBytes <= FileOffset) {
+        const BTRFS_CACHED_EXTENT* m = &Fcb->Extents[mid];
+        if (m->FileOffset > MAXULONGLONG - m->NumBytes) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if (m->FileOffset + m->NumBytes <= FileOffset) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -2383,10 +2510,15 @@ BtrfsReadFileData(
     for (idx = lo; idx < Fcb->ExtentCount; idx++) {
         const BTRFS_CACHED_EXTENT* fe = &Fcb->Extents[idx];
         ULONGLONG extStart = fe->FileOffset;
-        ULONGLONG extEnd = fe->FileOffset + fe->NumBytes;
+        ULONGLONG extEnd;
         ULONGLONG ovStart, ovEnd;
         ULONG dstOff, ovLen;
         ULONGLONG inExtOff;
+
+        if (extStart > MAXULONGLONG - fe->NumBytes) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        extEnd = extStart + fe->NumBytes;
 
         if (extStart >= endOff) {
             break;
@@ -2398,13 +2530,29 @@ BtrfsReadFileData(
         ovStart = (extStart > FileOffset) ? extStart : FileOffset;
         ovEnd = (extEnd < endOff) ? extEnd : endOff;
 
+        /* Strict checked bounds verification against destination span [0, toRead) */
+        if (ovEnd <= ovStart || ovStart < FileOffset || ovEnd > endOff) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        if (ovStart < covered) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+
         /* Zero any sparse NO_HOLES gap before this extent */
         if (ovStart > covered) {
-            RtlZeroMemory(Buffer + (ULONG)(covered - FileOffset), (ULONG)(ovStart - covered));
+            ULONG gapOff = (ULONG)(covered - FileOffset);
+            ULONG gapLen = (ULONG)(ovStart - covered);
+            if (gapOff > toRead || gapLen > toRead - gapOff) {
+                return STATUS_DISK_CORRUPT_ERROR;
+            }
+            RtlZeroMemory(Buffer + gapOff, gapLen);
         }
 
         dstOff = (ULONG)(ovStart - FileOffset);
         ovLen = (ULONG)(ovEnd - ovStart);
+        if (dstOff > toRead || ovLen > toRead - dstOff) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
         inExtOff = ovStart - extStart;
 
         if (fe->Type == BTRFS_FILE_EXTENT_PREALLOC) {
@@ -2420,8 +2568,8 @@ BtrfsReadFileData(
         if (fe->Type == BTRFS_FILE_EXTENT_INLINE) {
             ULONG copyLen = 0;
             if (fe->InlineData != NULL && inExtOff < fe->InlineDataLen) {
-                ULONG avail = fe->InlineDataLen - (ULONG)inExtOff;
-                copyLen = (ovLen < avail) ? ovLen : avail;
+                ULONG availInline = fe->InlineDataLen - (ULONG)inExtOff;
+                copyLen = (ovLen < availInline) ? ovLen : availInline;
                 RtlCopyMemory(Buffer + dstOff, fe->InlineData + (ULONG)inExtOff, copyLen);
             }
             if (copyLen < ovLen) {
@@ -2429,11 +2577,7 @@ BtrfsReadFileData(
             }
         } else if (fe->Type == BTRFS_FILE_EXTENT_REG) {
             ULONG sectorSize = Vcb->SectorSize;
-            ULONGLONG logicalStart;
-            ULONGLONG logicalEnd;
-            ULONGLONG alignedStart;
-            ULONGLONG alignedEnd;
-            ULONG alignedLen;
+            ULONG done = 0;
 
             if (fe->DiskBytenr == 0) {
                 RtlZeroMemory(Buffer + dstOff, ovLen);
@@ -2441,41 +2585,96 @@ BtrfsReadFileData(
                 continue;
             }
 
-            logicalStart = fe->DiskBytenr + fe->ExtentOffset + inExtOff;
-            logicalEnd = logicalStart + ovLen;
-            alignedStart = logicalStart & ~((ULONGLONG)sectorSize - 1ULL);
-            alignedEnd = (logicalEnd + sectorSize - 1ULL) & ~((ULONGLONG)sectorSize - 1ULL);
-            alignedLen = (ULONG)(alignedEnd - alignedStart);
+            /* Bounded slice loop prevents 32-bit truncation and unbounded temp pool allocations */
+            while (done < ovLen) {
+                ULONG sliceLen = ovLen - done;
+                ULONGLONG curInExt = inExtOff + done;
+                ULONGLONG extRel;
+                ULONGLONG logicalStart;
+                ULONGLONG logicalEnd;
+                ULONGLONG alignedStart;
+                ULONGLONG alignedEnd;
+                ULONGLONG alignedSpan;
+                ULONG alignedLen;
 
-            if (logicalStart == alignedStart && ovLen == alignedLen) {
-                /* Sector-aligned fast path directly into caller buffer */
-                st = BtrfsReadLogicalVerified(Vcb, alignedStart, Buffer + dstOff, alignedLen, verifyCsum);
-                if (!NT_SUCCESS(st)) {
-                    return st;
+                if (sliceLen > BTRFS_MAX_READ_CHUNK_BYTES) {
+                    sliceLen = BTRFS_MAX_READ_CHUNK_BYTES;
                 }
-            } else {
-                PUCHAR tmp = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, alignedLen, BTRFS_TAG_BUF);
-                if (tmp == NULL) {
-                    return STATUS_INSUFFICIENT_RESOURCES;
+                if (curInExt > fe->NumBytes || sliceLen > fe->NumBytes - curInExt) {
+                    return STATUS_DISK_CORRUPT_ERROR;
                 }
-                st = BtrfsReadLogicalVerified(Vcb, alignedStart, tmp, alignedLen, verifyCsum);
-                if (NT_SUCCESS(st)) {
-                    RtlCopyMemory(Buffer + dstOff, tmp + (ULONG)(logicalStart - alignedStart), ovLen);
+                if (fe->ExtentOffset > MAXULONGLONG - curInExt) {
+                    return STATUS_DISK_CORRUPT_ERROR;
                 }
-                ExFreePoolWithTag(tmp, BTRFS_TAG_BUF);
-                if (!NT_SUCCESS(st)) {
-                    return st;
+                extRel = fe->ExtentOffset + curInExt;
+                if (extRel > fe->DiskNumBytes || sliceLen > fe->DiskNumBytes - extRel) {
+                    return STATUS_DISK_CORRUPT_ERROR;
                 }
+                if (fe->DiskBytenr > MAXULONGLONG - extRel) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+                logicalStart = fe->DiskBytenr + extRel;
+                if (logicalStart > MAXULONGLONG - sliceLen) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+                logicalEnd = logicalStart + sliceLen;
+                if (logicalEnd > MAXULONGLONG - ((ULONGLONG)sectorSize - 1ULL)) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+
+                alignedStart = logicalStart & ~((ULONGLONG)sectorSize - 1ULL);
+                alignedEnd = (logicalEnd + ((ULONGLONG)sectorSize - 1ULL)) & ~((ULONGLONG)sectorSize - 1ULL);
+                if (alignedEnd <= alignedStart) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+                alignedSpan = alignedEnd - alignedStart;
+                if (alignedSpan > (ULONGLONG)BTRFS_MAX_READ_CHUNK_BYTES + 2ULL * sectorSize) {
+                    return STATUS_DISK_CORRUPT_ERROR;
+                }
+                alignedLen = (ULONG)alignedSpan;
+
+                if (logicalStart == alignedStart && sliceLen == alignedLen) {
+                    /* Sector-aligned fast path directly into caller buffer */
+                    st = BtrfsReadLogicalVerified(Vcb, alignedStart, Buffer + dstOff + done, alignedLen, verifyCsum);
+                    if (!NT_SUCCESS(st)) {
+                        return st;
+                    }
+                } else {
+                    ULONG lead = (ULONG)(logicalStart - alignedStart);
+                    PUCHAR tmp;
+                    if (lead > alignedLen || sliceLen > alignedLen - lead) {
+                        return STATUS_DISK_CORRUPT_ERROR;
+                    }
+                    tmp = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, alignedLen, BTRFS_TAG_BUF);
+                    if (tmp == NULL) {
+                        return STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    st = BtrfsReadLogicalVerified(Vcb, alignedStart, tmp, alignedLen, verifyCsum);
+                    if (NT_SUCCESS(st)) {
+                        RtlCopyMemory(Buffer + dstOff + done, tmp + lead, sliceLen);
+                    }
+                    ExFreePoolWithTag(tmp, BTRFS_TAG_BUF);
+                    if (!NT_SUCCESS(st)) {
+                        return st;
+                    }
+                }
+
+                done += sliceLen;
             }
+        } else {
+            return STATUS_DISK_CORRUPT_ERROR;
         }
 
-        if (ovEnd > covered) {
-            covered = ovEnd;
-        }
+        covered = ovEnd;
     }
 
     if (covered < endOff) {
-        RtlZeroMemory(Buffer + (ULONG)(covered - FileOffset), (ULONG)(endOff - covered));
+        ULONG tailOff = (ULONG)(covered - FileOffset);
+        ULONG tailLen = (ULONG)(endOff - covered);
+        if (tailOff > toRead || tailLen > toRead - tailOff) {
+            return STATUS_DISK_CORRUPT_ERROR;
+        }
+        RtlZeroMemory(Buffer + tailOff, tailLen);
     }
 
     *BytesRead = toRead;

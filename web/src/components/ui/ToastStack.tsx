@@ -1,8 +1,10 @@
-import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { AlertCircle, AlertTriangle, CheckCircle2, Info, X } from "lucide-react";
+
+export type ToastTone = "ok" | "warn" | "error" | "info";
 
 export interface ToastItem {
   id: string;
-  tone: "ok" | "error" | "info";
+  tone: ToastTone;
   title: string;
   detail?: string;
 }
@@ -17,19 +19,29 @@ export function ToastStack({
   if (toasts.length === 0) return null;
 
   return (
-    <div className="fixed bottom-14 right-5 z-50 flex flex-col gap-2 w-88 max-w-[calc(100vw-2rem)] pointer-events-none">
+    <div className="fixed bottom-14 right-5 z-50 flex flex-col gap-2 w-96 max-w-[calc(100vw-2rem)] pointer-events-none">
       {toasts.map((t) => {
         const Icon =
-          t.tone === "ok" ? CheckCircle2 : t.tone === "error" ? AlertCircle : Info;
+          t.tone === "ok"
+            ? CheckCircle2
+            : t.tone === "warn"
+              ? AlertTriangle
+              : t.tone === "error"
+                ? AlertCircle
+                : Info;
         const accentColor =
           t.tone === "ok"
             ? "var(--status-ok)"
-            : t.tone === "error"
-              ? "var(--status-danger)"
-              : "var(--accent-primary)";
+            : t.tone === "warn"
+              ? "var(--status-warn)"
+              : t.tone === "error"
+                ? "var(--status-danger)"
+                : "var(--accent-primary)";
         return (
           <div
             key={t.id}
+            data-toast-tone={t.tone}
+            role={t.tone === "error" || t.tone === "warn" ? "alert" : "status"}
             className="pointer-events-auto surface-card rounded-lg p-3 flex items-start gap-2.5 animate-panel-reveal"
             style={{ borderLeft: `3px solid ${accentColor}` }}
           >
@@ -37,7 +49,7 @@ export function ToastStack({
             <div className="min-w-0 flex-1">
               <div className="text-xs font-semibold text-[var(--text-primary)]">{t.title}</div>
               {t.detail && (
-                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 break-all line-clamp-3">
+                <div className="text-[11px] text-[var(--text-muted)] mt-0.5 break-all whitespace-pre-line line-clamp-4">
                   {t.detail}
                 </div>
               )}

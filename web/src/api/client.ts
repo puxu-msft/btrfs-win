@@ -1,23 +1,31 @@
 import type {
+  ApiErrorPayload,
   ChattrFlag,
+  CheckOpRequest,
   CreateVolumeRequest,
   CreateVolumeResponse,
   DefenderExclusionRequest,
   DefenderExclusionResponse,
   DefenderStatus,
+  DeleteVolumeFileFailure,
+  DeleteVolumeRawResponse,
+  DeleteVolumeResult,
   EngineName,
   FileEntry,
   JobRecord,
   MountInfo,
   MountRequest,
   OpResult,
+  PartitionScheme,
   PhysicalDisk,
+  ProbeVolumeResponse,
   QuotaInfo,
   ReceiveRequest,
   ReceiveResponse,
   RegisterVolumeRequest,
   SendRequest,
   SendResponse,
+  SubvolTarget,
   SubvolumeInfo,
   SystemInfo,
   VolumeInspect,
@@ -25,15 +33,35 @@ import type {
   XattrEntry,
 } from "./types";
 
+export interface ApiErrorExtras {
+  mountId?: string;
+  canUnmount?: boolean;
+  mountPoint?: string;
+  volume?: VolumeSummary;
+}
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly mountId?: string;
+  readonly canUnmount?: boolean;
+  readonly mountPoint?: string;
+  readonly volume?: VolumeSummary;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    extras?: ApiErrorExtras,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.mountId = extras?.mountId;
+    this.canUnmount = extras?.canUnmount;
+    this.mountPoint = extras?.mountPoint;
+    this.volume = extras?.volume;
   }
 
   get isVolumeMounted(): boolean {
@@ -56,13 +84,33 @@ function buildQuery(params: Record<string, string | number | boolean | undefined
   return qs ? `?${qs}` : "";
 }
 
+function extractMountIdFromMessage(message: string): string | undefined {
+  const match = message.match(/\bmountId=([^\s,;)"']+)/i);
+  return match?.[1] || undefined;
+}
+
 async function parseErrorResponse(res: Response): Promise<ApiError> {
   const ct = res.headers.get("content-type") ?? "";
   if (ct.includes("application/json")) {
     try {
-      const data = (await res.json()) as { error?: string; code?: string };
+      const data = (await res.json()) as Partial<ApiErrorPayload>;
       if (data && typeof data.error === "string") {
-        return new ApiError(data.error, res.status, data.code);
+        const mountId =
+          typeof data.mountId === "string" && data.mountId.trim() !== ""
+            ? data.mountId.trim()
+            : data.code === "VOLUME_MOUNTED"
+              ? extractMountIdFromMessage(data.error)
+              : undefined;
+        return new ApiError(data.error, res.status, data.code, {
+          mountId,
+          canUnmount:
+            typeof data.canUnmount === "boolean" ? data.canUnmount : undefined,
+          mountPoint:
+            typeof data.mountPoint === "string" && data.mountPoint.trim() !== ""
+              ? data.mountPoint.trim()
+              : undefined,
+          volume: data.volume ? normalizeVolume(data.volume) : undefined,
+        });
       }
     } catch {
       // fall through to text
@@ -116,11 +164,68 @@ function normalizeDefenderStatus(s: DefenderStatus): DefenderStatus {
   };
 }
 
+function normalizeFailedFiles(
+  raw: DeleteVolumeRawResponse["failedFiles"],
+): DeleteVolumeFileFailure[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw
+      .map((item) => {
+        if (typeof item === "string") {
+          return { path: item, error: "删除失败" };
+        }
+        if (item && typeof item === "object") {
+          return {
+            path: String(item.path ?? ""),
+            error: String(item.error ?? "删除失败"),
+          };
+        }
+        return null;
+      })
+      .filter((x): x is DeleteVolumeFileFailure => Boolean(x && x.path));
+  }
+  if (typeof raw === "object") {
+    return Object.entries(raw).map(([path, error]) => ({
+      path,
+      error: String(error || "删除失败"),
+    }));
+  }
+  return [];
+}
+
+function normalizeSubvolParams(
+  target?: SubvolTarget,
+): { subvol?: string; subvolId?: number } {
+  if (!target) return {};
+  const subvolId =
+    typeof target.subvolId === "number" && Number.isFinite(target.subvolId) && target.subvolId > 0
+      ? target.subvolId
+      : undefined;
+  const subvol =
+    target.subvol !== undefined && target.subvol !== ""
+      ? target.subvol
+      : subvolId !== undefined
+        ? String(subvolId)
+        : undefined;
+  return { subvol, subvolId };
+}
+
+function normalizeScheme(raw: unknown): PartitionScheme {
+  if (raw === "gpt" || raw === "mbr" || raw === "raw" || raw === "none") {
+    return raw;
+  }
+  return "none";
+}
+
 export const api = {
   async getSystem(): Promise<SystemInfo> {
-    const res = await requestJson<SystemInfo>("/api/v1/system");
+    const res = await requestJson<
+      SystemInfo & { winFspInstalled?: boolean; winFspVersion?: string }
+    >("/api/v1/system");
     return {
       ...res,
+      winfspInstalled: res.winfspInstalled ?? res.winFspInstalled ?? false,
+      winfspVersion: res.winfspVersion ?? res.winFspVersion ?? "",
       freeDriveLetters: res.freeDriveLetters ?? [],
       engines: (res.engines ?? []).map((e) => ({
         ...e,
@@ -150,11 +255,44 @@ export const api = {
     return (res.volumes ?? []).map(normalizeVolume);
   },
 
-  async deleteVolume(id: string, deleteFiles = false): Promise<{ ok: boolean }> {
-    return requestJson<{ ok: boolean }>(
+  async probeVolume(path: string): Promise<ProbeVolumeResponse> {
+    const res = await requestJson<{
+      scheme?: unknown;
+      partitions?: ProbeVolumeResponse["partitions"] | null;
+    }>("/api/v1/volumes/probe", {
+      method: "POST",
+      body: JSON.stringify({ path }),
+    });
+    return {
+      scheme: normalizeScheme(res.scheme),
+      partitions: res.partitions ?? [],
+    };
+  },
+
+  async deleteVolume(id: string, deleteFiles = false): Promise<DeleteVolumeResult> {
+    const res = await requestJson<DeleteVolumeRawResponse>(
       `/api/v1/volumes/${encodeURIComponent(id)}${buildQuery({ deleteFiles })}`,
       { method: "DELETE" },
     );
+    const failedFiles = normalizeFailedFiles(res.failedFiles);
+    const deletedFiles = Array.isArray(res.deletedFiles) ? res.deletedFiles : [];
+    const deleted = res.deleted ?? res.ok ?? true;
+    const filesDeleted =
+      res.filesDeleted !== undefined
+        ? Boolean(res.filesDeleted)
+        : deleteFiles && failedFiles.length === 0;
+    const ok =
+      res.ok !== undefined
+        ? Boolean(res.ok) && failedFiles.length === 0
+        : deleted && failedFiles.length === 0 && (!deleteFiles || filesDeleted);
+    return {
+      ok,
+      deleted,
+      filesDeleted,
+      deletedFiles,
+      failedFiles,
+      warning: res.warning ?? res.error,
+    };
   },
 
   async createVolume(body: CreateVolumeRequest): Promise<CreateVolumeResponse> {
@@ -163,6 +301,7 @@ export const api = {
       body: JSON.stringify(body),
     });
     return {
+      ...res,
       volume: normalizeVolume(res.volume),
       mount: res.mount ? normalizeMount(res.mount) : undefined,
     };
@@ -301,6 +440,13 @@ export const api = {
     });
   },
 
+  async runCheck(volumeId: string, body: CheckOpRequest): Promise<OpResult> {
+    return requestJson<OpResult>(`/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/check`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+  },
+
   async getQuota(volumeId: string, engine?: EngineName): Promise<QuotaInfo> {
     const res = await requestJson<QuotaInfo>(
       `/api/v1/volumes/${encodeURIComponent(volumeId)}/quota${buildQuery({ engine })}`,
@@ -330,12 +476,14 @@ export const api = {
 
   async listFiles(
     volumeId: string,
-    params: { path?: string; subvol?: string; engine?: EngineName },
+    params: { path?: string; subvol?: string; subvolId?: number; engine?: EngineName },
   ): Promise<{ path: string; entries: FileEntry[] }> {
+    const sv = normalizeSubvolParams(params);
     const res = await requestJson<{ path: string; entries?: FileEntry[] | null }>(
       `/api/v1/volumes/${encodeURIComponent(volumeId)}/files${buildQuery({
         path: params.path ?? "/",
-        subvol: params.subvol,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
         engine: params.engine,
       })}`,
     );
@@ -345,10 +493,18 @@ export const api = {
     };
   },
 
-  getFileContentUrl(volumeId: string, path: string, subvol?: string, engine?: EngineName): string {
+  getFileContentUrl(
+    volumeId: string,
+    path: string,
+    subvol?: string,
+    engine?: EngineName,
+    subvolId?: number,
+  ): string {
+    const sv = normalizeSubvolParams({ subvol, subvolId });
     return `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/content${buildQuery({
       path,
-      subvol,
+      subvol: sv.subvol,
+      subvolId: sv.subvolId,
       engine,
     })}`;
   },
@@ -358,8 +514,9 @@ export const api = {
     path: string,
     subvol?: string,
     engine?: EngineName,
+    subvolId?: number,
   ): Promise<{ text: string; contentType: string; size: number }> {
-    const url = this.getFileContentUrl(volumeId, path, subvol, engine);
+    const url = this.getFileContentUrl(volumeId, path, subvol, engine, subvolId);
     const res = await fetch(url);
     if (!res.ok) {
       throw await parseErrorResponse(res);
@@ -375,26 +532,47 @@ export const api = {
     };
   },
 
-  async mkdir(volumeId: string, body: { path: string; engine?: EngineName }): Promise<unknown> {
+  async mkdir(
+    volumeId: string,
+    body: { path: string; subvol?: string; subvolId?: number; engine?: EngineName },
+  ): Promise<unknown> {
+    const sv = normalizeSubvolParams(body);
     return requestJson(`/api/v1/volumes/${encodeURIComponent(volumeId)}/files/mkdir`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        path: body.path,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine: body.engine,
+      }),
     });
   },
 
   async uploadFile(
     volumeId: string,
-    params: { path: string; compress?: string; nocow?: boolean; engine?: EngineName },
+    params: {
+      path: string;
+      compress?: string;
+      nocow?: boolean;
+      subvol?: string;
+      subvolId?: number;
+      engine?: EngineName;
+    },
     file: File | Blob,
     fileName?: string,
   ): Promise<unknown> {
+    const sv = normalizeSubvolParams(params);
     const form = new FormData();
     form.append("file", file, fileName ?? (file instanceof File ? file.name : "upload.bin"));
+    if (sv.subvol !== undefined) form.append("subvol", sv.subvol);
+    if (sv.subvolId !== undefined) form.append("subvolId", String(sv.subvolId));
     return requestJson(
       `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/upload${buildQuery({
         path: params.path,
         compress: params.compress ?? "none",
         nocow: params.nocow ?? false,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
         engine: params.engine,
       })}`,
       {
@@ -404,9 +582,20 @@ export const api = {
     );
   },
 
-  async deleteFile(volumeId: string, path: string, engine?: EngineName): Promise<{ ok: boolean }> {
+  async deleteFile(
+    volumeId: string,
+    path: string,
+    engine?: EngineName,
+    subvolTarget?: SubvolTarget,
+  ): Promise<{ ok: boolean }> {
+    const sv = normalizeSubvolParams(subvolTarget);
     return requestJson<{ ok: boolean }>(
-      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files${buildQuery({ path, engine })}`,
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files${buildQuery({
+        path,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine,
+      })}`,
       { method: "DELETE" },
     );
   },
@@ -419,29 +608,67 @@ export const api = {
       srcOff?: number;
       dstOff?: number;
       length?: number;
+      subvol?: string;
+      subvolId?: number;
       engine?: EngineName;
     },
   ): Promise<unknown> {
+    const sv = normalizeSubvolParams(body);
     return requestJson(`/api/v1/volumes/${encodeURIComponent(volumeId)}/files/reflink`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        srcPath: body.srcPath,
+        dstPath: body.dstPath,
+        srcOff: body.srcOff,
+        dstOff: body.dstOff,
+        length: body.length,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine: body.engine,
+      }),
     });
   },
 
-  async getXattrs(volumeId: string, path: string, engine?: EngineName): Promise<XattrEntry[]> {
+  async getXattrs(
+    volumeId: string,
+    path: string,
+    engine?: EngineName,
+    subvolTarget?: SubvolTarget,
+  ): Promise<XattrEntry[]> {
+    const sv = normalizeSubvolParams(subvolTarget);
     const res = await requestJson<{ xattrs?: XattrEntry[] | null }>(
-      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/xattr${buildQuery({ path, engine })}`,
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/xattr${buildQuery({
+        path,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine,
+      })}`,
     );
     return res.xattrs ?? [];
   },
 
   async setXattr(
     volumeId: string,
-    body: { path: string; name: string; value: string; engine?: EngineName },
+    body: {
+      path: string;
+      name: string;
+      value: string;
+      subvol?: string;
+      subvolId?: number;
+      engine?: EngineName;
+    },
   ): Promise<unknown> {
+    const sv = normalizeSubvolParams(body);
     return requestJson(`/api/v1/volumes/${encodeURIComponent(volumeId)}/files/xattr`, {
       method: "PUT",
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        path: body.path,
+        name: body.name,
+        value: body.value,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine: body.engine,
+      }),
     });
   },
 
@@ -450,36 +677,77 @@ export const api = {
     path: string,
     name: string,
     engine?: EngineName,
+    subvolTarget?: SubvolTarget,
   ): Promise<{ ok: boolean }> {
+    const sv = normalizeSubvolParams(subvolTarget);
     return requestJson<{ ok: boolean }>(
-      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/xattr${buildQuery({ path, name, engine })}`,
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/xattr${buildQuery({
+        path,
+        name,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine,
+      })}`,
       { method: "DELETE" },
     );
   },
 
   async setChattr(
     volumeId: string,
-    body: { path: string; flag: ChattrFlag; engine?: EngineName },
+    body: {
+      path: string;
+      flag: ChattrFlag;
+      subvol?: string;
+      subvolId?: number;
+      engine?: EngineName;
+    },
   ): Promise<unknown> {
+    const sv = normalizeSubvolParams(body);
     return requestJson(`/api/v1/volumes/${encodeURIComponent(volumeId)}/files/chattr`, {
       method: "POST",
-      body: JSON.stringify(body),
+      body: JSON.stringify({
+        path: body.path,
+        flag: body.flag,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine: body.engine,
+      }),
     });
   },
 
-  async enableVerity(volumeId: string, body: { path: string; engine?: EngineName }): Promise<{ digest: string }> {
+  async enableVerity(
+    volumeId: string,
+    body: { path: string; subvol?: string; subvolId?: number; engine?: EngineName },
+  ): Promise<{ digest: string }> {
+    const sv = normalizeSubvolParams(body);
     return requestJson<{ digest: string }>(
       `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/verity/enable`,
       {
         method: "POST",
-        body: JSON.stringify(body),
+        body: JSON.stringify({
+          path: body.path,
+          subvol: sv.subvol,
+          subvolId: sv.subvolId,
+          engine: body.engine,
+        }),
       },
     );
   },
 
-  async measureVerity(volumeId: string, path: string, engine?: EngineName): Promise<{ digest: string }> {
+  async measureVerity(
+    volumeId: string,
+    path: string,
+    engine?: EngineName,
+    subvolTarget?: SubvolTarget,
+  ): Promise<{ digest: string }> {
+    const sv = normalizeSubvolParams(subvolTarget);
     return requestJson<{ digest: string }>(
-      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/verity/measure${buildQuery({ path, engine })}`,
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/files/verity/measure${buildQuery({
+        path,
+        subvol: sv.subvol,
+        subvolId: sv.subvolId,
+        engine,
+      })}`,
     );
   },
 

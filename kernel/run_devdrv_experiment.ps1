@@ -3,6 +3,10 @@ param(
     [string]$VmUser = "Administrator",
     [Parameter(Mandatory = $true)][string]$SshKey,
     [string]$DriveLetter = "B",
+    [int]$DiskNumber = -1,
+    [string]$ExpectedDiskUniqueId = "",
+    [string]$ExpectedVolumeLabel = "BTRFS_KM",
+    [string]$ExpectedVolumeGuid = "",
     [string]$BuildDir = "",
     [string]$OutLog = ""
 )
@@ -27,23 +31,23 @@ $remoteScriptLocal = Join-Path (Split-Path -Parent $OutLog) "remote_devdrv_exp.p
 New-Item -ItemType Directory -Force (Split-Path -Parent $OutLog) | Out-Null
 
 $remotePs = @"
-`$ErrorActionPreference = 'Continue'
+`$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
 
-Write-Host "================ [SETUP] Ensure btrfskm.sys running & load non-AV filter (FileInfo) ================"
-`$svc = Get-Service -Name btrfskm -ErrorAction SilentlyContinue
-if (-not `$svc -or `$svc.Status -ne 'Running') {
-    Copy-Item -Force 'C:\btrfs-km\btrfskm.sys' 'C:\Windows\System32\drivers\btrfskm.sys'
-    sc.exe start btrfskm | Out-Host
-}
-`$fi = Get-Item 'C:\Windows\System32\drivers\btrfskm.sys'
-Write-Host "DriverBytes=`$(`$fi.Length) Signature=`$((Get-AuthenticodeSignature `$fi.FullName).Status) ServiceState=`$((Get-Service btrfskm).Status)"
-fltmc load FileInfo 2>&1 | Out-Host
-Write-Host "--- Loaded filters ---"
-fltmc filters
+`$TargetDrive          = '${DriveLetter}'
+`$ExplicitDiskNumber   = ${DiskNumber}
+`$ExpectedDiskUid      = '${ExpectedDiskUniqueId}'
+`$ExpectedVolLabel     = '${ExpectedVolumeLabel}'
+`$ExpectedVolGuid      = '${ExpectedVolumeGuid}'
 
-`$disk = Get-Disk | Where-Object { `$_.Size -eq 268435456 -and `$_.PartitionStyle -eq 'GPT' } | Select-Object -First 1
-if (-not `$disk) { throw "256 MiB GPT Btrfs test disk not found" }
+`$diskNumber           = -1
+`$origDiskOffline      = `$true
+`$volGuidBare          = ''
+`$regKeyExistedBefore  = `$false
+`$didModifyDevMode     = `$false
+`$didTrustVolume       = `$false
+`$didSetAllowedFilters = `$false
+`$experimentError      = `$null
 
 function ColdMount-Btrfs {
     param([int]`$DiskNum, [string]`$Letter)
@@ -62,118 +66,216 @@ function ColdMount-Btrfs {
     }
     Start-Sleep -Milliseconds 600
     `$di = [System.IO.DriveInfo]::new(`$Letter)
+    if (-not `$di.IsReady) { throw "Drive `${Letter}: is not ready after mount" }
     Write-Host "Mounted `${Letter}: IsReady=`$(`$di.IsReady) DriveFormat=`$(`$di.DriveFormat) Label=`$(`$di.VolumeLabel)"
+    return `$di
 }
 
-Write-Host "`n================ [STAGE 0: Mode=0 Default OFF (Normal Btrfs)] ================"
-if (-not (Get-Disk -Number `$disk.Number).IsOffline) { Set-Disk -Number `$disk.Number -IsOffline `$true; Start-Sleep -Milliseconds 600 }
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 0 0 1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-`$volUniqueId = (Get-Volume -DriveLetter '${DriveLetter}').UniqueId
-`$volGuidBare = (`$volUniqueId -replace '.*\{','' -replace '\}.*','')
-Write-Host "MountMgr Volume UniqueId=`$volUniqueId"
-Write-Host "--- [0-1] fltmc instances (Mode=0 Normal Btrfs) ---"
-fltmc instances
-Write-Host "--- [0-2] fsutil devdrv query ${DriveLetter}: ---"
-fsutil devdrv query ${DriveLetter}:
-Write-Host "--- [0-3] Kernel Telemetry (Mode=0) ---"
-& C:\btrfs-km\btrfs_bench.exe diag
-Write-Host "--- [0-4] SmallFiles Benchmark Pass A (Mode=0 Normal Btrfs) ---"
-& C:\btrfs-km\btrfs_bench.exe smallfiles ${DriveLetter}:\ btrfskm_mode0_normal_pass1 5
+try {
+    Write-Host "================ [SETUP] Ensure btrfskm.sys running & load non-AV filter (FileInfo) ================"
+    `$svc = Get-Service -Name btrfskm -ErrorAction SilentlyContinue
+    if (-not `$svc -or `$svc.Status -ne 'Running') {
+        Copy-Item -Force 'C:\btrfs-km\btrfskm.sys' 'C:\Windows\System32\drivers\btrfskm.sys'
+        & sc.exe start btrfskm | Out-Host
+        if (`$LASTEXITCODE -ne 0) { throw "sc start btrfskm failed: `$LASTEXITCODE" }
+    }
+    `$fi = Get-Item 'C:\Windows\System32\drivers\btrfskm.sys'
+    Write-Host "DriverBytes=`$(`$fi.Length) Signature=`$((Get-AuthenticodeSignature `$fi.FullName).Status) ServiceState=`$((Get-Service btrfskm).Status)"
+    & fltmc.exe load FileInfo 2>&1 | Out-Host
+    Write-Host "--- Loaded filters ---"
+    & fltmc.exe filters | Out-Host
 
-Write-Host "`n================ [STAGE A1: Mode=1 (FileSystemName=Btrfs + DEV_VOLUME, Untrusted)] ================"
-Set-Disk -Number `$disk.Number -IsOffline `$true
-Start-Sleep -Milliseconds 700
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 1 0 1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-Write-Host "--- [A1-1] Kernel Telemetry right after Mode=1 Untrusted mount ---"
-& C:\btrfs-km\btrfs_bench.exe diag
-Write-Host "--- [A1-2] User-mode querypvs ${DriveLetter}: ---"
-& C:\btrfs-km\btrfs_bench.exe querypvs ${DriveLetter}:
-Write-Host "--- [A1-3] fsutil fsinfo volumeinfo ${DriveLetter}: ---"
-fsutil fsinfo volumeinfo ${DriveLetter}:
-Write-Host "--- [A1-4] fsutil devdrv query ${DriveLetter}: (Untrusted) ---"
-fsutil devdrv query ${DriveLetter}:
-Write-Host "--- [A1-5] fltmc instances (Mode=1 Untrusted: filters should still attach) ---"
-fltmc instances
+    # Strictly identify target disk (fail closed on 0 or ambiguous matches)
+    if (`$ExplicitDiskNumber -ge 0) {
+        `$disk = Get-Disk -Number `$ExplicitDiskNumber
+        if (-not `$disk) { throw "Explicit disk `$ExplicitDiskNumber not found" }
+    } elseif (`$ExpectedDiskUid) {
+        `$cands = @(Get-Disk | Where-Object { `$_.UniqueId -eq `$ExpectedDiskUid -and -not `$_.IsBoot -and -not `$_.IsSystem })
+        if (`$cands.Count -ne 1) { throw "Expected exactly 1 disk matching UniqueId=`$ExpectedDiskUid, found `$(`$cands.Count)" }
+        `$disk = `$cands[0]
+    } else {
+        `$cands = @(Get-Disk | Where-Object { `$_.Size -eq 268435456 -and `$_.PartitionStyle -eq 'GPT' -and -not `$_.IsBoot -and -not `$_.IsSystem })
+        if (`$cands.Count -ne 1) { throw "Ambiguous or missing 256 MiB non-system GPT test disk (found `$(`$cands.Count)); pass -DiskNumber or -ExpectedDiskUniqueId" }
+        `$disk = `$cands[0]
+    }
+    `$diskNumber = [int]`$disk.Number
+    `$origDiskOffline = [bool]`$disk.IsOffline
+    Write-Host "SelectedDisk: Number=`$diskNumber UniqueId=`$(`$disk.UniqueId) Size=`$(`$disk.Size) OrigIsOffline=`$origDiskOffline"
 
-Write-Host "`n================ [STAGE A2: fsutil devdrv trust ${DriveLetter}: + Cold Remount (FileSystemName=Btrfs)] ================"
-fsutil devdrv trust ${DriveLetter}:
-Write-Host "TRUST_EXIT=`$LASTEXITCODE"
-Write-Host "--- [A2-1] Kernel Telemetry after fsutil devdrv trust ---"
-& C:\btrfs-km\btrfs_bench.exe diag
-Write-Host "--- [A2-2] Registry HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare} ---"
-reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}" /s 2>&1
+    Write-Host "`n================ [STAGE 0: Mode=0 Default OFF (Normal Btrfs) + Identity Binding] ================"
+    if (-not (Get-Disk -Number `$diskNumber).IsOffline) { Set-Disk -Number `$diskNumber -IsOffline `$true; Start-Sleep -Milliseconds 600 }
+    & C:\btrfs-km\btrfs_bench.exe setdevdrv 0 1 | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "setdevdrv 0 1 failed" }
+    `$didModifyDevMode = `$true
 
-Write-Host "--- [A2-3] Cold remounting ${DriveLetter}: to trigger FltMgr trusted DevDrive policy ---"
-Set-Disk -Number `$disk.Number -IsOffline `$true
-Start-Sleep -Milliseconds 700
-# Reset telemetry only (keep Mode=1, Trusted=1 set by fsutil devdrv trust!)
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 1 1 1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-Write-Host "--- [A2-4] Kernel Telemetry after Trusted Btrfs DevDrive mount ---"
-& C:\btrfs-km\btrfs_bench.exe diag
-Write-Host "--- [A2-5] fsutil devdrv query ${DriveLetter}: (Trusted Btrfs DevDrive) ---"
-fsutil devdrv query ${DriveLetter}:
-Write-Host "QUERY_EXIT=`$LASTEXITCODE"
-Write-Host "--- [A2-6] fltmc volumes & fltmc instances (Trusted Btrfs DevDrive) ---"
-fltmc volumes
-fltmc instances
-Write-Host "--- [A2-7] SmallFiles Benchmark Pass B (Mode=1 Trusted Btrfs DevDrive) ---"
-& C:\btrfs-km\btrfs_bench.exe smallfiles ${DriveLetter}:\ btrfskm_mode1_devdrv_trusted_pass1 5
+    `$di0 = ColdMount-Btrfs -DiskNum `$diskNumber -Letter `$TargetDrive
+    if (`$di0.DriveFormat -ne 'Btrfs') { throw "Target drive `${TargetDrive}: is not Btrfs (got `$(`$di0.DriveFormat))" }
+    if (`$ExpectedVolLabel -and `$di0.VolumeLabel -ne `$ExpectedVolLabel) {
+        throw "Target volume label mismatch: got '`$(`$di0.VolumeLabel)', expected '`$ExpectedVolLabel'"
+    }
 
-Write-Host "`n================ [STAGE A3: Per-Volume setFiltersAllowed /volume ${DriveLetter}: FileInfo] ================"
-fsutil devdrv setFiltersAllowed /volume ${DriveLetter}: FileInfo
-Write-Host "SET_FILTERS_EXIT=`$LASTEXITCODE"
-reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}" /s 2>&1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-Write-Host "--- [A3-1] fsutil devdrv query ${DriveLetter}: (with FileInfo allowed) ---"
-fsutil devdrv query ${DriveLetter}:
-Write-Host "--- [A3-2] fltmc instances (FileInfo should attach per allowlist) ---"
-fltmc instances
-fsutil devdrv clearFiltersAllowed ${DriveLetter}:
-Write-Host "CLEAR_FILTERS_EXIT=`$LASTEXITCODE"
-reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}" /s 2>&1
+    `$volUniqueId = (Get-Volume -DriveLetter `$TargetDrive).UniqueId
+    `$volGuidBare = (`$volUniqueId -replace '.*\{','' -replace '\}.*','')
+    if (-not (`$volGuidBare -match '^[0-9a-fA-F-]{36}`$')) {
+        throw "Could not resolve valid MountMgr VolumeGuid for `${TargetDrive}: (got '`$volUniqueId')"
+    }
+    if (`$ExpectedVolGuid -and (`$volGuidBare -ne `$ExpectedVolGuid.Trim('{}'))) {
+        throw "VolumeGuid mismatch: got '`$volGuidBare', expected '`$ExpectedVolGuid'"
+    }
+    `$volRegPath = "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}"
+    `$regKeyExistedBefore = Test-Path `$volRegPath
+    Write-Host "VerifiedTargetVolume: UniqueId=`$volUniqueId RegKeyExistedBefore=`$regKeyExistedBefore"
 
-Write-Host "`n================ [STAGE A4: Clean A/B/A/B SmallFiles Comparison (FileInfo attached vs stripped)] ================"
-Set-Disk -Number `$disk.Number -IsOffline `$true
-Start-Sleep -Milliseconds 700
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 0 0 1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-Write-Host "--- [A4-1] Normal Btrfs instances on ${DriveLetter}: ---"
-fltmc instances | Select-String " ${DriveLetter}: "
-& C:\btrfs-km\btrfs_bench.exe smallfiles ${DriveLetter}:\ btrfskm_mode0_normal_pass2 10
+    Write-Host "--- [0-1] Kernel security/lock/stream selftest + 511-file SHA-256 verify ---"
+    & C:\btrfs-km\btrfs_bench.exe selftest "`${TargetDrive}:\" | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "btrfs_bench selftest failed" }
+    & C:\btrfs-km\btrfs_bench.exe verify "`${TargetDrive}:\" 'C:\btrfs-km\manifest.json' | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "btrfs_bench verify failed" }
 
-Set-Disk -Number `$disk.Number -IsOffline `$true
-Start-Sleep -Milliseconds 700
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 1 1 1
-ColdMount-Btrfs -DiskNum `$disk.Number -Letter '${DriveLetter}'
-Write-Host "--- [A4-2] Trusted Btrfs DevDrive instances on ${DriveLetter}: ---"
-fltmc instances | Select-String " ${DriveLetter}: "
-& C:\btrfs-km\btrfs_bench.exe smallfiles ${DriveLetter}:\ btrfskm_mode1_devdrv_trusted_pass2 10
+    Write-Host "--- [0-2] fltmc instances & fsutil devdrv query (Mode=0 Normal Btrfs) ---"
+    & fltmc.exe instances | Out-Host
+    & fsutil.exe devdrv query "`${TargetDrive}:" | Out-Host
+    & C:\btrfs-km\btrfs_bench.exe diag | Out-Host
+    & C:\btrfs-km\btrfs_bench.exe smallfiles "`${TargetDrive}:\" btrfskm_mode0_normal_pass1 5 | Out-Host
 
-Write-Host "--- [A4-3] Check Defender Operational events for DevDrive / performance mode ---"
-Get-WinEvent -LogName 'Microsoft-Windows-Windows Defender/Operational' -MaxEvents 15 -ErrorAction SilentlyContinue |
-    Select-Object TimeCreated,Id,LevelDisplayName,Message | Format-List | Out-String | Write-Host
+    Write-Host "`n================ [STAGE A1: Mode=1 (FileSystemName=Btrfs + DEV_VOLUME, Untrusted)] ================"
+    Set-Disk -Number `$diskNumber -IsOffline `$true
+    Start-Sleep -Milliseconds 700
+    & C:\btrfs-km\btrfs_bench.exe setdevdrv 1 1 | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "setdevdrv 1 1 failed" }
+    [void](ColdMount-Btrfs -DiskNum `$diskNumber -Letter `$TargetDrive)
+    & C:\btrfs-km\btrfs_bench.exe diag | Out-Host
+    & C:\btrfs-km\btrfs_bench.exe querypvs "`${TargetDrive}:" | Out-Host
+    & fsutil.exe devdrv query "`${TargetDrive}:" | Out-Host
+    & fltmc.exe instances | Out-Host
 
-Write-Host "`n================ [STAGE CLEANUP: Untrust, restore default Mode=0, clean registry, check dumps/logs] ================"
-fsutil devdrv untrust ${DriveLetter}:
-Write-Host "UNTRUST_EXIT=`$LASTEXITCODE"
-fsutil devdrv query ${DriveLetter}:
-Set-Disk -Number `$disk.Number -IsOffline `$true
-Start-Sleep -Milliseconds 600
-& C:\btrfs-km\btrfs_bench.exe setdevdrv 0 0 1
-Remove-Item -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}" -Force -ErrorAction SilentlyContinue
-Write-Host "Remaining FileSystemVolumes entries:"
-reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes" /s 2>&1
+    Write-Host "`n================ [STAGE A2: Per-Volume fsutil devdrv trust + Cold Remount (No Global Trust Flag)] ================"
+    & fsutil.exe devdrv trust "`${TargetDrive}:" | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "fsutil devdrv trust failed: `$LASTEXITCODE" }
+    `$didTrustVolume = `$true
+    & C:\btrfs-km\btrfs_bench.exe diag | Out-Host
+    & reg.exe query "HKLM\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}" /s | Out-Host
 
-`$bootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
-`$newDumps = @(Get-ChildItem 'C:\Windows\Minidump','C:\Windows\MEMORY.DMP' -ErrorAction SilentlyContinue | Where-Object { `$_.LastWriteTime -ge `$bootTime })
-`$sysErrs = @(Get-WinEvent -FilterHashtable @{ LogName='System'; StartTime=`$bootTime; Level=1,2 } -ErrorAction SilentlyContinue |
-    Where-Object { `$_.ProviderName -match 'BugCheck|btrfskm|FltMgr|Ntfs|Disk|PartMgr' })
-Write-Host "HealthCheck: NewDumpCount=`$(`$newDumps.Count) KernelErrorEvents=`$(`$sysErrs.Count)"
-if (`$sysErrs.Count -gt 0) {
-    `$sysErrs | Select-Object TimeCreated,ProviderName,Id,Message | Format-List | Out-String | Write-Host
+    Write-Host "--- [A2-1] Cold remounting `${TargetDrive}: with Mode=1 (trust loaded strictly from per-volume registry) ---"
+    Set-Disk -Number `$diskNumber -IsOffline `$true
+    Start-Sleep -Milliseconds 700
+    & C:\btrfs-km\btrfs_bench.exe setdevdrv 1 1 | Out-Host
+    [void](ColdMount-Btrfs -DiskNum `$diskNumber -Letter `$TargetDrive)
+    & C:\btrfs-km\btrfs_bench.exe diag | Out-Host
+    & fsutil.exe devdrv query "`${TargetDrive}:" | Out-Host
+    & fltmc.exe instances | Out-Host
+    & C:\btrfs-km\btrfs_bench.exe smallfiles "`${TargetDrive}:\" btrfskm_mode1_devdrv_trusted_pass1 5 | Out-Host
+
+    Write-Host "`n================ [STAGE A3: Per-Volume setFiltersAllowed / clearFiltersAllowed] ================"
+    & fsutil.exe devdrv setFiltersAllowed /volume "`${TargetDrive}:" FileInfo | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "setFiltersAllowed failed: `$LASTEXITCODE" }
+    `$didSetAllowedFilters = `$true
+    [void](ColdMount-Btrfs -DiskNum `$diskNumber -Letter `$TargetDrive)
+    & fsutil.exe devdrv query "`${TargetDrive}:" | Out-Host
+    & fltmc.exe instances | Out-Host
+    & fsutil.exe devdrv clearFiltersAllowed "`${TargetDrive}:" | Out-Host
+    if (`$LASTEXITCODE -ne 0) { throw "clearFiltersAllowed failed: `$LASTEXITCODE" }
+    `$didSetAllowedFilters = `$false
+}
+catch {
+    `$experimentError = `$_
+    Write-Host "EXPERIMENT_ERROR: `$(`$_.Exception.Message)"
+}
+finally {
+    Write-Host "`n================ [FINALLY CLEANUP: Unconditional Exception-Safe Restoration] ================"
+    `$cleanupFailures = @()
+    `$ErrorActionPreference = 'Continue'
+
+    if (`$diskNumber -ge 0 -and (`$didSetAllowedFilters -or `$didTrustVolume)) {
+        try {
+            if ((Get-Disk -Number `$diskNumber).IsOffline) {
+                [void](ColdMount-Btrfs -DiskNum `$diskNumber -Letter `$TargetDrive)
+            }
+            if (`$didSetAllowedFilters) {
+                & fsutil.exe devdrv clearFiltersAllowed "`${TargetDrive}:" 2>&1 | Out-Host
+                if (`$LASTEXITCODE -ne 0) { `$cleanupFailures += "clearFiltersAllowed exit=`$LASTEXITCODE" }
+            }
+            if (`$didTrustVolume) {
+                & fsutil.exe devdrv untrust "`${TargetDrive}:" 2>&1 | Out-Host
+                if (`$LASTEXITCODE -ne 0) { `$cleanupFailures += "untrust exit=`$LASTEXITCODE" }
+                & fsutil.exe devdrv query "`${TargetDrive}:" 2>&1 | Out-Host
+            }
+        } catch {
+            `$cleanupFailures += "trust/filter restore failed: `$(`$_.Exception.Message)"
+        }
+    }
+
+    if (`$diskNumber -ge 0) {
+        try {
+            if (-not (Get-Disk -Number `$diskNumber).IsOffline) {
+                Set-Disk -Number `$diskNumber -IsOffline `$true -ErrorAction Stop
+                Start-Sleep -Milliseconds 600
+            }
+        } catch {
+            `$cleanupFailures += "disk offline before mode reset failed: `$(`$_.Exception.Message)"
+        }
+    }
+
+    if (`$didModifyDevMode) {
+        try {
+            & C:\btrfs-km\btrfs_bench.exe setdevdrv 0 1 2>&1 | Out-Host
+            if (`$LASTEXITCODE -ne 0) {
+                `$cleanupFailures += "setdevdrv 0 1 exit=`$LASTEXITCODE"
+            } else {
+                `$diagLine = (& C:\btrfs-km\btrfs_bench.exe diag | Select-Object -First 1)
+                Write-Host "PostCleanupDiag: `$diagLine"
+                if (`$diagLine -notmatch 'mode=0\b') {
+                    `$cleanupFailures += "driver did not restore to mode=0 (`$diagLine)"
+                }
+            }
+        } catch {
+            `$cleanupFailures += "setdevdrv reset failed: `$(`$_.Exception.Message)"
+        }
+    }
+
+    if (`$volGuidBare -and (-not `$regKeyExistedBefore)) {
+        try {
+            `$volRegPath = "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystemVolumes\{`$volGuidBare}"
+            if (Test-Path `$volRegPath) {
+                Remove-Item -Path `$volRegPath -Recurse -Force -ErrorAction Stop
+            }
+            if (Test-Path `$volRegPath) {
+                `$cleanupFailures += "registry key still exists: `$volRegPath"
+            }
+        } catch {
+            `$cleanupFailures += "registry cleanup failed: `$(`$_.Exception.Message)"
+        }
+    }
+
+    if (`$diskNumber -ge 0) {
+        try {
+            `$curOffline = [bool](Get-Disk -Number `$diskNumber).IsOffline
+            if (`$curOffline -ne `$origDiskOffline) {
+                Set-Disk -Number `$diskNumber -IsOffline `$origDiskOffline -ErrorAction Stop
+                Start-Sleep -Milliseconds 500
+            }
+            Write-Host "DiskStateRestored: Number=`$diskNumber IsOffline=`$((Get-Disk -Number `$diskNumber).IsOffline) (expected `$origDiskOffline)"
+        } catch {
+            `$cleanupFailures += "disk original state restore failed: `$(`$_.Exception.Message)"
+        }
+    }
+
+    `$bootTime = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+    `$newDumps = @(Get-ChildItem 'C:\Windows\Minidump','C:\Windows\MEMORY.DMP' -ErrorAction SilentlyContinue | Where-Object { `$_.LastWriteTime -ge `$bootTime })
+    `$sysErrs = @(Get-WinEvent -FilterHashtable @{ LogName='System'; StartTime=`$bootTime; Level=1,2 } -ErrorAction SilentlyContinue |
+        Where-Object { `$_.ProviderName -match 'BugCheck|btrfskm|FltMgr|Ntfs|Disk|PartMgr' })
+    Write-Host "HealthCheck: NewDumpCount=`$(`$newDumps.Count) KernelErrorEvents=`$(`$sysErrs.Count)"
+    if (`$sysErrs.Count -gt 0) {
+        `$sysErrs | Select-Object TimeCreated,ProviderName,Id,Message | Format-List | Out-String | Write-Host
+    }
+
+    if (`$cleanupFailures.Count -gt 0) {
+        Write-Host "CLEANUP_FAILURES: `$(`$cleanupFailures -join '; ')"
+        exit 2
+    }
+    if (`$experimentError -ne `$null) {
+        throw `$experimentError
+    }
 }
 "@
 
@@ -182,6 +284,11 @@ if (`$sysErrs.Count -gt 0) {
 if ($LASTEXITCODE -ne 0) { throw "SCP remote_devdrv_exp.ps1 failed" }
 
 $output = & ssh @sshOpts $target "powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File C:\btrfs-km\remote_devdrv_exp.ps1"
+$sshExit = $LASTEXITCODE
 $text = ($output -join "`n")
 [System.IO.File]::WriteAllText($OutLog, $text, (New-Object System.Text.UTF8Encoding($false)))
 Write-Output $text
+if ($sshExit -ne 0) {
+    throw "Remote DevDrive experiment failed with exit code $sshExit"
+}
+

@@ -20,6 +20,7 @@ import type {
   PhysicalDisk,
   RaidProfile,
   SystemInfo,
+  VolumeSummary,
 } from "../../api/types";
 import { api } from "../../api/client";
 import {
@@ -66,15 +67,22 @@ function buildDefaultPaths(baseDir: string, baseName: string, kind: "image" | "v
   return Array.from({ length: count }, (_, i) => `${cleanDir}\\${slug}-disk${i + 1}.${ext}`);
 }
 
+export interface CreateVolumeOutcome {
+  volume?: VolumeSummary;
+  mountError?: string;
+}
+
 export function CreateVolumeWizard({
   system,
   preferredEngine,
   onCreate,
+  onOpenVolume,
   onCancel,
 }: {
   system: SystemInfo | null;
   preferredEngine: EngineName;
-  onCreate: (req: CreateVolumeRequest) => Promise<void>;
+  onCreate: (req: CreateVolumeRequest) => Promise<CreateVolumeOutcome | void>;
+  onOpenVolume?: (volumeId: string) => void;
   onCancel: () => void;
 }) {
   const [kind, setKind] = useState<CreateVolumeKind>("image");
@@ -123,6 +131,11 @@ export function CreateVolumeWizard({
   const [submitting, setSubmitting] = useState(false);
   const [physicalConfirmOpen, setPhysicalConfirmOpen] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [partialMountFailure, setPartialMountFailure] = useState<{
+    volume?: VolumeSummary;
+    label: string;
+    reason: string;
+  } | null>(null);
 
   useEffect(() => {
     setEngine(mkfsEngineDefault);
@@ -293,8 +306,16 @@ export function CreateVolumeWizard({
 
   async function executeCreate(payload: CreateVolumeRequest) {
     setSubmitting(true);
+    setPartialMountFailure(null);
     try {
-      await onCreate(payload);
+      const outcome = await onCreate(payload);
+      if (outcome && outcome.mountError) {
+        setPartialMountFailure({
+          volume: outcome.volume,
+          label: outcome.volume?.label || outcome.volume?.name || payload.label || payload.name,
+          reason: outcome.mountError,
+        });
+      }
     } finally {
       setSubmitting(false);
     }
@@ -1066,6 +1087,38 @@ export function CreateVolumeWizard({
               {kind === "physical" && (
                 <div className="p-2.5 rounded-md bg-[var(--status-danger-soft)] border border-[var(--status-danger)]/35 text-[var(--status-danger)] leading-relaxed">
                   格式化实体物理磁盘/分区会清空目标设备上的全部既有数据，提交时将弹出卷标输入二次确认窗口。
+                </div>
+              )}
+
+              {partialMountFailure && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-md bg-[var(--status-warn-soft)] border border-[var(--status-warn)]/45 space-y-2 text-xs"
+                >
+                  <div className="font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-[var(--status-warn)] shrink-0" />
+                    <span>卷「{partialMountFailure.label}」已创建成功，但自动挂载失败</span>
+                  </div>
+                  <div className="text-[var(--text-secondary)] font-mono-tech break-all">
+                    挂载失败原因：{partialMountFailure.reason}
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)]">
+                    卷列表已自动刷新并保留该新卷，无需重新格式化；您可以直接进入卷详情或返回总览调整盘符/引擎后手动挂载。
+                  </div>
+                  <div className="flex flex-wrap gap-2 pt-0.5">
+                    {partialMountFailure.volume && onOpenVolume && (
+                      <Button
+                        variant="primary"
+                        size="xs"
+                        onClick={() => onOpenVolume(partialMountFailure.volume!.id)}
+                      >
+                        进入新卷工作台
+                      </Button>
+                    )}
+                    <Button variant="secondary" size="xs" onClick={onCancel}>
+                      返回总览查看已创建卷
+                    </Button>
+                  </div>
                 </div>
               )}
 

@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Folder,
   Gauge,
@@ -20,15 +21,32 @@ import type {
 } from "../../api/types";
 import { api, isVolumeMountedError } from "../../api/client";
 import type { VolumeTab } from "../../lib/route";
-import { engineDisplayName, formatBytes } from "../../lib/format";
+import {
+  engineDisplayName,
+  formatBytes,
+  formatMountTarget,
+  isEffectiveReadOnly,
+} from "../../lib/format";
 import { Badge, Button, EngineBadge } from "../ui/Primitives";
 import type { MountedConflictState } from "../ui/MountedRetryModal";
+import type { ToastTone } from "../ui/ToastStack";
 import { MountModal } from "../overview/MountModal";
 import { OverviewChunksTab } from "./OverviewChunksTab";
 import { SubvolsTab } from "./SubvolsTab";
 import { FilesIntegrityTab } from "./FilesIntegrityTab";
 import { MaintenanceTab } from "./MaintenanceTab";
 import { QuotaTab } from "./QuotaTab";
+
+export interface ActionFeedback {
+  tone: ToastTone;
+  title?: string;
+  detail?: string;
+}
+
+export type RunActionFn = (
+  actionLabel: string,
+  fn: () => Promise<string | ActionFeedback | void>,
+) => Promise<boolean>;
 
 const TABS: Array<{ id: VolumeTab; label: string; icon: typeof Layers }> = [
   { id: "overview", label: "空间与 RAID 拓扑", icon: Layers },
@@ -64,7 +82,7 @@ export function VolumeWorkspace({
   onMount: (req: MountRequest) => Promise<void>;
   onUnmount: (mount: MountInfo) => Promise<void>;
   onRefreshAll: () => Promise<void>;
-  onToast: (tone: "ok" | "error" | "info", title: string, detail?: string) => void;
+  onToast: (tone: ToastTone, title: string, detail?: string) => void;
   onMountedConflict: (conflict: MountedConflictState) => void;
 }) {
   const [engine, setEngine] = useState<EngineName>(preferredEngine);
@@ -72,6 +90,12 @@ export function VolumeWorkspace({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [mountModalOpen, setMountModalOpen] = useState(false);
+
+  // Keep latest mount & volume refs so recursive 409 retries never read stale closures
+  const activeMountRef = useRef<MountInfo | undefined>(activeMount);
+  activeMountRef.current = activeMount;
+  const volumeRef = useRef<VolumeSummary | undefined>(volume);
+  volumeRef.current = volume;
 
   useEffect(() => {
     setEngine(preferredEngine);
@@ -94,20 +118,37 @@ export function VolumeWorkspace({
     void loadInspect();
   }, [loadInspect]);
 
-  const runAction = useCallback(
-    async (actionLabel: string, fn: () => Promise<string | void>): Promise<boolean> => {
+  const runAction: RunActionFn = useCallback(
+    async (actionLabel, fn) => {
       try {
-        const msg = await fn();
-        onToast("ok", actionLabel, typeof msg === "string" ? msg : "操作已完成");
+        const result = await fn();
+        if (result && typeof result === "object") {
+          onToast(
+            result.tone,
+            result.title ?? actionLabel,
+            result.detail,
+          );
+        } else {
+          onToast("ok", actionLabel, typeof result === "string" ? result : "操作已完成");
+        }
         void onRefreshAll();
         return true;
       } catch (err) {
         if (isVolumeMountedError(err)) {
+          const latestMount = activeMountRef.current;
+          const latestVol = volumeRef.current;
           onMountedConflict({
             actionLabel,
             message: err.message,
-            volumeName: volume?.label || volume?.name || volumeId,
-            mount: activeMount,
+            volumeId,
+            volumeName: latestVol?.label || latestVol?.name || volumeId,
+            mountId: err.mountId,
+            canUnmount: err.canUnmount,
+            mountPoint: err.mountPoint,
+            mount:
+              err.mountId && latestMount && latestMount.id !== err.mountId
+                ? undefined
+                : latestMount,
             retry: async () => {
               const ok = await runAction(actionLabel, fn);
               if (ok) await loadInspect();
@@ -119,11 +160,12 @@ export function VolumeWorkspace({
         return false;
       }
     },
-    [activeMount, loadInspect, onMountedConflict, onRefreshAll, onToast, volume, volumeId],
+    [loadInspect, onMountedConflict, onRefreshAll, onToast, volumeId],
   );
 
   const title =
     inspect?.superblock.label || volume?.label || volume?.name || volumeId;
+  const effectiveRo = activeMount ? isEffectiveReadOnly(activeMount) : false;
 
   return (
     <div className="space-y-5 animate-panel-reveal">
@@ -146,11 +188,35 @@ export function VolumeWorkspace({
                   {title}
                 </h1>
                 {activeMount ? (
-                  <Badge tone="ok" className="font-mono-tech">
-                    已挂载 {activeMount.mountPoint} ({activeMount.readOnly ? "RO" : "RW"})
-                  </Badge>
+                  <>
+                    <Badge tone={activeMount.readOnlyForced ? "warn" : "ok"} className="font-mono-tech">
+                      已挂载 {formatMountTarget(activeMount)} (
+                      {activeMount.readOnlyForced
+                        ? "强制只读"
+                        : effectiveRo
+                          ? "RO"
+                          : "RW"}
+                      )
+                    </Badge>
+                    {activeMount.readOnlyForced && (
+                      <Badge
+                        tone="warn"
+                        title={
+                          activeMount.readOnlyReason ||
+                          "因文件系统特性或兼容性限制已自动降级为只读"
+                        }
+                      >
+                        强制只读
+                      </Badge>
+                    )}
+                  </>
                 ) : (
                   <Badge tone="neutral">未挂载 (离线)</Badge>
+                )}
+                {activeMount?.subvol && (
+                  <Badge tone="neutral" className="font-mono-tech">
+                    subvol={activeMount.subvol}
+                  </Badge>
                 )}
                 {inspect?.superblock.csumType && (
                   <Badge tone="accent" className="font-mono-tech uppercase">
@@ -199,7 +265,7 @@ export function VolumeWorkspace({
                 icon={<HardDriveDownload className="w-3.5 h-3.5" />}
                 onClick={() => void onUnmount(activeMount)}
               >
-                卸载 {activeMount.mountPoint}
+                卸载 {formatMountTarget(activeMount)}
               </Button>
             ) : (
               volume && (
@@ -225,6 +291,25 @@ export function VolumeWorkspace({
             </Button>
           </div>
         </div>
+
+        {/* Forced Read-Only Degradation Banner */}
+        {activeMount?.readOnlyForced && (
+          <div
+            role="status"
+            className="rounded-lg border border-[var(--status-warn)]/40 bg-[var(--status-warn-soft)] px-3 py-2 flex items-start gap-2 text-xs text-[var(--text-secondary)]"
+          >
+            <AlertTriangle className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5" />
+            <div>
+              <span className="font-semibold text-[var(--text-primary)]">
+                当前挂载已被引擎自动降级为强制只读：
+              </span>
+              <span>
+                {activeMount.readOnlyReason ||
+                  "卷包含只读兼容限制或不支持安全写入的特性，写入操作已被保护性禁用。"}
+              </span>
+            </div>
+          </div>
+        )}
 
         {/* Navigation Tabs */}
         <div className="flex items-center gap-1 overflow-x-auto border-t border-[var(--border-subtle)] pt-3 -mb-1">
@@ -279,6 +364,8 @@ export function VolumeWorkspace({
           {tab === "files" && (
             <FilesIntegrityTab
               volumeId={volumeId}
+              volumeLabel={title}
+              defaultSubvolId={inspect.defaultSubvolId}
               engine={engine}
               subvols={inspect.subvols}
               runAction={runAction}
@@ -313,6 +400,7 @@ export function VolumeWorkspace({
         freeDriveLetters={system?.freeDriveLetters ?? []}
         engines={system?.engines ?? []}
         defaultEngine={engine}
+        subvols={inspect?.subvols}
         onClose={() => setMountModalOpen(false)}
         onSubmit={onMount}
       />

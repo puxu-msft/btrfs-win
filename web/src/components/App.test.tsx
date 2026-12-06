@@ -3,6 +3,8 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { App } from "../App";
 import { CreateVolumeWizard } from "./wizard/CreateVolumeWizard";
+import { MountModal } from "./overview/MountModal";
+import { RegisterVolumeModal } from "./overview/RegisterVolumeModal";
 import type { SystemInfo } from "../api/types";
 
 const MOCK_SYSTEM: SystemInfo = {
@@ -519,5 +521,992 @@ describe("Console UI key workflows", () => {
       ([u, init]) => String(u) === "/api/v1/defender/exclusion" && init?.method === "POST",
     );
     expect(postCalls).toHaveLength(0);
+  });
+
+  it("keeps MountModal advanced flags false by default and submits UNC share + subvol + part cleanly", async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.startsWith("/api/v1/volumes/vol-phys/subvols")) {
+        return jsonRes({
+          defaultSubvolId: 5,
+          subvols: [
+            {
+              id: 256,
+              parentId: 5,
+              path: "@work",
+              generation: 10,
+              readOnly: false,
+              uuid: "uuid-256",
+              isDefault: false,
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(
+      <MountModal
+        open
+        volume={{
+          id: "vol-phys",
+          name: "phys-vol",
+          kind: "physical",
+          devices: ["\\\\.\\PhysicalDrive2"],
+          label: "MyPhysVol",
+          fsid: "fsid-1",
+          totalBytes: 100 * 1024 ** 3,
+          bytesUsed: 10 * 1024 ** 3,
+          csumType: "crc32c",
+          dataProfiles: ["single"],
+          metaProfiles: ["dup"],
+          subvolCount: 2,
+          mounted: false,
+        }}
+        freeDriveLetters={["Z:", "Y:"]}
+        engines={MOCK_SYSTEM.engines}
+        defaultEngine="go"
+        onClose={() => {}}
+        onSubmit={onSubmit}
+      />,
+    );
+
+    // Wait for subvols to populate and switch to UNC network share mode
+    expect(await screen.findByLabelText("选择挂载子卷")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /UNC 网络共享/ }));
+
+    // Fill custom UNC prefix, pick subvol @work, specify part 2
+    const uncInput = screen.getByLabelText("UNC 共享前缀");
+    await user.clear(uncInput);
+    await user.type(uncInput, "myshare");
+
+    await user.selectOptions(screen.getByLabelText("选择挂载子卷"), "@work");
+    await user.type(screen.getByLabelText("目标分区号"), "2");
+
+    // Expand advanced options to verify every switch is strictly unchecked by default
+    await user.click(screen.getByRole("button", { name: /高级挂载选项/ }));
+    expect(screen.getByLabelText(/隐藏点文件/)).not.toBeChecked();
+    expect(screen.getByLabelText(/大小写敏感/)).not.toBeChecked();
+    expect(screen.getByLabelText(/NTFS 备用数据流 ADS/)).not.toBeChecked();
+    expect(screen.getByLabelText(/持久安全描述符 ACL/)).not.toBeChecked();
+
+    await user.click(screen.getByRole("button", { name: /立即挂载/ }));
+
+    await waitFor(() => {
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          volumeId: "vol-phys",
+          mountPoint: "",
+          uncPrefix: "\\btrfs\\myshare",
+          subvol: "@work",
+          part: 2,
+          hideDotFiles: false,
+          caseSensitive: false,
+          enableStreams: false,
+          enableAcl: false,
+        }),
+      );
+    });
+  });
+
+  it("displays UNC share badge and subvol tag on Overview active mount card", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") return jsonRes({ volumes: [] });
+      if (url === "/api/v1/mounts") {
+        return jsonRes({
+          mounts: [
+            {
+              id: "mnt-unc-1",
+              volumeId: "vol-unc",
+              devices: ["\\\\.\\PhysicalDrive2"],
+              mountPoint: "",
+              uncPrefix: "\\btrfs\\myvol",
+              subvol: "@",
+              part: 2,
+              engine: "csharp",
+              readOnly: false,
+              sync: false,
+              compress: "zstd",
+              discard: true,
+              volName: "UncPhysVol",
+              pid: 8888,
+              startedAt: new Date().toISOString(),
+              status: "running",
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url === "/api/v1/defender/status") {
+        return jsonRes({
+          available: false,
+          isAdmin: false,
+          antivirusEnabled: false,
+          realTimeProtectionEnabled: false,
+          tamperProtected: false,
+          canManage: false,
+          exclusionPaths: [],
+          exclusionProcesses: [],
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("UncPhysVol")).toBeInTheDocument();
+    expect(screen.getAllByText("\\\\btrfs\\myvol").length).toBeGreaterThan(0);
+    expect(screen.getByText("subvol=@")).toBeInTheDocument();
+    expect(screen.getByText("part #2")).toBeInTheDocument();
+  });
+
+  it("probes MBR/GPT partitions via POST /api/v1/volumes/probe inside RegisterVolumeModal", async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (String(input) === "/api/v1/volumes/probe") {
+        return jsonRes({
+          scheme: "gpt",
+          partitions: [
+            {
+              index: 1,
+              startOffset: 1048576,
+              length: 100 * 1024 ** 2,
+              isBtrfs: false,
+              name: "EFI System",
+            },
+            {
+              index: 2,
+              startOffset: 105906176,
+              length: 8 * 1024 ** 3,
+              isBtrfs: true,
+              name: "BtrfsData",
+              label: "GptDevDrive",
+              fsid: "99999999-aaaa-bbbb-cccc-dddddddddddd",
+            },
+          ],
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(
+      <RegisterVolumeModal open onClose={() => {}} onSubmit={vi.fn().mockResolvedValue(undefined)} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "手动登记单盘 / 多盘" }));
+    const devInput = screen.getByPlaceholderText(/PhysicalDrive2/);
+    await user.type(devInput, "D:\\gpt-disk.img");
+
+    await user.click(screen.getByRole("button", { name: "探测 MBR/GPT 分区" }));
+
+    expect(await screen.findByText("GPT 分区表")).toBeInTheDocument();
+    expect(screen.getByText("Btrfs")).toBeInTheDocument();
+    expect(screen.getByText("GptDevDrive")).toBeInTheDocument();
+    expect(screen.getByText("0x6500000")).toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledWith(
+      "/api/v1/volumes/probe",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ path: "D:\\gpt-disk.img" }),
+      }),
+    );
+  });
+
+  it("runs Offline Check (-data & -repair with confirm) and handles HTTP 409 VOLUME_MOUNTED retry", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-check/maintenance");
+
+    let mounted = true;
+    const checkBodies: Array<Record<string, unknown>> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-check",
+              name: "check-vol",
+              kind: "image",
+              devices: ["D:\\check.img"],
+              label: "CheckVol",
+              fsid: "11111111-1111-1111-1111-111111111111",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 1 * 1024 ** 3,
+              csumType: "crc32c",
+              dataProfiles: ["single"],
+              metaProfiles: ["dup"],
+              subvolCount: 1,
+              mounted,
+              mountId: mounted ? "mnt-chk" : undefined,
+              mountPoint: mounted ? "Z:" : undefined,
+              mountEngine: mounted ? "go" : undefined,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts" && method === "GET") {
+        return jsonRes({
+          mounts: mounted
+            ? [
+                {
+                  id: "mnt-chk",
+                  volumeId: "vol-check",
+                  devices: ["D:\\check.img"],
+                  mountPoint: "Z:",
+                  engine: "go",
+                  readOnly: false,
+                  sync: false,
+                  compress: "zstd",
+                  discard: true,
+                  volName: "CheckVol",
+                  pid: 6060,
+                  startedAt: new Date().toISOString(),
+                  status: "running",
+                  logs: [],
+                },
+              ]
+            : [],
+        });
+      }
+      if (url === "/api/v1/mounts/mnt-chk" && method === "DELETE") {
+        mounted = false;
+        return jsonRes({ ok: true });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-check/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "CheckVol",
+            fsid: "11111111-1111-1111-1111-111111111111",
+            generation: 5,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 4 * 1024 ** 3,
+            bytesUsed: 1 * 1024 ** 3,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: ["free-space-tree"],
+          },
+          devices: [
+            {
+              devId: 1,
+              uuid: "dev-1",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 1 * 1024 ** 3,
+              path: "D:\\check.img",
+            },
+          ],
+          chunks: [],
+          blockGroups: [],
+          subvols: [],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url === "/api/v1/volumes/vol-check/ops/check" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}")) as {
+          repair: boolean;
+          data: boolean;
+          engine?: string;
+        };
+        checkBodies.push(body);
+        if (body.repair && mounted) {
+          return jsonRes(
+            { error: "volume vol-check is mounted on Z:", code: "VOLUME_MOUNTED" },
+            409,
+          );
+        }
+        return jsonRes({
+          ok: true,
+          output: body.repair
+            ? "offline check repair complete: 1 superblock mirror restored"
+            : "offline check read-only complete: 0 errors",
+          durationMs: 210,
+        });
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    // Enable -data checkbox and run read-only deep check
+    const dataCheckbox = await screen.findByLabelText(/校验全盘数据扇区/);
+    await user.click(dataCheckbox);
+    await user.click(screen.getByRole("button", { name: "只读深度体检" }));
+
+    expect(
+      await screen.findByText(/offline check read-only complete: 0 errors/),
+    ).toBeInTheDocument();
+    expect(checkBodies[0]).toEqual({ repair: false, data: true, engine: "go" });
+
+    // Click repair button -> requires secondary confirmation dialog -> hits 409 -> one-click unmount & retry
+    await user.click(screen.getByRole("button", { name: "体检并轻量修复 (-repair)" }));
+    const confirmRepairBtn = await screen.findByRole("button", {
+      name: "确认执行离线轻量修复",
+    });
+    await user.click(confirmRepairBtn);
+
+    const retryBtn = await screen.findByRole("button", {
+      name: "一键卸载并立即重试",
+    });
+    await user.click(retryBtn);
+
+    expect(
+      await screen.findByText(/1 superblock mirror restored/),
+    ).toBeInTheDocument();
+    expect(checkBodies).toHaveLength(3);
+    expect(checkBodies[2]).toEqual({ repair: true, data: true, engine: "go" });
+    expect(mounted).toBe(false);
+  });
+
+  it("propagates selected non-default subvolId to file write/delete/verity operations and shows volume+subvol+path confirmations", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-sv/files");
+
+    const requests: Array<{ url: string; method: string; body?: unknown }> = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      requests.push({
+        url,
+        method,
+        body:
+          typeof init?.body === "string"
+            ? JSON.parse(init.body)
+            : init?.body instanceof FormData
+              ? "FormData"
+              : undefined,
+      });
+
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-sv",
+              name: "subvol-demo",
+              kind: "image",
+              devices: ["D:\\sv.img"],
+              label: "SubvolDemoVol",
+              fsid: "22222222-2222-2222-2222-222222222222",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 1 * 1024 ** 3,
+              csumType: "crc32c",
+              dataProfiles: ["single"],
+              metaProfiles: ["dup"],
+              subvolCount: 2,
+              mounted: false,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts") return jsonRes({ mounts: [] });
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url.startsWith("/api/v1/volumes/vol-sv/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "SubvolDemoVol",
+            fsid: "22222222-2222-2222-2222-222222222222",
+            generation: 9,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 4 * 1024 ** 3,
+            bytesUsed: 1 * 1024 ** 3,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: ["free-space-tree"],
+          },
+          devices: [{ devId: 1, uuid: "d1", totalBytes: 4 * 1024 ** 3, bytesUsed: 1 * 1024 ** 3, path: "D:\\sv.img" }],
+          chunks: [],
+          blockGroups: [],
+          subvols: [
+            { id: 5, parentId: 5, path: "/", generation: 1, readOnly: false, uuid: "u-5", isDefault: true },
+            { id: 256, parentId: 5, path: "@work", generation: 8, readOnly: false, uuid: "u-256", isDefault: false },
+          ],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-sv/files/xattr") && method === "GET") {
+        return jsonRes({ xattrs: [] });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-sv/files/verity/enable") && method === "POST") {
+        return jsonRes({ digest: "sha256:deadbeef" });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-sv/files") && method === "GET") {
+        return jsonRes({
+          path: "/",
+          entries: [
+            {
+              name: "app.conf",
+              path: "/app.conf",
+              type: "file",
+              size: 128,
+              mode: "0644",
+              mtime: "2026-12-06T00:00:00Z",
+              ino: 301,
+              nlink: 1,
+              isSubvol: false,
+              flags: "",
+              verity: false,
+            },
+          ],
+        });
+      }
+      return jsonRes({ ok: true });
+    });
+
+    render(<App />);
+
+    // Select non-default subvolume #256 (@work)
+    const subvolSelect = await screen.findByLabelText("选择目标子卷");
+    await user.selectOptions(subvolSelect, "256");
+
+    // Verify listFiles received subvol=256&subvolId=256
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) => r.method === "GET" && r.url.includes("/files?") && r.url.includes("subvolId=256"),
+        ),
+      ).toBe(true);
+    });
+
+    // Select app.conf -> click enable fs-verity -> confirm dialog must show volume + subvol + path
+    await user.click(await screen.findByText("app.conf"));
+    await user.click(await screen.findByRole("button", { name: "一键开启 fs-verity" }));
+    expect(await screen.findByText(/卷：SubvolDemoVol/)).toBeInTheDocument();
+    expect(screen.getByText(/子卷：#256 \(@work\)/)).toBeInTheDocument();
+    expect(screen.getByText(/路径：\/app\.conf/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "确认永久开启 fs-verity" }));
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.method === "POST" &&
+            r.url.includes("/files/verity/enable") &&
+            (r.body as Record<string, unknown>)?.subvolId === 256,
+        ),
+      ).toBe(true);
+    });
+
+    // Click delete file -> confirm dialog must show volume + subvol + path -> DELETE includes subvolId=256
+    await user.click(screen.getByTitle("删除"));
+    expect(await screen.findByText(/确认删除：app\.conf/)).toBeInTheDocument();
+    expect(screen.getByText(/卷：SubvolDemoVol/)).toBeInTheDocument();
+    expect(screen.getByText(/子卷：#256 \(@work\)/)).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "确认删除" }));
+
+    await waitFor(() => {
+      expect(
+        requests.some(
+          (r) =>
+            r.method === "DELETE" &&
+            r.url.includes("/files?") &&
+            r.url.includes("subvolId=256"),
+        ),
+      ).toBe(true);
+    });
+  });
+
+  it("resolves live mountId from 409 response & /api/v1/mounts instead of stale cached mount ID", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-stale/maintenance");
+
+    let liveMountId: string | null = "mnt-fresh-2";
+    const unmountedIds: string[] = [];
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-stale",
+              name: "stale-vol",
+              kind: "image",
+              devices: ["D:\\stale.img"],
+              label: "StaleVol",
+              fsid: "33333333-3333-3333-3333-333333333333",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 1 * 1024 ** 3,
+              csumType: "crc32c",
+              dataProfiles: ["single"],
+              metaProfiles: ["dup"],
+              subvolCount: 1,
+              mounted: Boolean(liveMountId),
+              mountId: "mnt-stale-1", // intentionally stale initial volume summary
+              mountPoint: "Z:",
+              mountEngine: "go",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts" && method === "GET") {
+        return jsonRes({
+          mounts: liveMountId
+            ? [
+                {
+                  id: liveMountId,
+                  volumeId: "vol-stale",
+                  devices: ["D:\\stale.img"],
+                  mountPoint: "Y:",
+                  engine: "csharp",
+                  readOnly: false,
+                  sync: false,
+                  compress: "zstd",
+                  discard: true,
+                  volName: "StaleVol",
+                  pid: 7777,
+                  startedAt: new Date().toISOString(),
+                  status: "running",
+                  logs: [],
+                },
+              ]
+            : [],
+        });
+      }
+      if (url.startsWith("/api/v1/mounts/") && method === "DELETE") {
+        const id = url.split("/").pop() ?? "";
+        unmountedIds.push(id);
+        if (id === liveMountId) {
+          liveMountId = null;
+          return jsonRes({ ok: true });
+        }
+        return jsonRes({ error: "mount not found", code: "NOT_FOUND" }, 404);
+      }
+      if (url.startsWith("/api/v1/volumes/vol-stale/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "StaleVol",
+            fsid: "33333333-3333-3333-3333-333333333333",
+            generation: 4,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 4 * 1024 ** 3,
+            bytesUsed: 1 * 1024 ** 3,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: [],
+          },
+          devices: [{ devId: 1, uuid: "d1", totalBytes: 4 * 1024 ** 3, bytesUsed: 1 * 1024 ** 3, path: "D:\\stale.img" }],
+          chunks: [],
+          blockGroups: [],
+          subvols: [],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url === "/api/v1/volumes/vol-stale/ops/discard" && method === "POST") {
+        if (liveMountId) {
+          return jsonRes(
+            {
+              error: "volume mounted on Y:",
+              code: "VOLUME_MOUNTED",
+              mountId: liveMountId,
+              canUnmount: true,
+              mountPoint: "Y:",
+            },
+            409,
+          );
+        }
+        return jsonRes({ ok: true, output: "discarded 128 MiB", durationMs: 95 });
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "执行 Discard / TRIM" }));
+    const retryBtn = await screen.findByRole("button", { name: "一键卸载并立即重试" });
+    await waitFor(() => expect(retryBtn).toBeEnabled());
+    await user.click(retryBtn);
+
+    expect(await screen.findByText(/discarded 128 MiB/)).toBeInTheDocument();
+    expect(unmountedIds).toEqual(["mnt-fresh-2"]);
+    expect(unmountedIds).not.toContain("mnt-stale-1");
+  });
+
+  it("shows warning toast with failed file details on deleteVolume partial file deletion failure", async () => {
+    const user = userEvent.setup();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-del",
+              name: "del-vol",
+              kind: "image",
+              devices: ["D:\\locked.img"],
+              label: "DelVol",
+              fsid: "44444444-4444-4444-4444-444444444444",
+              totalBytes: 2 * 1024 ** 3,
+              bytesUsed: 0,
+              csumType: "crc32c",
+              dataProfiles: ["single"],
+              metaProfiles: ["dup"],
+              subvolCount: 1,
+              mounted: false,
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts") return jsonRes({ mounts: [] });
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url === "/api/v1/defender/status") {
+        return jsonRes({
+          available: false,
+          isAdmin: false,
+          antivirusEnabled: false,
+          realTimeProtectionEnabled: false,
+          tamperProtected: false,
+          canManage: false,
+          exclusionPaths: [],
+          exclusionProcesses: [],
+        });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-del") && method === "DELETE") {
+        return jsonRes({
+          ok: false,
+          deleted: true,
+          filesDeleted: false,
+          failedFiles: [{ path: "D:\\locked.img", error: "file in use by another process" }],
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    await user.click(await screen.findByLabelText("移除卷 DelVol"));
+    await user.click(await screen.findByLabelText(/同时从磁盘永久删除底层/));
+    await user.type(screen.getByPlaceholderText("输入 DelVol"), "DelVol");
+    await user.click(screen.getByRole("button", { name: "确认删除镜像文件" }));
+
+    const toastTitle = await screen.findByText(/部分底层镜像删除失败/);
+    expect(toastTitle.closest("[data-toast-tone]")).toHaveAttribute("data-toast-tone", "warn");
+    expect(screen.getByText(/file in use by another process/)).toBeInTheDocument();
+  });
+
+  it("treats HTTP 200 ops/check & ops/scrub with ok=false as warning/error rather than success", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-err/maintenance");
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") return jsonRes({ volumes: [] });
+      if (url === "/api/v1/mounts") return jsonRes({ mounts: [] });
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url.startsWith("/api/v1/volumes/vol-err/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "CorruptVol",
+            fsid: "55555555-5555-5555-5555-555555555555",
+            generation: 2,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 2 * 1024 ** 3,
+            bytesUsed: 1 * 1024 ** 3,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: [],
+          },
+          devices: [{ devId: 1, uuid: "d1", totalBytes: 2 * 1024 ** 3, bytesUsed: 1 * 1024 ** 3, path: "D:\\bad.img" }],
+          chunks: [],
+          blockGroups: [],
+          subvols: [],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url === "/api/v1/volumes/vol-err/ops/check" && method === "POST") {
+        return jsonRes({
+          ok: false,
+          output: "ERROR: csum mismatch on logical 13631488",
+          durationMs: 140,
+          errors: 2,
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "只读深度体检" }));
+
+    const toastHeading = await screen.findByText(/只读深度体检 \(Offline Check\)发现异常/);
+    expect(toastHeading.closest("[data-toast-tone]")).toHaveAttribute("data-toast-tone", "warn");
+    expect(screen.getByText("发现异常 / 未通过")).toBeInTheDocument();
+    expect(screen.getByText("errors=2")).toBeInTheDocument();
+  });
+
+  it("renders scheme 'raw' in probe modal and readOnlyForced + reason on mount card & workspace", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const url = String(input);
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-ro-forced",
+              name: "forced-ro-vol",
+              kind: "image",
+              devices: ["D:\\bare.img"],
+              label: "ForcedRoVol",
+              fsid: "66666666-6666-6666-6666-666666666666",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 512 * 1024 ** 2,
+              csumType: "crc32c",
+              dataProfiles: ["raid5"],
+              metaProfiles: ["raid1"],
+              subvolCount: 1,
+              mounted: true,
+              mountId: "mnt-ro-f",
+              mountPoint: "X:",
+              mountEngine: "csharp",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts") {
+        return jsonRes({
+          mounts: [
+            {
+              id: "mnt-ro-f",
+              volumeId: "vol-ro-forced",
+              devices: ["D:\\bare.img"],
+              mountPoint: "X:",
+              engine: "csharp",
+              readOnly: false,
+              readOnlyForced: true,
+              readOnlyReason: "RAID56 data profile requires read-only fallback",
+              sync: false,
+              compress: "none",
+              discard: false,
+              volName: "ForcedRoVol",
+              pid: 3131,
+              startedAt: new Date().toISOString(),
+              status: "running",
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/volumes/probe") {
+        return jsonRes({
+          scheme: "raw",
+          partitions: [
+            {
+              index: 0,
+              startOffset: 0,
+              length: 4 * 1024 ** 3,
+              isBtrfs: true,
+              label: "ForcedRoVol",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url === "/api/v1/defender/status") {
+        return jsonRes({
+          available: false,
+          isAdmin: false,
+          antivirusEnabled: false,
+          realTimeProtectionEnabled: false,
+          tamperProtected: false,
+          canManage: false,
+          exclusionPaths: [],
+          exclusionProcesses: [],
+        });
+      }
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    // Mount card must clearly show Forced Read-Only and degradation reason (never RW)
+    expect(await screen.findByText("强制只读")).toBeInTheDocument();
+    expect(
+      screen.getByText(/RAID56 data profile requires read-only fallback/),
+    ).toBeInTheDocument();
+
+    // Probe partitions modal on volume must render scheme="raw" consistently
+    await user.click(screen.getByRole("button", { name: "探测分区" }));
+    expect(await screen.findByText("裸盘 Btrfs (RAW)")).toBeInTheDocument();
+    expect(screen.getByText("整盘 (RAW)")).toBeInTheDocument();
+  });
+
+  it("handles CreateVolumeWizard partial success when volume is created but autoMount fails", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/create");
+
+    let created = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: created
+            ? [
+                {
+                  id: "vol-partial",
+                  name: "devdrive-01",
+                  kind: "image",
+                  devices: ["C:\\BtrfsVolumes\\devdrive-01.img"],
+                  label: "DevDriveBtrfs",
+                  fsid: "77777777-7777-7777-7777-777777777777",
+                  totalBytes: 1024 ** 3,
+                  bytesUsed: 16 * 1024 ** 2,
+                  csumType: "crc32c",
+                  dataProfiles: ["single"],
+                  metaProfiles: ["dup"],
+                  subvolCount: 1,
+                  mounted: false,
+                },
+              ]
+            : [],
+        });
+      }
+      if (url === "/api/v1/mounts") return jsonRes({ mounts: [] });
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      if (url === "/api/v1/volumes/create" && method === "POST") {
+        created = true;
+        return jsonRes(
+          { error: "drive letter Z: is already in use", code: "AUTO_MOUNT_FAILED" },
+          500,
+        );
+      }
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    const submitBtn = await screen.findByRole("button", { name: /创建卷并挂载到/ });
+    await user.click(submitBtn);
+
+    // Partial success warning banner & warn toast both appear, and newly created volume is refreshed into sidebar
+    expect(
+      await screen.findByText(/卷「DevDriveBtrfs」已创建成功，但自动挂载失败/),
+    ).toBeInTheDocument();
+    const partialToast = screen.getByText(/卷 DevDriveBtrfs 已创建成功，但自动挂载失败/);
+    expect(partialToast.closest("[data-toast-tone]")).toHaveAttribute("data-toast-tone", "warn");
+    expect(screen.getAllByText(/drive letter Z: is already in use/).length).toBeGreaterThan(0);
+    expect(await screen.findByText("进入新卷工作台")).toBeInTheDocument();
+    expect(screen.getByText("已登记卷 (1)")).toBeInTheDocument();
+  });
+
+  it("aborts 409 retry when unmount fails rather than proceeding with unsafe offline mutation", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-lock/maintenance");
+
+    let discardCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") return jsonRes({ volumes: [] });
+      if (url === "/api/v1/mounts" && method === "GET") {
+        return jsonRes({
+          mounts: [
+            {
+              id: "mnt-busy",
+              volumeId: "vol-lock",
+              devices: ["D:\\busy.img"],
+              mountPoint: "Z:",
+              engine: "go",
+              readOnly: false,
+              sync: false,
+              compress: "none",
+              discard: false,
+              volName: "BusyVol",
+              pid: 4321,
+              startedAt: new Date().toISOString(),
+              status: "running",
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts/mnt-busy" && method === "DELETE") {
+        return jsonRes({ error: "unmount flush failed: open handle on Z:" }, 500);
+      }
+      if (url.startsWith("/api/v1/volumes/vol-lock/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "BusyVol",
+            fsid: "88888888-8888-8888-8888-888888888888",
+            generation: 3,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 2 * 1024 ** 3,
+            bytesUsed: 0,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: [],
+          },
+          devices: [{ devId: 1, uuid: "d1", totalBytes: 2 * 1024 ** 3, bytesUsed: 0, path: "D:\\busy.img" }],
+          chunks: [],
+          blockGroups: [],
+          subvols: [],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url === "/api/v1/volumes/vol-lock/ops/discard" && method === "POST") {
+        discardCalls += 1;
+        return jsonRes(
+          {
+            error: "volume mounted on Z:",
+            code: "VOLUME_MOUNTED",
+            mountId: "mnt-busy",
+            canUnmount: true,
+          },
+          409,
+        );
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "执行 Discard / TRIM" }));
+    const retryBtn = await screen.findByRole("button", { name: "一键卸载并立即重试" });
+    await waitFor(() => expect(retryBtn).toBeEnabled());
+    await user.click(retryBtn);
+
+    expect(
+      await screen.findByText(/卸载 Z: 失败，已中止重试/),
+    ).toBeInTheDocument();
+    // Crucial: discard must NOT be retried a second time after failed unmount
+    expect(discardCalls).toBe(1);
   });
 });

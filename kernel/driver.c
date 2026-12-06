@@ -8,13 +8,40 @@ LIST_ENTRY              g_VcbList;
 ULONG                   g_MountedVolumeCount = 0;
 BOOLEAN                 g_FsRegistered = FALSE;
 ULONG                   g_DevDriveMode = BTRFSKM_DEVDRV_MODE_OFF;
-BOOLEAN                 g_DevDriveTrusted = FALSE;
 CACHE_MANAGER_CALLBACKS g_CacheManagerCallbacks;
 FAST_IO_DISPATCH        g_FastIoDispatch;
+
+/* Dedicated device class GUID for \Device\BtrfsKm SDDL enforcement */
+static const GUID GUID_BTRFSKM_CONTROL_CLASS =
+    { 0x8a7d3e14, 0x4c91, 0x4b52, { 0x9f, 0x2a, 0x71, 0x3b, 0x6c, 0x0e, 0x5d, 0x41 } };
 
 /* Telemetry ring buffer (guarded by g_TelemetryLock) */
 static FAST_MUTEX                 g_TelemetryLock;
 static BTRFSKM_TELEMETRY_SNAPSHOT g_Telemetry;
+
+BOOLEAN
+BtrfsCallerIsAdminOrSystem(
+    _In_ PIRP Irp
+    )
+{
+    SECURITY_SUBJECT_CONTEXT subjectContext;
+    PACCESS_TOKEN token;
+    BOOLEAN isAdmin = FALSE;
+
+    if (Irp->RequestorMode == KernelMode) {
+        return TRUE;
+    }
+
+    SeCaptureSubjectContext(&subjectContext);
+    SeLockSubjectContext(&subjectContext);
+    token = SeQuerySubjectContextToken(&subjectContext);
+    if (token != NULL) {
+        isAdmin = SeTokenIsAdmin(token);
+    }
+    SeUnlockSubjectContext(&subjectContext);
+    SeReleaseSubjectContext(&subjectContext);
+    return isAdmin;
+}
 
 VOID
 BtrfsRecordTelemetry(
@@ -63,7 +90,6 @@ BtrfsLoadRegistryDevDriveMode(
     NTSTATUS st;
 
     g_DevDriveMode = BTRFSKM_DEVDRV_MODE_OFF;
-    g_DevDriveTrusted = FALSE;
 
     if (RegistryPath == NULL || RegistryPath->Length == 0 || RegistryPath->Buffer == NULL) {
         return;
@@ -95,17 +121,6 @@ BtrfsLoadRegistryDevDriveMode(
             if (val <= BTRFSKM_DEVDRV_MODE_REFS_ATTR) {
                 g_DevDriveMode = val;
             }
-        }
-    }
-
-    RtlInitUnicodeString(&valueName, L"DevDriveTrusted");
-    st = ZwQueryValueKey(hKey, &valueName, KeyValuePartialInformation, infoBuf, sizeof(infoBuf), &resLen);
-    if (NT_SUCCESS(st)) {
-        PKEY_VALUE_PARTIAL_INFORMATION kv = (PKEY_VALUE_PARTIAL_INFORMATION)infoBuf;
-        if (kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
-            ULONG val = 0;
-            RtlCopyMemory(&val, kv->Data, sizeof(ULONG));
-            g_DevDriveTrusted = (val != 0);
         }
     }
 
@@ -209,6 +224,81 @@ BtrfsSyncFileSystemVolumeStateKey(
     return st;
 }
 
+/*
+ * Read per-volume DevDrive trust strictly bound to (VolumeGuid, FsGuid).
+ * Fails closed (IsTrusted = FALSE) on missing key, read error, or FsGuid mismatch.
+ */
+static NTSTATUS
+BtrfsQueryVolumeTrustFromRegistry(
+    _In_  const GUID* VolumeGuid,
+    _In_reads_bytes_(16) const UCHAR FsGuidBytes[16],
+    _Out_ PBOOLEAN    IsTrusted
+    )
+{
+    static const WCHAR parentPathStr[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\FileSystemVolumes";
+    UNICODE_STRING volPath;
+    UNICODE_STRING valName;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE hVol = NULL;
+    WCHAR volPathBuf[180];
+    WCHAR guidStr[39];
+    UCHAR infoBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 16];
+    ULONG resLen = 0;
+    PKEY_VALUE_PARTIAL_INFORMATION kv;
+    ULONG fsFlags = 0;
+    NTSTATUS st;
+
+    *IsTrusted = FALSE;
+
+    BtrfsFormatGuidLowerW(VolumeGuid, guidStr);
+    RtlInitEmptyUnicodeString(&volPath, volPathBuf, sizeof(volPathBuf));
+    st = RtlUnicodeStringCatString(&volPath, parentPathStr);
+    if (NT_SUCCESS(st)) {
+        st = RtlUnicodeStringCatString(&volPath, L"\\");
+    }
+    if (NT_SUCCESS(st)) {
+        st = RtlUnicodeStringCatString(&volPath, guidStr);
+    }
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    InitializeObjectAttributes(&oa, &volPath, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
+    st = ZwOpenKey(&hVol, KEY_READ, &oa);
+    if (!NT_SUCCESS(st)) {
+        return st;
+    }
+
+    RtlInitUnicodeString(&valName, L"FsGuid");
+    st = ZwQueryValueKey(hVol, &valName, KeyValuePartialInformation, infoBuf, sizeof(infoBuf), &resLen);
+    if (!NT_SUCCESS(st)) {
+        ZwClose(hVol);
+        return st;
+    }
+    kv = (PKEY_VALUE_PARTIAL_INFORMATION)infoBuf;
+    if (kv->Type != REG_BINARY || kv->DataLength != 16U ||
+        RtlCompareMemory(kv->Data, FsGuidBytes, 16) != 16) {
+        ZwClose(hVol);
+        return STATUS_WRONG_VOLUME;
+    }
+
+    RtlInitUnicodeString(&valName, L"FsFlags");
+    st = ZwQueryValueKey(hVol, &valName, KeyValuePartialInformation, infoBuf, sizeof(infoBuf), &resLen);
+    if (NT_SUCCESS(st)) {
+        kv = (PKEY_VALUE_PARTIAL_INFORMATION)infoBuf;
+        if (kv->Type == REG_DWORD && kv->DataLength == sizeof(ULONG)) {
+            RtlCopyMemory(&fsFlags, kv->Data, sizeof(ULONG));
+            if ((fsFlags & PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME) != 0) {
+                *IsTrusted = TRUE;
+            }
+        }
+    }
+
+    ZwClose(hVol);
+    return st;
+}
+
 static VOID
 BtrfsDriverUnload(
     _In_ PDRIVER_OBJECT DriverObject
@@ -270,33 +360,10 @@ BtrfsMountVolume(
         return STATUS_UNRECOGNIZED_VOLUME;
     }
 
-    /* Quick probe before creating a Volume Device Object */
-    {
-        PUCHAR probe = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, BTRFS_SUPER_SIZE, BTRFS_TAG_BUF);
-        const BTRFS_SUPER_BLOCK* sb;
-        ULONG calcCsum, storedCsum;
-        BOOLEAN recognized = FALSE;
-
-        if (probe == NULL) {
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        status = BtrfsReadDevice(targetDevice, bytesPerSector, BTRFS_SUPER_OFFSET_0, probe, BTRFS_SUPER_SIZE);
-        if (NT_SUCCESS(status)) {
-            sb = (const BTRFS_SUPER_BLOCK*)probe;
-            if (sb->Magic == BTRFS_SUPER_MAGIC_U64 &&
-                sb->Bytenr == BTRFS_SUPER_OFFSET_0 &&
-                sb->CsumType == BTRFS_CSUM_TYPE_CRC32C) {
-                calcCsum = BtrfsCrc32cBtrfs(probe + 0x20, BTRFS_SUPER_SIZE - 0x20);
-                RtlCopyMemory(&storedCsum, sb->Csum, sizeof(ULONG));
-                if (calcCsum == storedCsum) {
-                    recognized = TRUE;
-                }
-            }
-        }
-        ExFreePoolWithTag(probe, BTRFS_TAG_BUF);
-        if (!recognized) {
-            return STATUS_UNRECOGNIZED_VOLUME;
-        }
+    /* Unified superblock probe (same validation rules as mount, supports backup SB) */
+    status = BtrfsProbeSuperblockDevice(targetDevice, bytesPerSector, diskSize);
+    if (!NT_SUCCESS(status)) {
+        return (status == STATUS_NOT_SUPPORTED) ? STATUS_UNRECOGNIZED_VOLUME : status;
     }
 
     status = IoCreateDevice(
@@ -330,6 +397,8 @@ BtrfsMountVolume(
     vcb->DeviceSectorSize = bytesPerSector;
 
     ExInitializeResourceLite(&vcb->VcbResource);
+    ExInitializeRundownProtection(&vcb->VcbRundown);
+    KeInitializeEvent(&vcb->RundownCompletedEvent, NotificationEvent, FALSE);
     ExInitializeFastMutex(&vcb->FcbTableLock);
     InitializeListHead(&vcb->FcbList);
     for (i = 0; i < BTRFS_FCB_HASH_BUCKETS; i++) {
@@ -344,7 +413,8 @@ BtrfsMountVolume(
         return (status == STATUS_NOT_SUPPORTED) ? STATUS_UNRECOGNIZED_VOLUME : status;
     }
 
-    vdo->SectorSize = (USHORT)vcb->SectorSize;
+    /* Keep DEVICE_OBJECT.SectorSize (USHORT) non-zero even for 64 KiB Btrfs sectorsize */
+    vdo->SectorSize = (vcb->SectorSize <= 32768U) ? (USHORT)vcb->SectorSize : (USHORT)vcb->DeviceSectorSize;
 
     /* Prepare special Volume FCB (for DASD opens) and Root Directory FCB */
     status = BtrfsGetSubvolRoot(vcb, vcb->DefaultSubvolId, &rootBytenr, &rootDirId);
@@ -364,7 +434,7 @@ BtrfsMountVolume(
     vcb->VolumeFcb = BtrfsCreateSpecialFcb(vcb, TRUE, 0, 0, NULL, &volPath);
     vcb->RootFcb = BtrfsCreateSpecialFcb(vcb, FALSE, vcb->DefaultSubvolId, rootDirId, &rootInode, &rootPath);
     if (vcb->VolumeFcb == NULL || vcb->RootFcb == NULL) {
-        /* Force immediate cleanup */
+        /* Force immediate cleanup (no external requests have arrived yet) */
         vcb->Dismounted = TRUE;
         BtrfsTryCleanupVcb(vcb);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -384,29 +454,51 @@ BtrfsMountVolume(
         vpb->VolumeLabelLength = 0;
     }
 
-    ExAcquireFastMutex(&g_GlobalLock);
-    vcb->DevDriveMode = g_DevDriveMode;
-    if (g_DevDriveMode != BTRFSKM_DEVDRV_MODE_OFF) {
-        vcb->PersistentVolumeFlags =
-            PERSISTENT_VOLUME_STATE_DEV_VOLUME |
-            PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED;
-        if (g_DevDriveTrusted) {
-            vcb->PersistentVolumeFlags |= PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME;
-        }
-    } else {
-        vcb->PersistentVolumeFlags = 0;
-    }
-    InsertTailList(&g_VcbList, &vcb->GlobalListLink);
-    g_MountedVolumeCount++;
-    ExReleaseFastMutex(&g_GlobalLock);
-
-    /* Query MountMgr Volume GUID for FileSystemVolumes + FltMgr DevDrive handoff */
+    /* Query MountMgr Volume GUID before exposing the VCB */
     {
         NTSTATUS guidSt = IoVolumeDeviceToGuid(vcb->RealDeviceObject, &vcb->VolumeGuid);
         if (!NT_SUCCESS(guidSt) && vcb->TargetDeviceObject != vcb->RealDeviceObject) {
             guidSt = IoVolumeDeviceToGuid(vcb->TargetDeviceObject, &vcb->VolumeGuid);
         }
         vcb->HasVolumeGuid = NT_SUCCESS(guidSt);
+    }
+
+    /*
+     * Per-volume DevDrive state: global g_DevDriveMode only enables the opt-in
+     * experiment (default OFF); trust is queried strictly per (VolumeGuid, FsGuid)
+     * and fails closed to untrusted on any error or mismatch.
+     */
+    {
+        ULONG devMode;
+        BOOLEAN volTrusted = FALSE;
+
+        ExAcquireFastMutex(&g_GlobalLock);
+        devMode = g_DevDriveMode;
+        ExReleaseFastMutex(&g_GlobalLock);
+
+        vcb->DevDriveMode = devMode;
+        if (devMode != BTRFSKM_DEVDRV_MODE_OFF) {
+            vcb->PersistentVolumeFlags =
+                PERSISTENT_VOLUME_STATE_DEV_VOLUME |
+                PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED;
+            if (vcb->HasVolumeGuid) {
+                (VOID)BtrfsQueryVolumeTrustFromRegistry(&vcb->VolumeGuid, vcb->Fsid, &volTrusted);
+                if (volTrusted) {
+                    vcb->PersistentVolumeFlags |= PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME;
+                }
+            }
+        } else {
+            vcb->PersistentVolumeFlags = 0;
+        }
+
+        ExAcquireFastMutex(&g_TelemetryLock);
+        g_Telemetry.LastMountedTrusted = volTrusted ? 1U : 0U;
+        ExReleaseFastMutex(&g_TelemetryLock);
+
+        ExAcquireFastMutex(&g_GlobalLock);
+        InsertTailList(&g_VcbList, &vcb->GlobalListLink);
+        g_MountedVolumeCount++;
+        ExReleaseFastMutex(&g_GlobalLock);
     }
 
     /*
@@ -418,25 +510,21 @@ BtrfsMountVolume(
         ULONG filledInfo = 0;
 
         if (vcb->DevDriveMode != BTRFSKM_DEVDRV_MODE_OFF &&
-            vcb->HasVolumeGuid) {
-            if (BooleanFlagOn(vcb->PersistentVolumeFlags, PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME)) {
-                (VOID)BtrfsSyncFileSystemVolumeStateKey(&vcb->VolumeGuid, vcb->Fsid, TRUE);
-            }
-            if (Irp->AssociatedIrp.SystemBuffer != NULL &&
-                mountOutLen >= sizeof(BTRFS_MOUNT_VOLUME_OUTPUT)) {
-                PBTRFS_MOUNT_VOLUME_OUTPUT out = (PBTRFS_MOUNT_VOLUME_OUTPUT)Irp->AssociatedIrp.SystemBuffer;
-                RtlZeroMemory(out, sizeof(*out));
-                out->Reserved = 0;
-                out->ValidFlagsMask =
-                    PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED |
-                    PERSISTENT_VOLUME_STATE_DEV_VOLUME |
-                    PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME;
-                out->PersistentVolumeFlags = vcb->PersistentVolumeFlags;
-                out->VolumeGuid = vcb->VolumeGuid;
-                RtlCopyMemory(&out->FsGuid, vcb->Fsid, 16);
-                Irp->IoStatus.Information = sizeof(BTRFS_MOUNT_VOLUME_OUTPUT);
-                filledInfo = sizeof(BTRFS_MOUNT_VOLUME_OUTPUT);
-            }
+            vcb->HasVolumeGuid &&
+            Irp->AssociatedIrp.SystemBuffer != NULL &&
+            mountOutLen >= sizeof(BTRFS_MOUNT_VOLUME_OUTPUT)) {
+            PBTRFS_MOUNT_VOLUME_OUTPUT out = (PBTRFS_MOUNT_VOLUME_OUTPUT)Irp->AssociatedIrp.SystemBuffer;
+            RtlZeroMemory(out, sizeof(*out));
+            out->Reserved = 0;
+            out->ValidFlagsMask =
+                PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED |
+                PERSISTENT_VOLUME_STATE_DEV_VOLUME |
+                PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME;
+            out->PersistentVolumeFlags = vcb->PersistentVolumeFlags;
+            out->VolumeGuid = vcb->VolumeGuid;
+            RtlCopyMemory(&out->FsGuid, vcb->Fsid, 16);
+            Irp->IoStatus.Information = sizeof(BTRFS_MOUNT_VOLUME_OUTPUT);
+            filledInfo = sizeof(BTRFS_MOUNT_VOLUME_OUTPUT);
         }
 
         BtrfsRecordTelemetry(
@@ -467,16 +555,24 @@ BtrfsVerifyVolume(
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject) || vcb == NULL) {
         return STATUS_INVALID_DEVICE_REQUEST;
     }
+    if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return STATUS_WRONG_VOLUME;
+    }
     if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return STATUS_WRONG_VOLUME;
     }
 
     status = BtrfsVerifySuperblockStillMatches(vcb);
     if (NT_SUCCESS(status)) {
         ClearFlag(vcb->RealDeviceObject->Flags, DO_VERIFY_VOLUME);
+        ExReleaseRundownProtection(&vcb->VcbRundown);
     } else {
         vcb->Dismounted = TRUE;
-        BtrfsPurgeAllVolumeCaches(vcb);
+        (VOID)BtrfsPurgeAllVolumeCaches(vcb);
+        ExReleaseRundownProtection(&vcb->VcbRundown);
+        BtrfsWaitVcbRundown(vcb);
+        BtrfsTryCleanupVcb(vcb);
     }
     return status;
 }
@@ -491,6 +587,7 @@ BtrfsUserFsRequest(
     ULONG fsctl = irpSp->Parameters.FileSystemControl.FsControlCode;
     ULONG inLen = irpSp->Parameters.FileSystemControl.InputBufferLength;
     ULONG outLen = irpSp->Parameters.FileSystemControl.OutputBufferLength;
+    PFILE_OBJECT fileObject = irpSp->FileObject;
     PBTRFS_VCB vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
     NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
     ULONG p1 = inLen;
@@ -501,23 +598,21 @@ BtrfsUserFsRequest(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    switch (fsctl) {
-    case FSCTL_IS_VOLUME_MOUNTED:
-        status = vcb->Dismounted ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
-        break;
-
-    case FSCTL_LOCK_VOLUME:
-        BtrfsPurgeAllVolumeCaches(vcb);
-        status = STATUS_SUCCESS;
-        break;
-
-    case FSCTL_UNLOCK_VOLUME:
-        status = STATUS_SUCCESS;
-        break;
-
-    case FSCTL_DISMOUNT_VOLUME:
+    /* FSCTL_DISMOUNT_VOLUME initiates rundown itself; handle outside VcbRundown acquisition */
+    if (fsctl == FSCTL_DISMOUNT_VOLUME) {
+        if (fileObject == NULL || fileObject->FsContext != vcb->VolumeFcb) {
+            status = STATUS_INVALID_PARAMETER;
+            BtrfsRecordTelemetry(BTRFSKM_EVT_DISMOUNT, fsctl, (ULONG)Irp->RequestorMode, 0, 0, 0, status);
+            return status;
+        }
+        if (!BtrfsCallerIsAdminOrSystem(Irp)) {
+            status = STATUS_ACCESS_DENIED;
+            BtrfsRecordTelemetry(BTRFSKM_EVT_DISMOUNT, fsctl, (ULONG)Irp->RequestorMode, 0, 0, 0, status);
+            return status;
+        }
         vcb->Dismounted = TRUE;
-        BtrfsPurgeAllVolumeCaches(vcb);
+        BtrfsWaitVcbRundown(vcb);
+        (VOID)BtrfsPurgeAllVolumeCaches(vcb);
         if (vcb->Vpb != NULL) {
             KIRQL oldIrql;
             IoAcquireVpbSpinLock(&oldIrql);
@@ -526,9 +621,100 @@ BtrfsUserFsRequest(
         }
         BtrfsRecordTelemetry(BTRFSKM_EVT_DISMOUNT, fsctl, (ULONG)Irp->RequestorMode, vcb->DevDriveMode, vcb->PersistentVolumeFlags, 0, STATUS_SUCCESS);
         return STATUS_SUCCESS;
+    }
+
+    if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return STATUS_VOLUME_DISMOUNTED;
+    }
+    if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
+        return STATUS_VOLUME_DISMOUNTED;
+    }
+
+    switch (fsctl) {
+    case FSCTL_IS_VOLUME_MOUNTED:
+        status = vcb->Dismounted ? STATUS_VOLUME_DISMOUNTED : STATUS_SUCCESS;
+        break;
+
+    case FSCTL_LOCK_VOLUME:
+        if (fileObject == NULL || fileObject->FsContext != vcb->VolumeFcb) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        /*
+         * Drain deferred Cache Manager uninitializations / read-ahead outside
+         * VcbResource so Cc worker callbacks can never deadlock on VCB/FCB locks.
+         */
+        if (InterlockedCompareExchange(&vcb->OpenHandleCount, 0, 0) == 1) {
+            (VOID)BtrfsPurgeAllVolumeCaches(vcb);
+            CcWaitForCurrentLazyWriterActivity();
+        }
+        ExAcquireResourceExclusiveLite(&vcb->VcbResource, TRUE);
+        p1 = (ULONG)InterlockedCompareExchange(&vcb->OpenHandleCount, 0, 0);
+        if (vcb->VolumeLocked) {
+            p2 = 0x10U;
+            status = STATUS_ACCESS_DENIED;
+        } else if (InterlockedCompareExchange(&vcb->OpenHandleCount, 0, 0) > 1) {
+            p2 = 0x20U;
+            status = STATUS_ACCESS_DENIED;
+        } else {
+            BOOLEAN allPurged = BtrfsPurgeAllVolumeCaches(vcb);
+            BOOLEAN anyOtherOpen = FALSE;
+            PLIST_ENTRY link;
+
+            ExAcquireFastMutex(&vcb->FcbTableLock);
+            for (link = vcb->FcbList.Flink; link != &vcb->FcbList; link = link->Flink) {
+                PBTRFS_FCB fcb = CONTAINING_RECORD(link, BTRFS_FCB, VcbListLink);
+                if (fcb == vcb->VolumeFcb) {
+                    if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) > 1) {
+                        anyOtherOpen = TRUE;
+                        break;
+                    }
+                } else {
+                    if (InterlockedCompareExchange(&fcb->OpenCount, 0, 0) > 0 ||
+                        fcb->SectionObjectPointers.DataSectionObject != NULL ||
+                        fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+                        anyOtherOpen = TRUE;
+                        break;
+                    }
+                }
+            }
+            ExReleaseFastMutex(&vcb->FcbTableLock);
+
+            p2 = (allPurged ? 1U : 0U) | (anyOtherOpen ? 2U : 0U);
+            p3 = (ULONG)InterlockedCompareExchange(&vcb->OpenHandleCount, 0, 0);
+
+            if (!allPurged || anyOtherOpen || InterlockedCompareExchange(&vcb->OpenHandleCount, 0, 0) != 1) {
+                status = STATUS_ACCESS_DENIED;
+            } else {
+                vcb->VolumeLocked = TRUE;
+                vcb->LockFileObject = fileObject;
+                status = STATUS_SUCCESS;
+            }
+        }
+        ExReleaseResourceLite(&vcb->VcbResource);
+        break;
+
+    case FSCTL_UNLOCK_VOLUME:
+        if (fileObject == NULL || fileObject->FsContext != vcb->VolumeFcb) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        ExAcquireResourceExclusiveLite(&vcb->VcbResource, TRUE);
+        if (!vcb->VolumeLocked || vcb->LockFileObject != fileObject) {
+            status = STATUS_NOT_LOCKED;
+        } else {
+            vcb->VolumeLocked = FALSE;
+            vcb->LockFileObject = NULL;
+            status = STATUS_SUCCESS;
+        }
+        ExReleaseResourceLite(&vcb->VcbResource);
+        break;
 
     case FSCTL_ALLOW_EXTENDED_DASD_IO:
-        status = STATUS_SUCCESS;
+        status = (fileObject != NULL && fileObject->FsContext == vcb->VolumeFcb)
+            ? STATUS_SUCCESS
+            : STATUS_INVALID_PARAMETER;
         break;
 
     case FSCTL_IS_VOLUME_DIRTY:
@@ -573,9 +759,9 @@ BtrfsUserFsRequest(
                     (PFILE_FS_PERSISTENT_VOLUME_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
                 ULONG curFlags;
 
-                ExAcquireFastMutex(&g_GlobalLock);
+                ExAcquireResourceSharedLite(&vcb->VcbResource, TRUE);
                 curFlags = vcb->PersistentVolumeFlags;
-                ExReleaseFastMutex(&g_GlobalLock);
+                ExReleaseResourceLite(&vcb->VcbResource);
 
                 outInfo->VolumeFlags = curFlags & inInfo.FlagMask;
                 outInfo->FlagMask = inInfo.FlagMask;
@@ -614,6 +800,8 @@ BtrfsUserFsRequest(
 
             if (vcb->DevDriveMode == BTRFSKM_DEVDRV_MODE_OFF) {
                 status = STATUS_INVALID_DEVICE_REQUEST;
+            } else if (!BtrfsCallerIsAdminOrSystem(Irp)) {
+                status = STATUS_ACCESS_DENIED;
             } else if (inLen < sizeof(FILE_FS_PERSISTENT_VOLUME_INFORMATION) ||
                        Irp->AssociatedIrp.SystemBuffer == NULL ||
                        inInfo.Version != 1U ||
@@ -623,28 +811,37 @@ BtrfsUserFsRequest(
                 /* DEV_VOLUME is read-only per Windows spec (format-time only) */
                 status = STATUS_INVALID_PARAMETER;
             } else {
+                BOOLEAN changeTrust = BooleanFlagOn(inInfo.FlagMask, PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME);
+                BOOLEAN wantTrusted = BooleanFlagOn(inInfo.VolumeFlags, PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME);
                 ULONG writableMask = inInfo.FlagMask &
                     (PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME |
                      PERSISTENT_VOLUME_STATE_SHORT_NAME_CREATION_DISABLED);
-                ExAcquireFastMutex(&g_GlobalLock);
-                vcb->PersistentVolumeFlags =
-                    (vcb->PersistentVolumeFlags & ~writableMask) |
-                    (inInfo.VolumeFlags & writableMask);
-                if ((inInfo.FlagMask & PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME) != 0) {
-                    g_DevDriveTrusted = BooleanFlagOn(inInfo.VolumeFlags, PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME);
-                }
-                p3 = vcb->PersistentVolumeFlags;
-                ExReleaseFastMutex(&g_GlobalLock);
 
-                if ((inInfo.FlagMask & PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME) != 0 && vcb->HasVolumeGuid) {
-                    (VOID)BtrfsSyncFileSystemVolumeStateKey(
-                        &vcb->VolumeGuid,
-                        vcb->Fsid,
-                        BooleanFlagOn(inInfo.VolumeFlags, PERSISTENT_VOLUME_STATE_TRUSTED_VOLUME));
+                ExAcquireResourceExclusiveLite(&vcb->VcbResource, TRUE);
+
+                if (changeTrust) {
+                    if (!vcb->HasVolumeGuid) {
+                        status = STATUS_INVALID_DEVICE_STATE;
+                    } else {
+                        status = BtrfsSyncFileSystemVolumeStateKey(&vcb->VolumeGuid, vcb->Fsid, wantTrusted);
+                    }
+                } else {
+                    status = STATUS_SUCCESS;
                 }
 
-                Irp->IoStatus.Information = 0;
-                status = STATUS_SUCCESS;
+                if (NT_SUCCESS(status)) {
+                    vcb->PersistentVolumeFlags =
+                        (vcb->PersistentVolumeFlags & ~writableMask) |
+                        (inInfo.VolumeFlags & writableMask);
+                    p3 = vcb->PersistentVolumeFlags;
+                    Irp->IoStatus.Information = 0;
+                } else {
+                    /* Persistence failed: leave trust state unmodified (fail closed) */
+                    p3 = vcb->PersistentVolumeFlags;
+                    Irp->IoStatus.Information = 0;
+                }
+
+                ExReleaseResourceLite(&vcb->VcbResource);
             }
         }
         break;
@@ -662,6 +859,7 @@ BtrfsUserFsRequest(
     }
 
     BtrfsRecordTelemetry(BTRFSKM_EVT_FSCTL, fsctl, (ULONG)Irp->RequestorMode, p1, p2, p3, status);
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return status;
 }
 
@@ -700,6 +898,25 @@ BtrfsDispatchFsControl(
 
 /* ===================== Device Control (CDO Unregister + VDO Pass-Through) ===================== */
 
+static NTSTATUS
+BtrfsVdoPassThroughCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP           Irp,
+    _In_ PVOID          Context
+    )
+{
+    PBTRFS_VCB vcb = (PBTRFS_VCB)Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+    if (vcb != NULL) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
+    }
+    return STATUS_CONTINUE_COMPLETION;
+}
+
 NTSTATUS
 BtrfsDispatchDeviceControl(
     _In_ PDEVICE_OBJECT DeviceObject,
@@ -713,9 +930,15 @@ BtrfsDispatchDeviceControl(
         NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
         Irp->IoStatus.Information = 0;
 
-        if (ioctl == IOCTL_BTRFSKM_STATUS) {
-            if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BTRFSKM_STATUS_INFO) &&
-                Irp->AssociatedIrp.SystemBuffer != NULL) {
+        /* Enforce SYSTEM/Administrator privilege boundary on every control IOCTL */
+        if (!BtrfsCallerIsAdminOrSystem(Irp)) {
+            status = STATUS_ACCESS_DENIED;
+        } else if (ioctl == IOCTL_BTRFSKM_STATUS) {
+            status = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA);
+            if (!NT_SUCCESS(status)) {
+                /* status carries STATUS_ACCESS_DENIED */
+            } else if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BTRFSKM_STATUS_INFO) &&
+                       Irp->AssociatedIrp.SystemBuffer != NULL) {
                 PBTRFSKM_STATUS_INFO info = (PBTRFSKM_STATUS_INFO)Irp->AssociatedIrp.SystemBuffer;
                 PDEVICE_OBJECT dev;
                 RtlZeroMemory(info, sizeof(*info));
@@ -742,63 +965,70 @@ BtrfsDispatchDeviceControl(
                 status = STATUS_BUFFER_TOO_SMALL;
             }
         } else if (ioctl == IOCTL_BTRFSKM_UNREGISTER) {
-            PDEVICE_OBJECT fsDevToDelete = NULL;
-            ExAcquireFastMutex(&g_GlobalLock);
-            if (g_MountedVolumeCount == 0 && g_FsRegistered && g_FsDevice != NULL) {
-                g_FsRegistered = FALSE;
-                fsDevToDelete = g_FsDevice;
-                g_FsDevice = NULL;
-                status = STATUS_SUCCESS;
-            } else if (!g_FsRegistered) {
-                status = STATUS_SUCCESS;
-            } else {
-                status = STATUS_DEVICE_BUSY;
-            }
-            ExReleaseFastMutex(&g_GlobalLock);
-
-            if (fsDevToDelete != NULL) {
-                IoUnregisterFileSystem(fsDevToDelete);
-                IoDeleteDevice(fsDevToDelete);
-            }
-        } else if (ioctl == IOCTL_BTRFSKM_SET_DEVDRV_MODE) {
-            if (irpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(BTRFSKM_DEVDRV_CONFIG) &&
-                Irp->AssociatedIrp.SystemBuffer != NULL) {
-                PBTRFSKM_DEVDRV_CONFIG cfg = (PBTRFSKM_DEVDRV_CONFIG)Irp->AssociatedIrp.SystemBuffer;
-                if (cfg->Mode > 3U) {
-                    status = STATUS_INVALID_PARAMETER;
-                } else {
-                    ExAcquireFastMutex(&g_GlobalLock);
-                    g_DevDriveMode = cfg->Mode;
-                    g_DevDriveTrusted = (cfg->Trusted != 0);
-                    ExReleaseFastMutex(&g_GlobalLock);
-
-                    if (cfg->ResetTelemetry != 0) {
-                        ExAcquireFastMutex(&g_TelemetryLock);
-                        RtlZeroMemory(&g_Telemetry, sizeof(g_Telemetry));
-                        ExReleaseFastMutex(&g_TelemetryLock);
-                    }
-                    status = STATUS_SUCCESS;
-                }
-            } else {
-                status = STATUS_INVALID_PARAMETER;
-            }
-        } else if (ioctl == IOCTL_BTRFSKM_GET_TELEMETRY) {
-            if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BTRFSKM_TELEMETRY_SNAPSHOT) &&
-                Irp->AssociatedIrp.SystemBuffer != NULL) {
-                PBTRFSKM_TELEMETRY_SNAPSHOT outSnap = (PBTRFSKM_TELEMETRY_SNAPSHOT)Irp->AssociatedIrp.SystemBuffer;
-                ExAcquireFastMutex(&g_TelemetryLock);
-                RtlCopyMemory(outSnap, &g_Telemetry, sizeof(BTRFSKM_TELEMETRY_SNAPSHOT));
-                ExReleaseFastMutex(&g_TelemetryLock);
-
+            status = IoValidateDeviceIoControlAccess(Irp, FILE_WRITE_DATA);
+            if (NT_SUCCESS(status)) {
+                PDEVICE_OBJECT fsDevToDelete = NULL;
                 ExAcquireFastMutex(&g_GlobalLock);
-                outSnap->DevDriveMode = g_DevDriveMode;
-                outSnap->DevDriveTrusted = g_DevDriveTrusted ? 1U : 0U;
+                if (g_MountedVolumeCount == 0 && g_FsRegistered && g_FsDevice != NULL) {
+                    g_FsRegistered = FALSE;
+                    fsDevToDelete = g_FsDevice;
+                    g_FsDevice = NULL;
+                    status = STATUS_SUCCESS;
+                } else if (!g_FsRegistered) {
+                    status = STATUS_SUCCESS;
+                } else {
+                    status = STATUS_DEVICE_BUSY;
+                }
                 ExReleaseFastMutex(&g_GlobalLock);
 
-                Irp->IoStatus.Information = sizeof(BTRFSKM_TELEMETRY_SNAPSHOT);
-                status = STATUS_SUCCESS;
-            } else {
-                status = STATUS_BUFFER_TOO_SMALL;
+                if (fsDevToDelete != NULL) {
+                    IoUnregisterFileSystem(fsDevToDelete);
+                    IoDeleteDevice(fsDevToDelete);
+                }
+            }
+        } else if (ioctl == IOCTL_BTRFSKM_SET_DEVDRV_MODE) {
+            status = IoValidateDeviceIoControlAccess(Irp, FILE_WRITE_DATA);
+            if (NT_SUCCESS(status)) {
+                if (irpSp->Parameters.DeviceIoControl.InputBufferLength >= sizeof(BTRFSKM_DEVDRV_CONFIG) &&
+                    Irp->AssociatedIrp.SystemBuffer != NULL) {
+                    PBTRFSKM_DEVDRV_CONFIG cfg = (PBTRFSKM_DEVDRV_CONFIG)Irp->AssociatedIrp.SystemBuffer;
+                    if (cfg->Mode > BTRFSKM_DEVDRV_MODE_REFS_ATTR || cfg->ReservedFlags != 0U || cfg->Reserved != 0U) {
+                        status = STATUS_INVALID_PARAMETER;
+                    } else {
+                        ExAcquireFastMutex(&g_GlobalLock);
+                        g_DevDriveMode = cfg->Mode;
+                        ExReleaseFastMutex(&g_GlobalLock);
+
+                        if (cfg->ResetTelemetry != 0) {
+                            ExAcquireFastMutex(&g_TelemetryLock);
+                            RtlZeroMemory(&g_Telemetry, sizeof(g_Telemetry));
+                            ExReleaseFastMutex(&g_TelemetryLock);
+                        }
+                        status = STATUS_SUCCESS;
+                    }
+                } else {
+                    status = STATUS_INVALID_PARAMETER;
+                }
+            }
+        } else if (ioctl == IOCTL_BTRFSKM_GET_TELEMETRY) {
+            status = IoValidateDeviceIoControlAccess(Irp, FILE_READ_DATA);
+            if (NT_SUCCESS(status)) {
+                if (irpSp->Parameters.DeviceIoControl.OutputBufferLength >= sizeof(BTRFSKM_TELEMETRY_SNAPSHOT) &&
+                    Irp->AssociatedIrp.SystemBuffer != NULL) {
+                    PBTRFSKM_TELEMETRY_SNAPSHOT outSnap = (PBTRFSKM_TELEMETRY_SNAPSHOT)Irp->AssociatedIrp.SystemBuffer;
+                    ExAcquireFastMutex(&g_TelemetryLock);
+                    RtlCopyMemory(outSnap, &g_Telemetry, sizeof(BTRFSKM_TELEMETRY_SNAPSHOT));
+                    ExReleaseFastMutex(&g_TelemetryLock);
+
+                    ExAcquireFastMutex(&g_GlobalLock);
+                    outSnap->DevDriveMode = g_DevDriveMode;
+                    ExReleaseFastMutex(&g_GlobalLock);
+
+                    Irp->IoStatus.Information = sizeof(BTRFSKM_TELEMETRY_SNAPSHOT);
+                    status = STATUS_SUCCESS;
+                } else {
+                    status = STATUS_BUFFER_TOO_SMALL;
+                }
             }
         }
 
@@ -814,7 +1044,7 @@ BtrfsDispatchDeviceControl(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
-    /* Volume Device Object: pass storage/disk/volume IOCTLs down to TargetDeviceObject */
+    /* Volume Device Object: pass storage/disk/volume IOCTLs down under VCB rundown protection */
     {
         PBTRFS_VCB vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
         if (vcb == NULL || vcb->TargetDeviceObject == NULL) {
@@ -823,12 +1053,33 @@ BtrfsDispatchDeviceControl(
             IoCompleteRequest(Irp, IO_NO_INCREMENT);
             return STATUS_INVALID_DEVICE_REQUEST;
         }
-        IoSkipCurrentIrpStackLocation(Irp);
+        if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+            Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_VOLUME_DISMOUNTED;
+        }
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, BtrfsVdoPassThroughCompletion, vcb, TRUE, TRUE, TRUE);
         return IoCallDriver(vcb->TargetDeviceObject, Irp);
     }
 }
 
 /* ===================== PnP & Shutdown ===================== */
+
+static NTSTATUS
+BtrfsPnpSyncCompletion(
+    _In_ PDEVICE_OBJECT DeviceObject,
+    _In_ PIRP           Irp,
+    _In_ PVOID          Context
+    )
+{
+    PKEVENT evt = (PKEVENT)Context;
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Irp);
+    KeSetEvent(evt, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
 
 NTSTATUS
 BtrfsDispatchPnp(
@@ -837,6 +1088,7 @@ BtrfsDispatchPnp(
     )
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    UCHAR minorFunction = irpSp->MinorFunction;
     PBTRFS_VCB vcb;
     PDEVICE_OBJECT target;
 
@@ -848,38 +1100,60 @@ BtrfsDispatchPnp(
     }
 
     vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
+    if (vcb == NULL || vcb->TargetDeviceObject == NULL) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
     target = vcb->TargetDeviceObject;
 
     FsRtlEnterFileSystem();
 
-    switch (irpSp->MinorFunction) {
-    case IRP_MN_QUERY_REMOVE_DEVICE:
-        BtrfsPurgeAllVolumeCaches(vcb);
-        break;
+    if (minorFunction == IRP_MN_REMOVE_DEVICE ||
+        minorFunction == IRP_MN_SURPRISE_REMOVAL) {
+        KEVENT doneEvent;
+        NTSTATUS st;
 
-    case IRP_MN_SURPRISE_REMOVAL:
-    case IRP_MN_REMOVE_DEVICE:
+        /* Stop all new requests and drain in-flight IRPs/FastIo before removing */
         vcb->Dismounted = TRUE;
-        BtrfsPurgeAllVolumeCaches(vcb);
+        BtrfsWaitVcbRundown(vcb);
+        (VOID)BtrfsPurgeAllVolumeCaches(vcb);
         if (vcb->Vpb != NULL) {
             KIRQL oldIrql;
             IoAcquireVpbSpinLock(&oldIrql);
             vcb->Vpb->Flags &= ~VPB_MOUNTED;
             IoReleaseVpbSpinLock(oldIrql);
         }
-        break;
 
-    default:
-        break;
+        /* Forward synchronously so we retain explicit IRP ownership until completion */
+        KeInitializeEvent(&doneEvent, NotificationEvent, FALSE);
+        IoCopyCurrentIrpStackLocationToNext(Irp);
+        IoSetCompletionRoutine(Irp, BtrfsPnpSyncCompletion, &doneEvent, TRUE, TRUE, TRUE);
+
+        st = IoCallDriver(target, Irp);
+        if (st == STATUS_PENDING) {
+            KeWaitForSingleObject(&doneEvent, Executive, KernelMode, FALSE, NULL);
+            st = Irp->IoStatus.Status;
+        }
+
+        /* Complete IRP before attempting VCB / VDO destruction; never touch Irp afterwards */
+        Irp->IoStatus.Status = st;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+
+        BtrfsTryCleanupVcb(vcb);
+        FsRtlExitFileSystem();
+        return st;
     }
 
+    if (minorFunction == IRP_MN_QUERY_REMOVE_DEVICE) {
+        (VOID)BtrfsPurgeAllVolumeCaches(vcb);
+    }
+
+    /* Pass through without touching Irp or irpSp after IoCallDriver */
     IoSkipCurrentIrpStackLocation(Irp);
     {
         NTSTATUS st = IoCallDriver(target, Irp);
-        if (irpSp->MinorFunction == IRP_MN_REMOVE_DEVICE ||
-            irpSp->MinorFunction == IRP_MN_SURPRISE_REMOVAL) {
-            BtrfsTryCleanupVcb(vcb);
-        }
         FsRtlExitFileSystem();
         return st;
     }
@@ -924,15 +1198,17 @@ DriverEntry(
     BtrfsCrc32cInit();
     BtrfsInitFastIoAndCacheCallbacks();
 
-    /* Separate management control device (FILE_DEVICE_UNKNOWN, not attached by fltmgr) */
+    /* Privileged management control device restricted to SYSTEM and Administrators */
     RtlInitUnicodeString(&devName, BTRFSKM_DEVICE_NAME);
-    status = IoCreateDevice(
+    status = IoCreateDeviceSecure(
         DriverObject,
         0,
         &devName,
         FILE_DEVICE_UNKNOWN,
-        0,
+        FILE_DEVICE_SECURE_OPEN,
         FALSE,
+        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
+        &GUID_BTRFSKM_CONTROL_CLASS,
         &g_ControlDevice);
     if (!NT_SUCCESS(status)) {
         return status;

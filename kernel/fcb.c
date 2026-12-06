@@ -336,7 +336,8 @@ BtrfsReferenceFcb(
 
 VOID
 BtrfsDereferenceFcb(
-    _Inout_ PBTRFS_FCB Fcb
+    _Inout_ PBTRFS_FCB Fcb,
+    _In_    BOOLEAN    AllowVcbCleanup
     )
 {
     PBTRFS_VCB vcb = Fcb->Vcb;
@@ -367,7 +368,7 @@ BtrfsDereferenceFcb(
     }
 
     InterlockedDecrement(&vcb->FcbRefTotal);
-    if (vcb->Dismounted) {
+    if (AllowVcbCleanup && vcb->Dismounted) {
         BtrfsTryCleanupVcb(vcb);
     }
 }
@@ -393,7 +394,6 @@ BtrfsFreeCcb(
     _Inout_ PBTRFS_CCB Ccb
     )
 {
-    ULONG i;
     if (Ccb == NULL) {
         return;
     }
@@ -402,23 +402,15 @@ BtrfsFreeCcb(
         ExFreePoolWithTag(Ccb->SearchPattern.Buffer, BTRFS_TAG_STR);
         RtlInitEmptyUnicodeString(&Ccb->SearchPattern, NULL, 0);
     }
-    if (Ccb->DirItems != NULL) {
-        for (i = 0; i < Ccb->DirItemCount; i++) {
-            if (Ccb->DirItems[i].Name.Buffer != NULL) {
-                ExFreePoolWithTag(Ccb->DirItems[i].Name.Buffer, BTRFS_TAG_DIR);
-            }
-        }
-        ExFreePoolWithTag(Ccb->DirItems, BTRFS_TAG_DIR);
-        Ccb->DirItems = NULL;
-    }
     ExFreePoolWithTag(Ccb, BTRFS_TAG_CCB);
 }
 
 /*
  * Purge Cache Manager sections for every cached FCB on the volume so Cc/Mm
- * drop internal FileObject references promptly during dismount/offline.
+ * drop internal FileObject references promptly during lock/dismount/offline.
+ * Returns TRUE only if every cached file section was confirmed closed.
  */
-VOID
+BOOLEAN
 BtrfsPurgeAllVolumeCaches(
     _Inout_ PBTRFS_VCB Vcb
     )
@@ -428,6 +420,7 @@ BtrfsPurgeAllVolumeCaches(
     ULONG cap = 0;
     PLIST_ENTRY link;
     ULONG i;
+    BOOLEAN allClosed = TRUE;
 
     ExAcquireFastMutex(&Vcb->FcbTableLock);
     InterlockedIncrement(&Vcb->FcbRefTotal);
@@ -443,6 +436,8 @@ BtrfsPurgeAllVolumeCaches(
                 InterlockedIncrement(&Vcb->FcbRefTotal);
                 snapshot[count++] = fcb;
             }
+        } else {
+            allClosed = FALSE;
         }
     }
     ExReleaseFastMutex(&Vcb->FcbTableLock);
@@ -450,20 +445,56 @@ BtrfsPurgeAllVolumeCaches(
     if (snapshot != NULL) {
         for (i = 0; i < count; i++) {
             PBTRFS_FCB fcb = snapshot[i];
-            if (fcb->SectionObjectPointers.DataSectionObject != NULL) {
+            if (fcb->SectionObjectPointers.DataSectionObject != NULL ||
+                fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+                BOOLEAN purged = TRUE;
+                BOOLEAN closed = TRUE;
                 KeEnterCriticalRegion();
                 ExAcquireResourceExclusiveLite(&fcb->MainResource, TRUE);
-                CcPurgeCacheSection(&fcb->SectionObjectPointers, NULL, 0, FALSE);
+                if (fcb->SectionObjectPointers.DataSectionObject != NULL) {
+                    /* UninitializeCacheMaps=TRUE forces deferred Cc shared maps to tear down now */
+                    purged = CcPurgeCacheSection(&fcb->SectionObjectPointers, NULL, 0, TRUE);
+                }
                 ExReleaseResourceLite(&fcb->MainResource);
                 KeLeaveCriticalRegion();
-                MmForceSectionClosed(&fcb->SectionObjectPointers, TRUE);
+
+                if (fcb->SectionObjectPointers.DataSectionObject != NULL ||
+                    fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+                    closed = MmForceSectionClosed(&fcb->SectionObjectPointers, TRUE);
+                }
+
+                if (!purged || !closed ||
+                    fcb->SectionObjectPointers.DataSectionObject != NULL ||
+                    fcb->SectionObjectPointers.ImageSectionObject != NULL) {
+                    allClosed = FALSE;
+                }
             }
-            BtrfsDereferenceFcb(fcb);
+            BtrfsDereferenceFcb(fcb, FALSE);
         }
         ExFreePoolWithTag(snapshot, BTRFS_TAG_BUF);
     }
 
     InterlockedDecrement(&Vcb->FcbRefTotal);
+    return allClosed;
+}
+
+/*
+ * Initiate VCB rundown once and wait until every in-flight IRP / Fast I/O
+ * holding VcbRundown has exited. Safe to call from multiple teardown paths.
+ * Must NEVER be called by a thread currently holding VcbRundown.
+ */
+VOID
+BtrfsWaitVcbRundown(
+    _Inout_ PBTRFS_VCB Vcb
+    )
+{
+    if (InterlockedExchange(&Vcb->RundownStarted, 1) == 0) {
+        ExWaitForRundownProtectionRelease(&Vcb->VcbRundown);
+        InterlockedExchange(&Vcb->RundownDone, 1);
+        KeSetEvent(&Vcb->RundownCompletedEvent, IO_NO_INCREMENT, FALSE);
+    } else {
+        KeWaitForSingleObject(&Vcb->RundownCompletedEvent, Executive, KernelMode, FALSE, NULL);
+    }
 }
 
 VOID
@@ -478,8 +509,14 @@ BtrfsTryCleanupVcb(
         return;
     }
 
+    /* Guarantee all in-flight IRP / Fast I/O threads have completely exited before teardown */
+    if (InterlockedCompareExchange(&Vcb->RundownDone, 0, 0) == 0) {
+        BtrfsWaitVcbRundown(Vcb);
+    }
+
     ExAcquireFastMutex(&g_GlobalLock);
     if (Vcb->Dismounted &&
+        InterlockedCompareExchange(&Vcb->RundownDone, 0, 0) != 0 &&
         InterlockedCompareExchange(&Vcb->OpenHandleCount, 0, 0) == 0 &&
         InterlockedCompareExchange(&Vcb->FcbRefTotal, 0, 0) == 0 &&
         Vcb->VolumeDeviceObject != NULL) {

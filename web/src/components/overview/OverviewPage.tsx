@@ -8,7 +8,9 @@ import {
   HardDriveDownload,
   HardDriveUpload,
   Layers,
+  Network,
   PlusCircle,
+  ScanSearch,
   Terminal,
   Trash2,
 } from "lucide-react";
@@ -27,7 +29,11 @@ import { isMountExcluded } from "../../lib/defender";
 import {
   engineDisplayName,
   formatBytes,
+  formatMountTarget,
+  formatUncDisplayPath,
   formatUptime,
+  isEffectiveReadOnly,
+  isUncMount,
   percent,
   volumeKindLabel,
 } from "../../lib/format";
@@ -43,6 +49,7 @@ import { MountModal } from "./MountModal";
 import { MountLogsModal } from "./MountLogsModal";
 import { RegisterVolumeModal } from "./RegisterVolumeModal";
 import { DefenderPolicyCard } from "./DefenderPolicyCard";
+import { ProbePartitionsModal } from "./ProbePartitionsModal";
 
 export function OverviewPage({
   system,
@@ -79,6 +86,7 @@ export function OverviewPage({
   const [unmountTarget, setUnmountTarget] = useState<MountInfo | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<VolumeSummary | null>(null);
   const [deleteFilesFlag, setDeleteFilesFlag] = useState(false);
+  const [probeTarget, setProbeTarget] = useState<{ title: string; path: string } | null>(null);
 
   const totalCapacity = volumes.reduce((acc, v) => acc + (v.totalBytes || 0), 0);
   const totalUsed = volumes.reduce((acc, v) => acc + (v.bytesUsed || 0), 0);
@@ -127,8 +135,8 @@ export function OverviewPage({
             <span className="text-2xl font-semibold font-mono-tech text-[var(--text-primary)]">
               {mounts.length}
             </span>
-            <span className="text-xs text-[var(--status-ok)] font-mono-tech">
-              {mounts.map((m) => m.mountPoint).join(" ") || "无挂载盘符"}
+            <span className="text-xs text-[var(--status-ok)] font-mono-tech truncate">
+              {mounts.map((m) => formatMountTarget(m)).join(" ") || "无挂载盘符"}
             </span>
           </div>
         </div>
@@ -188,96 +196,153 @@ export function OverviewPage({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {mounts.map((m) => (
-                  <div
-                    key={m.id}
-                    className="rounded-lg surface-elevated p-3.5 flex flex-col justify-between gap-3 border-l-[3px]"
-                    style={{ borderLeftColor: "var(--status-ok)" }}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-11 h-11 rounded-lg bg-[var(--status-ok-soft)] border border-[var(--status-ok)]/30 flex items-center justify-center font-mono-tech font-bold text-base text-[var(--status-ok)] shrink-0">
-                          {m.mountPoint}
-                        </div>
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
-                            {m.volName || m.volumeId}
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5 mt-1">
-                            <EngineBadge engine={m.engine} compact />
-                            <Badge tone={m.readOnly ? "warn" : "ok"}>
-                              {m.readOnly ? "RO" : "RW"}
-                            </Badge>
-                            {m.compress && m.compress !== "none" && (
-                              <Badge tone="accent">{m.compress}</Badge>
+                {mounts.map((m) => {
+                  const uncMode = isUncMount(m);
+                  const uncDisplay = m.uncPrefix
+                    ? formatUncDisplayPath(m.uncPrefix)
+                    : m.mountPoint.startsWith("\\\\")
+                      ? m.mountPoint
+                      : "";
+                  const hasDriveBadge = Boolean(
+                    m.mountPoint && !m.mountPoint.startsWith("\\\\"),
+                  );
+                  return (
+                    <div
+                      key={m.id}
+                      className="rounded-lg surface-elevated p-3.5 flex flex-col justify-between gap-3 border-l-[3px]"
+                      style={{ borderLeftColor: "var(--status-ok)" }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div
+                            className="w-11 h-11 rounded-lg bg-[var(--status-ok-soft)] border border-[var(--status-ok)]/30 flex items-center justify-center font-mono-tech font-bold text-base text-[var(--status-ok)] shrink-0"
+                            title={formatMountTarget(m)}
+                          >
+                            {hasDriveBadge ? (
+                              m.mountPoint
+                            ) : (
+                              <Network className="w-5 h-5" />
                             )}
-                            {defenderStatus?.available &&
-                              (isMountExcluded(m.mountPoint, defenderStatus) ? (
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-sm font-semibold text-[var(--text-primary)] truncate">
+                              {m.volName || m.volumeId}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                              {uncDisplay && (
+                                <Badge tone="accent" className="font-mono-tech">
+                                  <Network className="w-3 h-3" />
+                                  {uncDisplay}
+                                </Badge>
+                              )}
+                              <EngineBadge engine={m.engine} compact />
+                              {m.readOnlyForced ? (
                                 <Badge
                                   tone="warn"
-                                  title="该挂载盘符已按需加入 Windows Defender 性能排除"
+                                  title={
+                                    m.readOnlyReason ||
+                                    "因文件系统特性或兼容性限制已自动降级为只读"
+                                  }
                                 >
-                                  Defender 已排除
+                                  强制只读
                                 </Badge>
                               ) : (
-                                <Badge
-                                  tone="neutral"
-                                  title="该挂载盘符处于 Windows Defender 默认实时扫描保护中"
-                                >
-                                  Defender 扫描中
+                                <Badge tone={isEffectiveReadOnly(m) ? "warn" : "ok"}>
+                                  {isEffectiveReadOnly(m) ? "RO" : "RW"}
                                 </Badge>
-                              ))}
+                              )}
+                              {m.subvol && (
+                                <Badge tone="neutral" className="font-mono-tech">
+                                  subvol={m.subvol}
+                                </Badge>
+                              )}
+                              {m.part && m.part > 0 && (
+                                <Badge tone="neutral" className="font-mono-tech">
+                                  part #{m.part}
+                                </Badge>
+                              )}
+                              {m.compress && m.compress !== "none" && (
+                                <Badge tone="accent">{m.compress}</Badge>
+                              )}
+                              {m.enableAcl && <Badge tone="warn">ACL</Badge>}
+                              {m.enableStreams && <Badge tone="neutral">ADS</Badge>}
+                              {m.caseSensitive && <Badge tone="neutral">Case-Sensitive</Badge>}
+                              {m.hideDotFiles && <Badge tone="neutral">HideDot</Badge>}
+                              {!uncMode &&
+                                defenderStatus?.available &&
+                                (isMountExcluded(m.mountPoint, defenderStatus) ? (
+                                  <Badge
+                                    tone="warn"
+                                    title="该挂载盘符已按需加入 Windows Defender 性能排除"
+                                  >
+                                    Defender 已排除
+                                  </Badge>
+                                ) : (
+                                  <Badge
+                                    tone="neutral"
+                                    title="该挂载盘符处于 Windows Defender 默认实时扫描保护中"
+                                  >
+                                    Defender 扫描中
+                                  </Badge>
+                                ))}
+                            </div>
                           </div>
                         </div>
+                        <span className="text-[11px] font-mono-tech text-[var(--text-muted)] shrink-0">
+                          PID {m.pid}
+                        </span>
                       </div>
-                      <span className="text-[11px] font-mono-tech text-[var(--text-muted)] shrink-0">
-                        PID {m.pid}
-                      </span>
-                    </div>
 
-                    <div className="text-[11px] font-mono-tech text-[var(--text-muted)] flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[var(--bg-well)]">
-                      <span className="truncate">{(m.devices ?? [])[0] || "-"}</span>
-                      <span className="shrink-0">运行 {formatUptime(m.startedAt)}</span>
-                    </div>
+                      {m.readOnlyForced && m.readOnlyReason && (
+                        <div className="text-[11px] rounded px-2.5 py-1.5 bg-[var(--status-warn-soft)] border border-[var(--status-warn)]/35 text-[var(--status-warn)]">
+                          强制只读原因：{m.readOnlyReason}
+                        </div>
+                      )}
 
-                    <div className="flex items-center justify-between gap-2 pt-0.5">
-                      <div className="flex items-center gap-1.5">
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          icon={<Terminal className="w-3.5 h-3.5" />}
-                          onClick={() => setLogsMount(m)}
-                        >
-                          日志 ({(m.logs ?? []).length})
-                        </Button>
-                        {m.volumeId && (
+                      <div className="text-[11px] font-mono-tech text-[var(--text-muted)] flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[var(--bg-well)]">
+                        <span className="truncate">{(m.devices ?? [])[0] || "-"}</span>
+                        <span className="shrink-0">运行 {formatUptime(m.startedAt)}</span>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1.5">
                           <Button
                             variant="ghost"
                             size="xs"
-                            icon={<ArrowRight className="w-3.5 h-3.5" />}
-                            onClick={() =>
-                              onNavigate({
-                                page: "volume",
-                                volumeId: m.volumeId,
-                                tab: "overview",
-                              })
-                            }
+                            icon={<Terminal className="w-3.5 h-3.5" />}
+                            onClick={() => setLogsMount(m)}
                           >
-                            工作台
+                            日志 ({(m.logs ?? []).length})
                           </Button>
-                        )}
+                          {m.volumeId && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon={<ArrowRight className="w-3.5 h-3.5" />}
+                              onClick={() =>
+                                onNavigate({
+                                  page: "volume",
+                                  volumeId: m.volumeId,
+                                  tab: "overview",
+                                })
+                              }
+                            >
+                              工作台
+                            </Button>
+                          )}
+                        </div>
+                        <Button
+                          variant="warning"
+                          size="xs"
+                          icon={<HardDriveDownload className="w-3.5 h-3.5" />}
+                          onClick={() => setUnmountTarget(m)}
+                        >
+                          安全卸载
+                        </Button>
                       </div>
-                      <Button
-                        variant="warning"
-                        size="xs"
-                        icon={<HardDriveDownload className="w-3.5 h-3.5" />}
-                        onClick={() => setUnmountTarget(m)}
-                      >
-                        安全卸载
-                      </Button>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </SectionCard>
@@ -355,9 +420,9 @@ export function OverviewPage({
                                 {vol.csumType}
                               </Badge>
                             )}
-                            {vol.mounted && vol.mountPoint && (
+                            {vol.mounted && (activeMount || vol.mountPoint) && (
                               <Badge tone="ok" className="font-mono-tech">
-                                已挂载 {vol.mountPoint}
+                                已挂载 {activeMount ? formatMountTarget(activeMount) : vol.mountPoint}
                               </Badge>
                             )}
                           </div>
@@ -379,7 +444,7 @@ export function OverviewPage({
                               icon={<HardDriveDownload className="w-3.5 h-3.5" />}
                               onClick={() => setUnmountTarget(activeMount)}
                             >
-                              卸载 {activeMount.mountPoint}
+                              卸载 {formatMountTarget(activeMount)}
                             </Button>
                           ) : (
                             <Button
@@ -389,6 +454,22 @@ export function OverviewPage({
                               onClick={() => setMountTarget(vol)}
                             >
                               挂载
+                            </Button>
+                          )}
+                          {(vol.devices ?? []).length > 0 && (
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              icon={<ScanSearch className="w-3.5 h-3.5" />}
+                              onClick={() =>
+                                setProbeTarget({
+                                  title: vol.label || vol.name || vol.id,
+                                  path: vol.devices[0],
+                                })
+                              }
+                              title="探测该设备 MBR/GPT 分区布局"
+                            >
+                              探测分区
                             </Button>
                           )}
                           <Button
@@ -584,18 +665,25 @@ export function OverviewPage({
         onSubmit={onRegister}
       />
 
+      <ProbePartitionsModal
+        open={Boolean(probeTarget)}
+        title={probeTarget?.title ?? ""}
+        devicePath={probeTarget?.path ?? ""}
+        onClose={() => setProbeTarget(null)}
+      />
+
       <ConfirmDialog
         open={Boolean(unmountTarget)}
         onClose={() => setUnmountTarget(null)}
         onConfirm={async () => {
           if (unmountTarget) await onUnmount(unmountTarget);
         }}
-        title={`安全卸载 ${unmountTarget?.mountPoint ?? ""}`}
-        description="卸载会通知 WinFsp 刷新脏数据并释放该盘符句柄。请确保没有终端或程序占用该盘符内的打开文件。"
+        title={`安全卸载 ${unmountTarget ? formatMountTarget(unmountTarget) : ""}`}
+        description="卸载会通知 WinFsp 刷新脏数据并释放该盘符或网络共享句柄。请确保没有终端或程序占用其中的打开文件。"
         details={
           unmountTarget
             ? [
-                `盘符：${unmountTarget.mountPoint}`,
+                `挂载目标：${formatMountTarget(unmountTarget)}`,
                 `引擎：${engineDisplayName(unmountTarget.engine)} (PID ${unmountTarget.pid})`,
               ]
             : undefined

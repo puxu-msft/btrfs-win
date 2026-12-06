@@ -22,6 +22,7 @@ import type {
   ChattrFlag,
   EngineName,
   FileEntry,
+  SubvolTarget,
   SubvolumeInfo,
   XattrEntry,
 } from "../../api/types";
@@ -45,11 +46,15 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 
 export function FilesIntegrityTab({
   volumeId,
+  volumeLabel,
+  defaultSubvolId,
   engine,
   subvols,
   runAction,
 }: {
   volumeId: string;
+  volumeLabel?: string;
+  defaultSubvolId?: number;
   engine: EngineName;
   subvols: SubvolumeInfo[];
   runAction: (
@@ -57,7 +62,7 @@ export function FilesIntegrityTab({
     fn: () => Promise<string | void>,
   ) => Promise<boolean>;
 }) {
-  const [subvol, setSubvol] = useState<string>("");
+  const [selectedSubvolId, setSelectedSubvolId] = useState<string>("");
   const [cwd, setCwd] = useState<string>("/");
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
@@ -81,6 +86,10 @@ export function FilesIntegrityTab({
   const [uploadPath, setUploadPath] = useState("");
   const [uploadCompress, setUploadCompress] = useState("zstd");
   const [uploadNocow, setUploadNocow] = useState(false);
+  const [overwriteConfirm, setOverwriteConfirm] = useState<{
+    dstPath: string;
+    file: File;
+  } | null>(null);
 
   const [reflinkOpen, setReflinkOpen] = useState(false);
   const [reflinkSrc, setReflinkSrc] = useState("");
@@ -97,15 +106,46 @@ export function FilesIntegrityTab({
   } | null>(null);
 
   const [deleteTarget, setDeleteTarget] = useState<FileEntry | null>(null);
+  const [verityConfirmTarget, setVerityConfirmTarget] = useState<FileEntry | null>(null);
   const [busy, setBusy] = useState(false);
 
-  async function loadDir(targetPath = cwd, targetSubvol = subvol) {
+  const selectedSubvol = selectedSubvolId
+    ? subvols.find((s) => String(s.id) === selectedSubvolId) ?? null
+    : null;
+  const activeSubvolTarget: SubvolTarget | undefined = selectedSubvol
+    ? { subvolId: selectedSubvol.id, subvol: String(selectedSubvol.id) }
+    : selectedSubvolId && /^\d+$/.test(selectedSubvolId)
+      ? { subvolId: Number(selectedSubvolId), subvol: selectedSubvolId }
+      : undefined;
+
+  const volumeDisplay = volumeLabel || volumeId;
+  const targetSubvolLabel = selectedSubvol
+    ? `#${selectedSubvol.id} (${selectedSubvol.path || "/"})`
+    : activeSubvolTarget?.subvolId
+      ? `#${activeSubvolTarget.subvolId}`
+      : `默认子卷 (#${defaultSubvolId || 5})`;
+  const isNonDefaultSubvol = Boolean(
+    activeSubvolTarget?.subvolId &&
+      activeSubvolTarget.subvolId !== (defaultSubvolId || 5),
+  );
+
+  function subvolTargetFor(rawId: string): SubvolTarget | undefined {
+    if (!rawId) return undefined;
+    const found = subvols.find((s) => String(s.id) === rawId);
+    if (found) return { subvolId: found.id, subvol: String(found.id) };
+    if (/^\d+$/.test(rawId)) return { subvolId: Number(rawId), subvol: rawId };
+    return { subvol: rawId };
+  }
+
+  async function loadDir(targetPath = cwd, targetSubvolRaw = selectedSubvolId) {
     setLoading(true);
     setLoadError(null);
+    const svTarget = subvolTargetFor(targetSubvolRaw);
     try {
       const res = await api.listFiles(volumeId, {
         path: targetPath,
-        subvol: targetSubvol || undefined,
+        subvol: svTarget?.subvol,
+        subvolId: svTarget?.subvolId,
         engine,
       });
       setCwd(res.path || targetPath);
@@ -116,10 +156,9 @@ export function FilesIntegrityTab({
         return a.name.localeCompare(b.name);
       });
       setEntries(sorted);
-      if (selected) {
-        const refreshed = sorted.find((e) => e.path === selected.path) ?? null;
-        setSelected(refreshed);
-      }
+      setSelected((prev) =>
+        prev ? (sorted.find((e) => e.path === prev.path) ?? null) : null,
+      );
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -128,15 +167,18 @@ export function FilesIntegrityTab({
   }
 
   useEffect(() => {
-    void loadDir("/", subvol);
-  }, [volumeId, subvol, engine]);
+    setSelected(null);
+    setXattrs([]);
+    setVerityDigest(null);
+    void loadDir("/", selectedSubvolId);
+  }, [volumeId, selectedSubvolId, engine]);
 
   async function inspectEntry(entry: FileEntry) {
     setSelected(entry);
     setVerityDigest(null);
     setXattrLoading(true);
     try {
-      const list = await api.getXattrs(volumeId, entry.path, engine);
+      const list = await api.getXattrs(volumeId, entry.path, engine, activeSubvolTarget);
       setXattrs(list);
     } catch {
       setXattrs([]);
@@ -145,7 +187,7 @@ export function FilesIntegrityTab({
     }
     if (entry.verity) {
       try {
-        const m = await api.measureVerity(volumeId, entry.path, engine);
+        const m = await api.measureVerity(volumeId, entry.path, engine, activeSubvolTarget);
         setVerityDigest(m.digest);
       } catch {
         // leave null until user clicks measure
@@ -155,7 +197,13 @@ export function FilesIntegrityTab({
 
   async function handleOpenPreview(entry: FileEntry) {
     try {
-      const res = await api.getFileContentText(volumeId, entry.path, subvol || undefined, engine);
+      const res = await api.getFileContentText(
+        volumeId,
+        entry.path,
+        activeSubvolTarget?.subvol,
+        engine,
+        activeSubvolTarget?.subvolId,
+      );
       setPreviewState({ entry, ...res });
     } catch (err) {
       await runAction(`预览文件 ${entry.name}`, async () => {
@@ -172,8 +220,13 @@ export function FilesIntegrityTab({
         ? mkdirName.trim()
         : joinPosixPath(cwd, mkdirName.trim());
       const ok = await runAction(`新建目录 ${fullPath}`, async () => {
-        await api.mkdir(volumeId, { path: fullPath, engine });
-        return `已创建目录 ${fullPath}`;
+        await api.mkdir(volumeId, {
+          path: fullPath,
+          subvol: activeSubvolTarget?.subvol,
+          subvolId: activeSubvolTarget?.subvolId,
+          engine,
+        });
+        return `已在 ${targetSubvolLabel} 创建目录 ${fullPath}`;
       });
       if (ok) {
         setMkdirOpen(false);
@@ -185,9 +238,7 @@ export function FilesIntegrityTab({
     }
   }
 
-  async function handleUpload() {
-    if (!uploadFile) return;
-    const dstPath = (uploadPath.trim() || joinPosixPath(cwd, uploadFile.name)).trim();
+  async function executeUpload(dstPath: string, file: File) {
     setBusy(true);
     try {
       const ok = await runAction(`上传文件 ${dstPath}`, async () => {
@@ -197,15 +248,18 @@ export function FilesIntegrityTab({
             path: dstPath,
             compress: uploadNocow ? "none" : uploadCompress,
             nocow: uploadNocow,
+            subvol: activeSubvolTarget?.subvol,
+            subvolId: activeSubvolTarget?.subvolId,
             engine,
           },
-          uploadFile,
-          uploadFile.name,
+          file,
+          file.name,
         );
-        return `已上传 ${dstPath} (${formatBytes(uploadFile.size)})`;
+        return `已上传至 ${targetSubvolLabel} ${dstPath} (${formatBytes(file.size)})`;
       });
       if (ok) {
         setUploadOpen(false);
+        setOverwriteConfirm(null);
         setUploadFile(null);
         setUploadPath("");
         await loadDir(cwd);
@@ -213,6 +267,17 @@ export function FilesIntegrityTab({
     } finally {
       setBusy(false);
     }
+  }
+
+  function handleUploadRequest() {
+    if (!uploadFile) return;
+    const dstPath = (uploadPath.trim() || joinPosixPath(cwd, uploadFile.name)).trim();
+    const existsInCurrentDir = entries.some((e) => e.path === dstPath);
+    if (existsInCurrentDir) {
+      setOverwriteConfirm({ dstPath, file: uploadFile });
+      return;
+    }
+    void executeUpload(dstPath, uploadFile);
   }
 
   async function handleReflink() {
@@ -226,9 +291,11 @@ export function FilesIntegrityTab({
           srcOff: reflinkSrcOff.trim() ? Number(reflinkSrcOff) : undefined,
           dstOff: reflinkDstOff.trim() ? Number(reflinkDstOff) : undefined,
           length: reflinkLen.trim() ? Number(reflinkLen) : undefined,
+          subvol: activeSubvolTarget?.subvol,
+          subvolId: activeSubvolTarget?.subvolId,
           engine,
         });
-        return `已完成零拷贝 Reflink：${reflinkSrc.trim()} → ${reflinkDst.trim()}`;
+        return `已完成零拷贝 Reflink (${targetSubvolLabel})：${reflinkSrc.trim()} → ${reflinkDst.trim()}`;
       });
       if (ok) {
         setReflinkOpen(false);
@@ -246,6 +313,8 @@ export function FilesIntegrityTab({
         path: selected.path,
         name: newXattrName.trim(),
         value: newXattrVal,
+        subvol: activeSubvolTarget?.subvol,
+        subvolId: activeSubvolTarget?.subvolId,
         engine,
       });
       return `已写入 xattr ${newXattrName.trim()}`;
@@ -260,7 +329,7 @@ export function FilesIntegrityTab({
   async function handleDeleteXattr(attrName: string) {
     if (!selected) return;
     const ok = await runAction(`删除 xattr ${attrName}`, async () => {
-      await api.deleteXattr(volumeId, selected.path, attrName, engine);
+      await api.deleteXattr(volumeId, selected.path, attrName, engine, activeSubvolTarget);
       return `已删除 xattr ${attrName}`;
     });
     if (ok) await inspectEntry(selected);
@@ -269,18 +338,28 @@ export function FilesIntegrityTab({
   async function handleChattr(flag: ChattrFlag) {
     if (!selected) return;
     const ok = await runAction(`修改文件属性 chattr ${flag}`, async () => {
-      await api.setChattr(volumeId, { path: selected.path, flag, engine });
+      await api.setChattr(volumeId, {
+        path: selected.path,
+        flag,
+        subvol: activeSubvolTarget?.subvol,
+        subvolId: activeSubvolTarget?.subvolId,
+        engine,
+      });
       return `已对 ${selected.name} 应用 ${flag}`;
     });
     if (ok) await loadDir(cwd);
   }
 
-  async function handleEnableVerity() {
-    if (!selected) return;
+  async function handleEnableVerity(target: FileEntry) {
     setVerityBusy(true);
     try {
-      const ok = await runAction(`开启 fs-verity (${selected.name})`, async () => {
-        const res = await api.enableVerity(volumeId, { path: selected.path, engine });
+      const ok = await runAction(`开启 fs-verity (${target.name})`, async () => {
+        const res = await api.enableVerity(volumeId, {
+          path: target.path,
+          subvol: activeSubvolTarget?.subvol,
+          subvolId: activeSubvolTarget?.subvolId,
+          engine,
+        });
         setVerityDigest(res.digest);
         return `已启用 fs-verity：${res.digest}`;
       });
@@ -295,7 +374,12 @@ export function FilesIntegrityTab({
     setVerityBusy(true);
     try {
       await runAction(`校验 fs-verity (${selected.name})`, async () => {
-        const res = await api.measureVerity(volumeId, selected.path, engine);
+        const res = await api.measureVerity(
+          volumeId,
+          selected.path,
+          engine,
+          activeSubvolTarget,
+        );
         setVerityDigest(res.digest);
         return `fs-verity 校验通过：${res.digest}`;
       });
@@ -321,14 +405,15 @@ export function FilesIntegrityTab({
         actions={
           <div className="flex flex-wrap items-center gap-1.5">
             <select
+              aria-label="选择目标子卷"
               className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-well)] px-2 py-1 text-xs font-mono-tech text-[var(--text-primary)]"
-              value={subvol}
-              onChange={(e) => setSubvol(e.target.value)}
-              title="切换浏览的子卷"
+              value={selectedSubvolId}
+              onChange={(e) => setSelectedSubvolId(e.target.value)}
+              title="切换浏览与操作的目标子卷"
             >
-              <option value="">默认子卷</option>
+              <option value="">默认子卷 (#{defaultSubvolId || 5})</option>
               {subvols.map((s) => (
-                <option key={s.id} value={s.path}>
+                <option key={s.id} value={String(s.id)}>
                   #{s.id} {s.path}
                 </option>
               ))}
@@ -368,6 +453,12 @@ export function FilesIntegrityTab({
       >
         {/* Breadcrumb bar */}
         <div className="px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-well)]/60 flex items-center gap-1 text-xs font-mono-tech overflow-x-auto">
+          {isNonDefaultSubvol && (
+            <Badge tone="accent" className="mr-1.5 shrink-0">
+              <GitBranch className="w-3 h-3" />
+              目标子卷 {targetSubvolLabel}
+            </Badge>
+          )}
           <button
             type="button"
             onClick={() => void loadDir("/")}
@@ -507,8 +598,9 @@ export function FilesIntegrityTab({
                                 href={api.getFileContentUrl(
                                   volumeId,
                                   entry.path,
-                                  subvol || undefined,
+                                  activeSubvolTarget?.subvol,
                                   engine,
+                                  activeSubvolTarget?.subvolId,
                                 )}
                                 download={entry.name}
                                 className="inline-flex items-center justify-center p-1 rounded text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
@@ -630,7 +722,7 @@ export function FilesIntegrityTab({
                       variant="primary"
                       size="xs"
                       loading={verityBusy}
-                      onClick={() => void handleEnableVerity()}
+                      onClick={() => setVerityConfirmTarget(selected)}
                     >
                       一键开启 fs-verity
                     </Button>
@@ -739,7 +831,7 @@ export function FilesIntegrityTab({
         open={mkdirOpen}
         onClose={() => setMkdirOpen(false)}
         title="新建目录"
-        subtitle={`当前位置：${cwd}`}
+        subtitle={`卷 ${volumeDisplay} · ${targetSubvolLabel} · 当前位置 ${cwd}`}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setMkdirOpen(false)}>
@@ -774,7 +866,7 @@ export function FilesIntegrityTab({
         open={uploadOpen}
         onClose={() => setUploadOpen(false)}
         title="上传文件到 Btrfs 卷"
-        subtitle="支持写入时指定透明压缩算法或 +C NOCOW 属性"
+        subtitle={`目标：卷 ${volumeDisplay} · ${targetSubvolLabel}`}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setUploadOpen(false)}>
@@ -786,7 +878,7 @@ export function FilesIntegrityTab({
               loading={busy}
               disabled={!uploadFile}
               icon={<FilePlus2 className="w-3.5 h-3.5" />}
-              onClick={() => void handleUpload()}
+              onClick={handleUploadRequest}
             >
               开始上传
             </Button>
@@ -794,6 +886,10 @@ export function FilesIntegrityTab({
         }
       >
         <div className="space-y-3.5">
+          <div className="rounded-md surface-well px-3 py-2 text-xs font-mono-tech text-[var(--text-secondary)]">
+            目标上下文：卷 <span className="text-[var(--text-primary)] font-semibold">{volumeDisplay}</span> · 子卷{" "}
+            <span className="text-[var(--accent-primary)] font-semibold">{targetSubvolLabel}</span>
+          </div>
           <FieldLabel label="选择本地文件">
             <input
               type="file"
@@ -849,7 +945,7 @@ export function FilesIntegrityTab({
         open={reflinkOpen}
         onClose={() => setReflinkOpen(false)}
         title="Reflink 零拷贝克隆"
-        subtitle="共享底层 Extent 数据块，瞬时完成且几乎零额外磁盘占用"
+        subtitle={`卷 ${volumeDisplay} · ${targetSubvolLabel} · 共享底层 Extent 数据块`}
         footer={
           <>
             <Button variant="secondary" size="sm" onClick={() => setReflinkOpen(false)}>
@@ -943,6 +1039,53 @@ export function FilesIntegrityTab({
         </pre>
       </Modal>
 
+      {/* Overwrite Upload Confirmation */}
+      <ConfirmDialog
+        open={Boolean(overwriteConfirm)}
+        onClose={() => setOverwriteConfirm(null)}
+        onConfirm={async () => {
+          if (!overwriteConfirm) return;
+          await executeUpload(overwriteConfirm.dstPath, overwriteConfirm.file);
+        }}
+        title="确认覆盖上传文件"
+        description="目标子卷的该路径已存在同名文件，继续上传将直接覆盖其原有内容。"
+        details={
+          overwriteConfirm
+            ? [
+                `卷：${volumeDisplay}`,
+                `子卷：${targetSubvolLabel}`,
+                `路径：${overwriteConfirm.dstPath}`,
+                `新文件：${overwriteConfirm.file.name} (${formatBytes(overwriteConfirm.file.size)})`,
+              ]
+            : undefined
+        }
+        confirmLabel="确认覆盖上传"
+        danger
+      />
+
+      {/* Enable fs-verity Confirmation */}
+      <ConfirmDialog
+        open={Boolean(verityConfirmTarget)}
+        onClose={() => setVerityConfirmTarget(null)}
+        onConfirm={async () => {
+          if (!verityConfirmTarget) return;
+          await handleEnableVerity(verityConfirmTarget);
+        }}
+        title={`确认开启 fs-verity：${verityConfirmTarget?.name ?? ""}`}
+        description="启用 fs-verity 后将计算 Merkle Tree 校验摘要并把该文件永久冻结为只读，无法再次修改或取消 fs-verity 标志。"
+        details={
+          verityConfirmTarget
+            ? [
+                `卷：${volumeDisplay}`,
+                `子卷：${targetSubvolLabel}`,
+                `路径：${verityConfirmTarget.path}`,
+              ]
+            : undefined
+        }
+        confirmLabel="确认永久开启 fs-verity"
+        danger={false}
+      />
+
       {/* Delete File Confirmation */}
       <ConfirmDialog
         open={Boolean(deleteTarget)}
@@ -950,8 +1093,8 @@ export function FilesIntegrityTab({
         onConfirm={async () => {
           if (!deleteTarget) return;
           const ok = await runAction(`删除 ${deleteTarget.path}`, async () => {
-            await api.deleteFile(volumeId, deleteTarget.path, engine);
-            return `已删除 ${deleteTarget.path}`;
+            await api.deleteFile(volumeId, deleteTarget.path, engine, activeSubvolTarget);
+            return `已从 ${targetSubvolLabel} 删除 ${deleteTarget.path}`;
           });
           if (ok) {
             if (selected?.path === deleteTarget.path) setSelected(null);
@@ -959,8 +1102,16 @@ export function FilesIntegrityTab({
           }
         }}
         title={`确认删除：${deleteTarget?.name ?? ""}`}
-        description="将从当前 Btrfs 卷内永久移除该文件或目录。"
-        details={deleteTarget ? [deleteTarget.path] : undefined}
+        description="将从下方指定的卷与子卷中永久移除该文件或目录，操作不可撤销。"
+        details={
+          deleteTarget
+            ? [
+                `卷：${volumeDisplay}`,
+                `子卷：${targetSubvolLabel}`,
+                `路径：${deleteTarget.path}`,
+              ]
+            : undefined
+        }
         confirmLabel="确认删除"
         danger
       />

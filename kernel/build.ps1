@@ -58,7 +58,7 @@ $objArgs = $objFiles -join " "
 $clCmd = @(
     "call `"$vcvars`" >nul",
     "cl /nologo /c /kernel /W4 /WX /O2 /Oi /Gy /GS /sdl- /Zi /Zp8 /D_AMD64_ /DAMD64 /D_WIN64 /DNTDDI_VERSION=0x0A00000C /D_WIN32_WINNT=0x0A00 /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=1 /I`"$kmInc`" /I`"$sharedInc`" /I`"$kernelDir`" /Fo`"$OutDir\\`" /Fd`"$OutDir\\btrfskm_vc.pdb`" $cArgs",
-    "link /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:X64 /ENTRY:GsDriverEntry /OPT:REF /OPT:ICF /INTEGRITYCHECK /MERGE:_TEXT=.text /DEBUG /PDB:`"$pdbPath`" /OUT:`"$sysPath`" $objArgs `"$kmLib\ntoskrnl.lib`" `"$kmLib\hal.lib`" `"$kmLib\BufferOverflowFastFailK.lib`""
+    "link /nologo /DRIVER /SUBSYSTEM:NATIVE,10.00 /MACHINE:X64 /ENTRY:GsDriverEntry /OPT:REF /OPT:ICF /INTEGRITYCHECK /MERGE:_TEXT=.text /DEBUG /PDB:`"$pdbPath`" /OUT:`"$sysPath`" $objArgs `"$kmLib\ntoskrnl.lib`" `"$kmLib\hal.lib`" `"$kmLib\wdmsec.lib`" `"$kmLib\BufferOverflowFastFailK.lib`""
 ) -join " && "
 
 & $env:ComSpec /c $clCmd

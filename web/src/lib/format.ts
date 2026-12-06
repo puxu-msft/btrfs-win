@@ -100,3 +100,91 @@ export function parseSizeInputToBytes(amount: number, unit: "MiB" | "GiB" | "TiB
     unit === "TiB" ? 1024 ** 4 : unit === "GiB" ? 1024 ** 3 : 1024 ** 2;
   return Math.round(amount * mult);
 }
+
+/**
+ * Normalize user input into WinFsp's canonical single-leading-backslash UNC prefix
+ * (e.g. "myvol" -> "\\btrfs\\myvol", "\\\\btrfs\\myvol" -> "\\btrfs\\myvol").
+ */
+export function normalizeUncPrefix(raw: string): string {
+  const cleaned = raw.trim().replace(/\//g, "\\").replace(/\\+$/, "");
+  if (!cleaned) return "";
+  const stripped = cleaned.replace(/^\\+/, "");
+  if (!stripped) return "";
+  if (stripped.includes("\\")) {
+    return `\\${stripped}`;
+  }
+  return `\\btrfs\\${stripped}`;
+}
+
+/** Convert canonical UNC prefix ("\\btrfs\\myvol") into Windows Explorer display path ("\\\\btrfs\\myvol"). */
+export function formatUncDisplayPath(uncPrefix: string | undefined): string {
+  if (!uncPrefix) return "";
+  const norm = normalizeUncPrefix(uncPrefix);
+  return norm ? `\\${norm}` : "";
+}
+
+export function isUncMount(m: { mountPoint?: string; uncPrefix?: string }): boolean {
+  if (m.uncPrefix && m.uncPrefix.trim() !== "") return true;
+  return Boolean(m.mountPoint && m.mountPoint.trim().startsWith("\\\\"));
+}
+
+/** Human-readable mount target: returns "\\\\btrfs\\share" for UNC mounts or drive letter/path. */
+export function formatMountTarget(m: { mountPoint?: string; uncPrefix?: string }): string {
+  const mp = (m.mountPoint ?? "").trim();
+  if (mp) {
+    return mp;
+  }
+  if (m.uncPrefix) {
+    return formatUncDisplayPath(m.uncPrefix);
+  }
+  return "-";
+}
+
+export function defaultUncShareSlug(labelOrName: string | undefined): string {
+  const slug = (labelOrName || "share")
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .toLowerCase();
+  return slug || "share";
+}
+
+export function partitionSchemeBadge(scheme: "none" | "raw" | "mbr" | "gpt"): {
+  label: string;
+  tone: "neutral" | "accent" | "ok";
+  emptyHint: string;
+} {
+  switch (scheme) {
+    case "gpt":
+      return {
+        label: "GPT 分区表",
+        tone: "accent",
+        emptyHint: "检测到 GPT 分区表，但当前没有分区项。",
+      };
+    case "mbr":
+      return {
+        label: "MBR 分区表",
+        tone: "accent",
+        emptyHint: "检测到 MBR 分区表，但当前没有分区项。",
+      };
+    case "raw":
+      return {
+        label: "裸盘 Btrfs (RAW)",
+        tone: "ok",
+        emptyHint: "整盘直接格式化为裸盘 Btrfs（无分区表，可直接整盘登记或挂载，无需指定分区号）。",
+      };
+    default:
+      return {
+        label: "未识别分区 / 文件系统 (none)",
+        tone: "neutral",
+        emptyHint: "未检测到 MBR/GPT 分区表，也未识别到裸盘 Btrfs Superblock 签名。",
+      };
+  }
+}
+
+export function isEffectiveReadOnly(m: {
+  readOnly?: boolean;
+  readOnlyForced?: boolean;
+}): boolean {
+  return Boolean(m.readOnly || m.readOnlyForced);
+}

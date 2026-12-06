@@ -7,6 +7,7 @@ import {
   Scissors,
   ShieldAlert,
   ShieldCheck,
+  Stethoscope,
   Terminal,
   Wrench,
   XCircle,
@@ -14,7 +15,12 @@ import {
 import type { EngineName, MountInfo, OpResult } from "../../api/types";
 import { api } from "../../api/client";
 import { getAllowedProfiles } from "../../lib/raid";
-import { formatDuration } from "../../lib/format";
+import {
+  formatDuration,
+  formatMountTarget,
+  isEffectiveReadOnly,
+} from "../../lib/format";
+import type { RunActionFn } from "./VolumeWorkspace";
 import {
   Badge,
   Button,
@@ -26,7 +32,26 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
 
 interface LastOpState {
   name: string;
+  meta?: string;
   result: OpResult;
+}
+
+function extractOutputSummary(output: string): string {
+  const lines = output
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length <= 2) return "";
+  return `${lines[0]} … ${lines[lines.length - 1]}`;
+}
+
+function firstNonEmptyLine(output: string): string {
+  return (
+    output
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find(Boolean) ?? ""
+  );
 }
 
 export function MaintenanceTab({
@@ -43,14 +68,15 @@ export function MaintenanceTab({
   engine: EngineName;
   activeMount?: MountInfo;
   onUnmount: (mount: MountInfo) => Promise<void>;
-  runAction: (
-    actionLabel: string,
-    fn: () => Promise<string | void>,
-  ) => Promise<boolean>;
+  runAction: RunActionFn;
   onReload: () => Promise<void>;
 }) {
   const [busyOp, setBusyOp] = useState<string | null>(null);
   const [lastOp, setLastOp] = useState<LastOpState | null>(null);
+
+  // Offline Check controls (Phase 8)
+  const [checkData, setCheckData] = useState<boolean>(false);
+  const [checkRepairConfirmOpen, setCheckRepairConfirmOpen] = useState(false);
 
   // Balance controls
   const allowedProfiles = getAllowedProfiles(Math.max(1, deviceCount));
@@ -63,13 +89,33 @@ export function MaintenanceTab({
   const [repairConfirmOpen, setRepairConfirmOpen] = useState(false);
   const [unmounting, setUnmounting] = useState(false);
 
-  async function execOp(opKey: string, label: string, fn: () => Promise<OpResult>) {
+  async function execOp(
+    opKey: string,
+    label: string,
+    fn: () => Promise<OpResult>,
+    meta?: string,
+  ) {
     setBusyOp(opKey);
     try {
       const ok = await runAction(label, async () => {
         const res = await fn();
-        setLastOp({ name: label, result: res });
-        return `${label}${res.ok ? "完成" : "失败"} (${formatDuration(res.durationMs)})`;
+        setLastOp({ name: label, meta, result: res });
+        const dur = formatDuration(res.durationMs);
+        if (res.ok) {
+          return {
+            tone: "ok",
+            title: label,
+            detail: `${label}通过 (${dur})`,
+          };
+        }
+        const isReadOnlyDiag =
+          opKey === "check-ro" || opKey === "scrub-ro" || opKey === "verify";
+        const snippet = firstNonEmptyLine(res.output || "");
+        return {
+          tone: isReadOnlyDiag ? "warn" : "error",
+          title: isReadOnlyDiag ? `${label}发现异常` : `${label}未通过 / 失败`,
+          detail: `${snippet || "检测到校验或一致性问题，请查看详细输出"} (${dur})`,
+        };
       });
       if (ok) await onReload();
     } finally {
@@ -81,6 +127,7 @@ export function MaintenanceTab({
     opKey: string,
     label: string,
     fn: () => Promise<OpResult>,
+    meta?: string,
   ) {
     if (activeMount) {
       setUnmounting(true);
@@ -90,8 +137,11 @@ export function MaintenanceTab({
         setUnmounting(false);
       }
     }
-    await execOp(opKey, label, fn);
+    await execOp(opKey, label, fn, meta);
   }
+
+  const mountTargetText = activeMount ? formatMountTarget(activeMount) : "";
+  const summaryLine = lastOp ? extractOutputSummary(lastOp.result.output || "") : "";
 
   return (
     <div className="space-y-5 animate-panel-reveal">
@@ -101,13 +151,24 @@ export function MaintenanceTab({
             <AlertTriangle className="w-4 h-4 text-[var(--status-warn)] shrink-0 mt-0.5" />
             <div className="text-xs leading-relaxed">
               <div className="font-semibold text-[var(--text-primary)]">
-                当前卷正处于 {activeMount.readOnly ? "只读 (RO)" : "读写 (RW)"} 挂载状态（
-                <span className="font-mono-tech">{activeMount.mountPoint}</span>）
+                当前卷正处于{" "}
+                {activeMount.readOnlyForced
+                  ? "强制只读（自动降级）"
+                  : isEffectiveReadOnly(activeMount)
+                    ? "只读 (RO)"
+                    : "读写 (RW)"}{" "}
+                挂载状态（
+                <span className="font-mono-tech">{mountTargetText}</span>）
               </div>
+              {activeMount.readOnlyForced && activeMount.readOnlyReason && (
+                <div className="text-[var(--status-warn)] mt-0.5">
+                  降级原因：{activeMount.readOnlyReason}
+                </div>
+              )}
               <div className="text-[var(--text-secondary)] mt-0.5">
-                {activeMount.readOnly
-                  ? "写入类维护操作（Scrub 修复 / Balance / Discard）需要离线独占访问；如触发 HTTP 409 冲突保护可一键卸载并重试。"
-                  : "读写挂载期间执行离线写维护（Scrub 修复 / Balance / Discard）会被控制面拦截（HTTP 409 VOLUME_MOUNTED）。建议先安全卸载，或点击操作后通过弹窗一键卸载并执行。"}
+                {isEffectiveReadOnly(activeMount)
+                  ? "写入类维护操作（Offline Check 修复 / Scrub 修复 / Balance / Discard）需要离线独占访问；如触发 HTTP 409 冲突保护可一键卸载并重试。"
+                  : "读写挂载期间执行离线维护（Offline Check / Scrub 修复 / Balance / Discard）会被控制面拦截（HTTP 409 VOLUME_MOUNTED）。建议先安全卸载，或点击操作后通过弹窗一键卸载并执行。"}
               </div>
             </div>
           </div>
@@ -126,12 +187,99 @@ export function MaintenanceTab({
             }}
             className="shrink-0"
           >
-            安全卸载 {activeMount.mountPoint}
+            安全卸载 {mountTargetText}
           </Button>
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+        {/* Phase 8 Offline Deep Check & Light Repair Card */}
+        <SectionCard
+          title="深度体检与轻量修复（Offline Check）"
+          subtitle="纯 Windows 离线遍历 Superblock、Chunk/Extent/FS/Root 树，支持全盘数据扇区校验 (-data) 与轻量修复 (-repair)"
+          icon={<Stethoscope className="w-4 h-4" />}
+          className="lg:col-span-2"
+        >
+          <div className="space-y-3.5 text-xs text-[var(--text-secondary)]">
+            <p className="leading-relaxed">
+              相比常规 Verify，Offline Check 执行完整的树交叉引用与磁盘结构深度诊断；开启 <code className="font-mono-tech text-[var(--text-primary)]">-data</code> 后额外逐扇区核对全部数据块校验和，发现可安全自愈的元数据问题时可通过 <code className="font-mono-tech text-[var(--text-primary)]">-repair</code> 执行轻量离线修复。
+            </p>
+
+            <label className="flex items-center gap-2.5 p-2.5 rounded-md surface-well cursor-pointer">
+              <input
+                type="checkbox"
+                checked={checkData}
+                onChange={(e) => setCheckData(e.target.checked)}
+                className="accent-sky-500"
+              />
+              <div>
+                <div className="font-medium text-[var(--text-primary)]">
+                  校验全盘数据扇区（<code className="font-mono-tech">-data</code>）
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)]">
+                  除全部元数据 B-Tree 外，额外逐块校验所有文件数据的 Checksum（大卷耗时较长）
+                </div>
+              </div>
+            </label>
+
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="primary"
+                size="sm"
+                loading={busyOp === "check-ro"}
+                icon={<Stethoscope className="w-3.5 h-3.5" />}
+                onClick={() =>
+                  void execOp(
+                    "check-ro",
+                    "只读深度体检 (Offline Check)",
+                    () =>
+                      api.runCheck(volumeId, {
+                        repair: false,
+                        data: checkData,
+                        engine,
+                      }),
+                    checkData ? "只读 · 含数据扇区 (-data)" : "只读 · 元数据树",
+                  )
+                }
+              >
+                只读深度体检
+              </Button>
+              <Button
+                variant="warning"
+                size="sm"
+                loading={busyOp === "check-repair"}
+                icon={<Wrench className="w-3.5 h-3.5" />}
+                onClick={() => setCheckRepairConfirmOpen(true)}
+              >
+                体检并轻量修复 (-repair)
+              </Button>
+              {activeMount && (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  loading={busyOp === "check-ro" || unmounting}
+                  icon={<HardDriveDownload className="w-3.5 h-3.5" />}
+                  onClick={() =>
+                    void handleUnmountAndRun(
+                      "check-ro",
+                      "只读深度体检 (Offline Check)",
+                      () =>
+                        api.runCheck(volumeId, {
+                          repair: false,
+                          data: checkData,
+                          engine,
+                        }),
+                      checkData ? "只读 · 含数据扇区 (-data)" : "只读 · 元数据树",
+                    )
+                  }
+                >
+                  卸载并深度体检
+                </Button>
+              )}
+            </div>
+          </div>
+        </SectionCard>
+
         {/* Verify Card */}
         <SectionCard
           title="Verify 一致性体检"
@@ -377,29 +525,83 @@ export function MaintenanceTab({
       {lastOp && (
         <SectionCard
           title={`最近维护输出 — ${lastOp.name}`}
-          subtitle={`耗时 ${formatDuration(lastOp.result.durationMs)}`}
+          subtitle={
+            lastOp.meta
+              ? `${lastOp.meta} · 耗时 ${formatDuration(lastOp.result.durationMs)}`
+              : `耗时 ${formatDuration(lastOp.result.durationMs)}`
+          }
           icon={<Terminal className="w-4 h-4" />}
           actions={
-            <Badge tone={lastOp.result.ok ? "ok" : "danger"}>
-              {lastOp.result.ok ? (
-                <>
-                  <CheckCircle2 className="w-3 h-3" />
-                  成功
-                </>
-              ) : (
-                <>
-                  <XCircle className="w-3 h-3" />
-                  异常
-                </>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {typeof lastOp.result.errors === "number" && (
+                <Badge tone={lastOp.result.errors > 0 ? "danger" : "neutral"} className="font-mono-tech">
+                  errors={lastOp.result.errors}
+                </Badge>
               )}
-            </Badge>
+              {typeof lastOp.result.repaired === "number" && lastOp.result.repaired > 0 && (
+                <Badge tone="accent" className="font-mono-tech">
+                  repaired={lastOp.result.repaired}
+                </Badge>
+              )}
+              {typeof lastOp.result.remaining === "number" && lastOp.result.remaining > 0 && (
+                <Badge tone="danger" className="font-mono-tech">
+                  remaining={lastOp.result.remaining}
+                </Badge>
+              )}
+              <Badge tone={lastOp.result.ok ? "ok" : "danger"}>
+                {lastOp.result.ok ? (
+                  <>
+                    <CheckCircle2 className="w-3 h-3" />
+                    通过
+                  </>
+                ) : (
+                  <>
+                    <XCircle className="w-3 h-3" />
+                    发现异常 / 未通过
+                  </>
+                )}
+              </Badge>
+            </div>
           }
         >
-          <pre className="rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] p-3.5 text-xs font-mono-tech text-[var(--text-secondary)] max-h-80 overflow-auto whitespace-pre-wrap break-all leading-relaxed m-0">
-            {lastOp.result.output || "(命令完成，无额外标准输出)"}
-          </pre>
+          <div className="space-y-2.5">
+            {summaryLine && (
+              <div className="px-3 py-2 rounded-md surface-well text-xs font-mono-tech text-[var(--text-primary)] truncate" title={summaryLine}>
+                摘要：{summaryLine}
+              </div>
+            )}
+            <pre className="rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] p-3.5 text-xs font-mono-tech text-[var(--text-secondary)] max-h-80 overflow-auto whitespace-pre-wrap break-all leading-relaxed m-0">
+              {lastOp.result.output || "(命令完成，无额外标准输出)"}
+            </pre>
+          </div>
         </SectionCard>
       )}
+
+      <ConfirmDialog
+        open={checkRepairConfirmOpen}
+        onClose={() => setCheckRepairConfirmOpen(false)}
+        onConfirm={async () => {
+          await execOp(
+            "check-repair",
+            "体检并轻量修复 (Offline Check -repair)",
+            () =>
+              api.runCheck(volumeId, {
+                repair: true,
+                data: checkData,
+                engine,
+              }),
+            checkData ? "修复模式 · 含数据扇区 (-data)" : "修复模式 · 元数据树",
+          );
+        }}
+        title="确认执行离线深度体检并轻量修复 (-repair)"
+        description="离线轻量修复会直接写回磁盘以修正可安全恢复的元数据/超级块镜像或结构计数偏差。建议先运行只读深度体检或备份重要镜像后再继续；若卷当前已挂载，触发冲突后可一键卸载并重试。"
+        details={[
+          `修复模式：check -repair${checkData ? " -data" : ""}`,
+          `执行引擎：${engine}`,
+        ]}
+        confirmLabel="确认执行离线轻量修复"
+        danger={false}
+      />
 
       <ConfirmDialog
         open={repairConfirmOpen}

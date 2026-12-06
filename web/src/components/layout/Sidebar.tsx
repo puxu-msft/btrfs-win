@@ -184,9 +184,9 @@ export function Sidebar({
                         {vol.label || vol.name || vol.id}
                       </span>
                     </div>
-                    {vol.mounted && vol.mountPoint ? (
-                      <span className="px-1.5 py-0.2 rounded text-[10px] font-mono-tech font-semibold bg-[var(--status-ok-soft)] text-[var(--status-ok)] border border-[var(--status-ok)]/25 shrink-0">
-                        {vol.mountPoint}
+                    {vol.mounted ? (
+                      <span className="px-1.5 py-0.2 rounded text-[10px] font-mono-tech font-semibold bg-[var(--status-ok-soft)] text-[var(--status-ok)] border border-[var(--status-ok)]/25 shrink-0 max-w-[96px] truncate">
+                        {vol.mountPoint || "UNC"}
                       </span>
                     ) : (
                       <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] opacity-0 group-hover:opacity-100 shrink-0" />

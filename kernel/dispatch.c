@@ -63,11 +63,10 @@ BtrfsFastIoCheckIfPossible(
     )
 {
     PBTRFS_FCB fcb;
+    PBTRFS_VCB vcb;
+    BOOLEAN allowed = TRUE;
 
-    UNREFERENCED_PARAMETER(FileOffset);
-    UNREFERENCED_PARAMETER(Length);
     UNREFERENCED_PARAMETER(Wait);
-    UNREFERENCED_PARAMETER(LockKey);
     UNREFERENCED_PARAMETER(IoStatus);
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject) || !CheckForReadOperation || FileObject == NULL) {
@@ -77,10 +76,29 @@ BtrfsFastIoCheckIfPossible(
     if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB) {
         return FALSE;
     }
-    if (fcb->IsVolumeFcb || fcb->IsDirectory || fcb->Vcb->Dismounted) {
+    vcb = fcb->Vcb;
+    if (vcb == NULL || fcb->IsVolumeFcb || fcb->IsDirectory) {
         return FALSE;
     }
-    return TRUE;
+    if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return FALSE;
+    }
+    if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
+        return FALSE;
+    }
+
+    if (FsRtlAreThereCurrentFileLocks(&fcb->FileLock)) {
+        LARGE_INTEGER lenLi;
+        lenLi.QuadPart = (LONGLONG)Length;
+        if (FileOffset == NULL ||
+            !FsRtlFastCheckLockForRead(&fcb->FileLock, FileOffset, &lenLi, LockKey, FileObject, PsGetCurrentProcess())) {
+            allowed = FALSE;
+        }
+    }
+
+    ExReleaseRundownProtection(&vcb->VcbRundown);
+    return allowed;
 }
 
 static BOOLEAN
@@ -93,6 +111,7 @@ BtrfsFastIoQueryBasicInfo(
     )
 {
     PBTRFS_FCB fcb;
+    PBTRFS_VCB vcb;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject) || FileObject == NULL || Buffer == NULL) {
         return FALSE;
@@ -101,13 +120,19 @@ BtrfsFastIoQueryBasicInfo(
     if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB || fcb->IsVolumeFcb) {
         return FALSE;
     }
-    if (fcb->Vcb->Dismounted) {
+    vcb = fcb->Vcb;
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return FALSE;
+    }
+    if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
     FsRtlEnterFileSystem();
     if (!ExAcquireResourceSharedLite(&fcb->MainResource, Wait)) {
         FsRtlExitFileSystem();
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
@@ -127,6 +152,7 @@ BtrfsFastIoQueryBasicInfo(
 
     ExReleaseResourceLite(&fcb->MainResource);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return TRUE;
 }
 
@@ -140,6 +166,7 @@ BtrfsFastIoQueryStandardInfo(
     )
 {
     PBTRFS_FCB fcb;
+    PBTRFS_VCB vcb;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject) || FileObject == NULL || Buffer == NULL) {
         return FALSE;
@@ -148,13 +175,19 @@ BtrfsFastIoQueryStandardInfo(
     if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB || fcb->IsVolumeFcb) {
         return FALSE;
     }
-    if (fcb->Vcb->Dismounted) {
+    vcb = fcb->Vcb;
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return FALSE;
+    }
+    if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
     FsRtlEnterFileSystem();
     if (!ExAcquireResourceSharedLite(&fcb->MainResource, Wait)) {
         FsRtlExitFileSystem();
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
@@ -174,6 +207,7 @@ BtrfsFastIoQueryStandardInfo(
 
     ExReleaseResourceLite(&fcb->MainResource);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return TRUE;
 }
 
@@ -187,6 +221,7 @@ BtrfsFastIoQueryNetworkOpenInfo(
     )
 {
     PBTRFS_FCB fcb;
+    PBTRFS_VCB vcb;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject) || FileObject == NULL || Buffer == NULL) {
         return FALSE;
@@ -195,13 +230,19 @@ BtrfsFastIoQueryNetworkOpenInfo(
     if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB || fcb->IsVolumeFcb) {
         return FALSE;
     }
-    if (fcb->Vcb->Dismounted) {
+    vcb = fcb->Vcb;
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        return FALSE;
+    }
+    if (vcb->Dismounted) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
     FsRtlEnterFileSystem();
     if (!ExAcquireResourceSharedLite(&fcb->MainResource, Wait)) {
         FsRtlExitFileSystem();
+        ExReleaseRundownProtection(&vcb->VcbRundown);
         return FALSE;
     }
 
@@ -223,6 +264,7 @@ BtrfsFastIoQueryNetworkOpenInfo(
 
     ExReleaseResourceLite(&fcb->MainResource);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return TRUE;
 }
 
@@ -377,6 +419,12 @@ BtrfsDispatchCreate(
     NTSTATUS status = STATUS_SUCCESS;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject)) {
+        if (!BtrfsCallerIsAdminOrSystem(Irp)) {
+            Irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_ACCESS_DENIED;
+        }
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = FILE_OPENED;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -384,7 +432,7 @@ BtrfsDispatchCreate(
     }
 
     vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
-    if (vcb == NULL || vcb->Dismounted) {
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
         Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -392,6 +440,16 @@ BtrfsDispatchCreate(
     }
 
     FsRtlEnterFileSystem();
+    ExAcquireResourceSharedLite(&vcb->VcbResource, TRUE);
+
+    if (vcb->Dismounted) {
+        status = STATUS_VOLUME_DISMOUNTED;
+        goto Done;
+    }
+    if (vcb->VolumeLocked) {
+        status = STATUS_ACCESS_DENIED;
+        goto Done;
+    }
 
     createDisposition = (irpSp->Parameters.Create.Options >> 24) & 0xFFU;
     createOptions = irpSp->Parameters.Create.Options & 0x00FFFFFFU;
@@ -600,7 +658,7 @@ BtrfsDispatchCreate(
 
         ccb = BtrfsAllocateCcb(targetFcb);
         if (ccb == NULL) {
-            BtrfsDereferenceFcb(targetFcb);
+            BtrfsDereferenceFcb(targetFcb, FALSE);
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto Done;
         }
@@ -617,12 +675,14 @@ BtrfsDispatchCreate(
     }
 
 Done:
+    ExReleaseResourceLite(&vcb->VcbResource);
     Irp->IoStatus.Status = status;
     if (!NT_SUCCESS(status)) {
         Irp->IoStatus.Information = 0;
     }
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return status;
 }
 
@@ -653,11 +713,25 @@ BtrfsDispatchCleanup(
 
         ExAcquireResourceExclusiveLite(&fcb->MainResource, TRUE);
         FsRtlFastUnlockAll(&fcb->FileLock, fileObject, IoGetRequestorProcess(Irp), NULL);
+        if (!fcb->IsVolumeFcb && !fcb->IsDirectory) {
+            fcb->Header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&fcb->FileLock)
+                ? FastIoIsQuestionable
+                : FastIoIsPossible;
+        }
         SetFlag(fileObject->Flags, FO_CLEANUP_COMPLETE);
         ExReleaseResourceLite(&fcb->MainResource);
 
         if (fileObject->PrivateCacheMap != NULL) {
             CcUninitializeCacheMap(fileObject, NULL, NULL);
+        }
+
+        if (fcb->IsVolumeFcb) {
+            ExAcquireResourceExclusiveLite(&vcb->VcbResource, TRUE);
+            if (vcb->VolumeLocked && vcb->LockFileObject == fileObject) {
+                vcb->VolumeLocked = FALSE;
+                vcb->LockFileObject = NULL;
+            }
+            ExReleaseResourceLite(&vcb->VcbResource);
         }
 
         InterlockedDecrement(&fcb->OpenCount);
@@ -701,7 +775,7 @@ BtrfsDispatchClose(
             BtrfsFreeCcb(ccb);
         }
         if (fcb != NULL && fcb->Header.NodeTypeCode == BTRFS_NODE_TYPE_FCB) {
-            BtrfsDereferenceFcb(fcb);
+            BtrfsDereferenceFcb(fcb, TRUE);
         }
     }
 
@@ -730,6 +804,7 @@ BtrfsDispatchRead(
     BOOLEAN pagingIo;
     BOOLEAN nonCached;
     BOOLEAN syncIo;
+    BOOLEAN rundownAcquired = FALSE;
     NTSTATUS status = STATUS_SUCCESS;
     ULONG bytesRead = 0;
 
@@ -750,14 +825,26 @@ BtrfsDispatchRead(
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (vcb->Dismounted && !BooleanFlagOn(Irp->Flags, IRP_PAGING_IO)) {
-        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
-        Irp->IoStatus.Information = 0;
-        IoCompleteRequest(Irp, IO_NO_INCREMENT);
-        return STATUS_VOLUME_DISMOUNTED;
+    pagingIo = BooleanFlagOn(Irp->Flags, IRP_PAGING_IO);
+    if (!pagingIo) {
+        if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+            Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_VOLUME_DISMOUNTED;
+        }
+        rundownAcquired = TRUE;
+        if (vcb->Dismounted) {
+            ExReleaseRundownProtection(&vcb->VcbRundown);
+            Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_VOLUME_DISMOUNTED;
+        }
     }
 
     if (fcb->IsDirectory) {
+        if (rundownAcquired) ExReleaseRundownProtection(&vcb->VcbRundown);
         Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -766,7 +853,6 @@ BtrfsDispatchRead(
 
     length = irpSp->Parameters.Read.Length;
     byteOffset = irpSp->Parameters.Read.ByteOffset;
-    pagingIo = BooleanFlagOn(Irp->Flags, IRP_PAGING_IO);
     nonCached = BooleanFlagOn(Irp->Flags, IRP_NOCACHE);
     syncIo = BooleanFlagOn(fileObject->Flags, FO_SYNCHRONOUS_IO) && !pagingIo;
 
@@ -774,12 +860,14 @@ BtrfsDispatchRead(
         byteOffset = fileObject->CurrentByteOffset;
     }
     if (byteOffset.QuadPart < 0) {
+        if (rundownAcquired) ExReleaseRundownProtection(&vcb->VcbRundown);
         Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_PARAMETER;
     }
     if (length == 0) {
+        if (rundownAcquired) ExReleaseRundownProtection(&vcb->VcbRundown);
         Irp->IoStatus.Status = STATUS_SUCCESS;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -792,6 +880,7 @@ BtrfsDispatchRead(
     if (fcb->IsVolumeFcb) {
         PVOID dstBuf = BtrfsGetIrpBuffer(Irp);
         ULONGLONG fileSize = vcb->DiskSize;
+        ULONGLONG avail;
         ULONG toRead;
 
         if (dstBuf == NULL) {
@@ -802,16 +891,41 @@ BtrfsDispatchRead(
             status = STATUS_END_OF_FILE;
             goto Complete;
         }
-        toRead = length;
-        if ((ULONGLONG)toRead > fileSize - (ULONGLONG)byteOffset.QuadPart) {
-            toRead = (ULONG)(fileSize - (ULONGLONG)byteOffset.QuadPart);
-        }
-        status = BtrfsReadDevice(vcb->TargetDeviceObject, vcb->DeviceSectorSize, (ULONGLONG)byteOffset.QuadPart, dstBuf, toRead);
-        if (NT_SUCCESS(status)) {
-            bytesRead = toRead;
-            if (syncIo) {
-                fileObject->CurrentByteOffset.QuadPart = byteOffset.QuadPart + bytesRead;
+        avail = fileSize - (ULONGLONG)byteOffset.QuadPart;
+        toRead = ((ULONGLONG)length < avail) ? length : (ULONG)avail;
+
+        if (Irp->MdlAddress != NULL) {
+            status = BtrfsReadDevice(vcb->TargetDeviceObject, vcb->DeviceSectorSize, (ULONGLONG)byteOffset.QuadPart, dstBuf, toRead);
+            if (NT_SUCCESS(status)) {
+                bytesRead = toRead;
             }
+        } else {
+            ULONG chunkCap = (toRead < BTRFS_MAX_READ_CHUNK_BYTES) ? toRead : BTRFS_MAX_READ_CHUNK_BYTES;
+            PUCHAR kBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, chunkCap, BTRFS_TAG_BUF);
+            if (kBuf == NULL) {
+                status = STATUS_INSUFFICIENT_RESOURCES;
+                goto Complete;
+            }
+            while (bytesRead < toRead) {
+                ULONG step = toRead - bytesRead;
+                if (step > chunkCap) step = chunkCap;
+                status = BtrfsReadDevice(vcb->TargetDeviceObject, vcb->DeviceSectorSize, (ULONGLONG)byteOffset.QuadPart + bytesRead, kBuf, step);
+                if (!NT_SUCCESS(status)) {
+                    break;
+                }
+                __try {
+                    RtlCopyMemory((PUCHAR)dstBuf + bytesRead, kBuf, step);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    status = GetExceptionCode();
+                    break;
+                }
+                bytesRead += step;
+            }
+            ExFreePoolWithTag(kBuf, BTRFS_TAG_BUF);
+        }
+
+        if (NT_SUCCESS(status) && syncIo) {
+            fileObject->CurrentByteOffset.QuadPart = byteOffset.QuadPart + bytesRead;
         }
         goto Complete;
     }
@@ -821,11 +935,16 @@ BtrfsDispatchRead(
         goto Complete;
     }
 
+    /* Enforce byte-range file locks for all non-paging reads */
+    if (!pagingIo && !FsRtlCheckLockForReadAccess(&fcb->FileLock, Irp)) {
+        status = STATUS_FILE_LOCK_CONFLICT;
+        goto Complete;
+    }
+
     /* Path 1 & 2: Paging I/O or Non-Cached I/O -> direct verified Btrfs disk read under PagingIoResource */
     if (pagingIo || nonCached) {
         PVOID dstBuf = BtrfsGetIrpBuffer(Irp);
-        PUCHAR kBuf = NULL;
-        BOOLEAN useTempBuf = FALSE;
+        ULONGLONG avail;
         ULONG toRead;
 
         if (dstBuf == NULL) {
@@ -835,40 +954,45 @@ BtrfsDispatchRead(
 
         ExAcquireResourceSharedLite(&fcb->PagingIoResource, TRUE);
 
-        toRead = length;
-        if ((ULONGLONG)toRead > (ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart) {
-            toRead = (ULONG)((ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart);
-        }
+        avail = (ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart;
+        toRead = ((ULONGLONG)length < avail) ? length : (ULONG)avail;
 
         if (Irp->MdlAddress != NULL) {
-            kBuf = (PUCHAR)dstBuf;
+            status = BtrfsReadFileData(vcb, fcb, (ULONGLONG)byteOffset.QuadPart, (PUCHAR)dstBuf, toRead, &bytesRead);
+            if (NT_SUCCESS(status) && pagingIo && bytesRead < length) {
+                /* Zero-pad tail of partial EOF page for Memory/Cache Manager */
+                RtlZeroMemory((PUCHAR)dstBuf + bytesRead, length - bytesRead);
+            }
         } else {
-            kBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, toRead, BTRFS_TAG_BUF);
+            ULONG chunkCap = (toRead < BTRFS_MAX_READ_CHUNK_BYTES) ? toRead : BTRFS_MAX_READ_CHUNK_BYTES;
+            PUCHAR kBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED | POOL_FLAG_UNINITIALIZED, chunkCap, BTRFS_TAG_BUF);
             if (kBuf == NULL) {
                 ExReleaseResourceLite(&fcb->PagingIoResource);
                 status = STATUS_INSUFFICIENT_RESOURCES;
                 goto Complete;
             }
-            useTempBuf = TRUE;
-        }
-
-        status = BtrfsReadFileData(vcb, fcb, (ULONGLONG)byteOffset.QuadPart, kBuf, toRead, &bytesRead);
-
-        if (NT_SUCCESS(status)) {
-            if (useTempBuf) {
+            while (bytesRead < toRead) {
+                ULONG step = toRead - bytesRead;
+                ULONG got = 0;
+                if (step > chunkCap) step = chunkCap;
+                status = BtrfsReadFileData(vcb, fcb, (ULONGLONG)byteOffset.QuadPart + bytesRead, kBuf, step, &got);
+                if (!NT_SUCCESS(status)) {
+                    break;
+                }
+                if (got == 0) {
+                    break;
+                }
                 __try {
-                    RtlCopyMemory(dstBuf, kBuf, bytesRead);
+                    RtlCopyMemory((PUCHAR)dstBuf + bytesRead, kBuf, got);
                 } __except (EXCEPTION_EXECUTE_HANDLER) {
                     status = GetExceptionCode();
-                    bytesRead = 0;
+                    break;
                 }
-            } else if (pagingIo && bytesRead < length) {
-                /* Zero-pad tail of partial EOF page for Memory/Cache Manager */
-                RtlZeroMemory(kBuf + bytesRead, length - bytesRead);
+                bytesRead += got;
+                if (got < step) {
+                    break;
+                }
             }
-        }
-
-        if (useTempBuf) {
             ExFreePoolWithTag(kBuf, BTRFS_TAG_BUF);
         }
 
@@ -883,6 +1007,7 @@ BtrfsDispatchRead(
     /* Path 3: Cached I/O -> Windows Cache Manager (CcInitializeCacheMap + CcCopyRead) */
     {
         PVOID dstBuf = BtrfsGetIrpBuffer(Irp);
+        ULONGLONG avail;
         ULONG toRead;
         IO_STATUS_BLOCK ccStatus;
 
@@ -893,10 +1018,8 @@ BtrfsDispatchRead(
 
         ExAcquireResourceSharedLite(&fcb->MainResource, TRUE);
 
-        toRead = length;
-        if ((ULONGLONG)toRead > (ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart) {
-            toRead = (ULONG)((ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart);
-        }
+        avail = (ULONGLONG)fcb->Header.FileSize.QuadPart - (ULONGLONG)byteOffset.QuadPart;
+        toRead = ((ULONGLONG)length < avail) ? length : (ULONG)avail;
 
         RtlZeroMemory(&ccStatus, sizeof(ccStatus));
 
@@ -934,6 +1057,9 @@ Complete:
     Irp->IoStatus.Information = NT_SUCCESS(status) ? bytesRead : 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     FsRtlExitFileSystem();
+    if (rundownAcquired) {
+        ExReleaseRundownProtection(&vcb->VcbRundown);
+    }
     return status;
 }
 
@@ -996,11 +1122,18 @@ BtrfsDispatchQueryInfo(
     }
 
     fcb = (PBTRFS_FCB)fileObject->FsContext;
-    if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB || buf == NULL) {
+    if (fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB || buf == NULL || fcb->Vcb == NULL) {
         Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!ExAcquireRundownProtection(&fcb->Vcb->VcbRundown)) {
+        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_VOLUME_DISMOUNTED;
     }
 
     FsRtlEnterFileSystem();
@@ -1183,6 +1316,7 @@ BtrfsDispatchQueryInfo(
 
     ExReleaseResourceLite(&fcb->MainResource);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&fcb->Vcb->VcbRundown);
 
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = written;
@@ -1198,11 +1332,25 @@ BtrfsDispatchSetInfo(
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
     PFILE_OBJECT fileObject = irpSp->FileObject;
+    PBTRFS_VCB vcb;
     NTSTATUS status;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject)) {
-        status = STATUS_INVALID_DEVICE_REQUEST;
-    } else if (irpSp->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
+        Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_VOLUME_DISMOUNTED;
+    }
+
+    if (irpSp->Parameters.SetFile.FileInformationClass == FilePositionInformation) {
         if (irpSp->Parameters.SetFile.Length < sizeof(FILE_POSITION_INFORMATION) ||
             Irp->AssociatedIrp.SystemBuffer == NULL) {
             status = STATUS_INVALID_PARAMETER;
@@ -1219,6 +1367,7 @@ BtrfsDispatchSetInfo(
         status = STATUS_MEDIA_WRITE_PROTECTED;
     }
 
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -1254,6 +1403,13 @@ BtrfsDispatchQueryVolumeInfo(
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_VOLUME_DISMOUNTED;
     }
 
     switch (infoClass) {
@@ -1423,6 +1579,7 @@ BtrfsDispatchQueryVolumeInfo(
         written,
         status);
 
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     Irp->IoStatus.Status = status;
     Irp->IoStatus.Information = written;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -1564,20 +1721,159 @@ BtrfsWriteDirEntryRecord(
     }
 }
 
-static BOOLEAN
-BtrfsMatchDirPattern(
-    _In_ PBTRFS_CCB       Ccb,
-    _In_ PCUNICODE_STRING Candidate
+/*
+ * SEH-protected directory pattern match.
+ * WDK documents that FsRtlIsNameInExpression may raise STATUS_NO_MEMORY under
+ * memory pressure; catching it ensures exceptions never escape IRP dispatch.
+ */
+static NTSTATUS
+BtrfsMatchDirPatternSafe(
+    _In_  PBTRFS_CCB       Ccb,
+    _In_  PCUNICODE_STRING Candidate,
+    _Out_ PBOOLEAN         Matched
     )
 {
+    NTSTATUS st = STATUS_SUCCESS;
+    BOOLEAN res = FALSE;
+
+    *Matched = FALSE;
+
     if (Ccb->SearchPattern.Length == 0 ||
         (Ccb->SearchPattern.Length == sizeof(WCHAR) && Ccb->SearchPattern.Buffer[0] == L'*')) {
-        return TRUE;
+        *Matched = TRUE;
+        return STATUS_SUCCESS;
     }
-    if (Ccb->HasWildCard) {
-        return FsRtlIsNameInExpression(&Ccb->SearchPattern, (PUNICODE_STRING)Candidate, TRUE, NULL);
+
+    __try {
+        if (Ccb->HasWildCard) {
+            res = FsRtlIsNameInExpression(&Ccb->SearchPattern, (PUNICODE_STRING)Candidate, TRUE, NULL);
+        } else {
+            res = RtlEqualUnicodeString(&Ccb->SearchPattern, Candidate, TRUE);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        st = GetExceptionCode();
+        res = FALSE;
     }
-    return RtlEqualUnicodeString(&Ccb->SearchPattern, Candidate, TRUE);
+
+    *Matched = res;
+    return st;
+}
+
+typedef struct _DIR_EMIT_CTX {
+    PBTRFS_VCB             Vcb;
+    PBTRFS_CCB             Ccb;
+    FILE_INFORMATION_CLASS InfoClass;
+    ULONG                  BaseSize;
+    PUCHAR                 OutBuf;
+    ULONG                  BufLen;
+    ULONG                  OutPos;
+    ULONG                  PrevEntryPos;
+    ULONG                  Emitted;
+    BOOLEAN                ReturnSingle;
+    BOOLEAN                BufferOverflow;
+    BOOLEAN                ReachedEndOfStream;
+    ULONGLONG              NextDirIndex;
+    NTSTATUS               Status;
+} DIR_EMIT_CTX;
+
+static NTSTATUS
+BtrfsTryEmitDirEntry(
+    _Inout_ DIR_EMIT_CTX*            Ctx,
+    _In_    ULONG                    FileIndex,
+    _In_    const BTRFS_DIR_ENUM_ITEM* Entry,
+    _Out_   PBOOLEAN                 EmittedOut
+    )
+{
+    ULONG recSize;
+    ULONG alignedSize;
+
+    *EmittedOut = FALSE;
+    if (Entry->Name.Length > 65500U || Ctx->BaseSize > MAXULONG - Entry->Name.Length) {
+        return STATUS_DISK_CORRUPT_ERROR;
+    }
+    recSize = Ctx->BaseSize + Entry->Name.Length;
+    alignedSize = (recSize + 7U) & ~7U;
+
+    if (recSize > Ctx->BufLen || Ctx->OutPos > Ctx->BufLen - recSize) {
+        if (Ctx->Emitted == 0) {
+            Ctx->BufferOverflow = TRUE;
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    __try {
+        if (Ctx->Emitted > 0) {
+            *(PULONG)(Ctx->OutBuf + Ctx->PrevEntryPos) = Ctx->OutPos - Ctx->PrevEntryPos;
+        }
+        BtrfsWriteDirEntryRecord(Ctx->InfoClass, Ctx->OutBuf + Ctx->OutPos, recSize, FileIndex, Entry, Ctx->Vcb->SectorSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GetExceptionCode();
+    }
+
+    Ctx->PrevEntryPos = Ctx->OutPos;
+    Ctx->OutPos += (alignedSize <= Ctx->BufLen && Ctx->OutPos <= Ctx->BufLen - alignedSize)
+        ? alignedSize
+        : recSize;
+    Ctx->Emitted++;
+    *EmittedOut = TRUE;
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+BtrfsDirStreamEmitCb(
+    _In_     const BTRFS_DIR_ENUM_ITEM* Item,
+    _In_opt_ PVOID                      Context,
+    _Out_    PBOOLEAN                   StopScan
+    )
+{
+    DIR_EMIT_CTX* ctx = (DIR_EMIT_CTX*)Context;
+    BOOLEAN matched = FALSE;
+    BOOLEAN didEmit = FALSE;
+    NTSTATUS st;
+
+    *StopScan = FALSE;
+
+    st = BtrfsMatchDirPatternSafe(ctx->Ccb, &Item->Name, &matched);
+    if (!NT_SUCCESS(st)) {
+        ctx->Status = st;
+        *StopScan = TRUE;
+        return st;
+    }
+
+    if (!matched) {
+        if (Item->DirIndex == MAXULONGLONG) {
+            ctx->ReachedEndOfStream = TRUE;
+        } else {
+            ctx->NextDirIndex = Item->DirIndex + 1ULL;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    st = BtrfsTryEmitDirEntry(ctx, (ULONG)Item->DirIndex, Item, &didEmit);
+    if (!NT_SUCCESS(st)) {
+        ctx->Status = st;
+        *StopScan = TRUE;
+        return st;
+    }
+
+    if (!didEmit) {
+        /* Buffer full after at least 1 entry: do NOT advance NextDirIndex */
+        *StopScan = TRUE;
+        return STATUS_SUCCESS;
+    }
+
+    /* Advance cursor only AFTER entry was successfully written to output buffer */
+    if (Item->DirIndex == MAXULONGLONG) {
+        ctx->ReachedEndOfStream = TRUE;
+    } else {
+        ctx->NextDirIndex = Item->DirIndex + 1ULL;
+    }
+
+    if (ctx->ReturnSingle) {
+        *StopScan = TRUE;
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS
@@ -1600,13 +1896,11 @@ BtrfsQueryDirectory(
     ULONG baseSize;
     PUCHAR outBuf;
     BOOLEAN firstQuery = FALSE;
-    ULONG outPos = 0;
-    ULONG prevEntryPos = 0;
-    ULONG emitted = 0;
     BOOLEAN isRootDir;
+    DIR_EMIT_CTX emitCtx;
     NTSTATUS status = STATUS_SUCCESS;
 
-    if (fcb == NULL || ccb == NULL || !fcb->IsDirectory) {
+    if (vcb == NULL || fcb == NULL || ccb == NULL || !fcb->IsDirectory) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1622,153 +1916,236 @@ BtrfsQueryDirectory(
 
     isRootDir = (fcb == vcb->RootFcb);
 
+    RtlZeroMemory(&emitCtx, sizeof(emitCtx));
+    emitCtx.Vcb = vcb;
+    emitCtx.Ccb = ccb;
+    emitCtx.InfoClass = infoClass;
+    emitCtx.BaseSize = baseSize;
+    emitCtx.OutBuf = outBuf;
+    emitCtx.BufLen = bufLen;
+    emitCtx.ReturnSingle = returnSingle;
+    emitCtx.Status = STATUS_SUCCESS;
+
     ExAcquireResourceExclusiveLite(&ccb->DirLock, TRUE);
+    __try {
+        if (!ccb->DirQueryStarted) {
+            UNICODE_STRING newPattern;
+            BOOLEAN newHasWild = TRUE;
+            BOOLEAN newExactMode = FALSE;
 
-    if (!ccb->DirQueryStarted) {
-        UNICODE_STRING exactOpt;
-        PUNICODE_STRING exactPtr = NULL;
+            RtlInitEmptyUnicodeString(&newPattern, NULL, 0);
 
-        firstQuery = TRUE;
-        ccb->DirQueryStarted = TRUE;
-        ccb->DirIndex = 0;
-
-        if (fileNameParam != NULL && fileNameParam->Length > 0) {
-            PWCHAR upBuf = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, fileNameParam->Length + sizeof(WCHAR), BTRFS_TAG_STR);
-            if (upBuf == NULL) {
-                ExReleaseResourceLite(&ccb->DirLock);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            ccb->SearchPattern.Buffer = upBuf;
-            ccb->SearchPattern.Length = fileNameParam->Length;
-            ccb->SearchPattern.MaximumLength = fileNameParam->Length + sizeof(WCHAR);
-            RtlUpcaseUnicodeString(&ccb->SearchPattern, fileNameParam, FALSE);
-            ccb->SearchPattern.Buffer[ccb->SearchPattern.Length / sizeof(WCHAR)] = L'\0';
-            ccb->HasWildCard = FsRtlDoesNameContainWildCards(&ccb->SearchPattern);
-            if (!ccb->HasWildCard &&
-                !(fileNameParam->Length == sizeof(WCHAR) && fileNameParam->Buffer[0] == L'.') &&
-                !(fileNameParam->Length == 2 * sizeof(WCHAR) && fileNameParam->Buffer[0] == L'.' && fileNameParam->Buffer[1] == L'.')) {
-                exactOpt = *fileNameParam;
-                exactPtr = &exactOpt;
-            }
-        } else {
-            PWCHAR star = (PWCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, 2 * sizeof(WCHAR), BTRFS_TAG_STR);
-            if (star == NULL) {
-                ExReleaseResourceLite(&ccb->DirLock);
-                return STATUS_INSUFFICIENT_RESOURCES;
-            }
-            star[0] = L'*';
-            star[1] = L'\0';
-            ccb->SearchPattern.Buffer = star;
-            ccb->SearchPattern.Length = sizeof(WCHAR);
-            ccb->SearchPattern.MaximumLength = 2 * sizeof(WCHAR);
-            ccb->HasWildCard = TRUE;
-        }
-
-        status = BtrfsEnumerateDirectory(vcb, fcb, exactPtr, &ccb->DirItems, &ccb->DirItemCount);
-        if (!NT_SUCCESS(status)) {
-            ExReleaseResourceLite(&ccb->DirLock);
-            return status;
-        }
-    } else if (restartScan) {
-        ccb->DirIndex = 0;
-    } else if (indexSpecified) {
-        ccb->DirIndex = irpSp->Parameters.QueryDirectory.FileIndex;
-    }
-
-    /* Virtual indices: non-root dirs have 0='.', 1='..', >=2 -> DirItems[idx-2]; root dir starts directly at DirItems */
-    {
-        ULONG dotCount = isRootDir ? 0U : 2U;
-        ULONG totalCount = dotCount + ccb->DirItemCount;
-
-        while (ccb->DirIndex < totalCount) {
-            BTRFS_DIR_ENUM_ITEM dotItem;
-            const BTRFS_DIR_ENUM_ITEM* cur = NULL;
-            ULONG curIdx = ccb->DirIndex;
-            ULONG recSize;
-            ULONG alignedSize;
-
-            if (curIdx < dotCount) {
-                static WCHAR dotName[] = L".";
-                static WCHAR dotDotName[] = L"..";
-                RtlZeroMemory(&dotItem, sizeof(dotItem));
-                dotItem.Ino = fcb->Ino;
-                dotItem.SubvolId = fcb->SubvolId;
-                dotItem.FileAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
-                dotItem.CreationTime = fcb->CreationTime;
-                dotItem.LastAccessTime = fcb->LastAccessTime;
-                dotItem.LastWriteTime = fcb->LastWriteTime;
-                dotItem.ChangeTime = fcb->ChangeTime;
-                if (curIdx == 0) {
-                    dotItem.Name.Buffer = dotName;
-                    dotItem.Name.Length = sizeof(WCHAR);
-                    dotItem.Name.MaximumLength = sizeof(dotName);
-                } else {
-                    dotItem.Name.Buffer = dotDotName;
-                    dotItem.Name.Length = 2 * sizeof(WCHAR);
-                    dotItem.Name.MaximumLength = sizeof(dotDotName);
+            if (fileNameParam != NULL && fileNameParam->Length > 0) {
+                PWCHAR upBuf;
+                if (fileNameParam->Length > BTRFS_MAX_SEARCH_PATTERN_BYTES ||
+                    fileNameParam->Buffer == NULL) {
+                    status = STATUS_INVALID_PARAMETER;
+                    __leave;
                 }
-                cur = &dotItem;
+                /* Allocate bounded pattern in PagedPool (directory queries run at PASSIVE_LEVEL) */
+                upBuf = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, (SIZE_T)fileNameParam->Length + sizeof(WCHAR), BTRFS_TAG_STR);
+                if (upBuf == NULL) {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                    __leave;
+                }
+                newPattern.Buffer = upBuf;
+                newPattern.Length = fileNameParam->Length;
+                newPattern.MaximumLength = fileNameParam->Length + sizeof(WCHAR);
+
+                __try {
+                    RtlUpcaseUnicodeString(&newPattern, fileNameParam, FALSE);
+                    newPattern.Buffer[newPattern.Length / sizeof(WCHAR)] = L'\0';
+                    newHasWild = FsRtlDoesNameContainWildCards(&newPattern);
+                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                    status = GetExceptionCode();
+                }
+
+                if (!NT_SUCCESS(status)) {
+                    ExFreePoolWithTag(newPattern.Buffer, BTRFS_TAG_STR);
+                    __leave;
+                }
+
+                if (!newHasWild &&
+                    !(newPattern.Length == sizeof(WCHAR) && newPattern.Buffer[0] == L'.') &&
+                    !(newPattern.Length == 2 * sizeof(WCHAR) && newPattern.Buffer[0] == L'.' && newPattern.Buffer[1] == L'.')) {
+                    newExactMode = TRUE;
+                }
             } else {
-                cur = &ccb->DirItems[curIdx - dotCount];
+                PWCHAR star = (PWCHAR)ExAllocatePool2(POOL_FLAG_PAGED, 2 * sizeof(WCHAR), BTRFS_TAG_STR);
+                if (star == NULL) {
+                    status = STATUS_INSUFFICIENT_RESOURCES;
+                    __leave;
+                }
+                star[0] = L'*';
+                star[1] = L'\0';
+                newPattern.Buffer = star;
+                newPattern.Length = sizeof(WCHAR);
+                newPattern.MaximumLength = 2 * sizeof(WCHAR);
+                newHasWild = TRUE;
+                newExactMode = FALSE;
             }
 
-            if (!BtrfsMatchDirPattern(ccb, &cur->Name)) {
-                ccb->DirIndex++;
+            /* Initialization succeeded: commit pattern and initial cursor atomically */
+            if (ccb->SearchPattern.Buffer != NULL) {
+                ExFreePoolWithTag(ccb->SearchPattern.Buffer, BTRFS_TAG_STR);
+            }
+            ccb->SearchPattern = newPattern;
+            ccb->HasWildCard = newHasWild;
+            ccb->ExactLookupMode = newExactMode;
+            ccb->DirPhase = (isRootDir || newExactMode) ? 2U : 0U;
+            ccb->NextBtrfsDirIndex = 0ULL;
+            ccb->DirQueryStarted = TRUE;
+            firstQuery = TRUE;
+        } else if (restartScan) {
+            ccb->DirPhase = (isRootDir || ccb->ExactLookupMode) ? 2U : 0U;
+            ccb->NextBtrfsDirIndex = 0ULL;
+        } else if (indexSpecified) {
+            ULONG reqIdx = irpSp->Parameters.QueryDirectory.FileIndex;
+            if (isRootDir || ccb->ExactLookupMode) {
+                ccb->DirPhase = 2U;
+                ccb->NextBtrfsDirIndex = (ULONGLONG)reqIdx;
+            } else if (reqIdx < 2U) {
+                ccb->DirPhase = reqIdx;
+                ccb->NextBtrfsDirIndex = 0ULL;
+            } else {
+                ccb->DirPhase = 2U;
+                ccb->NextBtrfsDirIndex = (ULONGLONG)reqIdx;
+            }
+        }
+
+        /* Phase 0 ('.') and Phase 1 ('..') for non-root directories */
+        while (ccb->DirPhase < 2U && !isRootDir) {
+            static WCHAR dotName[] = L".";
+            static WCHAR dotDotName[] = L"..";
+            BTRFS_DIR_ENUM_ITEM dotItem;
+            BOOLEAN matched = FALSE;
+            BOOLEAN didEmit = FALSE;
+
+            RtlZeroMemory(&dotItem, sizeof(dotItem));
+            dotItem.Ino = fcb->Ino;
+            dotItem.SubvolId = fcb->SubvolId;
+            dotItem.FileAttributes = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY;
+            dotItem.CreationTime = fcb->CreationTime;
+            dotItem.LastAccessTime = fcb->LastAccessTime;
+            dotItem.LastWriteTime = fcb->LastWriteTime;
+            dotItem.ChangeTime = fcb->ChangeTime;
+            if (ccb->DirPhase == 0U) {
+                dotItem.Name.Buffer = dotName;
+                dotItem.Name.Length = sizeof(WCHAR);
+                dotItem.Name.MaximumLength = sizeof(dotName);
+            } else {
+                dotItem.Name.Buffer = dotDotName;
+                dotItem.Name.Length = 2 * sizeof(WCHAR);
+                dotItem.Name.MaximumLength = sizeof(dotDotName);
+            }
+
+            status = BtrfsMatchDirPatternSafe(ccb, &dotItem.Name, &matched);
+            if (!NT_SUCCESS(status)) {
+                __leave;
+            }
+            if (!matched) {
+                ccb->DirPhase++;
                 continue;
             }
 
-            recSize = baseSize + cur->Name.Length;
-            alignedSize = (recSize + 7U) & ~7U;
-
-            if (outPos + recSize > bufLen) {
-                if (emitted == 0) {
-                    status = STATUS_BUFFER_OVERFLOW;
-                }
-                break;
+            status = BtrfsTryEmitDirEntry(&emitCtx, ccb->DirPhase, &dotItem, &didEmit);
+            if (!NT_SUCCESS(status)) {
+                __leave;
             }
-
-            if (emitted > 0) {
-                /* Link previous entry's NextEntryOffset */
-                __try {
-                    *(PULONG)(outBuf + prevEntryPos) = outPos - prevEntryPos;
-                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                    status = GetExceptionCode();
-                    break;
-                }
+            if (!didEmit) {
+                __leave;
             }
-
-            __try {
-                BtrfsWriteDirEntryRecord(infoClass, outBuf + outPos, recSize, curIdx, cur, vcb->SectorSize);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                status = GetExceptionCode();
-                break;
-            }
-
-            prevEntryPos = outPos;
-            outPos += (outPos + alignedSize <= bufLen) ? alignedSize : recSize;
-            emitted++;
-            ccb->DirIndex++;
-
+            ccb->DirPhase++;
             if (returnSingle) {
-                break;
+                __leave;
             }
         }
-    }
 
-    ExReleaseResourceLite(&ccb->DirLock);
+        /* Phase 2: exact lookup or streaming Btrfs DIR_INDEX scan */
+        if (ccb->DirPhase == 2U) {
+            if (ccb->ExactLookupMode) {
+                ULONGLONG childSubvol = 0, childIno = 0;
+                UNICODE_STRING actualName;
+                BTRFS_INODE_ITEM inode;
+                BTRFS_DIR_ENUM_ITEM single;
+                BOOLEAN didEmit = FALSE;
+                NTSTATUS lkupSt;
+
+                RtlInitEmptyUnicodeString(&actualName, NULL, 0);
+                lkupSt = BtrfsLookupComponentInDir(vcb, fcb->SubvolId, fcb->Ino, &ccb->SearchPattern, &childSubvol, &childIno, &actualName);
+                if (lkupSt == STATUS_OBJECT_NAME_NOT_FOUND) {
+                    ccb->DirPhase = 3U;
+                } else if (!NT_SUCCESS(lkupSt)) {
+                    status = lkupSt;
+                    __leave;
+                } else {
+                    lkupSt = BtrfsReadInode(vcb, childSubvol, childIno, &inode);
+                    if (!NT_SUCCESS(lkupSt)) {
+                        if (actualName.Buffer != NULL) ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
+                        status = lkupSt;
+                        __leave;
+                    }
+                    RtlZeroMemory(&single, sizeof(single));
+                    single.Ino = childIno;
+                    single.SubvolId = childSubvol;
+                    single.DirIndex = 2;
+                    single.Size = ((inode.Mode & BTRFS_MODE_TYPE_MASK) == BTRFS_MODE_DIR) ? 0ULL : inode.Size;
+                    single.NBytes = inode.NBytes;
+                    single.FileAttributes = BtrfsModeToWinAttributes(inode.Mode);
+                    single.CreationTime = BtrfsTimespecToFileTime(inode.OTime.Sec ? &inode.OTime : &inode.CTime);
+                    single.LastAccessTime = BtrfsTimespecToFileTime(&inode.ATime);
+                    single.LastWriteTime = BtrfsTimespecToFileTime(&inode.MTime);
+                    single.ChangeTime = BtrfsTimespecToFileTime(&inode.CTime);
+                    single.Name = actualName;
+
+                    status = BtrfsTryEmitDirEntry(&emitCtx, 2U, &single, &didEmit);
+                    if (actualName.Buffer != NULL) {
+                        ExFreePoolWithTag(actualName.Buffer, BTRFS_TAG_STR);
+                    }
+                    if (!NT_SUCCESS(status)) {
+                        __leave;
+                    }
+                    if (didEmit) {
+                        ccb->DirPhase = 3U;
+                    }
+                }
+            } else {
+                NTSTATUS scanSt;
+                emitCtx.NextDirIndex = ccb->NextBtrfsDirIndex;
+                emitCtx.ReachedEndOfStream = FALSE;
+
+                scanSt = BtrfsStreamDirectoryEntries(vcb, fcb, ccb->NextBtrfsDirIndex, BtrfsDirStreamEmitCb, &emitCtx);
+                if (!NT_SUCCESS(emitCtx.Status)) {
+                    status = emitCtx.Status;
+                    __leave;
+                }
+                if (!NT_SUCCESS(scanSt)) {
+                    status = scanSt;
+                    __leave;
+                }
+
+                /* Update cursor from streaming progress */
+                ccb->NextBtrfsDirIndex = emitCtx.NextDirIndex;
+                if (emitCtx.ReachedEndOfStream || (emitCtx.Emitted == 0 && !emitCtx.BufferOverflow)) {
+                    ccb->DirPhase = 3U;
+                }
+            }
+        }
+    } __finally {
+        ExReleaseResourceLite(&ccb->DirLock);
+    }
 
     if (!NT_SUCCESS(status)) {
         Irp->IoStatus.Information = 0;
         return status;
     }
 
-    if (emitted == 0) {
+    if (emitCtx.Emitted == 0) {
         Irp->IoStatus.Information = 0;
         return firstQuery ? STATUS_NO_SUCH_FILE : STATUS_NO_MORE_FILES;
     }
 
-    /* Return exact end of last written entry (without trailing padding past buffer) */
-    Irp->IoStatus.Information = outPos;
+    Irp->IoStatus.Information = emitCtx.OutPos;
     return STATUS_SUCCESS;
 }
 
@@ -1779,6 +2156,7 @@ BtrfsDispatchDirectoryControl(
     )
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    PBTRFS_VCB vcb;
     NTSTATUS status;
 
     if (BTRFS_IS_NON_VOLUME_DEVICE(DeviceObject)) {
@@ -1786,6 +2164,14 @@ BtrfsDispatchDirectoryControl(
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
+    if (vcb == NULL || !ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_VOLUME_DISMOUNTED;
     }
 
     FsRtlEnterFileSystem();
@@ -1807,6 +2193,7 @@ BtrfsDispatchDirectoryControl(
     Irp->IoStatus.Status = status;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return status;
 }
 
@@ -1819,6 +2206,7 @@ BtrfsDispatchLockControl(
     )
 {
     PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(Irp);
+    PBTRFS_VCB vcb;
     PBTRFS_FCB fcb;
     NTSTATUS status;
 
@@ -1829,17 +2217,37 @@ BtrfsDispatchLockControl(
         return STATUS_INVALID_DEVICE_REQUEST;
     }
 
+    vcb = (PBTRFS_VCB)DeviceObject->DeviceExtension;
     fcb = (PBTRFS_FCB)irpSp->FileObject->FsContext;
-    if (fcb == NULL || fcb->IsDirectory || fcb->IsVolumeFcb) {
+    if (vcb == NULL || fcb == NULL || fcb->Header.NodeTypeCode != BTRFS_NODE_TYPE_FCB ||
+        fcb->IsDirectory || fcb->IsVolumeFcb) {
         Irp->IoStatus.Status = STATUS_INVALID_PARAMETER;
         Irp->IoStatus.Information = 0;
         IoCompleteRequest(Irp, IO_NO_INCREMENT);
         return STATUS_INVALID_PARAMETER;
     }
 
+    if (!ExAcquireRundownProtection(&vcb->VcbRundown)) {
+        Irp->IoStatus.Status = STATUS_VOLUME_DISMOUNTED;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_VOLUME_DISMOUNTED;
+    }
+
     FsRtlEnterFileSystem();
+    /* Keep FCB alive across FsRtlProcessFileLock (which completes the IRP itself) */
+    BtrfsReferenceFcb(fcb);
     status = FsRtlProcessFileLock(&fcb->FileLock, Irp, NULL);
+
+    ExAcquireResourceExclusiveLite(&fcb->MainResource, TRUE);
+    fcb->Header.IsFastIoPossible = FsRtlAreThereCurrentFileLocks(&fcb->FileLock)
+        ? FastIoIsQuestionable
+        : FastIoIsPossible;
+    ExReleaseResourceLite(&fcb->MainResource);
+
+    BtrfsDereferenceFcb(fcb, FALSE);
     FsRtlExitFileSystem();
+    ExReleaseRundownProtection(&vcb->VcbRundown);
     return status;
 }
 
