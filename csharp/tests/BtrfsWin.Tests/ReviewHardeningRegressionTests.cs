@@ -862,4 +862,86 @@ public sealed class ReviewHardeningRegressionTests
         Assert.Equal(HttpStatusCode.OK, delOk.StatusCode);
         Assert.False(File.Exists(volImg));
     }
+
+    [Fact]
+    public void Commit_MetadataChunkAllocationDuringBgAndFstUpdate_DoesNotThrowCollectionModifiedOrRecurse()
+    {
+        // Reproduces the exact production failure when METADATA fills up during Commit()'s
+        // BLOCK_GROUP_ITEM / FREE_SPACE_TREE loops: Alloc.Groups was enumerated directly while
+        // AllocateNewChunk -> Alloc.AddBg mutated it, AND AllocateNewChunk called devTree.Put
+        // before Alloc.AddBg (which would recurse infinitely on an exhausted METADATA chunk).
+        string dir = TempDir("meta-chunk-alloc-during-commit");
+        string img = Path.Combine(dir, "meta-exhaust.img");
+        const ulong sizeBytes = 128UL * 1024 * 1024;
+        var mkOpts = MkfsOptions.Default();
+        mkOpts.MetadataProfile = 0;
+        mkOpts.HasMetadataProfile = true;
+        mkOpts.DataProfile = 0;
+        mkOpts.HasDataProfile = true;
+        mkOpts.CsumType = BtrfsConstants.CsumTypeBlake2;
+        mkOpts.FreeSpaceTree = true;
+        BtrfsMkfs.PrepareAndFormatPaths([img], sizeBytes, useVhdx: false, vhdxFixed: false, force: true, mkOpts);
+
+        using (var dev = FileBlockDevice.Open(img, readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(dev, new BtrfsOptions
+        {
+            SyncMode = false,
+            Compression = BtrfsConstants.CompressNone,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        }))
+        {
+            int metaBefore = fs.Chunks.Count(c => (c.Type & BtrfsConstants.BlockGroupMetadata) != 0);
+            Assert.True(metaBefore >= 1);
+
+            fs.Mkdir("/probe");
+            fs.Flush();
+
+            var snap = fs.CurrentSnapshot();
+            var alloc = SpaceAllocator.Create(fs, snap);
+            foreach (var bg in alloc.Groups)
+            {
+                if ((bg.Item.Flags & BtrfsConstants.BlockGroupMetadata) == 0)
+                    continue;
+                // Pin all free space in existing METADATA chunks so the very next METADATA allocation
+                // MUST call AllocateNewChunk(BlockGroupMetadata) without distorting bg.Item.Used!
+                foreach (var freeIv in SpaceAllocator.FreeSpaceIntervals(bg))
+                {
+                    SpaceAllocator.InsertIntervalInPlace(bg.Pinned, freeIv);
+                    bg.PinnedByGen.Add(new PinnedExtent(snap.Sb.Generation, freeIv));
+                }
+            }
+
+            // 1. Trigger AllocateNewChunk(BlockGroupMetadata) while existing METADATA has 0 allocatable blocks:
+            //    verifies Alloc.AddBg runs BEFORE devTree.Put (no infinite NoSpace recursion).
+            var tx = new BtrfsTransaction(fs, snap, alloc);
+            var fsTree = tx.Tree(BtrfsConstants.FsTreeObjectId);
+            var rootInode = fsTree.TryGet(new DiskKey(BtrfsConstants.FirstFreeObjectId, BtrfsConstants.InodeItemKey, 0), out var item)
+                ? InodeItem.Parse(item.Span)
+                : throw new InvalidOperationException("root inode missing");
+            rootInode.Sequence++;
+            fsTree.Put(new DiskKey(BtrfsConstants.FirstFreeObjectId, BtrfsConstants.InodeItemKey, 0), rootInode.Marshal());
+
+            // 2. Pin all free space in the newly allocated METADATA chunk as well so Commit()'s
+            //    BLOCK_GROUP_ITEM / FREE_SPACE_TREE loops MUST allocate a second METADATA chunk
+            //    while iterating Alloc.Groups (previously threw InvalidOperationException: Collection was modified).
+            var metaBg = alloc.Groups.Last(g => (g.Item.Flags & BtrfsConstants.BlockGroupMetadata) != 0);
+            foreach (var freeIv in SpaceAllocator.FreeSpaceIntervals(metaBg))
+            {
+                SpaceAllocator.InsertIntervalInPlace(metaBg.Pinned, freeIv);
+                metaBg.PinnedByGen.Add(new PinnedExtent(tx.Gen, freeIv));
+            }
+
+            var nextSnap = tx.Commit(syncToDisk: true);
+            int metaAfter = nextSnap.ChunksMap.Chunks.Count(c => (c.Type & BtrfsConstants.BlockGroupMetadata) != 0);
+            Assert.True(metaAfter >= metaBefore + 2, $"Expected at least 2 new METADATA chunks (before={metaBefore}, after={metaAfter})");
+        }
+
+        // Verify the resulting image passes offline 7-dimension integrity check cleanly after reopening.
+        using (var devRo = FileBlockDevice.Open(img, readOnly: true))
+        using (var fsRo = BtrfsFileSystem.Open(devRo))
+        {
+            var chk = fsRo.Check();
+            Assert.Equal(0, chk.Remaining);
+        }
+    }
 }

@@ -1,8 +1,39 @@
 namespace BtrfsWin.Core.Btrfs;
 
+/// <summary>
+/// Deployment/instance tuning preset (Layer 2) kept cleanly separated from general engine algorithms (Layer 1).
+/// Explicit CLI/option overrides always take precedence over profile presets, which in turn override general defaults.
+/// </summary>
+public enum BtrfsTuningProfile
+{
+    Default,
+    Hdd,
+    Ssd,
+    LowMem,
+}
+
+public readonly record struct BtrfsTuningPreset(
+    BtrfsTuningProfile Profile,
+    long DirtyFlushThresholdBytes,
+    long DirtyBackpressureBytes,
+    TimeSpan BackgroundFlushInterval,
+    int NodeCacheCapacity,
+    long CompressedExtentCacheBytes,
+    int StagedMetaMaxOps,
+    int StagedMetaMaxDirtyNodes,
+    int StagedMetaMaxDelayedRefs,
+    uint? FileInfoTimeoutMs,
+    int DirCaseCacheMaxDirs,
+    int DirCaseCacheMaxEntries);
+
 public sealed class BtrfsOptions
 {
     public static BtrfsOptions Default { get; } = new();
+
+    /// <summary>
+    /// Instance tuning profile that seeded this options instance (for observability and A/B attribution).
+    /// </summary>
+    public BtrfsTuningProfile Profile { get; init; } = BtrfsTuningProfile.Default;
 
     /// <summary>
     /// When false (default), file writes are coalesced in per-file writeback buffers into large extents
@@ -12,14 +43,44 @@ public sealed class BtrfsOptions
     public bool SyncMode { get; init; }
 
     /// <summary>
-    /// Total dirty writeback buffer bytes that trigger an immediate atomic COW commit (default 16 MiB).
+    /// Total dirty writeback buffer bytes that trigger an atomic COW commit (default 64 MiB).
+    /// When asynchronous writeback is enabled, crossing this threshold kicks off a background commit
+    /// while new writes continue buffering concurrently up to <see cref="DirtyBackpressureBytes"/>.
     /// </summary>
-    public long DirtyFlushThresholdBytes { get; init; } = 16L * 1024 * 1024;
+    public long DirtyFlushThresholdBytes { get; init; } = 64L * 1024 * 1024;
 
     /// <summary>
-    /// Periodic background writeback flush interval (default 1000 ms; Timeout.InfiniteTimeSpan disables timer).
+    /// High-watermark for total un-committed (dirty + in-flight flushing) writeback bytes before writers
+    /// apply backpressure and wait for the in-flight commit to finish (default 192 MiB; 0 = auto 3x threshold, min 192 MiB).
     /// </summary>
-    public TimeSpan BackgroundFlushInterval { get; init; } = TimeSpan.FromMilliseconds(1000);
+    public long DirtyBackpressureBytes { get; init; } = 192L * 1024 * 1024;
+
+    /// <summary>
+    /// Controls asynchronous double-buffered threshold writeback:
+    /// null (default) enables async pipelined writeback whenever BackgroundFlushInterval is active (not Infinite);
+    /// true forces async pipelined writeback; false forces synchronous threshold flushes.
+    /// </summary>
+    public bool? AsyncWriteback { get; init; }
+
+    /// <summary>
+    /// Periodic background writeback flush interval (default 5000 ms; Timeout.InfiniteTimeSpan disables timer).
+    /// </summary>
+    public TimeSpan BackgroundFlushInterval { get; init; } = TimeSpan.FromMilliseconds(5000);
+
+    /// <summary>
+    /// Maximum staged metadata operations buffered before triggering a COW batch commit (default 4096).
+    /// </summary>
+    public int StagedMetaMaxOps { get; init; } = 4096;
+
+    /// <summary>
+    /// Maximum staged dirty B-tree nodes buffered before triggering a COW batch commit (default 512).
+    /// </summary>
+    public int StagedMetaMaxDirtyNodes { get; init; } = 512;
+
+    /// <summary>
+    /// Maximum staged delayed extent refs buffered before triggering a COW batch commit (default 2048).
+    /// </summary>
+    public int StagedMetaMaxDelayedRefs { get; init; } = 2048;
 
     /// <summary>
     /// Maximum contiguous uncompressed data extent size allocated during writeback flush (default 8 MiB).
@@ -27,9 +88,9 @@ public sealed class BtrfsOptions
     public ulong MaxDataExtentBytes { get; init; } = 8UL * 1024 * 1024;
 
     /// <summary>
-    /// Maximum number of parsed B-tree nodes cached in the sharded LRU cache (default 4096 nodes).
+    /// Maximum number of parsed B-tree nodes cached in the sharded LRU cache (default 16384 nodes).
     /// </summary>
-    public int NodeCacheCapacity { get; init; } = 4096;
+    public int NodeCacheCapacity { get; init; } = 16384;
 
     /// <summary>
     /// Maximum decompressed compressed-extent cache budget in bytes (default 64 MiB).
@@ -45,6 +106,140 @@ public sealed class BtrfsOptions
     /// When true (-discard), automatically issues Discard/TRIM on freed physical data ranges after commit.
     /// </summary>
     public bool DiscardOnFree { get; init; }
+
+    /// <summary>
+    /// Optional low-frequency JSONL structured event log sink (null = zero overhead, zero file I/O).
+    /// </summary>
+    public BtrfsEventLog? EventLog { get; init; }
+
+    public static BtrfsTuningProfile ParseTuningProfile(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return BtrfsTuningProfile.Default;
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "default" or "balanced" => BtrfsTuningProfile.Default,
+            "hdd" => BtrfsTuningProfile.Hdd,
+            "ssd" or "nvme" => BtrfsTuningProfile.Ssd,
+            "low-mem" or "lowmem" or "low_mem" => BtrfsTuningProfile.LowMem,
+            _ => throw new BtrfsException(
+                BtrfsErrorKind.InvalidPath,
+                $"btrfs: unsupported tuning profile '{value}' (expected default|hdd|ssd|low-mem)"),
+        };
+    }
+
+    public static string TuningProfileName(BtrfsTuningProfile profile) => profile switch
+    {
+        BtrfsTuningProfile.Default => "default",
+        BtrfsTuningProfile.Hdd => "hdd",
+        BtrfsTuningProfile.Ssd => "ssd",
+        BtrfsTuningProfile.LowMem => "low-mem",
+        _ => "default",
+    };
+
+    public static BtrfsTuningPreset GetTuningPreset(BtrfsTuningProfile profile) => profile switch
+    {
+        BtrfsTuningProfile.Hdd => new BtrfsTuningPreset(
+            Profile: BtrfsTuningProfile.Hdd,
+            DirtyFlushThresholdBytes: 128L * 1024 * 1024,
+            DirtyBackpressureBytes: 384L * 1024 * 1024,
+            BackgroundFlushInterval: TimeSpan.FromMilliseconds(15000),
+            NodeCacheCapacity: 32768,
+            CompressedExtentCacheBytes: 128L * 1024 * 1024,
+            StagedMetaMaxOps: 8192,
+            StagedMetaMaxDirtyNodes: 1024,
+            StagedMetaMaxDelayedRefs: 4096,
+            FileInfoTimeoutMs: null,
+            DirCaseCacheMaxDirs: 2048,
+            DirCaseCacheMaxEntries: 524_288),
+        BtrfsTuningProfile.Ssd => new BtrfsTuningPreset(
+            Profile: BtrfsTuningProfile.Ssd,
+            DirtyFlushThresholdBytes: 32L * 1024 * 1024,
+            DirtyBackpressureBytes: 128L * 1024 * 1024,
+            BackgroundFlushInterval: TimeSpan.FromMilliseconds(2000),
+            NodeCacheCapacity: 16384,
+            CompressedExtentCacheBytes: 64L * 1024 * 1024,
+            StagedMetaMaxOps: 4096,
+            StagedMetaMaxDirtyNodes: 512,
+            StagedMetaMaxDelayedRefs: 2048,
+            FileInfoTimeoutMs: null,
+            DirCaseCacheMaxDirs: 1024,
+            DirCaseCacheMaxEntries: 262_144),
+        BtrfsTuningProfile.LowMem => new BtrfsTuningPreset(
+            Profile: BtrfsTuningProfile.LowMem,
+            DirtyFlushThresholdBytes: 16L * 1024 * 1024,
+            DirtyBackpressureBytes: 48L * 1024 * 1024,
+            BackgroundFlushInterval: TimeSpan.FromMilliseconds(3000),
+            NodeCacheCapacity: 4096,
+            CompressedExtentCacheBytes: 16L * 1024 * 1024,
+            StagedMetaMaxOps: 1024,
+            StagedMetaMaxDirtyNodes: 128,
+            StagedMetaMaxDelayedRefs: 512,
+            FileInfoTimeoutMs: 5000u,
+            DirCaseCacheMaxDirs: 256,
+            DirCaseCacheMaxEntries: 32_768),
+        _ => new BtrfsTuningPreset(
+            Profile: BtrfsTuningProfile.Default,
+            DirtyFlushThresholdBytes: 64L * 1024 * 1024,
+            DirtyBackpressureBytes: 192L * 1024 * 1024,
+            BackgroundFlushInterval: TimeSpan.FromMilliseconds(5000),
+            NodeCacheCapacity: 16384,
+            CompressedExtentCacheBytes: 64L * 1024 * 1024,
+            StagedMetaMaxOps: 4096,
+            StagedMetaMaxDirtyNodes: 512,
+            StagedMetaMaxDelayedRefs: 2048,
+            FileInfoTimeoutMs: null,
+            DirCaseCacheMaxDirs: 1024,
+            DirCaseCacheMaxEntries: 262_144),
+    };
+
+    /// <summary>
+    /// Resolves effective <see cref="BtrfsOptions"/> following strict precedence:
+    /// explicit override &gt; profile preset &gt; general safe default.
+    /// </summary>
+    public static BtrfsOptions Resolve(
+        BtrfsTuningProfile profile,
+        bool readOnly = false,
+        bool syncMode = false,
+        byte compression = BtrfsConstants.CompressNone,
+        bool discard = false,
+        int dirtyMb = 0,
+        int backpressureMb = 0,
+        int flushIntervalMs = 0,
+        int nodeCacheNodes = 0,
+        int compCacheMb = 0,
+        int stagedMaxOps = 0,
+        int stagedMaxDirtyNodes = 0,
+        int stagedMaxDelayedRefs = 0,
+        BtrfsEventLog? eventLog = null)
+    {
+        var preset = GetTuningPreset(profile);
+        long dirtyBytes = dirtyMb > 0 ? (long)dirtyMb * 1024L * 1024L : preset.DirtyFlushThresholdBytes;
+        long bpBytes;
+        if (backpressureMb > 0)
+            bpBytes = (long)backpressureMb * 1024L * 1024L;
+        else if (dirtyMb > 0)
+            bpBytes = Math.Max(dirtyBytes * 3, preset.DirtyBackpressureBytes);
+        else
+            bpBytes = preset.DirtyBackpressureBytes;
+
+        return new BtrfsOptions
+        {
+            Profile = preset.Profile,
+            SyncMode = syncMode,
+            Compression = compression,
+            DiscardOnFree = !readOnly && discard,
+            DirtyFlushThresholdBytes = dirtyBytes,
+            DirtyBackpressureBytes = bpBytes,
+            BackgroundFlushInterval = flushIntervalMs > 0 ? TimeSpan.FromMilliseconds(flushIntervalMs) : preset.BackgroundFlushInterval,
+            NodeCacheCapacity = nodeCacheNodes > 0 ? nodeCacheNodes : preset.NodeCacheCapacity,
+            CompressedExtentCacheBytes = compCacheMb > 0 ? (long)compCacheMb * 1024L * 1024L : preset.CompressedExtentCacheBytes,
+            StagedMetaMaxOps = stagedMaxOps > 0 ? stagedMaxOps : preset.StagedMetaMaxOps,
+            StagedMetaMaxDirtyNodes = stagedMaxDirtyNodes > 0 ? stagedMaxDirtyNodes : preset.StagedMetaMaxDirtyNodes,
+            StagedMetaMaxDelayedRefs = stagedMaxDelayedRefs > 0 ? stagedMaxDelayedRefs : preset.StagedMetaMaxDelayedRefs,
+            EventLog = eventLog,
+        };
+    }
 
     public static byte ParseCompression(string? value)
     {

@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace BtrfsWin.Core.Btrfs;
@@ -61,14 +63,73 @@ internal sealed class SpaceAllocator
     private readonly BtrfsFileSystem _fs;
     public List<BlockGroupState> Groups { get; }
 
+    private readonly struct AllocUndoEntry(BlockGroupState bg, ulong start, ulong length, ulong oldUsed, ulong oldHintCursor, bool oldDirty)
+    {
+        public readonly BlockGroupState Bg = bg;
+        public readonly ulong Start = start;
+        public readonly ulong Length = length;
+        public readonly ulong OldUsed = oldUsed;
+        public readonly ulong OldHintCursor = oldHintCursor;
+        public readonly bool OldDirty = oldDirty;
+    }
+
+    private bool _opUndoActive;
+    private readonly List<AllocUndoEntry> _opAllocUndo = [];
+    private SpaceAllocatorSnapshot? _opFallbackSnap;
+
     private SpaceAllocator(BtrfsFileSystem fs, List<BlockGroupState> groups)
     {
         _fs = fs;
         Groups = groups;
     }
 
+    public void BeginOpUndo()
+    {
+        _opUndoActive = true;
+        _opAllocUndo.Clear();
+        _opFallbackSnap = null;
+    }
+
+    public void CommitOpUndo()
+    {
+        _opUndoActive = false;
+        _opAllocUndo.Clear();
+        _opFallbackSnap = null;
+    }
+
+    public void RollbackOpUndo()
+    {
+        if (!_opUndoActive)
+            return;
+        _opUndoActive = false;
+        if (_opFallbackSnap is not null)
+        {
+            var snap = _opFallbackSnap;
+            _opFallbackSnap = null;
+            _opAllocUndo.Clear();
+            RestoreSnapshot(snap);
+            return;
+        }
+        for (int i = _opAllocUndo.Count - 1; i >= 0; i--)
+        {
+            var e = _opAllocUndo[i];
+            RemoveIntervalInPlace(e.Bg.Allocated, new ByteInterval(e.Start, e.Start + e.Length));
+            e.Bg.Item.Used = e.OldUsed;
+            e.Bg.HintCursor = e.OldHintCursor;
+            e.Bg.Dirty = e.OldDirty;
+        }
+        _opAllocUndo.Clear();
+    }
+
+    private void CaptureFallbackSnapshotIfTracking()
+    {
+        if (_opUndoActive && _opFallbackSnap is null)
+            _opFallbackSnap = CreateSnapshot();
+    }
+
     public static SpaceAllocator Create(BtrfsFileSystem fs, FsSnapshot snap)
     {
+        long t0 = Stopwatch.GetTimestamp();
         var bgs = fs.LoadBlockGroupsFromSnapshot(snap);
         bgs.Sort((a, b) => a.Start.CompareTo(b.Start));
         var groups = new List<BlockGroupState>(bgs.Count);
@@ -77,10 +138,77 @@ internal sealed class SpaceAllocator
 
         var alloc = new SpaceAllocator(fs, groups);
 
+        bool canUseFst = snap.HasFreeSpace &&
+                         (snap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTree) != 0 &&
+                         (snap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTreeValid) != 0 &&
+                         snap.FreeSpaceRoot.Bytenr != 0;
+
+        string source;
+        long nodesRead;
+        bool fallback = false;
+        string? fallbackReason = null;
+
+        if (canUseFst)
+        {
+            if (TryInitFromFreeSpaceTree(fs, snap, alloc, out nodesRead, out fallbackReason))
+            {
+                source = "free_space_tree";
+            }
+            else
+            {
+                // Reset any partial state populated during the failed FST pass and fall back cleanly to EXTENT_TREE.
+                foreach (var bg in alloc.Groups)
+                {
+                    bg.Allocated.Clear();
+                    bg.HintCursor = bg.Item.Start;
+                }
+                InitFromExtentTree(fs, snap, alloc, out long extNodesRead);
+                nodesRead += extNodesRead;
+                source = "extent_tree_fallback";
+                fallback = true;
+            }
+        }
+        else
+        {
+            InitFromExtentTree(fs, snap, alloc, out nodesRead);
+            source = "extent_tree";
+        }
+
+        long elapsedTicks = Stopwatch.GetTimestamp() - t0;
+        Volatile.Write(ref fs.Metrics.SpaceAllocInitTicks, elapsedTicks);
+        Volatile.Write(ref fs.Metrics.SpaceAllocSource, source);
+        Volatile.Write(ref fs.Metrics.SpaceAllocNodesRead, nodesRead);
+        Volatile.Write(ref fs.Metrics.SpaceAllocBgCount, alloc.Groups.Count);
+        fs.Options.EventLog?.LogSpaceAllocatorInitialized(
+            source,
+            alloc.Groups.Count,
+            nodesRead,
+            BtrfsMetrics.ToMilliseconds(elapsedTicks),
+            fallback,
+            fallbackReason);
+
+        return alloc;
+    }
+
+    internal static SpaceAllocator CreateFromExtentTree(BtrfsFileSystem fs, FsSnapshot snap, out long nodesRead)
+    {
+        var bgs = fs.LoadBlockGroupsFromSnapshot(snap);
+        bgs.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var groups = new List<BlockGroupState>(bgs.Count);
+        foreach (var bg in bgs)
+            groups.Add(new BlockGroupState(bg));
+
+        var alloc = new SpaceAllocator(fs, groups);
+        InitFromExtentTree(fs, snap, alloc, out nodesRead);
+        return alloc;
+    }
+
+    private static void InitFromExtentTree(BtrfsFileSystem fs, FsSnapshot snap, SpaceAllocator alloc, out long nodesRead)
+    {
         ulong nodeSize = snap.Sb.NodeSize;
         var minKey = new DiskKey(0, 0, 0);
         var maxKey = new DiskKey(ulong.MaxValue, byte.MaxValue, ulong.MaxValue);
-        fs.ScanRangeSnap(snap, snap.ExtentRoot.Bytenr, minKey, maxKey, item =>
+        fs.ScanRangeSnapCounted(snap, snap.ExtentRoot.Bytenr, minKey, maxKey, item =>
         {
             ulong length;
             if (item.Key.Type == BtrfsConstants.ExtentItemKey)
@@ -94,7 +222,7 @@ internal sealed class SpaceAllocator
                 ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: extent at 0x{item.Key.ObjectId:x} (len {length}) has no matching block group");
             InsertIntervalInPlace(bg.Allocated, new ByteInterval(item.Key.ObjectId, item.Key.ObjectId + length));
             return true;
-        });
+        }, out nodesRead);
 
         foreach (var bg in alloc.Groups)
         {
@@ -104,7 +232,283 @@ internal sealed class SpaceAllocator
             bg.Item.Used = sum;
             bg.HintCursor = bg.Allocated.Count > 0 ? bg.Allocated[^1].End : bg.Item.Start;
         }
-        return alloc;
+    }
+
+    private struct FstBgAccum
+    {
+        public bool InfoFound;
+        public uint RecordedExtentCount;
+        public uint RecordedFlags;
+        public List<ByteInterval> FreeIntervals;
+    }
+
+    private static bool TryInitFromFreeSpaceTree(
+        BtrfsFileSystem fs,
+        FsSnapshot snap,
+        SpaceAllocator alloc,
+        out long nodesRead,
+        out string? failureReason)
+    {
+        nodesRead = 0;
+        failureReason = null;
+
+        ulong sectorSize = snap.Sb.SectorSize;
+        if (sectorSize == 0)
+        {
+            failureReason = "invalid superblock sectorSize=0";
+            return false;
+        }
+
+        int bgCount = alloc.Groups.Count;
+        var accums = new FstBgAccum[bgCount];
+        for (int i = 0; i < bgCount; i++)
+            accums[i].FreeIntervals = [];
+
+        string? scanError = null;
+        int hintBgIdx = 0;
+
+        int LocateBgIndex(ulong addr)
+        {
+            if (bgCount == 0) return -1;
+            if (hintBgIdx < bgCount)
+            {
+                var h = alloc.Groups[hintBgIdx];
+                if (addr >= h.Item.Start && addr < h.Item.Start + h.Item.Length)
+                    return hintBgIdx;
+                if (hintBgIdx + 1 < bgCount)
+                {
+                    var next = alloc.Groups[hintBgIdx + 1];
+                    if (addr >= next.Item.Start && addr < next.Item.Start + next.Item.Length)
+                    {
+                        hintBgIdx++;
+                        return hintBgIdx;
+                    }
+                }
+            }
+
+            int lo = 0, hi = bgCount;
+            while (lo < hi)
+            {
+                int mid = lo + ((hi - lo) >> 1);
+                if (alloc.Groups[mid].Item.Start <= addr) lo = mid + 1;
+                else hi = mid;
+            }
+            int idx = lo - 1;
+            if (idx < 0) return -1;
+            var bg = alloc.Groups[idx];
+            if (addr >= bg.Item.Start && addr < bg.Item.Start + bg.Item.Length)
+            {
+                hintBgIdx = idx;
+                return idx;
+            }
+            return -1;
+        }
+
+        try
+        {
+            var minKey = new DiskKey(0, 0, 0);
+            var maxKey = new DiskKey(ulong.MaxValue, byte.MaxValue, ulong.MaxValue);
+            fs.ScanRangeSnapCounted(snap, snap.FreeSpaceRoot.Bytenr, minKey, maxKey, item =>
+            {
+                switch (item.Key.Type)
+                {
+                    case BtrfsConstants.FreeSpaceInfoKey:
+                    {
+                        int bgIdx = LocateBgIndex(item.Key.ObjectId);
+                        if (bgIdx < 0)
+                        {
+                            scanError = $"FREE_SPACE_INFO at 0x{item.Key.ObjectId:x} has no matching block group";
+                            return false;
+                        }
+                        var bg = alloc.Groups[bgIdx];
+                        if (item.Key.ObjectId != bg.Item.Start || item.Key.Offset != bg.Item.Length)
+                        {
+                            scanError = $"FREE_SPACE_INFO [0x{item.Key.ObjectId:x}, +0x{item.Key.Offset:x}) mismatches BG [0x{bg.Item.Start:x}, +0x{bg.Item.Length:x})";
+                            return false;
+                        }
+                        if (item.Length < BtrfsConstants.FreeSpaceInfoSize)
+                        {
+                            scanError = $"FREE_SPACE_INFO for BG 0x{bg.Item.Start:x} truncated (len={item.Length})";
+                            return false;
+                        }
+                        if (accums[bgIdx].InfoFound)
+                        {
+                            scanError = $"duplicate FREE_SPACE_INFO for BG 0x{bg.Item.Start:x}";
+                            return false;
+                        }
+                        accums[bgIdx].InfoFound = true;
+                        accums[bgIdx].RecordedExtentCount = BinaryPrimitives.ReadUInt32LittleEndian(item.Span[0..4]);
+                        accums[bgIdx].RecordedFlags = BinaryPrimitives.ReadUInt32LittleEndian(item.Span[4..8]);
+                        return true;
+                    }
+                    case BtrfsConstants.FreeSpaceExtentKey:
+                    {
+                        ulong start = item.Key.ObjectId;
+                        ulong len = item.Key.Offset;
+                        if (len == 0 || (start % sectorSize) != 0 || (len % sectorSize) != 0 || start > ulong.MaxValue - len)
+                        {
+                            scanError = $"FREE_SPACE_EXTENT [0x{start:x}, +0x{len:x}) misaligned or invalid";
+                            return false;
+                        }
+                        int bgIdx = LocateBgIndex(start);
+                        if (bgIdx < 0)
+                        {
+                            scanError = $"FREE_SPACE_EXTENT 0x{start:x} has no matching block group";
+                            return false;
+                        }
+                        var bg = alloc.Groups[bgIdx];
+                        ulong bgEnd = bg.Item.Start + bg.Item.Length;
+                        ulong end = start + len;
+                        if (end > bgEnd)
+                        {
+                            scanError = $"FREE_SPACE_EXTENT [0x{start:x}, 0x{end:x}) exceeds BG end 0x{bgEnd:x}";
+                            return false;
+                        }
+                        var freeList = accums[bgIdx].FreeIntervals;
+                        if (freeList.Count > 0 && freeList[^1].End > start)
+                        {
+                            scanError = $"overlapping FREE_SPACE_EXTENT at 0x{start:x} in BG 0x{bg.Item.Start:x}";
+                            return false;
+                        }
+                        InsertIntervalInPlace(freeList, new ByteInterval(start, end));
+                        return true;
+                    }
+                    case BtrfsConstants.FreeSpaceBitmapKey:
+                    {
+                        ulong rangeStart = item.Key.ObjectId;
+                        ulong rangeLen = item.Key.Offset;
+                        if (rangeLen == 0 || (rangeStart % sectorSize) != 0 || (rangeLen % sectorSize) != 0 || rangeStart > ulong.MaxValue - rangeLen)
+                        {
+                            scanError = $"FREE_SPACE_BITMAP [0x{rangeStart:x}, +0x{rangeLen:x}) misaligned or invalid";
+                            return false;
+                        }
+                        int bgIdx = LocateBgIndex(rangeStart);
+                        if (bgIdx < 0)
+                        {
+                            scanError = $"FREE_SPACE_BITMAP 0x{rangeStart:x} has no matching block group";
+                            return false;
+                        }
+                        var bg = alloc.Groups[bgIdx];
+                        ulong bgEnd = bg.Item.Start + bg.Item.Length;
+                        ulong rangeEnd = rangeStart + rangeLen;
+                        if (rangeEnd > bgEnd)
+                        {
+                            scanError = $"FREE_SPACE_BITMAP [0x{rangeStart:x}, 0x{rangeEnd:x}) exceeds BG end 0x{bgEnd:x}";
+                            return false;
+                        }
+                        ulong requiredBits = rangeLen / sectorSize;
+                        if ((ulong)item.Span.Length * 8UL < requiredBits)
+                        {
+                            scanError = $"FREE_SPACE_BITMAP [0x{rangeStart:x}, +0x{rangeLen:x}) truncated ({item.Span.Length} bytes for {requiredBits} bits)";
+                            return false;
+                        }
+                        var freeList = accums[bgIdx].FreeIntervals;
+                        if (freeList.Count > 0 && freeList[^1].End > rangeStart)
+                        {
+                            scanError = $"overlapping FREE_SPACE_BITMAP at 0x{rangeStart:x} in BG 0x{bg.Item.Start:x}";
+                            return false;
+                        }
+                        DecodeFreeSpaceBitmap(rangeStart, rangeLen, item.Span, sectorSize, freeList);
+                        return true;
+                    }
+                    default:
+                        scanError = $"unexpected FREE_SPACE_TREE key type {item.Key.Type} at 0x{item.Key.ObjectId:x}";
+                        return false;
+                }
+            }, out nodesRead);
+        }
+        catch (Exception ex)
+        {
+            failureReason = $"FREE_SPACE_TREE read failed: {ex.Message}";
+            return false;
+        }
+
+        if (scanError is not null)
+        {
+            failureReason = scanError;
+            return false;
+        }
+
+        // Complement free intervals -> Allocated intervals for every BG and strictly reconcile
+        // FREE_SPACE_INFO.ExtentCount AND sum(Allocated) == bg.Item.Used!
+        for (int i = 0; i < bgCount; i++)
+        {
+            var bg = alloc.Groups[i];
+            ref readonly var acc = ref accums[i];
+            if (!acc.InfoFound)
+            {
+                failureReason = $"missing FREE_SPACE_INFO for BG 0x{bg.Item.Start:x}";
+                return false;
+            }
+
+            var freeIvs = acc.FreeIntervals;
+            if ((uint)freeIvs.Count != acc.RecordedExtentCount)
+            {
+                failureReason = $"FREE_SPACE_INFO extent_count mismatch for BG 0x{bg.Item.Start:x} (recorded={acc.RecordedExtentCount}, decoded={freeIvs.Count})";
+                return false;
+            }
+
+            ulong bgStart = bg.Item.Start;
+            ulong bgEnd = bgStart + bg.Item.Length;
+            ulong cur = bgStart;
+            ulong allocSum = 0;
+
+            for (int f = 0; f < freeIvs.Count; f++)
+            {
+                var fv = freeIvs[f];
+                if (fv.Start < cur || fv.End > bgEnd || fv.End <= fv.Start)
+                {
+                    failureReason = $"invalid free interval [0x{fv.Start:x}, 0x{fv.End:x}) in BG 0x{bgStart:x}";
+                    return false;
+                }
+                if (fv.Start > cur)
+                {
+                    bg.Allocated.Add(new ByteInterval(cur, fv.Start));
+                    allocSum += fv.Start - cur;
+                }
+                cur = fv.End;
+            }
+            if (cur < bgEnd)
+            {
+                bg.Allocated.Add(new ByteInterval(cur, bgEnd));
+                allocSum += bgEnd - cur;
+            }
+
+            if (allocSum != bg.Item.Used)
+            {
+                failureReason = $"BG 0x{bgStart:x} allocated sum mismatch (fst_complement={allocSum}, bg_used={bg.Item.Used})";
+                return false;
+            }
+
+            bg.HintCursor = bg.Allocated.Count > 0 ? bg.Allocated[^1].End : bgStart;
+        }
+
+        return true;
+    }
+
+    internal static void DecodeFreeSpaceBitmap(ulong rangeStart, ulong rangeLen, ReadOnlySpan<byte> bitmap, ulong sectorSize, List<ByteInterval> dest)
+    {
+        ulong totalSectors = rangeLen / sectorSize;
+        ulong maxBits = Math.Min(totalSectors, (ulong)bitmap.Length * 8UL);
+        bool inRun = false;
+        ulong runStart = 0;
+
+        for (ulong bit = 0; bit < maxBits; bit++)
+        {
+            bool isFree = (bitmap[(int)(bit >> 3)] & (1 << (int)(bit & 7))) != 0;
+            if (isFree && !inRun)
+            {
+                runStart = rangeStart + bit * sectorSize;
+                inRun = true;
+            }
+            else if (!isFree && inRun)
+            {
+                InsertIntervalInPlace(dest, new ByteInterval(runStart, rangeStart + bit * sectorSize));
+                inRun = false;
+            }
+        }
+        if (inRun)
+            InsertIntervalInPlace(dest, new ByteInterval(runStart, rangeStart + maxBits * sectorSize));
     }
 
     public SpaceAllocatorSnapshot CreateSnapshot()
@@ -240,6 +644,7 @@ internal sealed class SpaceAllocator
 
     public BlockGroupState AddBg(BlockGroupItem item)
     {
+        CaptureFallbackSnapshotIfTracking();
         var bg = new BlockGroupState(item) { Dirty = true };
         int lo = 0, hi = Groups.Count;
         while (lo < hi)
@@ -258,6 +663,7 @@ internal sealed class SpaceAllocator
         {
             if (Groups[i].Item.Start == start)
             {
+                CaptureFallbackSnapshotIfTracking();
                 Groups.RemoveAt(i);
                 return true;
             }
@@ -305,6 +711,8 @@ internal sealed class SpaceAllocator
             if (TryFindFreeGap(bg, chunks, hint, bgEnd, length, align, out ulong found) ||
                 (hint > bgStart && TryFindFreeGap(bg, chunks, bgStart, Math.Min(bgEnd, hint + length), length, align, out found)))
             {
+                if (_opUndoActive && _opFallbackSnap is null)
+                    _opAllocUndo.Add(new AllocUndoEntry(bg, found, length, bg.Item.Used, bg.HintCursor, bg.Dirty));
                 InsertIntervalInPlace(bg.Allocated, new ByteInterval(found, found + length));
                 bg.Item.Used += length;
                 bg.HintCursor = found + length;
@@ -365,6 +773,7 @@ internal sealed class SpaceAllocator
     {
         var bg = FindBg(addr)
             ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: freeRange 0x{addr:x} len {length}: no owning block group");
+        CaptureFallbackSnapshotIfTracking();
         var iv = new ByteInterval(addr, addr + length);
         ulong removed = RemoveIntervalInPlace(bg.Allocated, iv);
         if (removed > 0)
@@ -399,6 +808,7 @@ internal sealed class SpaceAllocator
             if (iv.Start < end && iv.End > addr)
                 return false;
         }
+        CaptureFallbackSnapshotIfTracking();
         InsertIntervalInPlace(bg.Allocated, new ByteInterval(addr, end));
         bg.Item.Used += length;
         bg.Dirty = true;

@@ -382,6 +382,46 @@ public static class Checksums
         }
     }
 
+    /// <summary>
+    /// Multi-core parallel sector checksum calculation for large contiguous buffers.
+    /// Falls back to inline single-threaded execution for small inputs to avoid dispatch overhead.
+    /// </summary>
+    public static void ComputeSectorCsumsParallel(
+        ushort csumType,
+        byte[] data,
+        int dataOffset,
+        int dataLength,
+        int sectorSize,
+        byte[] dest,
+        int destOffset)
+    {
+        int numSectors = dataLength / sectorSize;
+        if (numSectors <= 0)
+            return;
+
+        int csumSz = CsumSize(csumType);
+        int minParallelSectors = (csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256) ? 64 : 512;
+        int maxDop = Math.Min(Environment.ProcessorCount, 8);
+        if (maxDop <= 1 || numSectors < minParallelSectors)
+        {
+            ComputeSectorCsums(csumType, data.AsSpan(dataOffset, numSectors * sectorSize), sectorSize, dest.AsSpan(destOffset, numSectors * csumSz));
+            return;
+        }
+
+        const int sectorsPerTask = 64;
+        int numTasks = (numSectors + sectorsPerTask - 1) / sectorsPerTask;
+        Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+        {
+            int startSec = t * sectorsPerTask;
+            int count = Math.Min(sectorsPerTask, numSectors - startSec);
+            ComputeSectorCsums(
+                csumType,
+                data.AsSpan(dataOffset + startSec * sectorSize, count * sectorSize),
+                sectorSize,
+                dest.AsSpan(destOffset + startSec * csumSz, count * csumSz));
+        });
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void VerifyCsum(ushort csumType, ReadOnlySpan<byte> data, ReadOnlySpan<byte> expected, string? context = null)
     {

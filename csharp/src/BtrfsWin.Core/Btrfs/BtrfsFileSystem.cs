@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -97,8 +98,38 @@ internal sealed class FsSnapshot
     public required Dictionary<ulong, RootItem> Subvols { get; init; }
     public required Dictionary<BtrfsFileSystem.SubvolLinkKey, ulong> SubvolLinks { get; init; }
     public required ulong DefaultSubvol { get; init; }
-    public Dictionary<ulong, TreeNode>? StagedNodes { get; init; }
+    public StagedNodeMap? StagedNodes { get; init; }
 }
+
+internal readonly record struct DirStamp(ulong InodeGen, ulong Sequence, ulong Size, long MTimeSec, uint MTimeNsec)
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static DirStamp FromInode(InodeItem item) =>
+        new(item.Generation, item.Sequence, item.Size, item.MTime.Sec, item.MTime.Nsec);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static DirStamp ParseFromSpan(ReadOnlySpan<byte> b)
+    {
+        if (b.Length < BtrfsConstants.InodeItemSize)
+            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: inode item too short ({b.Length})");
+        return new DirStamp(
+            BinaryPrimitives.ReadUInt64LittleEndian(b[0x00..0x08]),
+            BinaryPrimitives.ReadUInt64LittleEndian(b[0x48..0x50]),
+            BinaryPrimitives.ReadUInt64LittleEndian(b[0x10..0x18]),
+            BinaryPrimitives.ReadInt64LittleEndian(b[0x88..0x90]),
+            BinaryPrimitives.ReadUInt32LittleEndian(b[0x90..0x94]));
+    }
+}
+
+internal readonly record struct DirMutationStamp(ulong SubvolId, ulong DirIno, ulong PrevSeq, DirStamp NewStamp);
+
+internal delegate bool CaseInsensitiveDirLookup(
+    ulong subvolId,
+    ulong dirIno,
+    DirStamp dirStamp,
+    string requestedName,
+    Func<List<string>> scanDirNames,
+    out string? matchedName);
 
 internal readonly record struct CompressedExtentKey(ulong DiskBytenr, ulong Generation, ulong DiskNumBytes, byte Algo);
 
@@ -110,7 +141,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
     public bool IsReadOnly => ReadOnly;
     public bool ReadOnlyForced { get; private set; }
     public string ReadOnlyReason { get; private set; } = string.Empty;
-    internal readonly BtrfsOptions Options;
+    public BtrfsOptions Options { get; }
+    public BtrfsMetrics Metrics { get; } = new();
     private long _selfHealedBlocks;
     public long SelfHealedBlocks => Volatile.Read(ref _selfHealedBlocks);
 
@@ -207,8 +239,20 @@ public sealed partial class BtrfsFileSystem : IDisposable
         }
     }
 
-    private void RecordStickyWriteError(Exception ex) =>
-        Interlocked.CompareExchange(ref _stickyWriteError, ex, null);
+    private void RecordStickyWriteError(Exception ex)
+    {
+        if (Interlocked.CompareExchange(ref _stickyWriteError, ex, null) is null)
+        {
+            Options.EventLog?.LogStickyWriteError(ex);
+            try
+            {
+                Console.Error.WriteLine($"[{DateTime.Now:yyyy-MM-dd HH:mm:ss}] btrfs: fatal writeback error recorded: {ex}");
+            }
+            catch
+            {
+            }
+        }
+    }
 
     private void ThrowIfStickyWriteError()
     {
@@ -225,7 +269,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private FsSnapshot _committedSnap = null!;
     private SpaceAllocator? _persistentAllocator;
     private BtrfsTransaction? _stagedTx;
-    private Dictionary<ulong, TreeNode>? _stagedClones;
+    private StagedNodeMap? _stagedNodeMap;
     private int _stagedOps;
     private int _hasStagedTx;
 
@@ -236,11 +280,31 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private readonly Dictionary<InodeKey, DirtyFileState> _dirtyFiles = [];
     private Dictionary<InodeKey, DirtyFileState>? _flushingFiles;
     private long _totalDirtyBytes;
+    private long _flushingBytes;
     private int _hasDirtyData;
     private int _needsDiskSync;
     private int _bgFlushRunning;
+    private int _bgFlushRequested;
     private int _disposed;
     private readonly Timer? _bgFlushTimer;
+
+    public long CurrentDirtyBytes => Volatile.Read(ref _totalDirtyBytes);
+    public long CurrentFlushingBytes => Volatile.Read(ref _flushingBytes);
+
+    internal bool EffectiveAsyncWriteback =>
+        !ReadOnly && !Options.SyncMode &&
+        (Options.AsyncWriteback ?? (Options.BackgroundFlushInterval > TimeSpan.Zero && Options.BackgroundFlushInterval != Timeout.InfiniteTimeSpan));
+
+    public long EffectiveBackpressureBytes
+    {
+        get
+        {
+            long bp = Options.DirtyBackpressureBytes;
+            if (bp <= 0)
+                bp = Math.Max(Options.DirtyFlushThresholdBytes * 3, 192L * 1024 * 1024);
+            return Math.Max(bp, Options.DirtyFlushThresholdBytes);
+        }
+    }
 
     internal readonly record struct SubvolLinkKey(ulong ParentSubvol, ulong DirId, string Name);
 
@@ -275,10 +339,13 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
     private void ForceReadOnly(string reason)
     {
+        bool wasForced = ReadOnlyForced;
         ReadOnlyForced = true;
         ReadOnly = true;
         ReadOnlyReason = string.IsNullOrEmpty(ReadOnlyReason) ? reason : $"{ReadOnlyReason}; {reason}";
         try { _bgFlushTimer?.Change(Timeout.Infinite, Timeout.Infinite); } catch { }
+        if (!wasForced)
+            Options.EventLog?.LogForcedReadOnly(reason);
     }
 
     public static BtrfsFileSystem Open(IBlockDevice dev, BtrfsOptions? options = null) =>
@@ -301,6 +368,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         string? roReason = unknownCompatRo != 0 ? $"unknown compat_ro_flags 0x{unknownCompatRo:x}" : null;
 
         var fs = new BtrfsFileSystem(devices, opts, forceRo, roReason);
+        Volatile.Write(ref fs.Metrics.VhdxOpenTicks, devices.OpenDurationTicks);
         var chunks = new ChunkMap();
         chunks.LoadSysChunkArray(sb.SysChunkArray.AsSpan(0, (int)sb.SysChunkArraySize));
 
@@ -331,20 +399,26 @@ public sealed partial class BtrfsFileSystem : IDisposable
             DefaultSubvol = BtrfsConstants.FsTreeObjectId,
         };
 
+        long chunkT0 = Stopwatch.GetTimestamp();
         var chunkRootNode = fs.ReadNodeSnap(bootSnap, sb.ChunkRoot);
         byte[] chunkTreeUuid = (byte[])chunkRootNode.Header.ChunkTreeUuid.Clone();
         var devItems = new Dictionary<ulong, DevItem>();
+        // Single-pass CHUNK_TREE scan for both DEV_ITEMs (objid=1) and CHUNK_ITEMs (objid=256).
         fs.ScanRangeSnap(
             bootSnap,
             sb.ChunkRoot,
             new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, 0),
-            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, ulong.MaxValue),
+            new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, ulong.MaxValue),
             item =>
             {
-                if (item.Key.Type == BtrfsConstants.DevItemKey)
+                if (item.Key.ObjectId == BtrfsConstants.DevItemsObjectId && item.Key.Type == BtrfsConstants.DevItemKey)
                 {
                     var di = DevItem.Parse(item.Span);
                     devItems[di.DevId] = di;
+                }
+                else if (item.Key.ObjectId == BtrfsConstants.FirstChunkTreeObjectId && item.Key.Type == BtrfsConstants.ChunkItemKey)
+                {
+                    chunks.Add(ChunkItem.Parse(item.Key.Offset, item.Span, out _));
                 }
                 return true;
             });
@@ -354,21 +428,16 @@ public sealed partial class BtrfsFileSystem : IDisposable
             if (!devItems.ContainsKey(m.DevId))
                 devItems[m.DevId] = m.InitialSuperblock.DevItem.Clone();
         }
+        Volatile.Write(ref fs.Metrics.ChunkTreeLoadTicks, Stopwatch.GetTimestamp() - chunkT0);
 
-        fs.ScanRangeSnap(
-            bootSnap,
-            sb.ChunkRoot,
-            new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, 0),
-            new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, ulong.MaxValue),
-            item =>
-            {
-                chunks.Add(ChunkItem.Parse(item.Key.Offset, item.Span, out _));
-                return true;
-            });
-
+        long rootT0 = Stopwatch.GetTimestamp();
         var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid, devItems);
+        Volatile.Write(ref fs.Metrics.RootTreeLoadTicks, Stopwatch.GetTimestamp() - rootT0);
         fs._committedSnap = fullSnap;
         Volatile.Write(ref fs._snapshot, fullSnap);
+
+        if (forceRo && !string.IsNullOrEmpty(roReason))
+            opts.EventLog?.LogForcedReadOnly(roReason);
 
         if (fullSnap.Sb.LogRoot != 0)
         {
@@ -547,11 +616,40 @@ public sealed partial class BtrfsFileSystem : IDisposable
             return;
         if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
             return;
+        TriggerBackgroundFlush(WritebackTrigger.Timer);
+    }
+
+    internal void TriggerBackgroundFlush(WritebackTrigger trigger)
+    {
+        if (Volatile.Read(ref _disposed) != 0 || ReadOnly || Volatile.Read(ref _stickyWriteError) is not null)
+            return;
+        Volatile.Write(ref _bgFlushRequested, 1);
         if (Interlocked.CompareExchange(ref _bgFlushRunning, 1, 0) != 0)
             return;
+        Metrics.RecordTrigger(trigger);
+        ThreadPool.UnsafeQueueUserWorkItem(static obj => ((BtrfsFileSystem)obj!).RunBackgroundFlushLoop(), this, preferLocal: false);
+    }
+
+    private void RunBackgroundFlushLoop()
+    {
         try
         {
-            Flush();
+            while (Volatile.Read(ref _disposed) == 0 && !ReadOnly && Volatile.Read(ref _stickyWriteError) is null)
+            {
+                Volatile.Write(ref _bgFlushRequested, 0);
+                bool hasWork = Volatile.Read(ref _hasDirtyData) != 0 ||
+                               Volatile.Read(ref _hasStagedTx) != 0 ||
+                               Volatile.Read(ref _needsDiskSync) != 0;
+                if (!hasWork)
+                    break;
+
+                FlushInternal(WritebackTrigger.Threshold, recordTrigger: false);
+
+                if (Volatile.Read(ref _bgFlushRequested) == 0 &&
+                    Volatile.Read(ref _totalDirtyBytes) < Options.DirtyFlushThresholdBytes)
+                    break;
+                Metrics.RecordTrigger(WritebackTrigger.Threshold);
+            }
         }
         catch (Exception ex)
         {
@@ -561,6 +659,15 @@ public sealed partial class BtrfsFileSystem : IDisposable
         finally
         {
             Volatile.Write(ref _bgFlushRunning, 0);
+            if (Volatile.Read(ref _bgFlushRequested) != 0 &&
+                Volatile.Read(ref _disposed) == 0 &&
+                !ReadOnly &&
+                Volatile.Read(ref _stickyWriteError) is null &&
+                (Volatile.Read(ref _hasDirtyData) != 0 || Volatile.Read(ref _hasStagedTx) != 0) &&
+                Interlocked.CompareExchange(ref _bgFlushRunning, 1, 0) == 0)
+            {
+                ThreadPool.UnsafeQueueUserWorkItem(static obj => ((BtrfsFileSystem)obj!).RunBackgroundFlushLoop(), this, preferLocal: false);
+            }
         }
     }
 
@@ -578,7 +685,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
         if (!ReadOnly)
         {
-            try { Flush(); }
+            try { FlushInternal(WritebackTrigger.Unmount); }
             catch { }
         }
 
@@ -587,7 +694,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
             foreach (var df in _dirtyFiles.Values)
                 df.Dispose();
             _dirtyFiles.Clear();
-            _totalDirtyBytes = 0;
+            Volatile.Write(ref _totalDirtyBytes, 0);
+            Volatile.Write(ref _flushingBytes, 0);
             Volatile.Write(ref _hasDirtyData, 0);
         }
         NodeCache.Clear();
@@ -760,12 +868,20 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
     internal void ScanRangeSnap(FsSnapshot snap, ulong rootBytenr, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor)
     {
-        ScanRangeNodeSnap(snap, rootBytenr, 0, minKey, maxKey, visitor);
+        long ignored = 0;
+        ScanRangeNodeSnap(snap, rootBytenr, 0, minKey, maxKey, visitor, ref ignored);
     }
 
-    private bool ScanRangeNodeSnap(FsSnapshot snap, ulong bytenr, ulong expectedGen, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor)
+    internal void ScanRangeSnapCounted(FsSnapshot snap, ulong rootBytenr, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor, out long nodesVisited)
+    {
+        nodesVisited = 0;
+        ScanRangeNodeSnap(snap, rootBytenr, 0, minKey, maxKey, visitor, ref nodesVisited);
+    }
+
+    private bool ScanRangeNodeSnap(FsSnapshot snap, ulong bytenr, ulong expectedGen, DiskKey minKey, DiskKey maxKey, Func<LeafItem, bool> visitor, ref long nodesVisited)
     {
         var node = ReadNodeSnap(snap, bytenr, expectedGen);
+        nodesVisited++;
         if (node.Header.Level == 0)
         {
             var items = node.Items;
@@ -791,7 +907,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         {
             if (ptrs[i].Key.CompareTo(maxKey) > 0)
                 return false;
-            if (!ScanRangeNodeSnap(snap, ptrs[i].BlockPtr, ptrs[i].Generation, minKey, maxKey, visitor))
+            if (!ScanRangeNodeSnap(snap, ptrs[i].BlockPtr, ptrs[i].Generation, minKey, maxKey, visitor, ref nodesVisited))
                 return false;
         }
         return true;
@@ -1001,18 +1117,19 @@ public sealed partial class BtrfsFileSystem : IDisposable
         var key = new InodeKey(fi.SubvolId, fi.Ino);
         lock (_wbLock)
         {
-            DirtyFileState? state = null;
-            if (!_dirtyFiles.TryGetValue(key, out state))
-                _flushingFiles?.TryGetValue(key, out state);
-            if (state is null)
+            _dirtyFiles.TryGetValue(key, out var dirty);
+            DirtyFileState? flushing = null;
+            _flushingFiles?.TryGetValue(key, out flushing);
+            var primary = dirty ?? flushing;
+            if (primary is null)
                 return fi;
 
             return fi with
             {
-                Size = state.LogicalSize,
-                ATime = state.PendingATime ?? fi.ATime,
-                MTime = state.PendingMTime ?? fi.MTime,
-                CTime = state.PendingCTime ?? fi.CTime,
+                Size = primary.LogicalSize,
+                ATime = dirty?.PendingATime ?? flushing?.PendingATime ?? fi.ATime,
+                MTime = dirty?.PendingMTime ?? flushing?.PendingMTime ?? fi.MTime,
+                CTime = dirty?.PendingCTime ?? flushing?.PendingCTime ?? fi.CTime,
             };
         }
     }
@@ -1025,6 +1142,454 @@ public sealed partial class BtrfsFileSystem : IDisposable
         var snap = lease.Snapshot;
         var r = ResolvePathSnap(snap, subvolId, path);
         return ApplyDirtyMetadataOverlay(FileInfoFromInode(r.SubvolId, r.Ino, r.Name, r.Item));
+    }
+
+    /// <summary>
+    /// Exception-free Stat for hot path lookups (avoids throwing BtrfsException(NotFound/NotDir) on missing entries).
+    /// </summary>
+    public bool TryStat(string path, out BtrfsFileInfo fi) =>
+        TryStatInSubvol(DefaultSubvolId, path, out fi, out _);
+
+    public bool TryStat(string path, out BtrfsFileInfo fi, out BtrfsErrorKind errorKind) =>
+        TryStatInSubvol(DefaultSubvolId, path, out fi, out errorKind);
+
+    public bool TryStatInSubvol(ulong subvolId, string path, out BtrfsFileInfo fi, out BtrfsErrorKind errorKind)
+    {
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
+        if (!TryResolvePathSnap(snap, subvolId, path, out var curSubvol, out var curIno, out var curName, out var curStub, out var finalSpan, out errorKind))
+        {
+            fi = default;
+            return false;
+        }
+        BtrfsFileInfo rawFi = curStub
+            ? new BtrfsFileInfo(curSubvol, BtrfsConstants.EmptySubvolDirObjectId, curName, 0, 0, 2, 0, 0,
+                BtrfsConstants.ModeDir | 0x16D, 0, BtrfsConstants.FtDir, default, default, default, default)
+            : ParseFileInfoDirect(curSubvol, curIno, curName, finalSpan);
+        fi = ApplyDirtyMetadataOverlay(rawFi);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryGetInodeSpanSnap(FsSnapshot snap, ulong subvolId, ulong ino, out ReadOnlySpan<byte> span)
+    {
+        if (!snap.Subvols.TryGetValue(subvolId, out var ri))
+        {
+            span = default;
+            return false;
+        }
+        if (!SearchSnap(snap, ri.Bytenr, new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), out var item))
+        {
+            span = default;
+            return false;
+        }
+        span = item.Span;
+        return true;
+    }
+
+    private bool TryResolvePathSnap(
+        FsSnapshot snap,
+        ulong startSubvol,
+        string p,
+        out ulong curSubvol,
+        out ulong curIno,
+        out string curName,
+        out bool curStub,
+        out ReadOnlySpan<byte> finalInodeSpan,
+        out BtrfsErrorKind errorKind)
+    {
+        var parts = SplitPath(p);
+        curSubvol = startSubvol;
+        curName = "/";
+        curStub = false;
+        finalInodeSpan = default;
+
+        if (!snap.Subvols.TryGetValue(curSubvol, out var ri))
+        {
+            curIno = 0;
+            errorKind = BtrfsErrorKind.NotFound;
+            return false;
+        }
+        curIno = ri.RootDirId;
+
+        foreach (string comp in parts)
+        {
+            if (curStub)
+            {
+                errorKind = BtrfsErrorKind.NotFound;
+                return false;
+            }
+            if (!TryGetInodeSpanSnap(snap, curSubvol, curIno, out var dirSpan))
+            {
+                errorKind = BtrfsErrorKind.NotFound;
+                return false;
+            }
+            if (dirSpan.Length < BtrfsConstants.InodeItemSize)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: inode item too short ({dirSpan.Length})");
+            uint mode = BinaryPrimitives.ReadUInt32LittleEndian(dirSpan[0x34..0x38]);
+            if ((mode & BtrfsConstants.ModeTypeMask) != BtrfsConstants.ModeDir)
+            {
+                errorKind = BtrfsErrorKind.NotDir;
+                return false;
+            }
+            if (!LookupInDirSnap(snap, curSubvol, curIno, comp, out var di))
+            {
+                errorKind = BtrfsErrorKind.NotFound;
+                return false;
+            }
+            if (!AdvanceDirItemSnap(snap, curSubvol, curIno, comp, di, out curSubvol, out curIno, out curStub))
+            {
+                errorKind = BtrfsErrorKind.NotFound;
+                return false;
+            }
+            curName = comp;
+        }
+
+        if (!curStub)
+        {
+            if (!TryGetInodeSpanSnap(snap, curSubvol, curIno, out finalInodeSpan))
+            {
+                errorKind = BtrfsErrorKind.NotFound;
+                return false;
+            }
+        }
+        errorKind = default;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool AdvanceDirItemSnap(
+        FsSnapshot snap,
+        ulong parentSubvol,
+        ulong parentIno,
+        string entryName,
+        DirItem di,
+        out ulong nextSubvol,
+        out ulong nextIno,
+        out bool nextStub)
+    {
+        nextSubvol = parentSubvol;
+        if (di.Location.Type == BtrfsConstants.RootItemKey)
+        {
+            if (snap.SubvolLinks.TryGetValue(new SubvolLinkKey(parentSubvol, parentIno, entryName), out ulong linkId) &&
+                linkId == di.Location.ObjectId)
+            {
+                if (!snap.Subvols.TryGetValue(di.Location.ObjectId, out var childSv))
+                {
+                    nextIno = 0;
+                    nextStub = false;
+                    return false;
+                }
+                nextSubvol = di.Location.ObjectId;
+                nextIno = childSv.RootDirId;
+                nextStub = false;
+                return true;
+            }
+            nextIno = BtrfsConstants.EmptySubvolDirObjectId;
+            nextStub = true;
+            return true;
+        }
+        if (di.Location.ObjectId == BtrfsConstants.EmptySubvolDirObjectId)
+        {
+            nextIno = BtrfsConstants.EmptySubvolDirObjectId;
+            nextStub = true;
+            return true;
+        }
+        nextIno = di.Location.ObjectId;
+        nextStub = false;
+        return true;
+    }
+
+    private List<string> ReadDirNamesByInoSnap(FsSnapshot snap, ulong subvolId, ulong dirIno)
+    {
+        var names = new List<string>();
+        if (!snap.Subvols.TryGetValue(subvolId, out var ri))
+            return names;
+
+        var minKey = new DiskKey(dirIno, BtrfsConstants.DirIndexKey, 0);
+        var maxKey = new DiskKey(dirIno, BtrfsConstants.DirIndexKey, ulong.MaxValue);
+        ScanRangeSnap(snap, ri.Bytenr, minKey, maxKey, item =>
+        {
+            foreach (var di in DirItem.ParseAll(item.Span))
+                names.Add(di.Name);
+            return true;
+        });
+        return names;
+    }
+
+    /// <summary>
+    /// Single-pass, exception-free path resolution with optional case-insensitive directory cache callback.
+    /// Avoids throwing BtrfsException(NotFound) and avoids re-walking ancestor paths from root on misses.
+    /// </summary>
+    internal bool TryResolvePathCaseInsensitive(
+        ulong startSubvol,
+        string mountRootPrefix,
+        string fullBtrfsPath,
+        bool caseSensitive,
+        CaseInsensitiveDirLookup? caseLookup,
+        out string resolvedPath,
+        out BtrfsFileInfo fileInfo,
+        out BtrfsErrorKind errorKind,
+        out bool missingIntermediate)
+    {
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
+
+        if (fullBtrfsPath == mountRootPrefix)
+        {
+            if (!TryResolvePathSnap(snap, startSubvol, fullBtrfsPath, out ulong rSv, out ulong rIno, out string rName, out bool rStub, out var rSpan, out errorKind))
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                missingIntermediate = false;
+                return false;
+            }
+            BtrfsFileInfo rawRoot = rStub
+                ? new BtrfsFileInfo(rSv, BtrfsConstants.EmptySubvolDirObjectId, rName, 0, 0, 2, 0, 0,
+                    BtrfsConstants.ModeDir | 0x16D, 0, BtrfsConstants.FtDir, default, default, default, default)
+                : ParseFileInfoDirect(rSv, rIno, rName, rSpan);
+            resolvedPath = fullBtrfsPath;
+            fileInfo = ApplyDirtyMetadataOverlay(rawRoot);
+            missingIntermediate = false;
+            return true;
+        }
+
+        ulong curSubvol;
+        ulong curIno;
+        string curName;
+        bool curStub;
+        if (mountRootPrefix == "/")
+        {
+            curSubvol = startSubvol;
+            if (!snap.Subvols.TryGetValue(curSubvol, out var rootRi))
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotFound;
+                missingIntermediate = true;
+                return false;
+            }
+            curIno = rootRi.RootDirId;
+            curName = "/";
+            curStub = false;
+        }
+        else
+        {
+            if (!TryResolvePathSnap(snap, startSubvol, mountRootPrefix, out curSubvol, out curIno, out curName, out curStub, out _, out errorKind))
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                missingIntermediate = true;
+                return false;
+            }
+        }
+
+        string rel = mountRootPrefix == "/"
+            ? fullBtrfsPath.TrimStart('/')
+            : (fullBtrfsPath.StartsWith(mountRootPrefix + "/", StringComparison.Ordinal) ? fullBtrfsPath[(mountRootPrefix.Length + 1)..] : string.Empty);
+        string[] parts = rel.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        string[]? rewritten = null;
+
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = parts[i];
+            bool isLast = i == parts.Length - 1;
+            if (curStub)
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotFound;
+                missingIntermediate = !isLast;
+                return false;
+            }
+
+            if (!TryGetInodeSpanSnap(snap, curSubvol, curIno, out var dirSpan))
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotFound;
+                missingIntermediate = !isLast;
+                return false;
+            }
+            if (dirSpan.Length < BtrfsConstants.InodeItemSize)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: inode item too short ({dirSpan.Length})");
+            uint curMode = BinaryPrimitives.ReadUInt32LittleEndian(dirSpan[0x34..0x38]);
+            if ((curMode & BtrfsConstants.ModeTypeMask) != BtrfsConstants.ModeDir)
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotDir;
+                missingIntermediate = !isLast;
+                return false;
+            }
+
+            string effectivePart = part;
+            if (!LookupInDirSnap(snap, curSubvol, curIno, part, out var di))
+            {
+                if (caseSensitive)
+                {
+                    resolvedPath = fullBtrfsPath;
+                    fileInfo = default;
+                    errorKind = BtrfsErrorKind.NotFound;
+                    missingIntermediate = !isLast;
+                    return false;
+                }
+
+                string? matchedName = null;
+                if (caseLookup is not null)
+                {
+                    DirStamp stamp = DirStamp.ParseFromSpan(dirSpan);
+                    ulong scanSv = curSubvol;
+                    ulong scanIno = curIno;
+                    caseLookup(scanSv, scanIno, stamp, part, () => ReadDirNamesByInoSnap(snap, scanSv, scanIno), out matchedName);
+                }
+                else
+                {
+                    foreach (string cand in ReadDirNamesByInoSnap(snap, curSubvol, curIno))
+                    {
+                        if (CpuCapabilities.EqualsDirectoryNameIgnoreCase(cand, part))
+                        {
+                            matchedName = cand;
+                            break;
+                        }
+                    }
+                }
+
+                if (matchedName is null || !LookupInDirSnap(snap, curSubvol, curIno, matchedName, out di))
+                {
+                    resolvedPath = fullBtrfsPath;
+                    fileInfo = default;
+                    errorKind = BtrfsErrorKind.NotFound;
+                    missingIntermediate = !isLast;
+                    return false;
+                }
+
+                effectivePart = matchedName;
+                if (!string.Equals(matchedName, part, StringComparison.Ordinal))
+                {
+                    rewritten ??= (string[])parts.Clone();
+                    rewritten[i] = matchedName;
+                }
+            }
+
+            if (!AdvanceDirItemSnap(snap, curSubvol, curIno, effectivePart, di, out curSubvol, out curIno, out curStub))
+            {
+                resolvedPath = fullBtrfsPath;
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotFound;
+                missingIntermediate = !isLast;
+                return false;
+            }
+            curName = effectivePart;
+        }
+
+        if (rewritten is null)
+        {
+            resolvedPath = fullBtrfsPath;
+        }
+        else
+        {
+            string joined = string.Join('/', rewritten);
+            resolvedPath = mountRootPrefix == "/" ? "/" + joined : mountRootPrefix + "/" + joined;
+        }
+
+        BtrfsFileInfo rawFi;
+        if (curStub)
+        {
+            rawFi = new BtrfsFileInfo(curSubvol, BtrfsConstants.EmptySubvolDirObjectId, curName, 0, 0, 2, 0, 0,
+                BtrfsConstants.ModeDir | 0x16D, 0, BtrfsConstants.FtDir, default, default, default, default);
+        }
+        else
+        {
+            if (!TryGetInodeSpanSnap(snap, curSubvol, curIno, out var finalSpan))
+            {
+                fileInfo = default;
+                errorKind = BtrfsErrorKind.NotFound;
+                missingIntermediate = false;
+                return false;
+            }
+            rawFi = ParseFileInfoDirect(curSubvol, curIno, curName, finalSpan);
+        }
+
+        fileInfo = ApplyDirtyMetadataOverlay(rawFi);
+        errorKind = default;
+        missingIntermediate = false;
+        return true;
+    }
+
+    /// <summary>
+    /// Fast child lookup inside a directory inode with optional case-insensitive directory cache callback
+    /// (used by WinFsp <c>GetDirInfoByName</c>).
+    /// </summary>
+    internal bool LookupChildByInoWithCaseCache(
+        ulong subvolId,
+        ulong dirIno,
+        string childName,
+        bool caseSensitive,
+        CaseInsensitiveDirLookup? caseLookup,
+        out string matchedName,
+        out BtrfsFileInfo fi,
+        bool isEmptySubvolStub = false)
+    {
+        matchedName = string.Empty;
+        fi = default;
+        if (isEmptySubvolStub || dirIno == BtrfsConstants.EmptySubvolDirObjectId || string.IsNullOrEmpty(childName))
+            return false;
+
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
+        if (LookupInDirSnap(snap, subvolId, dirIno, childName, out var exactDi))
+        {
+            matchedName = exactDi.Name;
+            fi = ResolveDirItemToFileInfoSnap(snap, subvolId, dirIno, exactDi);
+            return true;
+        }
+        if (caseSensitive)
+            return false;
+
+        if (caseLookup is not null && TryGetInodeSpanSnap(snap, subvolId, dirIno, out var dirSpan))
+        {
+            DirStamp stamp = DirStamp.ParseFromSpan(dirSpan);
+            caseLookup(subvolId, dirIno, stamp, childName, () => ReadDirNamesByInoSnap(snap, subvolId, dirIno), out string? cachedMatch);
+            if (cachedMatch is null)
+                return false;
+            if (LookupInDirSnap(snap, subvolId, dirIno, cachedMatch, out var ciDi))
+            {
+                matchedName = ciDi.Name;
+                fi = ResolveDirItemToFileInfoSnap(snap, subvolId, dirIno, ciDi);
+                return true;
+            }
+            return false;
+        }
+
+        if (!snap.Subvols.TryGetValue(subvolId, out var ri))
+            return false;
+
+        DirItem? matchedDi = null;
+        ScanRangeSnap(
+            snap,
+            ri.Bytenr,
+            new DiskKey(dirIno, BtrfsConstants.DirIndexKey, 0),
+            new DiskKey(dirIno, BtrfsConstants.DirIndexKey, ulong.MaxValue),
+            item =>
+            {
+                foreach (var di in DirItem.ParseAll(item.Span))
+                {
+                    if (CpuCapabilities.EqualsDirectoryNameIgnoreCase(di.Name, childName))
+                    {
+                        matchedDi = di;
+                        return false;
+                    }
+                }
+                return true;
+            });
+
+        if (matchedDi is null)
+            return false;
+
+        matchedName = matchedDi.Name;
+        fi = ResolveDirItemToFileInfoSnap(snap, subvolId, dirIno, matchedDi);
+        return true;
     }
 
     /// <summary>
@@ -1459,9 +2024,14 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 }
                 else
                 {
-                    // Collect intersecting slices from flushing (older) then dirty (newer) so we can release _wbLock before disk I/O.
+                    // Collect intersecting slices from flushing (older, clamped by newer TruncatedTo) then dirty (newer)
+                    // so we can release _wbLock before disk I/O.
                     if (flushing is not null)
-                        CollectOverlaySlices(flushing, off, endOff, ref overlays);
+                    {
+                        ulong flushingEnd = dirty?.TruncatedTo is ulong dtLimit ? Math.Min(endOff, dtLimit) : endOff;
+                        if (flushingEnd > off)
+                            CollectOverlaySlices(flushing, off, flushingEnd, ref overlays);
+                    }
                     if (dirty is not null)
                         CollectOverlaySlices(dirty, off, endOff, ref overlays);
                 }

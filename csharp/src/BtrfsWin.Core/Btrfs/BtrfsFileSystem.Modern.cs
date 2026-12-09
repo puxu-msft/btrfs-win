@@ -663,7 +663,17 @@ public sealed partial class BtrfsFileSystem
         uint mode,
         bool isDir,
         string? symlinkTarget,
-        IReadOnlyList<(string Name, byte[]? Value)>? xattrChanges)
+        IReadOnlyList<(string Name, byte[]? Value)>? xattrChanges) =>
+        CreateEntryWithXattrsAtomicInSubvol(subvolId, path, mode, isDir, symlinkTarget, xattrChanges, out _);
+
+    internal BtrfsFileInfo CreateEntryWithXattrsAtomicInSubvol(
+        ulong subvolId,
+        string path,
+        uint mode,
+        bool isDir,
+        string? symlinkTarget,
+        IReadOnlyList<(string Name, byte[]? Value)>? xattrChanges,
+        out DirMutationStamp parentMutation)
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
@@ -677,6 +687,7 @@ public sealed partial class BtrfsFileSystem
         }
 
         BtrfsFileInfo created = default;
+        DirMutationStamp localMut = default;
         RunMetadataTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, subvolId, path);
@@ -684,6 +695,7 @@ public sealed partial class BtrfsFileSystem
             if (TryLookupInDirTx(fsTree, parent.Ino, name, out _))
                 throw new BtrfsException(BtrfsErrorKind.AlreadyExists, $"btrfs: already exists: {path}");
 
+            ulong prevParentSeq = GetInodeTx(fsTree, parent.Ino).Sequence;
             var now = Timespec.FromDateTime(DateTime.UtcNow);
             ulong ino;
             InodeItem inode;
@@ -718,8 +730,10 @@ public sealed partial class BtrfsFileSystem
             if (xattrChanges is { Count: > 0 })
                 ApplyXattrChangesTx(tx, fsTree, ino, xattrChanges);
 
+            localMut = new DirMutationStamp(parent.SubvolId, parent.Ino, prevParentSeq, DirStamp.FromInode(GetInodeTx(fsTree, parent.Ino)));
             created = FileInfoFromInode(parent.SubvolId, ino, name, inode);
         });
+        parentMutation = localMut;
         return created;
     }
 
@@ -780,7 +794,14 @@ public sealed partial class BtrfsFileSystem
     internal BtrfsFileInfo ReplaceEntryWithSymlinkAtomic(
         string path,
         string posixTarget,
-        IReadOnlyList<(string Name, byte[]? Value)>? preservedXattrs)
+        IReadOnlyList<(string Name, byte[]? Value)>? preservedXattrs) =>
+        ReplaceEntryWithSymlinkAtomic(path, posixTarget, preservedXattrs, out _);
+
+    internal BtrfsFileInfo ReplaceEntryWithSymlinkAtomic(
+        string path,
+        string posixTarget,
+        IReadOnlyList<(string Name, byte[]? Value)>? preservedXattrs,
+        out DirMutationStamp parentMutation)
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
@@ -790,6 +811,7 @@ public sealed partial class BtrfsFileSystem
 
         Flush();
         BtrfsFileInfo newFi = default;
+        DirMutationStamp localMut = default;
         RunTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, DefaultSubvolId, path);
@@ -804,6 +826,7 @@ public sealed partial class BtrfsFileSystem
             if (oldInode.IsRegular && oldInode.Size > 0)
                 throw new BtrfsException(BtrfsErrorKind.InvalidPath, $"btrfs: cannot set symlink reparse point on non-empty file '{path}' (size={oldInode.Size})");
 
+            ulong prevParentSeq = GetInodeTx(fsTree, parent.Ino).Sequence;
             var now = Timespec.FromDateTime(DateTime.UtcNow);
             UnlinkInDirTx(tx, parent.SubvolId, fsTree, parent.Ino, name, now);
 
@@ -825,20 +848,26 @@ public sealed partial class BtrfsFileSystem
             if (preservedXattrs is { Count: > 0 })
                 ApplyXattrChangesTx(tx, fsTree, ino, preservedXattrs);
 
+            localMut = new DirMutationStamp(parent.SubvolId, parent.Ino, prevParentSeq, DirStamp.FromInode(GetInodeTx(fsTree, parent.Ino)));
             newFi = FileInfoFromInode(parent.SubvolId, ino, name, inode);
         }, forceSync: Options.SyncMode);
+        parentMutation = localMut;
         return newFi;
     }
 
     /// <summary>
     /// Atomically replaces a symlink with an empty regular file or empty directory in a SINGLE transaction.
     /// </summary>
-    internal BtrfsFileInfo ReplaceSymlinkWithEmptyEntryAtomic(string path, bool asDir)
+    internal BtrfsFileInfo ReplaceSymlinkWithEmptyEntryAtomic(string path, bool asDir) =>
+        ReplaceSymlinkWithEmptyEntryAtomic(path, asDir, out _);
+
+    internal BtrfsFileInfo ReplaceSymlinkWithEmptyEntryAtomic(string path, bool asDir, out DirMutationStamp parentMutation)
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
         Flush();
         BtrfsFileInfo newFi = default;
+        DirMutationStamp localMut = default;
         RunTx(tx =>
         {
             var (parent, name) = ResolveParentTx(tx, DefaultSubvolId, path);
@@ -849,13 +878,16 @@ public sealed partial class BtrfsFileSystem
             if (!oldInode.IsSymlink)
                 throw new BtrfsException(BtrfsErrorKind.NotSymlink, $"btrfs: not a symlink: {path}");
 
+            ulong prevParentSeq = GetInodeTx(fsTree, parent.Ino).Sequence;
             var now = Timespec.FromDateTime(DateTime.UtcNow);
             UnlinkInDirTx(tx, parent.SubvolId, fsTree, parent.Ino, name, now);
             uint mode = asDir ? DefaultDirMode : DefaultFileMode;
             byte ftype = asDir ? BtrfsConstants.FtDir : BtrfsConstants.FtRegFile;
             var (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, mode, ftype, now);
+            localMut = new DirMutationStamp(parent.SubvolId, parent.Ino, prevParentSeq, DirStamp.FromInode(GetInodeTx(fsTree, parent.Ino)));
             newFi = FileInfoFromInode(parent.SubvolId, ino, name, inode);
         }, forceSync: Options.SyncMode);
+        parentMutation = localMut;
         return newFi;
     }
 
@@ -870,10 +902,22 @@ public sealed partial class BtrfsFileSystem
         bool keepOrphanIfLastLink,
         out ulong unlinkedSubvol,
         out ulong unlinkedIno,
-        out bool becameOrphan)
+        out bool becameOrphan) =>
+        UnlinkEntryKeepingOrphanIfLastLink(path, keepOrphanIfLastLink, out unlinkedSubvol, out unlinkedIno, out becameOrphan, out _, out _);
+
+    internal void UnlinkEntryKeepingOrphanIfLastLink(
+        string path,
+        bool keepOrphanIfLastLink,
+        out ulong unlinkedSubvol,
+        out ulong unlinkedIno,
+        out bool becameOrphan,
+        out DirMutationStamp parentMutation,
+        out string unlinkedName)
     {
         ulong outSv = 0, outIno = 0;
         bool outOrphan = false;
+        DirMutationStamp localMut = default;
+        string localName = string.Empty;
 
         RunMetadataTx(tx =>
         {
@@ -897,14 +941,17 @@ public sealed partial class BtrfsFileSystem
                     throw new BtrfsException(BtrfsErrorKind.NotEmpty, $"btrfs: directory not empty: {name}");
             }
 
+            ulong prevParentSeq = GetInodeTx(fsTree, parent.Ino).Sequence;
             var now = Timespec.FromDateTime(DateTime.UtcNow);
             outSv = parent.SubvolId;
             outIno = childIno;
+            localName = name;
 
             if (childInode.NLink > 1 || !keepOrphanIfLastLink)
             {
                 UnlinkInDirTx(tx, parent.SubvolId, fsTree, parent.Ino, name, now);
                 outOrphan = false;
+                localMut = new DirMutationStamp(parent.SubvolId, parent.Ino, prevParentSeq, DirStamp.FromInode(GetInodeTx(fsTree, parent.Ino)));
                 return;
             }
 
@@ -918,11 +965,14 @@ public sealed partial class BtrfsFileSystem
             fsTree.Put(new DiskKey(childIno, BtrfsConstants.InodeItemKey, 0), childInode.Marshal());
             fsTree.Put(new DiskKey(BtrfsConstants.OrphanObjectId, BtrfsConstants.OrphanItemKey, childIno), []);
             outOrphan = true;
+            localMut = new DirMutationStamp(parent.SubvolId, parent.Ino, prevParentSeq, DirStamp.FromInode(GetInodeTx(fsTree, parent.Ino)));
         });
 
         unlinkedSubvol = outSv;
         unlinkedIno = outIno;
         becameOrphan = outOrphan;
+        parentMutation = localMut;
+        unlinkedName = localName;
     }
 
     /// <summary>

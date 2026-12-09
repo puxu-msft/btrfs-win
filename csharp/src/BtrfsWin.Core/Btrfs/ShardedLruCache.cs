@@ -22,6 +22,13 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
 
     private readonly Shard[] _shards;
     private readonly HotEntry?[] _hotTable = new HotEntry?[HotTableSize];
+    private long _hits;
+    private long _misses;
+    private long _evictions;
+
+    public long Hits => Volatile.Read(ref _hits);
+    public long Misses => Volatile.Read(ref _misses);
+    public long Evictions => Volatile.Read(ref _evictions);
 
     public ShardedLruCache(long maxTotalCost, int maxEntriesPerShard = 256)
     {
@@ -29,7 +36,7 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
         int capPerShard = Math.Max(4, maxEntriesPerShard);
         _shards = new Shard[ShardCount];
         for (int i = 0; i < ShardCount; i++)
-            _shards[i] = new Shard(costPerShard, capPerShard);
+            _shards[i] = new Shard(this, costPerShard, capPerShard);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -47,6 +54,7 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
         var hot = Volatile.Read(ref _hotTable[hotIdx]);
         if (hot is not null && EqualityComparer<TKey>.Default.Equals(hot.Key, key))
         {
+            Interlocked.Increment(ref _hits);
             value = hot.Value;
             return true;
         }
@@ -54,9 +62,11 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
         int shardIdx = (int)(mixed >> (64 - 5)) & ShardMask;
         if (_shards[shardIdx].TryGet(key, out value))
         {
+            Interlocked.Increment(ref _hits);
             Volatile.Write(ref _hotTable[hotIdx], new HotEntry(key, value));
             return true;
         }
+        Interlocked.Increment(ref _misses);
         return false;
     }
 
@@ -98,6 +108,7 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
             public int Next;
         }
 
+        private readonly ShardedLruCache<TKey, TValue> _owner;
         private readonly Lock _lock = new();
         private readonly Dictionary<TKey, int> _map;
         private readonly Entry[] _entries;
@@ -108,8 +119,9 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
         private int _allocatedCount;
         private int _freeHead = -1;
 
-        public Shard(long maxCost, int capacity)
+        public Shard(ShardedLruCache<TKey, TValue> owner, long maxCost, int capacity)
         {
+            _owner = owner;
             _maxCost = maxCost;
             _entries = new Entry[capacity];
             _map = new Dictionary<TKey, int>(Math.Min(capacity, 64));
@@ -246,6 +258,7 @@ internal sealed class ShardedLruCache<TKey, TValue> where TKey : notnull
             _currentCost -= _entries[idx].Cost;
             Unlink(idx);
             FreeSlot(idx);
+            Interlocked.Increment(ref _owner._evictions);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

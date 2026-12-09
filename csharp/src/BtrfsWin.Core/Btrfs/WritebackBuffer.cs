@@ -40,7 +40,8 @@ internal sealed class DirtySegment : IDisposable
 internal sealed class DirtyFileState : IDisposable
 {
     public const int MaxSegmentBytes = 1024 * 1024;
-    private const int InitialGrowthMinBytes = 64 * 1024;
+    private const int InitialSmallMinBytes = 4 * 1024;
+    private const int AppendGrowthMinBytes = 64 * 1024;
 
     public InodeKey Key { get; }
     public ulong LogicalSize { get; set; }
@@ -97,7 +98,7 @@ internal sealed class DirtyFileState : IDisposable
                 int newLen = last.Length + len;
                 if (last.Buffer.Length < newLen)
                 {
-                    int newCap = Math.Min(MaxSegmentBytes, Math.Max(last.Buffer.Length * 2, newLen));
+                    int newCap = Math.Min(MaxSegmentBytes, Math.Max(Math.Max(last.Buffer.Length * 2, AppendGrowthMinBytes), newLen));
                     byte[] grown = ArrayPool<byte>.Shared.Rent(newCap);
                     last.Buffer.AsSpan(0, last.Length).CopyTo(grown);
                     ArrayPool<byte>.Shared.Return(last.Buffer);
@@ -109,7 +110,7 @@ internal sealed class DirtyFileState : IDisposable
             }
             if (offset >= last.End)
             {
-                int rentSize = len <= InitialGrowthMinBytes ? InitialGrowthMinBytes : len;
+                int rentSize = len <= InitialSmallMinBytes ? InitialSmallMinBytes : len;
                 byte[] buf = ArrayPool<byte>.Shared.Rent(rentSize);
                 data.CopyTo(buf);
                 Segments.Add(new DirtySegment(offset, buf, len));
@@ -118,7 +119,7 @@ internal sealed class DirtyFileState : IDisposable
         }
         else
         {
-            int rentSize = len <= InitialGrowthMinBytes ? InitialGrowthMinBytes : len;
+            int rentSize = len <= InitialSmallMinBytes ? InitialSmallMinBytes : len;
             byte[] buf = ArrayPool<byte>.Shared.Rent(rentSize);
             data.CopyTo(buf);
             Segments.Add(new DirtySegment(offset, buf, len));
@@ -283,6 +284,48 @@ internal sealed class DirtyFileState : IDisposable
             int copyLen = (int)(ovEnd - ovStart);
             seg.Buffer.AsSpan((int)(ovStart - seg.Offset), copyLen).CopyTo(dst.Slice((int)(ovStart - off), copyLen));
         }
+    }
+
+    /// <summary>
+    /// Merges an older failed-flush state underneath this newer dirty state (newer bytes and newer truncates win).
+    /// Used only on commit rollback so double-buffered same-inode writes never lose in-memory visibility.
+    /// </summary>
+    public long MergeOlderUnder(DirtyFileState older)
+    {
+        if (older.TruncatedTo.HasValue)
+            TruncatedTo = TruncatedTo.HasValue ? Math.Min(TruncatedTo.Value, older.TruncatedTo.Value) : older.TruncatedTo;
+
+        ulong limit = TruncatedTo ?? ulong.MaxValue;
+        var savedNewer = new List<DirtySegment>(Segments);
+        Segments.Clear();
+        long oldNewerBytes = DirtyBytes;
+        DirtyBytes = 0;
+
+        ulong curLogicalSize = LogicalSize;
+        var savedATime = PendingATime ?? older.PendingATime;
+        var savedMTime = PendingMTime ?? older.PendingMTime;
+        var savedCTime = PendingCTime ?? older.PendingCTime;
+        bool savedExplicitMTime = HasExplicitMTime || (!PendingMTime.HasValue && older.HasExplicitMTime);
+
+        foreach (var seg in older.Segments)
+        {
+            if (seg.Offset >= limit) continue;
+            int keep = (int)Math.Min((ulong)seg.Length, limit - seg.Offset);
+            if (keep > 0)
+                AddWrite(seg.Offset, seg.Buffer.AsSpan(0, keep), DateTime.UtcNow);
+        }
+        foreach (var seg in savedNewer)
+        {
+            AddWrite(seg.Offset, seg.Buffer.AsSpan(0, seg.Length), DateTime.UtcNow);
+            seg.Dispose();
+        }
+
+        LogicalSize = curLogicalSize;
+        PendingATime = savedATime;
+        PendingMTime = savedMTime;
+        PendingCTime = savedCTime;
+        HasExplicitMTime = savedExplicitMTime;
+        return DirtyBytes - oldNewerBytes;
     }
 
     public void Dispose()

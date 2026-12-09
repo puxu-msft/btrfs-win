@@ -262,7 +262,8 @@ internal sealed class CowTree
     private void FreeNode(TreeNode node)
     {
         ulong bytenr = node.Header.Bytenr;
-        Tx.DirtyNodes.Remove(bytenr);
+        if (Tx.DirtyNodes.Remove(bytenr))
+            Tx.LastOpFreedNodes.Add(bytenr);
         Tx.LastOpTouchedNodes.Remove(bytenr);
         Tx.QueueTreeFree(bytenr, Owner, node.Header.Level, node.Header.Generation);
         ulong nodeSize = Tx.BaseSnap.Sb.NodeSize;
@@ -545,7 +546,8 @@ internal sealed class CowTree
         }
 
         node.KeyPtrs[childIdx] = new KeyPtr(child.FirstKey(), child.Header.Bytenr, child.Header.Generation);
-        TryMergeSiblings(node, childIdx);
+        if (!Tx.SuppressNonEmptyLeafMerge)
+            TryMergeSiblings(node, childIdx);
         return (node, true);
     }
 
