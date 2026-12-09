@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// AdsXattrPrefix stores opt-in NTFS Alternate Data Streams under user.ads.<stream>.
+	// AdsXattrPrefix stores NTFS Alternate Data Streams (enabled by default; disable with -no-streams) under user.ads.<stream>.
 	AdsXattrPrefix = "user.ads."
 	// NtAclXattrName stores opt-in persistent Windows self-relative Security Descriptors.
 	NtAclXattrName = "security.NTACL"

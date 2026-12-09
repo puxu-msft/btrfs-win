@@ -18,7 +18,7 @@ const StubHost = struct {
         flush_interval_ms: u64 = 1000,
         hide_dot_files: bool = false,
         case_sensitive: bool = false,
-        enable_streams: bool = false,
+        enable_streams: bool = true,
         enable_acl: bool = false,
         debug_log: bool = false,
     };

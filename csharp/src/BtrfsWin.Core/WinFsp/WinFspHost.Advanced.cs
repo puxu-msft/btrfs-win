@@ -668,7 +668,7 @@ public sealed unsafe partial class WinFspHost
         return WinFspAbi.StatusSuccess;
     }
 
-    // --- Slot 23: Opt-in NTFS Alternate Data Streams (-streams, mapped to user.ads.<stream>) ---
+    // --- Slot 23: NTFS Alternate Data Streams (enabled by default; disable with -no-streams, mapped to user.ads.<stream>) ---
 
     private bool TryResolveStreamXattrKey(
         ulong subvolId,
@@ -707,10 +707,41 @@ public sealed unsafe partial class WinFspHost
         return false;
     }
 
-    private uint HandleCreateNamedStream(string baseWinPath, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo)
+    private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo)
     {
         fileCtx = 0;
+        if ((createOptions & WinFspAbi.FileDirectoryFile) != 0)
+            return WinFspAbi.StatusNotADirectory;
+
+        string xattrKey = WinFspAbi.AdsXattrPrefix + streamName;
+        if (!_fs.ValidateXattrChangesCapacity([(xattrKey, [])]))
+            return WinFspAbi.StatusObjectNameInvalid;
+
         var (resolvedBase, fi, st) = ResolveCaseInsensitive(baseWinPath);
+        if (st == WinFspAbi.StatusObjectNameNotFound)
+        {
+            // Match NTFS semantics: creating a named stream on a non-existent base file in an existing parent
+            // creates an empty regular base file alongside the named stream atomically.
+            var (targetPath, parentSt) = ResolveParentCaseInsensitive(baseWinPath);
+            if (parentSt != WinFspAbi.StatusSuccess)
+                return parentSt;
+
+            fi = _fs.CreateEntryWithXattrsAtomicInSubvol(
+                _fs.DefaultSubvolId,
+                targetPath,
+                0x1A4u,
+                isDir: false,
+                symlinkTarget: null,
+                [(xattrKey, [])],
+                out var parentMut);
+            if (!_opts.CaseSensitive)
+                _caseCache.OnEntryAdded(parentMut, fi.Name);
+
+            fileCtx = AllocHandle(targetPath, fi, streamName, xattrKey);
+            if (TryGetHandle(fileCtx, out var newOh))
+                FillOpenFileInfo(openFileInfo, newOh, targetPath, fi);
+            return WinFspAbi.StatusSuccess;
+        }
         if (st != WinFspAbi.StatusSuccess)
             return st;
 
@@ -718,7 +749,6 @@ public sealed unsafe partial class WinFspHost
         if (TryResolveStreamXattrKey(fi.SubvolId, fi.Ino, isStub, streamName, out _, out _))
             return WinFspAbi.StatusObjectNameCollision;
 
-        string xattrKey = WinFspAbi.AdsXattrPrefix + streamName;
         _fs.ApplyXattrChangesByIno(fi.SubvolId, fi.Ino, [(xattrKey, [])]);
 
         fileCtx = AllocHandle(resolvedBase, fi, streamName, xattrKey);
@@ -784,6 +814,9 @@ public sealed unsafe partial class WinFspHost
         if (reqLen > 0)
             src[..(int)reqLen].CopyTo(next.AsSpan((int)writeOff));
 
+        if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
+            return WinFspAbi.StatusDiskFull;
+
         _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(oh.StreamXattrKey, next)]);
         *pBytesTransferred = (uint)reqLen;
 
@@ -820,6 +853,9 @@ public sealed unsafe partial class WinFspHost
         int copyLen = Math.Min(cur.Length, next.Length);
         if (copyLen > 0)
             Buffer.BlockCopy(cur, 0, next, 0, copyLen);
+
+        if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
+            return WinFspAbi.StatusDiskFull;
 
         _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(oh.StreamXattrKey, next)]);
         if (fileInfo != null)

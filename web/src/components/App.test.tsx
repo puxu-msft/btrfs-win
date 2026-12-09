@@ -586,11 +586,11 @@ describe("Console UI key workflows", () => {
     await user.selectOptions(screen.getByLabelText("选择挂载子卷"), "@work");
     await user.type(screen.getByLabelText("目标分区号"), "2");
 
-    // Expand advanced options to verify every switch is strictly unchecked by default
+    // Expand advanced options to verify defaults: ADS streams enabled by default, others unchecked
     await user.click(screen.getByRole("button", { name: /高级挂载选项/ }));
     expect(screen.getByLabelText(/隐藏点文件/)).not.toBeChecked();
     expect(screen.getByLabelText(/大小写敏感/)).not.toBeChecked();
-    expect(screen.getByLabelText(/NTFS 备用数据流 ADS/)).not.toBeChecked();
+    expect(screen.getByLabelText(/NTFS 备用数据流 ADS/)).toBeChecked();
     expect(screen.getByLabelText(/持久安全描述符 ACL/)).not.toBeChecked();
 
     await user.click(screen.getByRole("button", { name: /立即挂载/ }));
@@ -605,7 +605,7 @@ describe("Console UI key workflows", () => {
           part: 2,
           hideDotFiles: false,
           caseSensitive: false,
-          enableStreams: false,
+          enableStreams: true,
           enableAcl: false,
         }),
       );

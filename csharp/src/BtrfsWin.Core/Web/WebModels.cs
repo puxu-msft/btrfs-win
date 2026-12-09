@@ -275,7 +275,7 @@ public sealed class MountDto
     public int Part { get; init; }
     public bool HideDotFiles { get; init; }
     public bool CaseSensitive { get; init; }
-    public bool EnableStreams { get; init; }
+    public bool EnableStreams { get; init; } = true;
     public bool EnableAcl { get; init; }
     public int Pid { get; init; }
     public required string StartedAt { get; init; }
@@ -311,7 +311,7 @@ public sealed class CreateMountRequest
     public int Part { get; init; }
     public bool HideDotFiles { get; init; }
     public bool CaseSensitive { get; init; }
-    public bool EnableStreams { get; init; }
+    public bool? EnableStreams { get; init; }
     public bool EnableAcl { get; init; }
 }
 

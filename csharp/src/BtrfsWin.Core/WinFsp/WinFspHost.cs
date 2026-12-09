@@ -18,7 +18,7 @@ public sealed class WinFspMountOptions
     public bool SyncMode { get; init; }
     public bool HideDotFiles { get; init; }
     public bool CaseSensitive { get; init; }
-    public bool EnableStreams { get; init; }
+    public bool EnableStreams { get; init; } = true;
     public bool EnableAcl { get; init; }
     public bool DebugLog { get; init; }
     /// <summary>
@@ -167,7 +167,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
         EffectiveFileInfoTimeoutMs,
         _opts.DirCaseCacheMaxDirs,
         _opts.DirCaseCacheMaxEntries,
-        LiveUpgradeActive);
+        LiveUpgradeActive,
+        _opts.EnableStreams);
 
     // Internal constructor used for offline unit testing without winfsp-x64.dll / winfsp-a64.dll.
     internal WinFspHost(
@@ -176,7 +177,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         ulong sectorSize,
         bool hideDotFiles = false,
         bool caseSensitive = false,
-        bool enableStreams = false,
+        bool enableStreams = true,
         bool enableAcl = false,
         string? subvol = null,
         string? mountDriveLetter = null,
@@ -1258,14 +1259,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
         fileCtx = 0;
         if (_opts.ReadOnly) return WinFspAbi.StatusMediaWriteProtected;
 
-        // Check for NTFS Alternate Data Stream create (e.g. \dir\a.txt:stream) when -streams is enabled.
+        // Check for NTFS Alternate Data Stream create (e.g. \dir\a.txt:stream) when streams are enabled.
         if (!WinFspAbi.TrySplitStreamPath(rawWinPath, out string baseWinPath, out string? streamName))
             return WinFspAbi.StatusObjectNameInvalid;
         if (streamName is not null)
         {
             if (!_opts.EnableStreams)
                 return WinFspAbi.StatusObjectNameInvalid;
-            return HandleCreateNamedStream(baseWinPath, streamName, out fileCtx, openFileInfo);
+            return HandleCreateNamedStream(baseWinPath, createOptions, streamName, out fileCtx, openFileInfo);
         }
 
         var (targetPath, status) = ResolveParentCaseInsensitive(baseWinPath);
@@ -1694,6 +1695,15 @@ public sealed unsafe partial class WinFspHost : IDisposable
         DateTime? mtime,
         DateTime? ctime)
     {
+        // Named streams do not own independent DOS attributes or POSIX permissions; avoid corrupting
+        // the host file or host directory metadata when SetBasicInfo is called on an ADS handle.
+        if (oh.IsStream)
+        {
+            if (atime.HasValue || mtime.HasValue || ctime.HasValue)
+                _fs.SetTimesByIno(oh.SubvolId, oh.Ino, atime, mtime, ctime);
+            return;
+        }
+
         bool hasAttrs = fileAttrs != WinFspAbi.InvalidFileAttributes && fileAttrs != 0;
         uint? newPerm = null;
         byte[]? dosAttribBytes = null;

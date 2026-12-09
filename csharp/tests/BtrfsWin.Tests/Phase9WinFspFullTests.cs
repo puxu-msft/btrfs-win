@@ -464,60 +464,131 @@ public sealed class Phase9WinFspFullTests(ITestOutputHelper output)
         using var fs = BtrfsFileSystem.Open(dev, new BtrfsOptions { SyncMode = true });
         fs.WriteFile("/doc.txt", "main-content"u8, 0x1A4);
 
-        // 1. Default mount (enableStreams=false, enableAcl=false): ZERO default streams/ACL side effects!
+        // 1. Default mount (enableStreams=true, enableAcl=false): native ADS enabled by default, ACL still opt-in!
         using (var defHost = new WinFspHost(fs, dev, fs.Superblock.SectorSize))
         {
-            Assert.Equal(WinFspAbi.StatusObjectNameInvalid, defHost.HandleCreateEx(@"\doc.txt:Zone.Identifier", 0, 0, ReadOnlySpan<byte>.Empty, out _));
+            // ACL remains opt-in (default off) with ZERO security.NTACL side effects.
             Assert.Equal(WinFspAbi.StatusSuccess, defHost.OpenForTest(@"\doc.txt", 0, out nint hDoc, out _));
-            Assert.Equal(WinFspAbi.StatusInvalidDeviceRequest, defHost.GetStreamInfoForTest(hDoc, out _));
             byte[] customSd = WinFspApi.BuildSecurityDescriptorFromSddl("O:BAG:BAD:P(A;;FA;;;BA)");
             Assert.Equal(WinFspAbi.StatusSuccess, defHost.SetSecurityForTest(hDoc, 0x4u /* DACL */, customSd));
             Assert.DoesNotContain(WinFspAbi.NtAclXattrName, fs.ListXattrs("/doc.txt"));
-            defHost.FreeHandle(hDoc);
-        }
 
-        // 2. Opt-in -streams (ADS -> user.ads.<stream>, hidden from regular NT EA!)
-        using (var adsHost = new WinFspHost(fs, dev, fs.Superblock.SectorSize, enableStreams: true))
-        {
-            // Create two named streams & attach a regular EA on the main file
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.OpenForTest(@"\doc.txt", 0, out nint hMain, out _));
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.SetEaForTest(hMain, BuildEaBuffer(("TAG", "ok"u8.ToArray())), out _));
+            // Metrics config reports enable_streams = true
+            using (var mJson = JsonDocument.Parse(BtrfsMetrics.SerializeSnapshotJson(fs, winFsp: defHost.Metrics, config: defHost.BuildMetricsConfigSnapshot())))
+            {
+                Assert.True(mJson.RootElement.GetProperty("config").GetProperty("enable_streams").GetBoolean());
+            }
 
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.HandleCreateEx(@"\doc.txt:Zone.Identifier", 0, 0, ReadOnlySpan<byte>.Empty, out nint hZone));
+            // Main file unnamed $DATA stream syntax (\doc.txt::$DATA) opens the main file seamlessly.
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.OpenForTest(@"\doc.txt::$DATA", 0, out nint hMainData, out var mainDataFi));
+            Assert.Equal((ulong)"main-content".Length, mainDataFi.FileSize);
+            defHost.FreeHandle(hMainData);
+
+            // Attach a regular EA on the main file & create :Zone.Identifier + :SmartScreen streams by default.
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.SetEaForTest(hDoc, BuildEaBuffer(("TAG", "ok"u8.ToArray())), out _));
+
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.HandleCreateEx(@"\doc.txt:Zone.Identifier", 0, 0, ReadOnlySpan<byte>.Empty, out nint hZone));
             byte[] zonePayload = "[ZoneTransfer]\r\nZoneId=3\r\n"u8.ToArray();
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.WriteForTest(hZone, zonePayload, 0, false, out uint nWritten, out var zoneFi));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hZone, zonePayload, 0, false, out uint nWritten, out var zoneFi));
             Assert.Equal((uint)zonePayload.Length, nWritten);
             Assert.Equal((ulong)zonePayload.Length, zoneFi.FileSize);
 
-            // Case-insensitive reopen via :zone.identifier:$DATA reads back exact bytes!
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.OpenForTest(@"\doc.txt:zone.identifier:$DATA", 0, out nint hZone2, out _));
-            byte[] readBuf = new byte[128];
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.ReadForTest(hZone2, readBuf, 0, out uint nRead));
-            Assert.Equal(zonePayload, readBuf[..(int)nRead]);
-            adsHost.FreeHandle(hZone2);
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.HandleCreateEx(@"\doc.txt:SmartScreen", 0, 0, ReadOnlySpan<byte>.Empty, out nint hSmart));
+            byte[] smartPayload = "Anaheim"u8.ToArray();
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hSmart, smartPayload, 0, false, out uint nSmart, out _));
+            Assert.Equal((uint)smartPayload.Length, nSmart);
 
-            // Underlying Btrfs xattr is user.ads.Zone.Identifier, completely hidden from GetEa & EaSize!
+            // Overwrite stream truncates stream without disturbing main file or sibling streams.
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.OverwriteExForTest(hSmart, 0, false, ReadOnlySpan<byte>.Empty, out var smartOvFi));
+            Assert.Equal(0UL, smartOvFi.FileSize);
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hSmart, "SmartOK"u8, 0, false, out _, out _));
+
+            // Oversized ADS exceeding single Btrfs xattr capacity fails cleanly with StatusDiskFull.
+            byte[] hugeAds = new byte[fs.Superblock.NodeSize];
+            Assert.Equal(WinFspAbi.StatusDiskFull, defHost.WriteForTest(hSmart, hugeAds, 0, false, out _, out _));
+            defHost.FreeHandle(hSmart);
+
+            // Case-insensitive reopen via :zone.identifier:$DATA reads back exact bytes!
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.OpenForTest(@"\doc.txt:zone.identifier:$DATA", 0, out nint hZone2, out _));
+            byte[] readBuf = new byte[128];
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.ReadForTest(hZone2, readBuf, 0, out uint nRead));
+            Assert.Equal(zonePayload, readBuf[..(int)nRead]);
+            defHost.FreeHandle(hZone2);
+
+            // Underlying Btrfs xattrs are user.ads.*, completely hidden from GetEa & EaSize!
             Assert.Equal(zonePayload, fs.GetXattr("/doc.txt", "user.ads.Zone.Identifier"));
+            Assert.Equal("SmartOK"u8.ToArray(), fs.GetXattr("/doc.txt", "user.ads.SmartScreen"));
             byte[] eaBuf = new byte[4096];
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.GetEaForTest(hMain, eaBuf, out uint eaBytes));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.GetEaForTest(hDoc, eaBuf, out uint eaBytes));
             var eas = ParseEaBuffer(eaBuf.AsSpan(0, (int)eaBytes));
             Assert.Single(eas);
             Assert.Equal("TAG", eas[0].Name);
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.GetFileInfoForTest(hMain, out var mainFi));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.GetFileInfoForTest(hDoc, out var mainFi));
             Assert.Equal((uint)(5 + "TAG".Length + 2), mainFi.EaSize);
 
-            // GetStreamInfo enumerates "" (main) and "Zone.Identifier"
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.GetStreamInfoForTest(hMain, out var streams));
+            // GetStreamInfo enumerates "" (main), "Zone.Identifier", and "SmartScreen"
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.GetStreamInfoForTest(hDoc, out var streams));
             Assert.Contains(streams, s => s.Name == string.Empty && s.Size == (ulong)"main-content".Length);
             Assert.Contains(streams, s => s.Name == "Zone.Identifier" && s.Size == (ulong)zonePayload.Length);
+            Assert.Contains(streams, s => s.Name == "SmartScreen" && s.Size == 7UL);
 
-            // Deleting the stream removes ONLY user.ads.Zone.Identifier; main file remains intact!
-            Assert.Equal(WinFspAbi.StatusSuccess, adsHost.SetDeleteForTest(hZone, true));
-            adsHost.HandleCleanupDelete(hZone);
-            adsHost.FreeHandle(hZone);
+            // Directory ADS: GetStreamInfo omits unnamed $DATA on directories and only lists named ADS streams.
+            fs.Mkdir("/adsdir", 0x1ED);
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.HandleCreateEx(@"\adsdir:DirTag", 0, 0, ReadOnlySpan<byte>.Empty, out nint hDirStream));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hDirStream, "dir-meta"u8, 0, false, out _, out _));
+            // SetBasicInfo on a stream handle must NOT strip host directory write permissions or return host dir size.
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.SetBasicInfoForTest(hDirStream, WinFspAbi.FileAttributeReadOnly, out var dirStreamBasicFi));
+            Assert.Equal(8UL, dirStreamBasicFi.FileSize);
+            Assert.Equal(0u, dirStreamBasicFi.FileAttributes & WinFspAbi.FileAttributeDirectory);
+            Assert.Equal(0x1EDu, fs.Stat("/adsdir").Mode & 0x0FFFu);
+            Assert.DoesNotContain(WinFspAbi.DosAttribXattrName, fs.ListXattrs("/adsdir"));
+
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.OpenForTest(@"\adsdir", WinFspAbi.FileDirectoryFile, out nint hDir, out _));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.GetStreamInfoForTest(hDir, out var dirStreams));
+            Assert.DoesNotContain(dirStreams, s => s.Name == string.Empty);
+            Assert.Contains(dirStreams, s => s.Name == "DirTag" && s.Size == 8UL);
+            defHost.FreeHandle(hDirStream);
+            defHost.FreeHandle(hDir);
+
+            // Creating a named stream on a non-existent base file in an existing parent auto-creates empty base file (NTFS semantics).
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.HandleCreateEx(@"\fresh_ads.txt:Zone.Identifier", 0, 0, ReadOnlySpan<byte>.Empty, out nint hFreshAds));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hFreshAds, "ZoneId=3"u8, 0, false, out _, out _));
+            defHost.FreeHandle(hFreshAds);
+            Assert.Empty(fs.ReadFile("/fresh_ads.txt"));
+            Assert.Equal("ZoneId=3"u8.ToArray(), fs.GetXattr("/fresh_ads.txt", "user.ads.Zone.Identifier"));
+
+            // Deleting one stream removes ONLY user.ads.Zone.Identifier; main file and :SmartScreen remain intact!
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.SetDeleteForTest(hZone, true));
+            defHost.HandleCleanupDelete(hZone);
+            defHost.FreeHandle(hZone);
             Assert.DoesNotContain("user.ads.Zone.Identifier", fs.ListXattrs("/doc.txt"));
+            Assert.Contains("user.ads.SmartScreen", fs.ListXattrs("/doc.txt"));
             Assert.Equal("main-content", Encoding.UTF8.GetString(fs.ReadFile("/doc.txt")));
-            adsHost.FreeHandle(hMain);
+            defHost.FreeHandle(hDoc);
+
+            // Deleting a host file removes all attached user.ads.* streams cleanly (0 check errors).
+            fs.WriteFile("/delhost.exe", "mz-body"u8, 0x1A4);
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.HandleCreateEx(@"\delhost.exe:Zone.Identifier", 0, 0, ReadOnlySpan<byte>.Empty, out nint hDelAds));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.WriteForTest(hDelAds, "ZoneId=3"u8, 0, false, out _, out _));
+            defHost.FreeHandle(hDelAds);
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.OpenForTest(@"\delhost.exe", 0, out nint hDelMain, out _));
+            Assert.Equal(WinFspAbi.StatusSuccess, defHost.SetDeleteForTest(hDelMain, true));
+            defHost.HandleCleanupDelete(hDelMain);
+            defHost.FreeHandle(hDelMain);
+            Assert.Equal(0, fs.Check(repair: false, checkData: true).Errors);
+        }
+
+        // 2. Explicit opt-out (-no-streams / enableStreams: false): rejects ADS cleanly and reports enable_streams = false!
+        using (var noStreamsHost = new WinFspHost(fs, dev, fs.Superblock.SectorSize, enableStreams: false))
+        {
+            Assert.Equal(WinFspAbi.StatusObjectNameInvalid, noStreamsHost.HandleCreateEx(@"\doc.txt:BlockedStream", 0, 0, ReadOnlySpan<byte>.Empty, out _));
+            Assert.Equal(WinFspAbi.StatusObjectNameInvalid, noStreamsHost.OpenForTest(@"\doc.txt:SmartScreen", 0, out _, out _));
+            Assert.Equal(WinFspAbi.StatusSuccess, noStreamsHost.OpenForTest(@"\doc.txt", 0, out nint hDocOff, out _));
+            Assert.Equal(WinFspAbi.StatusInvalidDeviceRequest, noStreamsHost.GetStreamInfoForTest(hDocOff, out _));
+            noStreamsHost.FreeHandle(hDocOff);
+
+            using var mJsonOff = JsonDocument.Parse(BtrfsMetrics.SerializeSnapshotJson(fs, winFsp: noStreamsHost.Metrics, config: noStreamsHost.BuildMetricsConfigSnapshot()));
+            Assert.False(mJsonOff.RootElement.GetProperty("config").GetProperty("enable_streams").GetBoolean());
         }
 
         // 3. Opt-in -acl (persistent self-relative SD in security.NTACL)
@@ -574,12 +645,18 @@ public sealed class Phase9WinFspFullTests(ITestOutputHelper output)
         var defaultMountArgs = MountManager.BuildMountCliArgs(
             new CreateMountRequest(), [volImg], "Z:", "none", "vol", null, null, "r.ready", "s.stop");
         Assert.DoesNotContain("-streams", defaultMountArgs);
+        Assert.DoesNotContain("-no-streams", defaultMountArgs);
         Assert.DoesNotContain("-acl", defaultMountArgs);
         Assert.DoesNotContain("-case-sensitive", defaultMountArgs);
         Assert.DoesNotContain("-hide-dot-files", defaultMountArgs);
         Assert.DoesNotContain("-unc", defaultMountArgs);
         Assert.DoesNotContain("-subvol", defaultMountArgs);
         Assert.DoesNotContain("-part", defaultMountArgs);
+
+        var noStreamsMountArgs = MountManager.BuildMountCliArgs(
+            new CreateMountRequest { EnableStreams = false }, [volImg], "Z:", "none", "vol", null, null, "r.ready", "s.stop");
+        Assert.Contains("-no-streams", noStreamsMountArgs);
+        Assert.DoesNotContain("-streams", noStreamsMountArgs);
 
         var fullMountArgs = MountManager.BuildMountCliArgs(
             new CreateMountRequest
@@ -609,7 +686,7 @@ public sealed class Phase9WinFspFullTests(ITestOutputHelper output)
         Assert.Contains("2", fullMountArgs);
         Assert.Contains("-hide-dot-files", fullMountArgs);
         Assert.Contains("-case-sensitive", fullMountArgs);
-        Assert.Contains("-streams", fullMountArgs);
+        Assert.DoesNotContain("-no-streams", fullMountArgs);
         Assert.Contains("-acl", fullMountArgs);
         Assert.Equal(gptImg, fullMountArgs[^1]); // UNC-only omits trailing mountpoint!
 

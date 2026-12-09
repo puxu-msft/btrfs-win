@@ -97,7 +97,7 @@ pub const MountOptions = struct {
     flush_interval_ms: u64 = 1000,
     hide_dot_files: bool = false,
     case_sensitive: bool = false,
-    enable_streams: bool = false,
+    enable_streams: bool = true,
     enable_acl: bool = false,
     debug_log: bool = false,
 };
@@ -105,7 +105,7 @@ pub const MountOptions = struct {
 pub const VolumeParamOpts = struct {
     unc_prefix: []const u8 = "",
     case_sensitive: bool = false,
-    enable_streams: bool = false,
+    enable_streams: bool = true,
     enable_acl: bool = false,
 };
 
@@ -508,7 +508,7 @@ pub const Host = struct {
     discard_on_unmount: bool = false,
     hide_dot_files: bool = false,
     case_sensitive: bool = false,
-    enable_streams: bool = false,
+    enable_streams: bool = true,
     enable_acl: bool = false,
     flush_interval_ms: u64,
     sector_size: u64,
@@ -1885,14 +1885,33 @@ fn cbWrite(
         };
         defer h.allocator.free(cur);
 
-        const w_off: usize = if (write_to_eof != 0) cur.len else @intCast(@min(offset, 65535));
+        const node_sz: u64 = h.fs.superblock().nodesize;
+        const max_ads_bytes: u64 = if (node_sz > 512) node_sz - 512 else 3584;
+        if (write_to_eof == 0 and offset > max_ads_bytes) {
+            if (constrained_io != 0) {
+                if (file_info != null) {
+                    const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+                    fillStreamFileInfo(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, cur.len);
+                }
+                return abi.status_success;
+            }
+            return abi.status_disk_full;
+        }
+        const w_off: usize = if (write_to_eof != 0) cur.len else @intCast(offset);
         var req_len: usize = length;
         if (constrained_io != 0) {
-            if (w_off >= cur.len) return abi.status_success;
+            if (w_off >= cur.len) {
+                if (file_info != null) {
+                    const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+                    fillStreamFileInfo(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, cur.len);
+                }
+                return abi.status_success;
+            }
             req_len = @min(req_len, cur.len - w_off);
         }
-        const new_len = @max(cur.len, w_off + req_len);
-        if (new_len > 65535) return abi.status_disk_full;
+        const end_off: u64 = @as(u64, w_off) + @as(u64, req_len);
+        if (end_off > max_ads_bytes) return abi.status_disk_full;
+        const new_len: usize = @max(cur.len, @as(usize, @intCast(end_off)));
         const next_val = h.allocator.alloc(u8, new_len) catch return abi.status_internal_error;
         defer h.allocator.free(next_val);
         @memset(next_val, 0);
@@ -1930,7 +1949,18 @@ fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.File
     if (file_ctx != null and file_info != null) {
         if (Host.nodeFromCtx(file_ctx)) |node| {
             if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |st| {
-                abi.fillFileInfoFull(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, node.isDirSymlink());
+                if (node.stream_name.len > 0) {
+                    if (adsXattrKeyAlloc(h.allocator, node.stream_name)) |ads_key| {
+                        defer h.allocator.free(ads_key);
+                        const slen: u64 = if (h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key)) |val| blk: {
+                            defer h.allocator.free(val);
+                            break :blk val.len;
+                        } else |_| 0;
+                        fillStreamFileInfo(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, slen);
+                    } else |_| {}
+                } else {
+                    abi.fillFileInfoFull(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, node.isDirSymlink());
+                }
             } else |_| {}
         }
     }
@@ -1972,6 +2002,23 @@ fn cbSetBasicInfo(
     const atime = abi.fileTimeToTimespec(last_access_time);
     const mtime = abi.fileTimeToTimespec(last_write_time);
     const ctime = abi.fileTimeToTimespec(change_time);
+
+    if (node.stream_name.len > 0) {
+        const st = if (atime != null or mtime != null or ctime != null)
+            h.fs.setBasicByIno(node.subvol_id, node.ino, atime, mtime, ctime, null) catch |err| return abi.mapErrorToNtStatus(err)
+        else
+            h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+        if (file_info != null) {
+            const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+            defer h.allocator.free(ads_key);
+            const slen: u64 = if (h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key)) |val| blk: {
+                defer h.allocator.free(val);
+                break :blk val.len;
+            } else |_| 0;
+            fillStreamFileInfo(file_info, st, node.baseNameHint(), h.sector_size, node.getXattrMeta(), h.hide_dot_files, slen);
+        }
+        return abi.status_success;
+    }
 
     var new_perm: ?u32 = null;
     var dos_update: ?u32 = null;
@@ -2031,7 +2078,9 @@ fn cbSetFileSize(
             }
             return abi.status_success;
         }
-        if (new_size > 65535) return abi.status_disk_full;
+        const node_sz: u64 = h.fs.superblock().nodesize;
+        const max_ads_bytes: u64 = if (node_sz > 512) node_sz - 512 else 3584;
+        if (new_size > max_ads_bytes) return abi.status_disk_full;
         const target_len: usize = @intCast(new_size);
         const next_val = h.allocator.alloc(u8, target_len) catch return abi.status_internal_error;
         defer h.allocator.free(next_val);
@@ -3712,9 +3761,10 @@ test "Phase 9: WinFsp 2.2 full features (UNC, -subvol, symlinks, SetVolumeLabel,
         try std.testing.expectError(btrfs.FsError.NotFound, fs.getXattr(alloc, "/ov_test.txt", "user.OLDEA"));
     }
 
-    // 3f. Opt-in -streams (ADS) + hidden from GetEa/ea_size + -case-sensitive + -acl!
+    // 3f. Default-enabled streams (ADS) + -no-streams opt-out + hidden from GetEa/ea_size + -case-sensitive + -acl!
     {
-        th.host.enable_streams = true;
+        try std.testing.expect(th.host.enable_streams);
+        try std.testing.expect((th.host.params.flags & abi.vol_flag_named_streams) != 0);
         th.host.case_sensitive = true;
         const cs1_w = std.unicode.utf8ToUtf16LeStringLiteral("\\CaseA.txt");
         const cs2_w = std.unicode.utf8ToUtf16LeStringLiteral("\\casea.txt");
@@ -3727,6 +3777,12 @@ test "Phase 9: WinFsp 2.2 full features (UNC, -subvol, symlinks, SetVolumeLabel,
         try std.testing.expect(c1.user_context != c2.user_context);
 
         const ads_w = std.unicode.utf8ToUtf16LeStringLiteral("\\CaseA.txt:Zone.Identifier:$DATA");
+        // Verify opt-out (-no-streams / enable_streams = false) cleanly rejects ADS.
+        th.host.enable_streams = false;
+        var blocked_fc: abi.FullContext = .{};
+        try std.testing.expectEqual(abi.status_object_name_invalid, cbCreate(&th.fsp_fs, ads_w, 0, abi.generic_all, 0, null, 0, blocked_fc.asOutPtr(), null));
+        th.host.enable_streams = true;
+
         var ads_fc: abi.FullContext = .{};
         try std.testing.expectEqual(abi.status_success, cbCreate(&th.fsp_fs, ads_w, 0, abi.generic_all, 0, null, 0, ads_fc.asOutPtr(), null));
         // ADS stream has isolated UserContext (separate stream cache) while sharing InodeState with c1!

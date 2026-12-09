@@ -66,11 +66,11 @@ export function MountModal({
   const [probeLoading, setProbeLoading] = useState(false);
   const [probeError, setProbeError] = useState<string | null>(null);
 
-  // Advanced options: strictly false by default (never auto-enabled)
+  // Advanced options: ADS streams enabled by default; other flags strictly false by default
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [hideDotFiles, setHideDotFiles] = useState(false);
   const [caseSensitive, setCaseSensitive] = useState(false);
-  const [enableStreams, setEnableStreams] = useState(false);
+  const [enableStreams, setEnableStreams] = useState(true);
   const [enableAcl, setEnableAcl] = useState(false);
 
   const [busy, setBusy] = useState(false);
@@ -99,7 +99,7 @@ export function MountModal({
       setAdvancedOpen(false);
       setHideDotFiles(false);
       setCaseSensitive(false);
-      setEnableStreams(false);
+      setEnableStreams(true);
       setEnableAcl(false);
       setBusy(false);
     }
@@ -517,7 +517,7 @@ export function MountModal({
           </label>
         </div>
 
-        {/* Collapsible Advanced Options (all strictly false by default) */}
+        {/* Collapsible Advanced Options (ADS streams enabled by default; others opt-in) */}
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-well)]/60 overflow-hidden">
           <button
             type="button"
@@ -527,7 +527,7 @@ export function MountModal({
           >
             <span className="inline-flex items-center gap-2">
               <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
-              <span>高级挂载选项（默认全部关闭）</span>
+              <span>高级挂载选项</span>
             </span>
             <span className="inline-flex items-center gap-1.5 text-[11px] font-mono-tech text-[var(--text-muted)]">
               <span>{enabledAdvancedCount > 0 ? `已开启 ${enabledAdvancedCount} 项` : "全部关闭"}</span>
@@ -584,10 +584,10 @@ export function MountModal({
                 />
                 <div>
                   <div className="font-medium text-[var(--text-primary)]">
-                    NTFS 备用数据流 ADS <code className="font-mono-tech text-[10px] text-[var(--text-muted)]">-streams</code>
+                    NTFS 备用数据流 ADS <code className="font-mono-tech text-[10px] text-[var(--text-muted)]">默认启用 / -no-streams</code>
                   </div>
                   <div className="text-[10px] text-[var(--text-muted)] mt-0.5">
-                    按需将 `file:stream` 映射至扩展属性（如 Zone.Identifier），默认关闭
+                    将 `file:stream` 映射至扩展属性（如 Zone.Identifier、SmartScreen），取消勾选将以 `-no-streams` 关闭
                   </div>
                 </div>
               </label>

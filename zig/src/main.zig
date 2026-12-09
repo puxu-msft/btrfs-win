@@ -198,7 +198,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  vhdx diff [-force] <parent.vhdx> <child.avhdx>       Create differencing VHDX child referencing parent
         \\  vhdx compact <file.vhdx>                             Reclaim holes and shrink physical VHDX size
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
-        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\
     );
 }
@@ -1594,7 +1594,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     var vhdx_log = false;
     var hide_dot_files = false;
     var case_sensitive = false;
-    var enable_streams = false;
+    var enable_streams = true;
     var enable_acl = false;
     var debug_log = false;
     var comp_algo: u8 = btrfs.constants.compress_none;
@@ -1633,6 +1633,10 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             enable_streams = true;
         } else if (flagValueEq(a, "streams")) |v| {
             enable_streams = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "no-streams")) {
+            enable_streams = false;
+        } else if (flagValueEq(a, "no-streams")) |v| {
+            enable_streams = !(try parseBoolFlagVal(v));
         } else if (isFlag(a, "acl")) {
             enable_acl = true;
         } else if (flagValueEq(a, "acl")) |v| {

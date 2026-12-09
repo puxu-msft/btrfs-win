@@ -90,7 +90,7 @@ Pop-Location
 .\go\bin\btrfs-win-go.exe vhdx diff .\data.vhdx .\child.avhdx
 .\go\bin\btrfs-win-go.exe vhdx compact .\data.vhdx
 
-# Mount to Windows drive Z: (supports -compress zstd|zlib|lzo, -ro, -discard, -vhdx-log, -part N, -subvol <id|path>, -hide-dot-files, -case-sensitive; opt-in: -streams, -acl)
+# Mount to Windows drive Z: (supports -compress zstd|zlib|lzo, -ro, -discard, -vhdx-log, -part N, -subvol <id|path>, -hide-dot-files, -case-sensitive; NTFS ADS streams enabled by default, disable with -no-streams; opt-in: -acl)
 .\go\bin\btrfs-win-go.exe mount -compress zstd .\data.vhdx Z:
 
 # Mount via WinFsp.Net as a UNC network share (no drive letter consumed, visible across elevation boundaries) or mount a specific subvolume as the Windows root \

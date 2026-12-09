@@ -137,7 +137,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> [mountpoint]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
@@ -1522,7 +1522,8 @@ func cmdMount(args []string) error {
 	subvolSpec := fl.String("subvol", "", "mount specified subvolume ID or path as Windows root \\")
 	hideDotFiles := fl.Bool("hide-dot-files", false, "set FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)")
 	caseSensitive := fl.Bool("case-sensitive", false, "enable strict case-sensitive lookup (VolFlagCaseSensitiveSearch)")
-	enableStreams := fl.Bool("streams", false, "opt-in (default off): enable NTFS Alternate Data Streams backed by user.ads.* xattrs")
+	enableStreams := fl.Bool("streams", true, "enable NTFS Alternate Data Streams backed by user.ads.* xattrs (default on; use -no-streams to disable)")
+	noStreams := fl.Bool("no-streams", false, "disable NTFS Alternate Data Streams backed by user.ads.* xattrs")
 	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	volName := fl.String("volname", "", "override Windows volume label")
@@ -1535,7 +1536,7 @@ func cmdMount(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
 	}
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
 	if err != nil {
@@ -1593,16 +1594,16 @@ func cmdMount(args []string) error {
 	}
 
 	host, err := winfsp.Mount(fs, devs[0], winfsp.MountOptions{
-		MountPoint:    mountPoint,
-		UncPrefix:     *uncPrefix,
-		VolumeName:    *volName,
-		ReadOnly:      effectiveRO,
-		SyncMode:      *syncMode,
-		HideDotFiles:  *hideDotFiles,
-		CaseSensitive: *caseSensitive,
-		EnableStreams: *enableStreams,
-		EnableACL:     *enableACL,
-		DebugLog:      *debugLog,
+		MountPoint:     mountPoint,
+		UncPrefix:      *uncPrefix,
+		VolumeName:     *volName,
+		ReadOnly:       effectiveRO,
+		SyncMode:       *syncMode,
+		HideDotFiles:   *hideDotFiles,
+		CaseSensitive:  *caseSensitive,
+		DisableStreams: !*enableStreams || *noStreams,
+		EnableACL:      *enableACL,
+		DebugLog:       *debugLog,
 	})
 	if err != nil {
 		return err

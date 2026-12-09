@@ -36,10 +36,14 @@ type MountOptions struct {
 	ReadOnly      bool
 	SyncMode      bool // When true, disables Windows Cache Manager writeback and commits every write synchronously
 	HideDotFiles  bool // When true, sets FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)
-	CaseSensitive bool // When true, enables VolFlagCaseSensitiveSearch for strict case-sensitive lookup
-	EnableStreams bool // Opt-in (default false): enables NTFS Alternate Data Streams backed by user.ads.* xattrs
-	EnableACL     bool // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
-	DebugLog      bool
+	CaseSensitive  bool // When true, enables VolFlagCaseSensitiveSearch for strict case-sensitive lookup
+	DisableStreams bool // When true (-no-streams), disables NTFS Alternate Data Streams backed by user.ads.* xattrs
+	EnableACL      bool // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
+	DebugLog       bool
+}
+
+func (o MountOptions) streamsEnabled() bool {
+	return !o.DisableStreams
 }
 
 type winfspDLL struct {
@@ -381,7 +385,7 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 	if opts.CaseSensitive {
 		flags |= VolFlagCaseSensitiveSearch
 	}
-	if opts.EnableStreams {
+	if opts.streamsEnabled() {
 		flags |= VolFlagNamedStreams
 	}
 	if opts.EnableACL {
@@ -457,11 +461,11 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 			VolumeName:    volLabel,
 			ReadOnly:      readOnly,
 			SyncMode:      opts.SyncMode,
-			HideDotFiles:  opts.HideDotFiles,
-			CaseSensitive: opts.CaseSensitive,
-			EnableStreams: opts.EnableStreams,
-			EnableACL:     opts.EnableACL,
-			DebugLog:      opts.DebugLog,
+			HideDotFiles:   opts.HideDotFiles,
+			CaseSensitive:  opts.CaseSensitive,
+			DisableStreams: opts.DisableStreams,
+			EnableACL:      opts.EnableACL,
+			DebugLog:       opts.DebugLog,
 		},
 		sectorSize: uint64(sb.SectorSize),
 		volLabel:   volLabel,
@@ -1035,7 +1039,7 @@ func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDesc
 	}
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
-	if isStream && !h.opts.EnableStreams {
+	if isStream && !h.opts.streamsEnabled() {
 		return uintptr(StatusObjectNameInvalid)
 	}
 
@@ -1077,7 +1081,7 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 	}
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
-	if isStream && !h.opts.EnableStreams {
+	if isStream && !h.opts.streamsEnabled() {
 		return uintptr(StatusObjectNameInvalid)
 	}
 	resolved, fi, err := h.resolvePath(baseWin)
@@ -1086,6 +1090,9 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 	}
 	opts := uint32(createOptions)
 	if isStream {
+		if opts&FileDirectoryFile != 0 {
+			return uintptr(StatusNotADirectory)
+		}
 		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
 		fullXattr, data, ok := FindNamedStream(pairs, streamName)
 		if !ok {
@@ -1125,8 +1132,11 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
 	if isStream {
-		if !h.opts.EnableStreams {
+		if !h.opts.streamsEnabled() {
 			return uintptr(StatusObjectNameInvalid)
+		}
+		if uint32(createOptions)&FileDirectoryFile != 0 {
+			return uintptr(StatusNotADirectory)
 		}
 		// Ensure base file exists (create empty regular file if absent, matching NTFS semantics).
 		resolved, fi, err := h.resolvePath(baseWin)
@@ -1683,6 +1693,19 @@ func cbSetBasicInfo(fsPtr, fileCtx, fileAttrs, creationTime, lastAccessTime, las
 		if err := h.fs.SetTimesByIno(oh.subvolID, oh.ino, atime, mtime, ctime); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
+	}
+
+	if oh.streamName != "" {
+		fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		if fileInfoPtr != 0 {
+			pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
+			_, data, _ := FindNamedStream(pairs, oh.streamName)
+			h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(data)))
+		}
+		return uintptr(StatusSuccess)
 	}
 
 	attrs := uint32(fileAttrs)
@@ -2263,7 +2286,7 @@ func cbGetStreamInfo(fsPtr, fileCtx, bufPtr, length, pBytesTransferredPtr uintpt
 	if pBytesTransferredPtr != 0 {
 		*cPtr[uint32](pBytesTransferredPtr) = 0
 	}
-	if !h.opts.EnableStreams || h.api == nil || h.api.fsAddStreamInfo == nil {
+	if !h.opts.streamsEnabled() || h.api == nil || h.api.fsAddStreamInfo == nil {
 		return uintptr(StatusInvalidDeviceRequest)
 	}
 	oh, ok := h.getHandle(fileCtx)

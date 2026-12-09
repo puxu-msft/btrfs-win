@@ -10,16 +10,16 @@ import (
 )
 
 type MountOptions struct {
-	MountPoint    string
-	UncPrefix     string
-	VolumeName    string
-	ReadOnly      bool
-	SyncMode      bool
-	HideDotFiles  bool
-	CaseSensitive bool
-	EnableStreams bool
-	EnableACL     bool
-	DebugLog      bool
+	MountPoint     string
+	UncPrefix      string
+	VolumeName     string
+	ReadOnly       bool
+	SyncMode       bool
+	HideDotFiles   bool
+	CaseSensitive  bool
+	DisableStreams bool
+	EnableACL      bool
+	DebugLog       bool
 }
 
 type Host struct{}

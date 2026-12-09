@@ -90,7 +90,7 @@ Pop-Location
 .\go\bin\btrfs-win-go.exe vhdx diff .\data.vhdx .\child.avhdx
 .\go\bin\btrfs-win-go.exe vhdx compact .\data.vhdx
 
-# 挂载到 Windows 盘符 Z:（支持 -compress zstd|zlib|lzo、-ro、-discard、-vhdx-log、-part N、-subvol <id|path>、-hide-dot-files、-case-sensitive；按需 opt-in：-streams、-acl）
+# 挂载到 Windows 盘符 Z:（支持 -compress zstd|zlib|lzo、-ro、-discard、-vhdx-log、-part N、-subvol <id|path>、-hide-dot-files、-case-sensitive；默认启用 NTFS ADS 流，可用 -no-streams 关闭；按需 opt-in：-acl）
 .\go\bin\btrfs-win-go.exe mount -compress zstd .\data.vhdx Z:
 
 # 通过 WinFsp.Net 挂载为 UNC 网络共享（不占盘符，适合管理员挂物理盘后普通权限 Explorer 访问）或将指定子卷挂载为根目录

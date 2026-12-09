@@ -272,7 +272,15 @@ public sealed class TxConvergenceAndUpgradeTests : IDisposable
         Assert.Equal(payload.NextHandleId, roundTrip.NextHandleId);
         Assert.Equal(payload.Config.Compression, roundTrip.Config.Compression);
         Assert.Equal(payload.Config.MetricsFile, roundTrip.Config.MetricsFile);
+        Assert.True(roundTrip.Config.EnableStreams);
         Assert.Equal(3, roundTrip.Handles.Count);
+
+        // Verify legacy handoff JSON carrying explicit "enableStreams":false preserves false (matches kernel volume flags).
+        Assert.True(new WinFspLiveUpgradeMountConfig().EnableStreams);
+        string legacyOffJson = json.Replace("\"enableStreams\":true", "\"enableStreams\":false", StringComparison.Ordinal);
+        Assert.Contains("\"enableStreams\":false", legacyOffJson, StringComparison.Ordinal);
+        var legacyRoundTrip = WinFspLiveUpgrade.DeserializePayload(legacyOffJson);
+        Assert.False(legacyRoundTrip.Config.EnableStreams);
 
         var host2 = new WinFspHost(fs, dev, fs.Superblock.SectorSize, enableStreams: true, enableAcl: true);
         host2.ImportOpenHandles(roundTrip.Handles, roundTrip.NextHandleId);

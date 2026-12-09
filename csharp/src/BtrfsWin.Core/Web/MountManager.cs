@@ -30,7 +30,7 @@ public sealed class MountManager : IDisposable
         public int Part { get; init; }
         public bool HideDotFiles { get; init; }
         public bool CaseSensitive { get; init; }
-        public bool EnableStreams { get; init; }
+        public bool EnableStreams { get; init; } = true;
         public bool EnableAcl { get; init; }
         public string Status { get; set; } = "starting";
         public int Pid { get; set; }
@@ -174,7 +174,7 @@ public sealed class MountManager : IDisposable
         if (req.Discard) args.Add("-discard");
         if (req.HideDotFiles) args.Add("-hide-dot-files");
         if (req.CaseSensitive) args.Add("-case-sensitive");
-        if (req.EnableStreams) args.Add("-streams");
+        if (req.EnableStreams == false) args.Add("-no-streams");
         if (req.EnableAcl) args.Add("-acl");
         if (req.Part > 0)
         {
@@ -337,7 +337,7 @@ public sealed class MountManager : IDisposable
             Part = req.Part,
             HideDotFiles = req.HideDotFiles,
             CaseSensitive = req.CaseSensitive,
-            EnableStreams = req.EnableStreams,
+            EnableStreams = req.EnableStreams ?? true,
             EnableAcl = req.EnableAcl,
             Status = "starting",
             StartedAt = DateTime.UtcNow,

@@ -95,4 +95,8 @@ func TestSplitStreamPathAndAdsHiding(t *testing.T) {
 	if sd, ok := ExtractNtAcl(pairs); !ok || len(sd) != 32 {
 		t.Fatalf("ExtractNtAcl failed: ok=%v len=%d", ok, len(sd))
 	}
+	var defOpts MountOptions
+	if defOpts.DisableStreams {
+		t.Fatalf("MountOptions zero value should default to streams enabled (DisableStreams=false)")
+	}
 }

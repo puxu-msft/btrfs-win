@@ -42,7 +42,7 @@ public sealed class WinFspLiveUpgradeMountConfig
     public bool VhdxLog { get; set; }
     public bool HideDotFiles { get; set; }
     public bool CaseSensitive { get; set; }
-    public bool EnableStreams { get; set; }
+    public bool EnableStreams { get; set; } = true;
     public bool EnableAcl { get; set; }
     public bool DebugLog { get; set; }
     public byte Compression { get; set; }

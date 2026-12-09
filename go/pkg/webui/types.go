@@ -224,7 +224,7 @@ type MountInfo struct {
 	Discard        bool     `json:"discard"`
 	HideDotFiles   bool     `json:"hideDotFiles,omitempty"`
 	CaseSensitive  bool     `json:"caseSensitive,omitempty"`
-	EnableStreams  bool     `json:"enableStreams,omitempty"`
+	EnableStreams  bool     `json:"enableStreams"`
 	EnableAcl      bool     `json:"enableAcl,omitempty"`
 	VolName        string   `json:"volName"`
 	PID            int      `json:"pid"`
@@ -247,7 +247,7 @@ type MountRequest struct {
 	Discard       bool     `json:"discard"`
 	HideDotFiles  bool     `json:"hideDotFiles,omitempty"`
 	CaseSensitive bool     `json:"caseSensitive,omitempty"`
-	EnableStreams bool     `json:"enableStreams,omitempty"`
+	EnableStreams *bool    `json:"enableStreams,omitempty"`
 	EnableAcl     bool     `json:"enableAcl,omitempty"`
 	VolName       string   `json:"volName"`
 }

@@ -167,11 +167,13 @@ public sealed class BtrfsMetrics
                 w.WriteNumber("dir_case_cache_max_dirs", config.DirCaseCacheMaxDirs);
                 w.WriteNumber("dir_case_cache_max_entries", config.DirCaseCacheMaxEntries);
                 w.WriteBoolean("live_upgrade_active", config.LiveUpgradeActive);
+                w.WriteBoolean("enable_streams", config.EnableStreams);
             }
             else
             {
                 w.WriteNull("file_info_timeout_ms");
                 w.WriteBoolean("live_upgrade_active", false);
+                w.WriteBoolean("enable_streams", true);
             }
             w.WriteEndObject();
 
@@ -390,7 +392,8 @@ public sealed record BtrfsMetricsConfigSnapshot(
     uint? FileInfoTimeoutMs,
     int DirCaseCacheMaxDirs,
     int DirCaseCacheMaxEntries,
-    bool LiveUpgradeActive);
+    bool LiveUpgradeActive,
+    bool EnableStreams = true);
 
 /// <summary>
 /// Zero-allocation atomic metrics for the WinFsp host callback layer.

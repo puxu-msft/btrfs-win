@@ -182,14 +182,15 @@ func (mm *MountManager) Start(engineBin string, req MountRequest) (MountInfo, er
 	if strings.TrimSpace(req.Subvol) != "" {
 		args = append(args, "-subvol", strings.TrimSpace(req.Subvol))
 	}
+	enableStreams := req.EnableStreams == nil || *req.EnableStreams
 	if req.HideDotFiles {
 		args = append(args, "-hide-dot-files")
 	}
 	if req.CaseSensitive {
 		args = append(args, "-case-sensitive")
 	}
-	if req.EnableStreams {
-		args = append(args, "-streams")
+	if !enableStreams {
+		args = append(args, "-no-streams")
 	}
 	if req.EnableAcl {
 		args = append(args, "-acl")
@@ -242,7 +243,7 @@ func (mm *MountManager) Start(engineBin string, req MountRequest) (MountInfo, er
 			Discard:       req.Discard,
 			HideDotFiles:  req.HideDotFiles,
 			CaseSensitive: req.CaseSensitive,
-			EnableStreams: req.EnableStreams,
+			EnableStreams: enableStreams,
 			EnableAcl:     req.EnableAcl,
 			VolName:       req.VolName,
 			PID:           cmd.Process.Pid,
