@@ -199,6 +199,9 @@ type FS struct {
 	discardOnCommit bool
 	// Suppresses automatic RW read-time self-healing during read-only scrub inspection
 	suppressSelfHeal bool
+	// Records startup tree nodes that needed replica fallback while startup SyncAll barrier was pending.
+	deferStartupHeal bool
+	startupHealQueue []startupHealNode
 
 	// Concurrent sharded LRU caches (safe under RLock without taking mu.Lock)
 	nodeCache            *shardedNodeCache
@@ -262,6 +265,11 @@ type subvolLinkKey struct {
 type deferredDiscardBatch struct {
 	freeGen   uint64
 	intervals []interval
+}
+
+type startupHealNode struct {
+	logical uint64
+	exp     TreeExpectation
 }
 
 // OpenOptions customizes filesystem open behavior.
@@ -375,6 +383,7 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		// Always suppress read-time self-healing during startup tree loading until the
 		// writable open SyncAll() crash barrier and stale-mirror healing have completed.
 		suppressSelfHeal: true,
+		deferStartupHeal: !ds.AnyReadOnly() && !readOnlyForced && !opts.SuppressSelfHeal,
 		nodeCache:        newShardedNodeCache(opts.NodeCacheCapacity),
 		compCache:        newShardedCompCache(int(opts.CompressedExtentCache)),
 		dirLower:         make(map[inodeKey]map[string]string),
@@ -453,12 +462,25 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 				return nil, fmt.Errorf("btrfs: writable open healed-mirror SyncAll barrier: %w", err)
 			}
 		}
+		fs.deferStartupHeal = false
 		fs.suppressSelfHeal = opts.SuppressSelfHeal
+		if !fs.suppressSelfHeal && len(fs.startupHealQueue) > 0 {
+			queue := fs.startupHealQueue
+			fs.startupHealQueue = nil
+			for _, item := range queue {
+				fs.nodeCache.Delete(item.logical)
+				_, _ = fs.readNodeExpected(item.logical, item.exp)
+			}
+		} else {
+			fs.startupHealQueue = nil
+		}
 		fs.bgStop = make(chan struct{})
 		fs.bgDone = make(chan struct{})
 		fs.bgFlushTrigger = make(chan WritebackTrigger, 1)
 		go fs.bgFlusher()
 	} else {
+		fs.deferStartupHeal = false
+		fs.startupHealQueue = nil
 		fs.suppressSelfHeal = opts.SuppressSelfHeal
 	}
 	return fs, nil

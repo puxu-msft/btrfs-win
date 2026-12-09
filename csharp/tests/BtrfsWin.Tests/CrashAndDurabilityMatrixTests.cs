@@ -727,16 +727,20 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
         fs.Flush();
 
         using var cts = new CancellationTokenSource();
+        using var creatorStarted = new ManualResetEventSlim(false);
         int createdCount = 0;
         var creatorTask = Task.Run(() =>
         {
             int idx = 0;
-            while (!cts.IsCancellationRequested && idx < 150)
+            do
             {
                 fs.CreateFile($"/race/f_{idx++:D4}.txt");
-                Interlocked.Increment(ref createdCount);
-            }
+                if (Interlocked.Increment(ref createdCount) == 1)
+                    creatorStarted.Set();
+            } while (!cts.IsCancellationRequested && idx < 150);
         });
+
+        Assert.True(creatorStarted.Wait(TimeSpan.FromSeconds(10)), "Background creatorTask failed to start in time");
 
         for (int i = 0; i < 6; i++)
         {

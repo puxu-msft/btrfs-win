@@ -771,3 +771,90 @@ func clearVhdxBatEntryAtVirtualOffset(vhdxPath string, virtualOff int64) error {
 	}
 	return f.Sync()
 }
+
+func TestStartupDeferredTreeSelfHealAfterBarrier(t *testing.T) {
+	raw := make([]byte, 64*1024*1024)
+	dev := blockdev.NewMemoryDevice(raw, 4096, false)
+	mk := DefaultMkfsOptions()
+	mk.Label = "startup-heal"
+	if _, err := Format([]blockdev.Device{dev}, mk); err != nil {
+		t.Fatal(err)
+	}
+
+	fs, err := Open(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.WriteFile("/heal.txt", []byte("self-heal-check"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	treeSegs, err := fs.chunks.MapSegments(fs.sb.Root, uint64(fs.sb.NodeSize))
+	if err != nil || len(treeSegs) == 0 || len(treeSegs[0].Targets) < 2 {
+		t.Fatalf("expected DUP root tree targets, got %+v err=%v", treeSegs, err)
+	}
+	tgt0 := treeSegs[0].Targets[0]
+	if err := fs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Corrupt mirror 0 of ROOT_TREE on disk.
+	for i := int64(128); i < 256; i++ {
+		raw[tgt0.Offset+i] ^= 0xFF
+	}
+
+	// 1. Read-only open must detect corruption and never heal.
+	roDev := blockdev.NewMemoryDevice(raw, 4096, true)
+	fsRO, err := Open(roDev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repRO, err := fsRO.Scrub(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fsRO.Close()
+	if repRO.TreeErrorsFound < 1 {
+		t.Fatalf("expected RO scrub to detect corrupted root tree mirror, got %+v", repRO)
+	}
+
+	// 2. Writable open with SuppressSelfHeal=true must NOT heal mirror 0.
+	fsSup, err := OpenMultiWithOptions([]blockdev.Device{dev}, OpenOptions{SuppressSelfHeal: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repSup, err := fsSup.Scrub(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = fsSup.Close()
+	if repSup.TreeErrorsFound < 1 {
+		t.Fatalf("expected SuppressSelfHeal open to preserve mirror error for scrub, got %+v", repSup)
+	}
+
+	// 3. Standard RW open must defer self-heal until after startup SyncAll() barrier, then heal mirror 0.
+	fsHeal, err := Open(dev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fsHeal.ReadFile("/heal.txt")
+	if err != nil || string(got) != "self-heal-check" {
+		t.Fatalf("ReadFile after startup heal: got %q err=%v", string(got), err)
+	}
+	if err := fsHeal.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. Re-open RO and verify scrub now reports 0 errors.
+	fsVerify, err := Open(blockdev.NewMemoryDevice(raw, 4096, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	repClean, err := fsVerify.Scrub(false)
+	_ = fsVerify.Close()
+	if err != nil || repClean.TotalErrors() != 0 {
+		t.Fatalf("expected 0 errors after RW startup deferred self-heal, got %+v err=%v", repClean, err)
+	}
+}
