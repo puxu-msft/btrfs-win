@@ -26,9 +26,12 @@ type dirtyFile struct {
 	dirtyBytes          uint64     // sum of len(seg.data) across segs
 	baseInode           InodeItem  // cached inode snapshot for O(1) StatByIno without B-tree lookup
 	hasBase             bool
+	atime               Timespec
+	hasATime            bool
 	mtime               Timespec
 	ctime               Timespec
 	hasTimes            bool
+	hasExplicitMTime    bool
 	hasCompressOverride bool
 	compressOverride    uint8
 }
@@ -45,12 +48,20 @@ func newDirtyFile(in InodeItem) *dirtyFile {
 func (df *dirtyFile) liveInode() InodeItem {
 	in := df.baseInode
 	in.Size = df.size
+	if df.hasATime {
+		in.ATime = df.atime
+	}
 	if df.hasTimes {
 		in.MTime = df.mtime
 		in.CTime = df.ctime
 	}
 	return in
 }
+
+const (
+	initialSmallSegCap = 4 * 1024
+	appendGrowMinCap   = 64 * 1024
+)
 
 // write merges data at [off, off+len(data)) into df.segs and returns the signed change in dirtyBytes.
 func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
@@ -73,10 +84,9 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 		last := &df.segs[n-1]
 		lastEnd := last.end()
 		if newStart == lastEnd && uint64(len(last.data))+uint64(len(data)) <= maxDataExtent {
-			// Pre-grow aggressively once sequential streaming is detected to avoid O(log N) realloc churn.
 			need := len(last.data) + len(data)
 			if need > cap(last.data) {
-				newCap := max(cap(last.data)*2, 512*1024)
+				newCap := max(cap(last.data)*2, appendGrowMinCap)
 				if newCap < need {
 					newCap = need
 				}
@@ -93,8 +103,8 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 		}
 		if newStart >= lastEnd {
 			cpCap := len(data)
-			if newStart == lastEnd && cpCap >= 32*1024 && cpCap < int(maxDataExtent) {
-				cpCap = int(maxDataExtent)
+			if cpCap < initialSmallSegCap {
+				cpCap = initialSmallSegCap
 			}
 			cp := make([]byte, len(data), cpCap)
 			copy(cp, data)
@@ -102,6 +112,18 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 			df.dirtyBytes += uint64(len(data))
 			return int64(df.dirtyBytes) - int64(oldDirty)
 		}
+	}
+
+	if n == 0 {
+		cpCap := len(data)
+		if cpCap < initialSmallSegCap {
+			cpCap = initialSmallSegCap
+		}
+		cp := make([]byte, len(data), cpCap)
+		copy(cp, data)
+		df.segs = append(df.segs, dirtySeg{off: newStart, data: cp})
+		df.dirtyBytes += uint64(len(data))
+		return int64(df.dirtyBytes) - int64(oldDirty)
 	}
 
 	// Binary search first segment whose end >= newStart.
@@ -257,4 +279,80 @@ func (df *dirtyFile) fullyCovered(off, length uint64) ([]byte, bool) {
 		return df.segs[idx].data[rel : rel+length], true
 	}
 	return nil, false
+}
+
+// mergeOlderUnder merges an older failed-flush state underneath this newer dirtyFile
+// (newer bytes and newer truncates win). Used only on commit rollback so double-buffered
+// same-inode writes never lose in-memory visibility. Returns signed delta in df.dirtyBytes.
+func (df *dirtyFile) mergeOlderUnder(older *dirtyFile) int64 {
+	if older == nil {
+		return 0
+	}
+	oldNewerBytes := df.dirtyBytes
+
+	// Clip older segments ONLY by the NEWER batch's truncate limit, never by older.truncatedTo
+	// (older.segs already reflects writes that happened AFTER older.truncatedTo!).
+	newerLimit := uint64(^uint64(0))
+	if df.hasTruncate {
+		newerLimit = df.truncatedTo
+	}
+	if older.hasTruncate {
+		if !df.hasTruncate || older.truncatedTo < df.truncatedTo {
+			df.hasTruncate = true
+			df.truncatedTo = older.truncatedTo
+		}
+	}
+
+	savedNewer := append([]dirtySeg(nil), df.segs...)
+	df.segs = df.segs[:0]
+	df.dirtyBytes = 0
+
+	curLogicalSize := df.size
+	savedHasATime := df.hasATime || older.hasATime
+	savedATime := df.atime
+	if !df.hasATime {
+		savedATime = older.atime
+	}
+	savedHasTimes := df.hasTimes || older.hasTimes
+	savedMTime := df.mtime
+	savedCTime := df.ctime
+	if !df.hasTimes {
+		savedMTime = older.mtime
+		savedCTime = older.ctime
+	}
+	savedExplicitMTime := df.hasExplicitMTime || (!df.hasTimes && older.hasExplicitMTime)
+	if !df.hasCompressOverride && older.hasCompressOverride {
+		df.hasCompressOverride = true
+		df.compressOverride = older.compressOverride
+	}
+
+	dummyNow := savedMTime
+	for _, seg := range older.segs {
+		if seg.off >= newerLimit {
+			continue
+		}
+		keep := uint64(len(seg.data))
+		if newerLimit-seg.off < keep {
+			keep = newerLimit - seg.off
+		}
+		if keep > 0 {
+			df.write(seg.off, seg.data[:keep], dummyNow)
+		}
+	}
+	for _, seg := range savedNewer {
+		df.write(seg.off, seg.data, dummyNow)
+	}
+
+	df.size = curLogicalSize
+	df.hasATime = savedHasATime
+	df.atime = savedATime
+	df.hasTimes = savedHasTimes
+	df.mtime = savedMTime
+	df.ctime = savedCTime
+	df.hasExplicitMTime = savedExplicitMTime
+	if older.hasBase {
+		df.baseInode = older.baseInode
+		df.hasBase = true
+	}
+	return int64(df.dirtyBytes) - int64(oldNewerBytes)
 }

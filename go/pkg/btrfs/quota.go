@@ -445,13 +445,20 @@ func (fs *FS) checkQuotaLimitLocked(subvolID uint64, deltaBytes uint64) error {
 	if fs.activeTx != nil && fs.activeTx.quotaDeltas != nil {
 		pending = fs.activeTx.quotaDeltas[subvolID]
 	}
-	// Include buffered dirty bytes for this subvolume not yet flushed into activeTx.
+	// Include buffered dirty + flushing bytes for this subvolume not yet flushed into activeTx.
 	var dirtyBuf uint64
+	fs.wbMu.Lock()
 	for k, df := range fs.dirtyFiles {
 		if k.subvolID == subvolID {
 			dirtyBuf += df.dirtyBytes
 		}
 	}
+	for k, df := range fs.flushingFiles {
+		if k.subvolID == subvolID {
+			dirtyBuf += df.dirtyBytes
+		}
+	}
+	fs.wbMu.Unlock()
 	curRfer := applySignedDelta(info.Referenced, pending) + dirtyBuf
 	curExcl := applySignedDelta(info.Exclusive, pending) + dirtyBuf
 

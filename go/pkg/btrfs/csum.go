@@ -4,6 +4,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"runtime"
+	"sync"
+	"sync/atomic"
 )
 
 var crc32cTable = crc32.MakeTable(crc32.Castagnoli)
@@ -76,6 +79,83 @@ func ComputeSectorCsums(csumType uint16, padded []byte, sectorSize uint64) ([]by
 	}
 	numSectors := int(uint64(len(padded)) / sectorSize)
 	csums := make([]byte, numSectors*csumSz)
+	if err := computeSectorCsumsInto(csumType, padded, sectorSize, csums, csumSz); err != nil {
+		return nil, err
+	}
+	return csums, nil
+}
+
+// ComputeSectorCsumsParallel computes sector checksums across multiple CPU cores for large buffers,
+// falling back to inline single-threaded execution for small inputs to avoid goroutine dispatch overhead.
+func ComputeSectorCsumsParallel(csumType uint16, padded []byte, sectorSize uint64) ([]byte, error) {
+	csumSz, err := CsumSize(csumType)
+	if err != nil {
+		return nil, err
+	}
+	numSectors := int(uint64(len(padded)) / sectorSize)
+	if numSectors <= 0 {
+		return nil, nil
+	}
+	csums := make([]byte, numSectors*csumSz)
+
+	minParallel := 512
+	if csumType == CsumTypeBlake2 || csumType == CsumTypeSHA256 {
+		minParallel = 64
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers <= 1 || numSectors < minParallel {
+		if err := computeSectorCsumsInto(csumType, padded, sectorSize, csums, csumSz); err != nil {
+			return nil, err
+		}
+		return csums, nil
+	}
+
+	const sectorsPerTask = 64
+	numTasks := (numSectors + sectorsPerTask - 1) / sectorsPerTask
+	if workers > numTasks {
+		workers = numTasks
+	}
+
+	var wg sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	var taskCursor atomic.Int64
+
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for {
+				t := int(taskCursor.Add(1) - 1)
+				if t >= numTasks {
+					return
+				}
+				startSec := t * sectorsPerTask
+				count := sectorsPerTask
+				if startSec+count > numSectors {
+					count = numSectors - startSec
+				}
+				src := padded[uint64(startSec)*sectorSize : uint64(startSec+count)*sectorSize]
+				dst := csums[startSec*csumSz : (startSec+count)*csumSz]
+				if err := computeSectorCsumsInto(csumType, src, sectorSize, dst, csumSz); err != nil {
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	return csums, nil
+}
+
+func computeSectorCsumsInto(csumType uint16, padded []byte, sectorSize uint64, dst []byte, csumSz int) error {
+	numSectors := int(uint64(len(padded)) / sectorSize)
 	if csumType == CsumTypeSHA256 && numSectors >= 16 {
 		blocks := make([][]byte, numSectors)
 		for i := 0; i < numSectors; i++ {
@@ -84,18 +164,18 @@ func ComputeSectorCsums(csumType uint16, padded []byte, sectorSize uint64) ([]by
 		digests := make([][32]byte, numSectors)
 		fastBatchSHA256(blocks, digests)
 		for i := 0; i < numSectors; i++ {
-			copy(csums[i*32:(i+1)*32], digests[i][:])
+			copy(dst[i*32:(i+1)*32], digests[i][:])
 		}
-		return csums, nil
+		return nil
 	}
 	for i := 0; i < numSectors; i++ {
 		sum, _, err := ComputeCsum(csumType, padded[uint64(i)*sectorSize:uint64(i+1)*sectorSize])
 		if err != nil {
-			return nil, err
+			return err
 		}
-		copy(csums[i*csumSz:(i+1)*csumSz], sum[:csumSz])
+		copy(dst[i*csumSz:(i+1)*csumSz], sum[:csumSz])
 	}
-	return csums, nil
+	return nil
 }
 
 // VerifyCsum checks whether expected matches the computed checksum of data.

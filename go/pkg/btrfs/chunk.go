@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 )
 
 var (
@@ -31,6 +32,7 @@ type MappedSegment struct {
 
 // ChunkMap translates Btrfs logical byte addresses to physical (DevID, offset) targets across all RAID profiles.
 type ChunkMap struct {
+	mu     sync.RWMutex
 	chunks []ChunkItem
 	devID  uint64 // optional single-device filter for legacy unit tests (0 = multi-device)
 }
@@ -41,6 +43,8 @@ func NewChunkMap(devID uint64) *ChunkMap {
 
 // Add inserts or replaces a chunk entry while maintaining sorted order by Logical address.
 func (m *ChunkMap) Add(c ChunkItem) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	idx := sort.Search(len(m.chunks), func(i int) bool {
 		return m.chunks[i].Logical >= c.Logical
 	})
@@ -55,6 +59,8 @@ func (m *ChunkMap) Add(c ChunkItem) {
 
 // Remove deletes the chunk starting at logical, returning true if it existed.
 func (m *ChunkMap) Remove(logical uint64) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	idx := sort.Search(len(m.chunks), func(i int) bool {
 		return m.chunks[i].Logical >= logical
 	})
@@ -67,6 +73,8 @@ func (m *ChunkMap) Remove(logical uint64) bool {
 
 // Chunks returns a copy of all known chunks in ascending logical address order.
 func (m *ChunkMap) Chunks() []ChunkItem {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	out := make([]ChunkItem, len(m.chunks))
 	copy(out, m.chunks)
 	return out
@@ -164,6 +172,8 @@ func ParseBlockGroupProfile(s string) (uint64, error) {
 
 // FindChunk returns the chunk covering [logical, logical+length).
 func (m *ChunkMap) FindChunk(logical, length uint64) (ChunkItem, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	if len(m.chunks) == 0 {
 		return ChunkItem{}, fmt.Errorf("%w: 0x%x", ErrUnmappedLogical, logical)
 	}

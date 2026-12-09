@@ -4,15 +4,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
 const (
 	defaultFileMode uint32 = ModeReg | 0o644
 	defaultDirMode  uint32 = ModeDir | 0o755
-	maxDataExtent   uint64 = 4 * 1024 * 1024 // 4 MiB per allocated data extent
+	maxDataExtent   uint64 = 8 * 1024 * 1024 // 8 MiB per allocated data extent
 )
 
 func (fs *FS) maxInlineSize() uint64 {
@@ -31,8 +34,8 @@ func (fs *FS) ensureActiveTxLocked() (*tx, error) {
 	if fs.commitBroken {
 		return nil, fs.commitBrokenErr
 	}
-	if fs.wbErr != nil {
-		return nil, fs.wbErr
+	if err := fs.getStickyWriteError(); err != nil {
+		return nil, err
 	}
 	if fs.activeTx != nil {
 		return fs.activeTx, nil
@@ -48,12 +51,23 @@ func (fs *FS) ensureActiveTxLocked() (*tx, error) {
 func (fs *FS) latchCommitBrokenLocked(cause error) {
 	fs.commitBroken = true
 	fs.commitBrokenErr = fmt.Errorf("btrfs: filesystem writes halted after ambiguous/unrecoverable commit failure: %w", cause)
+	fs.recordStickyWriteError(fs.commitBrokenErr)
+	wasForced := fs.readOnlyForced
 	fs.readOnly = true
 	fs.readOnlyForced = true
 	fs.readOnlyReason = fs.commitBrokenErr.Error()
+	if !wasForced {
+		fs.opts.EventLog.LogForcedReadOnly(fs.readOnlyReason)
+	}
 	fs.activeTx = nil
+	fs.wbMu.Lock()
 	fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
+	fs.flushingFiles = nil
 	fs.totalDirtyBytes = 0
+	fs.dirtyAtomic.Store(0)
+	fs.flushingAtomic.Store(0)
+	fs.hasDirtyAtomic.Store(false)
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps = 0
 	fs.alloc = nil
 	fs.nodeCache.Clear()
@@ -63,15 +77,41 @@ func (fs *FS) latchCommitBrokenLocked(cause error) {
 }
 
 func (fs *FS) rollbackFailedCommitLocked() {
+	fs.rollbackFailedCommitBatchLocked(nil)
+}
+
+func (fs *FS) rollbackFailedCommitBatchLocked(failedBatch map[inodeKey]*dirtyFile) {
 	fs.activeTx = nil
-	fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
-	fs.totalDirtyBytes = 0
 	fs.dirtyMetaOps = 0
 	fs.alloc = nil
 	fs.nodeCache.Clear()
 	fs.compCache.Clear()
 	fs.dirLowerClear()
 	fs.xattrCacheClear()
+	fs.wbMu.Lock()
+	if len(failedBatch) > 0 {
+		for k, older := range failedBatch {
+			if newer, exists := fs.dirtyFiles[k]; !exists {
+				fs.dirtyFiles[k] = older
+				fs.totalDirtyBytes += older.dirtyBytes
+			} else {
+				delta := newer.mergeOlderUnder(older)
+				if delta >= 0 {
+					fs.totalDirtyBytes += uint64(delta)
+				} else if sub := uint64(-delta); fs.totalDirtyBytes >= sub {
+					fs.totalDirtyBytes -= sub
+				} else {
+					fs.totalDirtyBytes = 0
+				}
+			}
+		}
+	}
+	fs.flushingFiles = nil
+	fs.flushingAtomic.Store(0)
+	fs.dirtyAtomic.Store(int64(fs.totalDirtyBytes))
+	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
+	fs.wbMu.Unlock()
+
 	fs.chunks = NewChunkMap(0)
 	if err := fs.chunks.LoadSysChunkArray(fs.sb.SysChunkArray[:fs.sb.SysChunkArraySize]); err != nil {
 		fs.latchCommitBrokenLocked(err)
@@ -91,29 +131,325 @@ func (fs *FS) rollbackFailedCommitLocked() {
 	}
 }
 
-// commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
-// Caller must hold fs.mu.Lock().
-func (fs *FS) commitLocked() error {
+type preparedSegKey struct {
+	key    inodeKey
+	segIdx int
+}
+
+type preparedSegResult struct {
+	algo          uint8
+	withCsum      bool
+	compChunks    []preparedCompChunk
+	uncompCsums   []byte // sector checksums for uncompressed full segment (or non-compressed chunks)
+}
+
+func prepareCompressedChunksParallel(
+	winBuf []byte,
+	winStart uint64,
+	sectorSize uint64,
+	csumType uint16,
+	withCsum bool,
+	compressAlgo uint8,
+	m *Metrics,
+) ([]preparedCompChunk, error) {
+	step := int(MaxCompressedExtentSize)
+	winLenInt := len(winBuf)
+	numChunks := (winLenInt + step - 1) / step
+	chunks := make([]preparedCompChunk, numChunks)
+
+	prepareOne := func(i int) error {
+		relOff := i * step
+		chunkLen := min(step, winLenInt-relOff)
+		c := &chunks[i]
+		c.bufOff = relOff
+		c.fileOff = winStart + uint64(relOff)
+		c.uncompLen = chunkLen
+
+		if uint64(chunkLen) <= sectorSize {
+			return nil
+		}
+		src := winBuf[relOff : relOff+chunkLen]
+		if !IsLikelyCompressible(src) {
+			c.heuristicSkipped = true
+			return nil
+		}
+
+		compBytes, ok, err := CompressExtent(compressAlgo, src, int(sectorSize))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			c.compressFailed = true
+			return nil
+		}
+		diskLen := int(alignUp(uint64(len(compBytes)), sectorSize))
+		diskBuf := compBytes
+		if len(diskBuf) != diskLen {
+			diskBuf = make([]byte, diskLen)
+			copy(diskBuf, compBytes)
+		}
+		c.isCompressed = true
+		c.diskData = diskBuf
+		if withCsum {
+			csums, err := ComputeSectorCsums(csumType, diskBuf, sectorSize)
+			if err != nil {
+				return err
+			}
+			c.csums = csums
+		}
+		return nil
+	}
+
+	prepT0 := time.Now()
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if numChunks == 1 || workers <= 1 {
+		for i := 0; i < numChunks; i++ {
+			if err := prepareOne(i); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		if workers > numChunks {
+			workers = numChunks
+		}
+		var wg sync.WaitGroup
+		var cursor atomic.Int64
+		var firstErr error
+		var errOnce sync.Once
+		wg.Add(workers)
+		for w := 0; w < workers; w++ {
+			go func() {
+				defer wg.Done()
+				for {
+					idx := int(cursor.Add(1) - 1)
+					if idx >= numChunks {
+						return
+					}
+					if err := prepareOne(idx); err != nil {
+						errOnce.Do(func() { firstErr = err })
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if firstErr != nil {
+			return nil, firstErr
+		}
+	}
+	prepNs := time.Since(prepT0).Nanoseconds()
+
+	if m != nil {
+		var attempts, hits, misses, skips, inBytes, outBytes, compCsumBytes int64
+		for i := range chunks {
+			c := &chunks[i]
+			switch {
+			case c.heuristicSkipped:
+				skips++
+			case c.isCompressed:
+				attempts++
+				hits++
+				inBytes += int64(c.uncompLen)
+				outBytes += int64(len(c.diskData))
+				if withCsum {
+					compCsumBytes += int64(len(c.diskData))
+				}
+			case c.compressFailed:
+				attempts++
+				misses++
+				inBytes += int64(c.uncompLen)
+			}
+		}
+		if prepNs > 0 {
+			m.CompressNs.Add(prepNs)
+		}
+		if attempts > 0 {
+			m.CompressAttempts.Add(attempts)
+		}
+		if hits > 0 {
+			m.CompressHits.Add(hits)
+		}
+		if misses > 0 {
+			m.CompressMisses.Add(misses)
+		}
+		if skips > 0 {
+			m.CompressHeuristicSkips.Add(skips)
+		}
+		if inBytes > 0 {
+			m.CompressInBytes.Add(inBytes)
+		}
+		if outBytes > 0 {
+			m.CompressOutBytes.Add(outBytes)
+		}
+		if compCsumBytes > 0 {
+			m.CsumBytes.Add(compCsumBytes)
+		}
+	}
+	return chunks, nil
+}
+
+// prepareDirtyBatchOutsideLock pre-computes parallel compression & sector checksums for all
+// sector-aligned regular dirty segments completely outside fs.mu so metadata threads never stall.
+func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[preparedSegKey]*preparedSegResult {
+	if len(batch) == 0 {
+		return nil
+	}
+	fs.mu.RLock()
+	sectorSize := uint64(fs.sb.SectorSize)
+	csumType := fs.sb.CsumType
+	maxInline := fs.maxInlineSize()
+	defaultComp := fs.defaultCompress
+	fs.mu.RUnlock()
+
+	if sectorSize == 0 {
+		return nil
+	}
+
+	var prep map[preparedSegKey]*preparedSegResult
+	for k, df := range batch {
+		if df.size <= maxInline || len(df.segs) == 0 || !df.hasBase {
+			continue
+		}
+		flags := df.baseInode.Flags
+		if (flags&(InodeNoDataCow|InodeNoDataSum)) == (InodeNoDataCow|InodeNoDataSum) || df.baseInode.IsDir() {
+			continue
+		}
+		withCsum := (flags & InodeNoDataSum) == 0
+		algo := defaultComp
+		if df.hasCompressOverride {
+			algo = df.compressOverride
+		}
+		if flags&(InodeNoCompress|InodeNoDataCow) != 0 {
+			algo = CompressNone
+		}
+		if algo == CompressNone && !withCsum {
+			continue
+		}
+		for si, seg := range df.segs {
+			if len(seg.data) < int(sectorSize) || seg.off%sectorSize != 0 || uint64(len(seg.data))%sectorSize != 0 {
+				continue
+			}
+			res := &preparedSegResult{algo: algo, withCsum: withCsum}
+			if algo == CompressNone {
+				csT0 := time.Now()
+				csums, err := ComputeSectorCsumsParallel(csumType, seg.data, sectorSize)
+				if err != nil {
+					continue
+				}
+				if fs.metrics != nil {
+					fs.metrics.CsumNs.Add(time.Since(csT0).Nanoseconds())
+					fs.metrics.CsumBytes.Add(int64(len(seg.data)))
+				}
+				res.uncompCsums = csums
+			} else {
+				chunks, err := prepareCompressedChunksParallel(seg.data, seg.off, sectorSize, csumType, withCsum, algo, fs.metrics)
+				if err != nil {
+					continue
+				}
+				res.compChunks = chunks
+				// If any chunks fell back to uncompressed and csums are needed, precompute them off-lock too!
+				if withCsum {
+					anyUncomp := false
+					for i := range chunks {
+						if !chunks[i].isCompressed {
+							anyUncomp = true
+							break
+						}
+					}
+					if anyUncomp {
+						csT0 := time.Now()
+						csums, err := ComputeSectorCsumsParallel(csumType, seg.data, sectorSize)
+						if err == nil {
+							if fs.metrics != nil {
+								fs.metrics.CsumNs.Add(time.Since(csT0).Nanoseconds())
+								fs.metrics.CsumBytes.Add(int64(len(seg.data)))
+							}
+							res.uncompCsums = csums
+						}
+					}
+				}
+			}
+			if prep == nil {
+				prep = make(map[preparedSegKey]*preparedSegResult, len(batch))
+			}
+			prep[preparedSegKey{key: k, segIdx: si}] = res
+		}
+	}
+	return prep
+}
+
+// commitStagedAndDirtyUnderCommitMu executes the 4-phase lock-decoupled COW commit under commitMu:
+//   Phase 1 (OUTSIDE fs.mu): swap dirtyFiles -> flushingFiles & pre-compress/pre-csum in parallel.
+//   Phase 2 (SHORT fs.mu):   apply batch, converge B-trees, parallel-marshal nodes, publish provisional
+//                            roots + inFlightNodes, promote pinned extents, and release fs.mu.
+//   Phase 3 (OUTSIDE fs.mu): write coalesced data extents, tree blocks, pre-SB SyncAll, SB mirrors, post-SB SyncAll.
+//   Phase 4 (SHORT fs.mu):   warm nodeCache, clear inFlightNodes/flushingFiles/pinnedInFlight, record metrics.
+func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error {
+	if fs.hasStickyErr.Load() {
+		return fs.getStickyWriteError()
+	}
+
+	// Phase 1 (OUTSIDE fs.mu): swap dirtyFiles -> flushingFiles under short wbMu.
+	wbT0 := time.Now()
+	fs.wbMu.Lock()
+	if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
+		fs.metrics.WbLockWaitNs.Add(wait)
+	}
+	var batch map[inodeKey]*dirtyFile
+	var batchBytes int64
+	if len(fs.dirtyFiles) > 0 {
+		batch = fs.dirtyFiles
+		batchBytes = int64(fs.totalDirtyBytes)
+		fs.flushingFiles = batch
+		fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
+		fs.totalDirtyBytes = 0
+		fs.dirtyAtomic.Store(0)
+		fs.flushingAtomic.Store(batchBytes)
+	}
+	fs.wbMu.Unlock()
+
+	var prepBatch map[preparedSegKey]*preparedSegResult
+	if len(batch) > 0 {
+		prepBatch = fs.prepareDirtyBatchOutsideLock(batch)
+	}
+
+	// Phase 2 (SHORT fs.mu.Lock()): apply dirty batch, converge B-trees, marshal nodes, publish provisional state.
+	fs.mu.Lock()
 	if fs.commitBroken {
-		return fs.commitBrokenErr
+		err := fs.commitBrokenErr
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
+		return err
 	}
-	if fs.wbErr != nil {
-		return fs.wbErr
+	if err := fs.getStickyWriteError(); err != nil {
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
+		return err
 	}
-	if fs.readOnly || !fs.hasDirtyLocked() {
+	if fs.readOnly {
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
+		return nil
+	}
+	if len(batch) == 0 && fs.activeTx == nil {
+		fs.mu.Unlock()
 		return nil
 	}
 
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
-		fs.wbErr = err
-		fs.rollbackFailedCommitLocked()
+		fs.recordStickyWriteError(err)
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
 		return err
 	}
 
-	if len(fs.dirtyFiles) > 0 {
-		keys := make([]inodeKey, 0, len(fs.dirtyFiles))
-		for k := range fs.dirtyFiles {
+	if len(batch) > 0 {
+		keys := make([]inodeKey, 0, len(batch))
+		for k := range batch {
 			keys = append(keys, k)
 		}
 		sort.Slice(keys, func(i, j int) bool {
@@ -123,15 +459,174 @@ func (fs *FS) commitLocked() error {
 			return keys[i].ino < keys[j].ino
 		})
 		for _, k := range keys {
-			df := fs.dirtyFiles[k]
-			if err := fs.flushDirtyFileLocked(t, k, df); err != nil {
-				fs.wbErr = err
-				fs.rollbackFailedCommitLocked()
+			df := batch[k]
+			if err := fs.flushDirtyFileLockedWithPrep(t, k, df, prepBatch); err != nil {
+				fs.recordStickyWriteError(err)
+				fs.rollbackFailedCommitBatchLocked(batch)
+				fs.mu.Unlock()
 				return err
 			}
 		}
-		clear(fs.dirtyFiles)
+	}
+
+	plan, err := t.commitPhase1PrepareInMemory()
+	if err != nil {
+		fs.recordStickyWriteError(err)
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
+		return err
+	}
+	if plan == nil {
+		fs.activeTx = nil
+		fs.dirtyMetaOps = 0
+		fs.wbMu.Lock()
+		fs.flushingFiles = nil
+		fs.flushingAtomic.Store(0)
+		fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
+		fs.wbMu.Unlock()
+		fs.mu.Unlock()
+		return nil
+	}
+
+	preState := fs.capturePreCommitStateLocked()
+	fs.inFlightNodes = t.dirtyNodes
+	fs.inFlightCommitActive.Store(true)
+	t.publishProvisionalStateLocked(plan)
+	t.alloc.promotePinnedToInFlight()
+	fs.activeTx = nil
+	fs.dirtyMetaOps = 0
+	fs.mu.Unlock()
+
+	// Phase 3 (COMPLETELY OUTSIDE fs.mu): data writes, tree writes, pre-SB SyncAll, SB writes, post-SB SyncAll.
+	if err := t.commitPhase2PersistToDisk(plan); err != nil {
+		fs.mu.Lock()
+		fs.inFlightCommitActive.Store(false)
+		if t.sbPublishAmbiguous || fs.activeTx != nil {
+			// Preserve fs.inFlightNodes so active/subsequent read-only readers never hit dangling tree pointers!
+			fs.latchCommitBrokenLocked(err)
+			outErr := fs.commitBrokenErr
+			fs.mu.Unlock()
+			return outErr
+		}
+		fs.restorePreCommitStateLocked(preState)
+		fs.inFlightNodes = nil
+		fs.recordStickyWriteError(err)
+		fs.rollbackFailedCommitBatchLocked(batch)
+		fs.mu.Unlock()
+		return err
+	}
+
+	// Phase 4 (MICROSECOND fs.mu.Lock()): warm nodeCache, clear inFlightNodes & flushingFiles, unpin freed extents.
+	fs.mu.Lock()
+	t.commitPhase3FinalizeInMemory(plan, false)
+	fs.inFlightNodes = nil
+	fs.inFlightCommitActive.Store(false)
+	fs.wbMu.Lock()
+	fs.flushingFiles = nil
+	fs.flushingAtomic.Store(0)
+	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
+	fs.wbMu.Unlock()
+	fs.mu.Unlock()
+
+	fs.metrics.CommitsTotal.Add(1)
+	if len(batch) > 0 {
+		fs.metrics.BatchBytesTotal.Add(batchBytes)
+		fs.metrics.BatchFilesTotal.Add(int64(len(batch)))
+	}
+	if fs.opts.EventLog != nil {
+		st := t.lastCommitStats
+		fs.opts.EventLog.LogSlowCommitIfExceeded(
+			trigger,
+			batchBytes,
+			len(batch),
+			st.iterations,
+			float64(st.totalNs)/1e6,
+			float64(st.convergeNs)/1e6,
+			float64(st.treeWriteNs)/1e6,
+			float64(st.preSbSyncNs)/1e6,
+			float64(st.sbWriteNs)/1e6,
+			float64(st.postSbSyncNs)/1e6,
+			st.dirtyNodes,
+			st.delayedRefs,
+		)
+	}
+	return nil
+}
+
+// commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
+// Caller must hold fs.mu.Lock().
+func (fs *FS) commitLocked() error {
+	return fs.commitLockedWithTrigger(TriggerExplicitFlush)
+}
+
+func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
+	// Serialize against any decoupled Phase-3 commit currently in flight under commitMu (preserving commitMu -> mu order).
+	for fs.inFlightCommitActive.Load() {
+		fs.mu.Unlock()
+		fs.commitMu.Lock()
+		fs.commitMu.Unlock()
+		fs.mu.Lock()
+	}
+	if fs.commitBroken {
+		return fs.commitBrokenErr
+	}
+	if err := fs.getStickyWriteError(); err != nil {
+		return err
+	}
+	if fs.readOnly {
+		return nil
+	}
+
+	// Atomically swap dirtyFiles -> flushingFiles under short wbMu so concurrent writers can continue
+	// buffering new writes (even to the exact same inode!) while this batch commits to disk.
+	wbT0 := time.Now()
+	fs.wbMu.Lock()
+	if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
+		fs.metrics.WbLockWaitNs.Add(wait)
+	}
+	var batch map[inodeKey]*dirtyFile
+	var batchBytes int64
+	if len(fs.dirtyFiles) > 0 {
+		batch = fs.dirtyFiles
+		batchBytes = int64(fs.totalDirtyBytes)
+		fs.flushingFiles = batch
+		fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
 		fs.totalDirtyBytes = 0
+		fs.dirtyAtomic.Store(0)
+		fs.flushingAtomic.Store(batchBytes)
+	}
+	fs.wbMu.Unlock()
+
+	if len(batch) == 0 && fs.activeTx == nil {
+		return nil
+	}
+
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		fs.recordStickyWriteError(err)
+		fs.rollbackFailedCommitBatchLocked(batch)
+		return err
+	}
+
+	if len(batch) > 0 {
+		keys := make([]inodeKey, 0, len(batch))
+		for k := range batch {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			if keys[i].subvolID != keys[j].subvolID {
+				return keys[i].subvolID < keys[j].subvolID
+			}
+			return keys[i].ino < keys[j].ino
+		})
+		for _, k := range keys {
+			df := batch[k]
+			if err := fs.flushDirtyFileLocked(t, k, df); err != nil {
+				fs.recordStickyWriteError(err)
+				fs.rollbackFailedCommitBatchLocked(batch)
+				return err
+			}
+		}
 	}
 
 	fs.dirtyMetaOps = 0
@@ -140,15 +635,48 @@ func (fs *FS) commitLocked() error {
 			fs.latchCommitBrokenLocked(err)
 			return fs.commitBrokenErr
 		}
-		fs.wbErr = err
-		fs.rollbackFailedCommitLocked()
+		fs.recordStickyWriteError(err)
+		fs.rollbackFailedCommitBatchLocked(batch)
 		return err
 	}
+
 	fs.activeTx = nil
+	fs.wbMu.Lock()
+	fs.flushingFiles = nil
+	fs.flushingAtomic.Store(0)
+	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
+	fs.wbMu.Unlock()
+
+	fs.metrics.CommitsTotal.Add(1)
+	if len(batch) > 0 {
+		fs.metrics.BatchBytesTotal.Add(batchBytes)
+		fs.metrics.BatchFilesTotal.Add(int64(len(batch)))
+	}
+	if fs.opts.EventLog != nil {
+		st := t.lastCommitStats
+		fs.opts.EventLog.LogSlowCommitIfExceeded(
+			trigger,
+			batchBytes,
+			len(batch),
+			st.iterations,
+			float64(st.totalNs)/1e6,
+			float64(st.convergeNs)/1e6,
+			float64(st.treeWriteNs)/1e6,
+			float64(st.preSbSyncNs)/1e6,
+			float64(st.sbWriteNs)/1e6,
+			float64(st.postSbSyncNs)/1e6,
+			st.dirtyNodes,
+			st.delayedRefs,
+		)
+	}
 	return nil
 }
 
 func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
+	return fs.flushDirtyFileLockedWithPrep(t, k, df, nil)
+}
+
+func (fs *FS) flushDirtyFileLockedWithPrep(t *tx, k inodeKey, df *dirtyFile, prep map[preparedSegKey]*preparedSegResult) error {
 	fsTree, err := t.tree(k.subvolID)
 	if err != nil {
 		return err
@@ -172,12 +700,16 @@ func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
 		}
 	}
 
-	for _, seg := range df.segs {
+	for si, seg := range df.segs {
 		algo := fs.defaultCompress
 		if df.hasCompressOverride {
 			algo = df.compressOverride
 		}
-		if err := t.writeInodeDataTx(k.subvolID, fsTree, k.ino, seg.data, seg.off, now, algo); err != nil {
+		var segPrep *preparedSegResult
+		if prep != nil {
+			segPrep = prep[preparedSegKey{key: k, segIdx: si}]
+		}
+		if err := t.writeInodeDataTxWithPrep(k.subvolID, fsTree, k.ino, seg.data, seg.off, now, algo, segPrep); err != nil {
 			return err
 		}
 	}
@@ -209,14 +741,35 @@ func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
 
 func (fs *FS) maybeAutoCommitLocked() error {
 	fs.lastDirtyTime = time.Now()
-	if fs.syncMode || fs.totalDirtyBytes >= fs.dirtyByteLimit || fs.dirtyMetaOps >= fs.dirtyMetaLimit {
-		return fs.commitLocked()
+	if fs.syncMode {
+		return fs.commitLockedWithTrigger(TriggerExplicitFlush)
+	}
+	if fs.dirtyMetaOps >= fs.opts.StagedMetaMaxOps ||
+		(fs.activeTx != nil && (len(fs.activeTx.dirtyNodes) >= fs.opts.StagedMetaMaxDirtyNodes || len(fs.activeTx.delayedRefs) >= fs.opts.StagedMetaMaxDelayedRefs)) {
+		if fs.effectiveAsyncWriteback() &&
+			fs.dirtyMetaOps < fs.opts.StagedMetaMaxOps*2 &&
+			(fs.activeTx == nil || (len(fs.activeTx.dirtyNodes) < fs.opts.StagedMetaMaxDirtyNodes*2 && len(fs.activeTx.delayedRefs) < fs.opts.StagedMetaMaxDelayedRefs*2)) {
+			fs.triggerBackgroundFlush(TriggerStagedMeta)
+			return nil
+		}
+		fs.metrics.RecordTrigger(TriggerStagedMeta)
+		return fs.commitLockedWithTrigger(TriggerStagedMeta)
+	}
+	dirtyBytes := uint64(fs.dirtyAtomic.Load())
+	if dirtyBytes >= fs.dirtyByteLimit {
+		if fs.effectiveAsyncWriteback() {
+			fs.triggerBackgroundFlush(TriggerThreshold)
+			return nil
+		}
+		fs.metrics.RecordTrigger(TriggerThreshold)
+		return fs.commitLockedWithTrigger(TriggerThreshold)
 	}
 	return nil
 }
 
 func (fs *FS) dropDirtyFileLocked(subvolID, ino uint64) {
 	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[k]; ok {
 		if fs.activeTx != nil && fs.activeTx.opUndo != nil {
 			if _, saved := fs.activeTx.opUndo.droppedDirtyFiles[k]; !saved {
@@ -229,20 +782,31 @@ func (fs *FS) dropDirtyFileLocked(subvolID, ino uint64) {
 			fs.totalDirtyBytes = 0
 		}
 		delete(fs.dirtyFiles, k)
+		fs.dirtyAtomic.Store(int64(fs.totalDirtyBytes))
+		fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0 || len(fs.flushingFiles) > 0)
 	}
+	fs.wbMu.Unlock()
 }
 
 func (fs *FS) getOrCreateDirtyFileLocked(subvolID, ino uint64, in InodeItem) *dirtyFile {
 	k := inodeKey{subvolID: subvolID, ino: ino}
-	if df, ok := fs.dirtyFiles[k]; ok {
-		return df
+	fs.wbMu.Lock()
+	df, ok := fs.dirtyFiles[k]
+	if !ok {
+		df = newDirtyFile(in)
+		fs.dirtyFiles[k] = df
 	}
-	df := newDirtyFile(in)
-	fs.dirtyFiles[k] = df
+	fs.wbMu.Unlock()
 	return df
 }
 
 func (fs *FS) addDirtyBytesLocked(delta int64) {
+	fs.wbMu.Lock()
+	fs.addDirtyBytesUnderWbLocked(delta)
+	fs.wbMu.Unlock()
+}
+
+func (fs *FS) addDirtyBytesUnderWbLocked(delta int64) {
 	if delta >= 0 {
 		fs.totalDirtyBytes += uint64(delta)
 	} else {
@@ -253,6 +817,8 @@ func (fs *FS) addDirtyBytesLocked(delta int64) {
 			fs.totalDirtyBytes = 0
 		}
 	}
+	fs.dirtyAtomic.Store(int64(fs.totalDirtyBytes))
+	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0 || len(fs.flushingFiles) > 0)
 }
 
 // CreateFile creates a new empty regular file at p (returns ErrExist if p already exists).
@@ -462,11 +1028,17 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 			}
 			t.commitOp()
 		}
-		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		fs.wbMu.Lock()
+		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
+		if !ok {
+			df = newDirtyFile(baseInode)
+			fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
+		}
 		if opts.NoCOW {
 			df.baseInode.Flags = baseInode.Flags
 		}
-		fs.addDirtyBytesLocked(df.truncate(0, now))
+		fs.addDirtyBytesUnderWbLocked(df.truncate(0, now))
+		fs.wbMu.Unlock()
 	} else {
 		t.beginOp()
 		ino, baseInode, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
@@ -485,12 +1057,18 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 		fs.dirtyMetaOps++
 	}
 	if len(data) > 0 {
-		df := fs.getOrCreateDirtyFileLocked(parent.subvolID, ino, baseInode)
+		fs.wbMu.Lock()
+		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
+		if !ok {
+			df = newDirtyFile(baseInode)
+			fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
+		}
 		if opts.HasCompress {
 			df.hasCompressOverride = true
 			df.compressOverride = opts.Compress
 		}
-		fs.addDirtyBytesLocked(df.write(0, data, now))
+		fs.addDirtyBytesUnderWbLocked(df.write(0, data, now))
+		fs.wbMu.Unlock()
 	}
 	return fs.maybeAutoCommitLocked()
 }
@@ -531,18 +1109,156 @@ func (fs *FS) WriteAtByIno(subvolID, ino uint64, data []byte, off int64) (int, e
 	return n, err
 }
 
-// WriteAtByInoReturnInfo writes data directly to (subvolID, ino) and returns updated FileInfo under one lock.
+// WriteAtByInoReturnInfo writes data directly to (subvolID, ino) and returns updated FileInfo.
+// In non-sync writeback mode, uses a lock-free-of-fs.mu double-buffered hot path under short wbMu
+// so writers (even to the exact same inode currently flushing!) never stall on disk SyncAll()
+// until the dirty+flushing backpressure high watermark is exceeded.
 func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []byte, off int64) (int, FileInfo, error) {
 	if off < 0 {
 		return 0, FileInfo{}, fmt.Errorf("btrfs: negative write offset %d", off)
 	}
+	if err := fs.getStickyWriteError(); err != nil {
+		return 0, FileInfo{}, err
+	}
+	if fs.readOnly {
+		return 0, FileInfo{}, ErrReadOnlyFS
+	}
+
+	// Double-buffered async/writeback hot path (no fs.mu.Lock() needed when inode is known!).
+	if !fs.syncMode && !fs.simpleQuotaEnabled {
+		asyncWb := fs.effectiveAsyncWriteback()
+		bpBytes := fs.opts.EffectiveBackpressureBytes()
+		if asyncWb &&
+			fs.dirtyAtomic.Load()+fs.flushingAtomic.Load() >= bpBytes &&
+			fs.dirtyAtomic.Load() >= int64(fs.dirtyByteLimit) {
+			fs.metrics.RecordTrigger(TriggerBackpressure)
+			fs.triggerBackgroundFlush(TriggerThreshold)
+			bpT0 := time.Now()
+			fs.commitMu.Lock()
+			if wait := time.Since(bpT0).Nanoseconds(); wait > 0 {
+				fs.metrics.FlushingWaitNs.Add(wait)
+			}
+			err := fs.getStickyWriteError()
+			if err == nil && fs.dirtyAtomic.Load() >= bpBytes {
+				err = fs.commitStagedAndDirtyUnderCommitMu(TriggerBackpressure)
+			}
+			fs.commitMu.Unlock()
+			if err != nil {
+				return 0, FileInfo{}, err
+			}
+		}
+
+		k := inodeKey{subvolID: subvolID, ino: ino}
+		wbT0 := time.Now()
+		fs.wbMu.Lock()
+		if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
+			fs.metrics.WbLockWaitNs.Add(wait)
+		}
+		df := fs.dirtyFiles[k]
+		if df == nil && fs.flushingFiles != nil {
+			if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+				// Double-buffering: inherit immutable in-flight flushing logical size/metadata!
+				df = newDirtyFile(flushing.liveInode())
+				fs.dirtyFiles[k] = df
+			}
+		}
+		if df != nil && df.hasBase {
+			if len(data) > 0 {
+				now := TimespecFromTime(time.Now().UTC())
+				delta := df.write(uint64(off), data, now)
+				fs.addDirtyBytesUnderWbLocked(delta)
+			}
+			live := df.liveInode()
+			needFlush := fs.totalDirtyBytes >= fs.dirtyByteLimit
+			fs.wbMu.Unlock()
+
+			if needFlush {
+				if asyncWb {
+					fs.triggerBackgroundFlush(TriggerThreshold)
+				} else if err := fs.FlushInternal(TriggerThreshold); err != nil {
+					return 0, FileInfo{}, err
+				}
+			}
+			return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+		}
+		fs.wbMu.Unlock()
+
+		// Cold inode miss: hold fs.mu.RLock across wbMu installation (strict fs.mu -> wbMu lock order)
+		// so no concurrent commitLocked() can run between reading committed inode.Size and creating dirtyFiles[k].
+		fs.mu.RLock()
+		if fs.commitBroken {
+			err := fs.commitBrokenErr
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, err
+		}
+		if ri, ok := fs.subvols[subvolID]; !ok {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		} else if ri.Flags&RootSubvolReadOnly != 0 {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+		}
+		in, err := fs.getInode(subvolID, ino)
+		if err != nil {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, err
+		}
+		if in.IsDir() {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, ErrIsDir
+		}
+		if in.Flags&InodeROVerity != 0 {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+		}
+		if len(data) == 0 {
+			fs.mu.RUnlock()
+			return 0, fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in}), nil
+		}
+
+		wbT1 := time.Now()
+		fs.wbMu.Lock()
+		if wait := time.Since(wbT1).Nanoseconds(); wait > 0 {
+			fs.metrics.WbLockWaitNs.Add(wait)
+		}
+		df = fs.dirtyFiles[k]
+		if df == nil {
+			if fs.flushingFiles != nil {
+				if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+					df = newDirtyFile(flushing.liveInode())
+				}
+			}
+			if df == nil {
+				df = newDirtyFile(in)
+			}
+			fs.dirtyFiles[k] = df
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		delta := df.write(uint64(off), data, now)
+		fs.addDirtyBytesUnderWbLocked(delta)
+		live := df.liveInode()
+		needFlush := fs.totalDirtyBytes >= fs.dirtyByteLimit
+		fs.wbMu.Unlock()
+		fs.mu.RUnlock()
+
+		if needFlush {
+			if asyncWb {
+				fs.triggerBackgroundFlush(TriggerThreshold)
+			} else if err := fs.FlushInternal(TriggerThreshold); err != nil {
+				return 0, FileInfo{}, err
+			}
+		}
+		return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+	}
+
+	// SyncMode or SimpleQuota path: full serialization under fs.mu.Lock().
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.commitBroken {
 		return 0, FileInfo{}, fs.commitBrokenErr
 	}
-	if fs.wbErr != nil {
-		return 0, FileInfo{}, fs.wbErr
+	if err := fs.getStickyWriteError(); err != nil {
+		return 0, FileInfo{}, err
 	}
 	if fs.readOnly {
 		return 0, FileInfo{}, ErrReadOnlyFS
@@ -551,23 +1267,6 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	} else if ri.Flags&RootSubvolReadOnly != 0 {
 		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
-	}
-	k := inodeKey{subvolID: subvolID, ino: ino}
-	if df, ok := fs.dirtyFiles[k]; ok && df.hasBase {
-		if len(data) > 0 {
-			if fs.simpleQuotaEnabled {
-				if err := fs.checkQuotaLimitLocked(subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
-					return 0, FileInfo{}, err
-				}
-			}
-			now := TimespecFromTime(time.Now().UTC())
-			fs.addDirtyBytesLocked(df.write(uint64(off), data, now))
-		}
-		live := df.liveInode()
-		if err := fs.maybeAutoCommitLocked(); err != nil {
-			return 0, FileInfo{}, err
-		}
-		return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
 	}
 	in, err := fs.getInode(subvolID, ino)
 	if err != nil {
@@ -601,9 +1300,17 @@ func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem,
 		}
 	}
 	now := TimespecFromTime(time.Now().UTC())
-	df := fs.getOrCreateDirtyFileLocked(subvolID, ino, curInode)
-	fs.addDirtyBytesLocked(df.write(off, data, now))
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
+	df, ok := fs.dirtyFiles[k]
+	if !ok {
+		df = newDirtyFile(curInode)
+		fs.dirtyFiles[k] = df
+	}
+	delta := df.write(off, data, now)
+	fs.addDirtyBytesUnderWbLocked(delta)
 	live := df.liveInode()
+	fs.wbMu.Unlock()
 	if err := fs.maybeAutoCommitLocked(); err != nil {
 		return InodeItem{}, err
 	}
@@ -632,7 +1339,91 @@ func (fs *FS) TruncateInSubvol(subvolID uint64, p string, size uint64) error {
 }
 
 // TruncateByIno resizes regular file (subvolID, ino) directly without path resolution.
+// Uses double-buffered wbMu fast path when !SyncMode so truncates never block on in-flight disk flushes.
 func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
+	if err := fs.getStickyWriteError(); err != nil {
+		return err
+	}
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	if !fs.syncMode {
+		k := inodeKey{subvolID: subvolID, ino: ino}
+		fs.wbMu.Lock()
+		df := fs.dirtyFiles[k]
+		if df == nil && fs.flushingFiles != nil {
+			if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+				if flushing.size == size {
+					fs.wbMu.Unlock()
+					return nil
+				}
+				df = newDirtyFile(flushing.liveInode())
+				fs.dirtyFiles[k] = df
+			}
+		}
+		if df != nil && df.hasBase {
+			now := TimespecFromTime(time.Now().UTC())
+			delta := df.truncate(size, now)
+			fs.addDirtyBytesUnderWbLocked(delta)
+			fs.wbMu.Unlock()
+			return nil
+		}
+		fs.wbMu.Unlock()
+
+		// Cold inode miss: hold fs.mu.RLock across wbMu installation (strict fs.mu -> wbMu lock order)
+		// to prevent concurrent commit/append races between reading inode.Size and installing dirtyFiles[k].
+		fs.mu.RLock()
+		if fs.commitBroken {
+			err := fs.commitBrokenErr
+			fs.mu.RUnlock()
+			return err
+		}
+		if ri, ok := fs.subvols[subvolID]; !ok {
+			fs.mu.RUnlock()
+			return fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		} else if ri.Flags&RootSubvolReadOnly != 0 {
+			fs.mu.RUnlock()
+			return fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+		}
+		in, err := fs.getInode(subvolID, ino)
+		if err != nil {
+			fs.mu.RUnlock()
+			return err
+		}
+		if in.IsDir() {
+			fs.mu.RUnlock()
+			return ErrIsDir
+		}
+		if in.Flags&InodeROVerity != 0 {
+			fs.mu.RUnlock()
+			return fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+		}
+
+		fs.wbMu.Lock()
+		df = fs.dirtyFiles[k]
+		if df == nil {
+			base := in
+			if fs.flushingFiles != nil {
+				if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+					base = flushing.liveInode()
+				}
+			}
+			if base.Size == size {
+				fs.wbMu.Unlock()
+				fs.mu.RUnlock()
+				return nil
+			}
+			df = newDirtyFile(base)
+			fs.dirtyFiles[k] = df
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		delta := df.truncate(size, now)
+		fs.addDirtyBytesUnderWbLocked(delta)
+		fs.wbMu.Unlock()
+		fs.mu.RUnlock()
+		return nil
+	}
+
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
@@ -661,8 +1452,16 @@ func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeIt
 		return nil
 	}
 	now := TimespecFromTime(time.Now().UTC())
-	df := fs.getOrCreateDirtyFileLocked(subvolID, ino, curInode)
-	fs.addDirtyBytesLocked(df.truncate(newSize, now))
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
+	df, ok := fs.dirtyFiles[k]
+	if !ok {
+		df = newDirtyFile(curInode)
+		fs.dirtyFiles[k] = df
+	}
+	delta := df.truncate(newSize, now)
+	fs.addDirtyBytesUnderWbLocked(delta)
+	fs.wbMu.Unlock()
 	return fs.maybeAutoCommitLocked()
 }
 
@@ -1028,10 +1827,12 @@ func (fs *FS) RenameKeepOrphan(oldPath, newPath string, keepReplacedOrphan bool)
 		return 0, 0, false, err
 	}
 	t.commitOp()
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvol, ino: srcIno}]; ok {
 		df.ctime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	if err := fs.maybeAutoCommitLocked(); err != nil {
 		return 0, 0, false, err
@@ -1174,10 +1975,12 @@ func (fs *FS) RenameInSubvol(subvolID uint64, oldPath, newPath string) error {
 		return err
 	}
 	t.commitOp()
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvol, ino: srcIno}]; ok {
 		df.ctime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }
@@ -1245,16 +2048,19 @@ func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
 		df.baseInode.ATime = in.ATime
 		if !mtime.IsZero() {
 			df.mtime = in.MTime
 			df.baseInode.MTime = in.MTime
+			df.hasExplicitMTime = true
 		}
 		df.ctime = in.CTime
 		df.baseInode.CTime = in.CTime
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }
@@ -1313,12 +2119,14 @@ func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) error {
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
 		df.baseInode.Mode = in.Mode
 		df.ctime = in.CTime
 		df.baseInode.CTime = in.CTime
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }
@@ -1919,36 +2727,90 @@ func (t *tx) destroyInodeItemsTx(subvolID uint64, ct *cowTree, childIno uint64) 
 	return nil
 }
 
+func (t *tx) getMaxExtentEndTx(ct *cowTree, ino uint64) (uint64, bool, error) {
+	last, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: math.MaxUint64})
+	if err != nil {
+		return 0, false, err
+	}
+	if !ok || last.Key.ObjectID != ino || last.Key.Type != ExtentDataKey {
+		return 0, false, nil
+	}
+	fe, err := ParseFileExtent(last.Key.Offset, last.Data)
+	if err != nil {
+		return 0, false, err
+	}
+	if fe.Type == FileExtentInline {
+		return fe.RamBytes, true, nil
+	}
+	return fe.FileOffset + fe.NumBytes, true, nil
+}
+
+func (t *tx) tryGetInlineExtentTx(ct *cowTree, ino uint64) (*FileExtent, bool, error) {
+	item, found, err := ct.Get(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0})
+	if err != nil || !found {
+		return nil, false, err
+	}
+	fe, err := ParseFileExtent(0, item.Data)
+	if err != nil {
+		return nil, false, err
+	}
+	if fe.Type == FileExtentInline {
+		return &fe, true, nil
+	}
+	return nil, false, nil
+}
+
 // overlappingExtentsTx returns only EXTENT_DATA items overlapping [start, end) in O(log N + K).
 func (t *tx) overlappingExtentsTx(ct *cowTree, ino, start, end uint64) ([]FileExtent, error) {
+	t0 := time.Now()
 	var list []FileExtent
+	var scanned int64
 	if prev, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: start}); err != nil {
 		return nil, err
 	} else if ok && prev.Key.ObjectID == ino && prev.Key.Type == ExtentDataKey {
+		scanned++
 		fe, err := ParseFileExtent(prev.Key.Offset, prev.Data)
 		if err != nil {
 			return nil, err
 		}
-		if fe.FileOffset+fe.NumBytes > start {
+		feEnd := fe.FileOffset + fe.NumBytes
+		if fe.Type == FileExtentInline {
+			feEnd = fe.RamBytes
+		}
+		if feEnd > start && fe.FileOffset < end {
 			list = append(list, fe)
 		}
 	}
-	scanStart := start + 1
-	if len(list) == 0 {
-		scanStart = start
-	}
-	if end > scanStart {
-		minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
-		maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: end - 1}
-		if err := ct.ScanRange(minKey, maxKey, func(item LeafItem) error {
-			fe, err := ParseFileExtent(item.Key.Offset, item.Data)
-			if err != nil {
-				return err
+	if start < math.MaxUint64 {
+		scanStart := start + 1
+		if len(list) == 0 {
+			scanStart = start
+		}
+		scanEnd := end - 1
+		if end == math.MaxUint64 {
+			scanEnd = math.MaxUint64
+		}
+		if end > scanStart && scanEnd >= scanStart {
+			minKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanStart}
+			maxKey := DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: scanEnd}
+			if err := ct.ScanRange(minKey, maxKey, func(item LeafItem) error {
+				scanned++
+				fe, err := ParseFileExtent(item.Key.Offset, item.Data)
+				if err != nil {
+					return err
+				}
+				list = append(list, fe)
+				return nil
+			}); err != nil {
+				return nil, err
 			}
-			list = append(list, fe)
-			return nil
-		}); err != nil {
-			return nil, err
+		}
+	}
+	if t.fs.metrics != nil {
+		t.fs.metrics.ListExtentsNs.Add(time.Since(t0).Nanoseconds())
+		t.fs.metrics.ListExtentsCalls.Add(1)
+		if scanned > 0 {
+			t.fs.metrics.ListExtentsItemsScanned.Add(scanned)
 		}
 	}
 	return list, nil
@@ -2102,11 +2964,16 @@ func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, 
 }
 
 func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec, compressAlgo uint8) error {
+	return t.writeInodeDataTxWithPrep(subvolID, ct, ino, data, off, now, compressAlgo, nil)
+}
+
+func (t *tx) writeInodeDataTxWithPrep(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec, compressAlgo uint8, segPrep *preparedSegResult) error {
 	inode, err := t.getInodeTx(ct, ino)
 	if err != nil {
 		return err
 	}
-	newSize := max(inode.Size, off+uint64(len(data)))
+	oldSize := inode.Size
+	newSize := max(oldSize, off+uint64(len(data)))
 	maxInline := t.fs.maxInlineSize()
 	sectorSize := uint64(t.fs.sb.SectorSize)
 
@@ -2116,64 +2983,61 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	}
 	noCOW := (inode.Flags & InodeNoDataCow) != 0
 
-	var firstExt *FileExtent
-	if item0, found0, err := ct.Get(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}); err != nil {
+	maxExistingEnd, hasAnyExtent, err := t.getMaxExtentEndTx(ct, ino)
+	if err != nil {
 		return err
-	} else if found0 {
-		fe0, err := ParseFileExtent(0, item0.Data)
+	}
+	var firstExt *FileExtent
+	if hasAnyExtent {
+		fe0, isInline, err := t.tryGetInlineExtentTx(ct, ino)
 		if err != nil {
 			return err
 		}
-		firstExt = &fe0
+		if isInline {
+			firstExt = fe0
+		}
 	}
 
 	// Inline fast path: fits in maxInline AND file has no regular/sparse extents (skip inline for NOCOW files).
-	if !noCOW && newSize <= maxInline {
-		hasAnyExtent := firstExt != nil
-		if !hasAnyExtent {
-			if last, ok, err := ct.SearchLower(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: math.MaxUint64}); err != nil {
-				return err
-			} else if ok && last.Key.ObjectID == ino && last.Key.Type == ExtentDataKey {
-				hasAnyExtent = true
-			}
-		}
-		if !hasAnyExtent || (firstExt != nil && firstExt.Type == FileExtentInline) {
-			buf := make([]byte, newSize)
-			if firstExt != nil {
-				plain := firstExt.InlineData
-				if firstExt.Compression != CompressNone {
-					plain, err = DecompressExtent(firstExt.Compression, firstExt.InlineData, int(firstExt.RamBytes), int(sectorSize))
-					if err != nil {
-						return err
-					}
+	if !noCOW && newSize <= maxInline && (!hasAnyExtent || firstExt != nil) {
+		buf := make([]byte, newSize)
+		if firstExt != nil {
+			plain := firstExt.InlineData
+			if firstExt.Compression != CompressNone {
+				plain, err = DecompressExtent(firstExt.Compression, firstExt.InlineData, int(firstExt.RamBytes), int(sectorSize))
+				if err != nil {
+					return err
 				}
-				copy(buf, plain)
 			}
-			copy(buf[off:], data)
-			inlineFE := FileExtent{
-				FileOffset:  0,
-				Generation:  t.gen,
-				RamBytes:    newSize,
-				Compression: CompressNone,
-				Type:        FileExtentInline,
-				InlineData:  buf,
-			}
-			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
-				return err
-			}
-			inode.Size = newSize
-			inode.NBytes = newSize
-			inode.TransID = t.gen
-			inode.Sequence++
-			inode.MTime = now
-			inode.CTime = now
-			return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+			copy(buf, plain)
 		}
+		copy(buf[off:], data)
+		inlineFE := FileExtent{
+			FileOffset:  0,
+			Generation:  t.gen,
+			RamBytes:    newSize,
+			Compression: CompressNone,
+			Type:        FileExtentInline,
+			InlineData:  buf,
+		}
+		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
+			return err
+		}
+		inode.Size = newSize
+		inode.NBytes = newSize
+		inode.TransID = t.gen
+		inode.Sequence++
+		inode.MTime = now
+		inode.CTime = now
+		return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
 	}
 
 	if firstExt != nil && firstExt.Type == FileExtentInline {
 		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, &inode); err != nil {
 			return err
+		}
+		if sectorSize > maxExistingEnd {
+			maxExistingEnd = sectorSize
 		}
 	}
 
@@ -2181,9 +3045,17 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	winEnd := alignUp(off+uint64(len(data)), sectorSize)
 	winLen := winEnd - winStart
 
-	exts, err := t.overlappingExtentsTx(ct, ino, winStart, winEnd)
-	if err != nil {
-		return err
+	var exts []FileExtent
+	if winStart >= maxExistingEnd {
+		// Sequential append fast path: guaranteed zero overlapping extents -> O(1) skip!
+		if t.fs.metrics != nil {
+			t.fs.metrics.AppendFastPathHits.Add(1)
+		}
+	} else {
+		exts, err = t.overlappingExtentsTx(ct, ino, winStart, winEnd)
+		if err != nil {
+			return err
+		}
 	}
 
 	var winBuf []byte
@@ -2343,72 +3215,25 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 		}
 	}
 
-	// Allocate new data extents: 128 KiB compressed chunks when compressAlgo != CompressNone,
-	// or up to 4 MiB uncompressed extents otherwise.
+	// Allocate new data extents:
+	// - Uncompressed: up to maxDataExtent (8 MiB) extents with parallel sector checksums.
+	// - Compressed: 4 KiB entropy/match micro-probe + multi-core parallel compression & csum calculation;
+	//   consecutive incompressible 128 KiB chunks coalesce back into single up-to-8 MiB uncompressed extents!
 	withCsum := (inode.Flags & InodeNoDataSum) == 0
-	step := maxDataExtent
-	if compressAlgo != CompressNone {
-		step = MaxCompressedExtentSize
+	var activePrep *preparedSegResult
+	if segPrep != nil && winStart == off && uint64(len(data)) == winLen && segPrep.algo == compressAlgo && segPrep.withCsum == withCsum {
+		activePrep = segPrep
 	}
-	for pos := uint64(0); pos < winLen; pos += step {
-		chunkLen := min(step, winLen-pos)
-		fileOff := winStart + pos
-		chunk := winBuf[pos : pos+chunkLen]
-
-		if compressAlgo != CompressNone {
-			compBytes, compressed, err := CompressExtent(compressAlgo, chunk, int(sectorSize))
-			if err != nil {
-				return err
-			}
-			if compressed {
-				diskLen := alignUp(uint64(len(compBytes)), sectorSize)
-				addr, err := t.allocDataExtent(compBytes, subvolID, ino, fileOff, withCsum)
-				if err != nil {
-					return err
-				}
-				t.usedCompressMask |= 1 << compressAlgo
-				fe := FileExtent{
-					FileOffset:   fileOff,
-					Generation:   t.gen,
-					RamBytes:     chunkLen,
-					Compression:  compressAlgo,
-					Type:         FileExtentReg,
-					DiskBytenr:   addr,
-					DiskNumBytes: diskLen,
-					Offset:       0,
-					NumBytes:     chunkLen,
-				}
-				if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: fileOff}, MarshalFileExtent(fe)); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-
-		addr, err := t.allocDataExtent(chunk, subvolID, ino, fileOff, withCsum)
-		if err != nil {
-			return err
-		}
-		fe := FileExtent{
-			FileOffset:   fileOff,
-			Generation:   t.gen,
-			RamBytes:     chunkLen,
-			Compression:  CompressNone,
-			Type:         FileExtentReg,
-			DiskBytenr:   addr,
-			DiskNumBytes: chunkLen,
-			Offset:       0,
-			NumBytes:     chunkLen,
-		}
-		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: fileOff}, MarshalFileExtent(fe)); err != nil {
-			return err
-		}
+	if err := t.emitRegularExtentsTxWithPrep(subvolID, ct, ino, winBuf, winStart, withCsum, compressAlgo, activePrep); err != nil {
+		return err
 	}
 	nbytes += winLen
 
 	inode.Size = newSize
-	if err := t.ensureExplicitHolesIfNeededTx(ct, ino, inode.Size); err != nil {
-		return err
+	if inode.Size > oldSize {
+		if err := t.ensureExplicitHolesForRangeTx(ct, ino, oldSize, inode.Size); err != nil {
+			return err
+		}
 	}
 	inode.NBytes = nbytes
 	inode.TransID = t.gen
@@ -2416,6 +3241,195 @@ func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []b
 	inode.MTime = now
 	inode.CTime = now
 	return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+}
+
+type preparedCompChunk struct {
+	isCompressed     bool
+	heuristicSkipped bool
+	compressFailed   bool
+	diskData         []byte
+	csums            []byte
+	fileOff          uint64
+	bufOff           int
+	uncompLen        int
+}
+
+func (t *tx) emitRegularExtentsTx(
+	subvolID uint64,
+	ct *cowTree,
+	ino uint64,
+	winBuf []byte,
+	winStart uint64,
+	withCsum bool,
+	compressAlgo uint8,
+) error {
+	return t.emitRegularExtentsTxWithPrep(subvolID, ct, ino, winBuf, winStart, withCsum, compressAlgo, nil)
+}
+
+func (t *tx) emitRegularExtentsTxWithPrep(
+	subvolID uint64,
+	ct *cowTree,
+	ino uint64,
+	winBuf []byte,
+	winStart uint64,
+	withCsum bool,
+	compressAlgo uint8,
+	segPrep *preparedSegResult,
+) error {
+	winLen := uint64(len(winBuf))
+	if winLen == 0 {
+		return nil
+	}
+	sectorSize := uint64(t.fs.sb.SectorSize)
+	csumSz, _ := CsumSize(t.fs.sb.CsumType)
+	maxExt := t.fs.opts.MaxDataExtentBytes
+	if maxExt == 0 {
+		maxExt = maxDataExtent
+	}
+	if sectorSize > 0 {
+		maxExt = (maxExt / sectorSize) * sectorSize
+		if maxExt < sectorSize {
+			maxExt = sectorSize
+		}
+	}
+
+	slicePrecomputedCsums := func(byteOff, byteLen uint64) []byte {
+		if segPrep == nil || len(segPrep.uncompCsums) == 0 || csumSz <= 0 || sectorSize == 0 {
+			return nil
+		}
+		secStart := int(byteOff / sectorSize)
+		secCount := int(byteLen / sectorSize)
+		lo := secStart * csumSz
+		hi := (secStart + secCount) * csumSz
+		if lo < 0 || hi > len(segPrep.uncompCsums) {
+			return nil
+		}
+		return segPrep.uncompCsums[lo:hi]
+	}
+
+	if compressAlgo == CompressNone {
+		for pos := uint64(0); pos < winLen; pos += maxExt {
+			chunkLen := min(maxExt, winLen-pos)
+			fileOff := winStart + pos
+			chunk := winBuf[pos : pos+chunkLen]
+			addr, err := t.allocDataExtentPrecomputed(chunk, slicePrecomputedCsums(pos, chunkLen), subvolID, ino, fileOff, withCsum)
+			if err != nil {
+				return err
+			}
+			fe := FileExtent{
+				FileOffset:   fileOff,
+				Generation:   t.gen,
+				RamBytes:     chunkLen,
+				Compression:  CompressNone,
+				Type:         FileExtentReg,
+				DiskBytenr:   addr,
+				DiskNumBytes: chunkLen,
+				Offset:       0,
+				NumBytes:     chunkLen,
+			}
+			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: fileOff}, MarshalFileExtent(fe)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	var chunks []preparedCompChunk
+	var err error
+	if segPrep != nil && len(segPrep.compChunks) > 0 {
+		chunks = segPrep.compChunks
+	} else {
+		chunks, err = prepareCompressedChunksParallel(winBuf, winStart, sectorSize, t.fs.sb.CsumType, withCsum, compressAlgo, t.fs.metrics)
+		if err != nil {
+			return err
+		}
+	}
+	numChunks := len(chunks)
+
+	maxExtInt := int(min(maxExt, uint64(math.MaxInt32)))
+	idx := 0
+	for idx < numChunks {
+		if !chunks[idx].isCompressed {
+			// Coalesce consecutive incompressible chunks back into a single large uncompressed extent (up to 8 MiB)!
+			runStartOff := chunks[idx].bufOff
+			runFileOff := chunks[idx].fileOff
+			runLen := chunks[idx].uncompLen
+			nextIdx := idx + 1
+			for nextIdx < numChunks && !chunks[nextIdx].isCompressed && runLen+chunks[nextIdx].uncompLen <= maxExtInt {
+				runLen += chunks[nextIdx].uncompLen
+				nextIdx++
+			}
+			addr, err := t.allocDataExtentPrecomputed(winBuf[runStartOff:runStartOff+runLen], slicePrecomputedCsums(uint64(runStartOff), uint64(runLen)), subvolID, ino, runFileOff, withCsum)
+			if err != nil {
+				return err
+			}
+			fe := FileExtent{
+				FileOffset:   runFileOff,
+				Generation:   t.gen,
+				RamBytes:     uint64(runLen),
+				Compression:  CompressNone,
+				Type:         FileExtentReg,
+				DiskBytenr:   addr,
+				DiskNumBytes: uint64(runLen),
+				Offset:       0,
+				NumBytes:     uint64(runLen),
+			}
+			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: runFileOff}, MarshalFileExtent(fe)); err != nil {
+				return err
+			}
+			idx = nextIdx
+			continue
+		}
+
+		c := &chunks[idx]
+		addr, err := t.registerPreparedDataExtent(c.diskData, compressAlgo, c.csums, subvolID, ino, c.fileOff)
+		if err != nil {
+			return err
+		}
+		fe := FileExtent{
+			FileOffset:   c.fileOff,
+			Generation:   t.gen,
+			RamBytes:     uint64(c.uncompLen),
+			Compression:  compressAlgo,
+			Type:         FileExtentReg,
+			DiskBytenr:   addr,
+			DiskNumBytes: uint64(len(c.diskData)),
+			Offset:       0,
+			NumBytes:     uint64(c.uncompLen),
+		}
+		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: c.fileOff}, MarshalFileExtent(fe)); err != nil {
+			return err
+		}
+		idx++
+	}
+	return nil
+}
+
+func extentNBytesContribution(fe FileExtent) uint64 {
+	switch fe.Type {
+	case FileExtentInline:
+		return fe.RamBytes
+	case FileExtentReg:
+		if fe.DiskBytenr != 0 {
+			return fe.NumBytes
+		}
+		return 0
+	case FileExtentPrealloc:
+		return fe.NumBytes
+	default:
+		return 0
+	}
+}
+
+func applyNBytesDelta(cur uint64, delta int64) uint64 {
+	if delta >= 0 {
+		return cur + uint64(delta)
+	}
+	sub := uint64(-delta)
+	if cur <= sub {
+		return 0
+	}
+	return cur - sub
 }
 
 func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize uint64, now Timespec) error {
@@ -2428,13 +3442,14 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 		return nil
 	}
 	sectorSize := uint64(t.fs.sb.SectorSize)
-	exts, err := t.listInodeExtentsTx(ct, ino)
-	if err != nil {
-		return err
-	}
+	curNBytes := inode.NBytes
 
 	if newSize == 0 {
-		for _, fe := range exts {
+		allExts, err := t.listInodeExtentsTx(ct, ino)
+		if err != nil {
+			return err
+		}
+		for _, fe := range allExts {
 			if _, err := ct.Delete(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: fe.FileOffset}); err != nil {
 				return err
 			}
@@ -2452,11 +3467,13 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 	}
 
 	// Inline-extent fast path for shrink or small grow.
-	if len(exts) == 1 && exts[0].Type == FileExtentInline {
+	if inlineFE, isInline, err := t.tryGetInlineExtentTx(ct, ino); err != nil {
+		return err
+	} else if isInline {
 		if newSize <= t.fs.maxInlineSize() {
-			plain := exts[0].InlineData
-			if exts[0].Compression != CompressNone {
-				plain, err = DecompressExtent(exts[0].Compression, exts[0].InlineData, int(exts[0].RamBytes), int(sectorSize))
+			plain := inlineFE.InlineData
+			if inlineFE.Compression != CompressNone {
+				plain, err = DecompressExtent(inlineFE.Compression, inlineFE.InlineData, int(inlineFE.RamBytes), int(sectorSize))
 				if err != nil {
 					return err
 				}
@@ -2486,35 +3503,35 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, &inode); err != nil {
 			return err
 		}
-		exts, err = t.listInodeExtentsTx(ct, ino)
-		if err != nil {
+		curNBytes = inode.NBytes
+		if err := ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
 			return err
 		}
 	}
 
 	if newSize < oldSize {
 		keepEnd := alignUp(newSize, sectorSize)
-		// If newSize falls mid-sector, zero the trailing bytes [newSize, keepEnd) via COW write
-		// so a subsequent grow never exposes stale pre-truncate data.
 		if newSize%sectorSize != 0 {
 			zeros := make([]byte, keepEnd-newSize)
 			if err := t.writeInodeDataTx(subvolID, ct, ino, zeros, newSize, now, CompressNone); err != nil {
-				return err
-			}
-			exts, err = t.listInodeExtentsTx(ct, ino)
-			if err != nil {
 				return err
 			}
 			inode, err = t.getInodeTx(ct, ino)
 			if err != nil {
 				return err
 			}
+			curNBytes = inode.NBytes
 		}
 
-		for _, fe := range exts {
+		tailExts, err := t.overlappingExtentsTx(ct, ino, keepEnd, math.MaxUint64)
+		if err != nil {
+			return err
+		}
+		for _, fe := range tailExts {
 			extStart := fe.FileOffset
 			extEnd := fe.FileOffset + fe.NumBytes
 			isReal := (fe.Type == FileExtentReg || fe.Type == FileExtentPrealloc) && fe.DiskBytenr != 0
+			oldContrib := extentNBytesContribution(fe)
 			if extStart >= keepEnd {
 				if _, err := ct.Delete(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: extStart}); err != nil {
 					return err
@@ -2522,6 +3539,7 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 				if isReal {
 					t.queueDataFree(fe.DiskBytenr, fe.DiskNumBytes, subvolID, ino, extStart-fe.Offset)
 				}
+				curNBytes = applyNBytesDelta(curNBytes, -int64(oldContrib))
 			} else if extEnd > keepEnd {
 				trimmed := fe
 				trimmed.Generation = t.gen
@@ -2532,24 +3550,81 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 				if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: extStart}, MarshalFileExtent(trimmed)); err != nil {
 					return err
 				}
+				curNBytes = applyNBytesDelta(curNBytes, int64(extentNBytesContribution(trimmed))-int64(oldContrib))
 			}
 		}
 	}
 
 	inode.Size = newSize
-	if err := t.ensureExplicitHolesIfNeededTx(ct, ino, inode.Size); err != nil {
-		return err
+	if inode.Size > oldSize {
+		if err := t.ensureExplicitHolesForRangeTx(ct, ino, oldSize, inode.Size); err != nil {
+			return err
+		}
 	}
-	nbytes, err := t.computeInodeNBytesTx(ct, ino)
-	if err != nil {
-		return err
-	}
-	inode.NBytes = nbytes
+	inode.NBytes = curNBytes
 	inode.TransID = t.gen
 	inode.Sequence++
 	inode.MTime = now
 	inode.CTime = now
 	return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+}
+
+// ensureExplicitHolesForRangeTx fills gaps ONLY in [alignUp(oldSize), alignUp(fileSize)) using local
+// O(log N + K) extent scanning when INCOMPAT_NO_HOLES is NOT set (eliminating O(N^2) full-file scans).
+func (t *tx) ensureExplicitHolesForRangeTx(ct *cowTree, ino uint64, oldSize, fileSize uint64) error {
+	if (t.fs.sb.IncompatFlags&IncompatNoHoles) != 0 || fileSize <= oldSize {
+		return nil
+	}
+	sectorSize := uint64(t.fs.sb.SectorSize)
+	targetEnd := alignUp(fileSize, sectorSize)
+	if _, isInline, err := t.tryGetInlineExtentTx(ct, ino); err != nil || isInline {
+		return err
+	}
+	checkStart := alignUp(oldSize, sectorSize)
+	if checkStart >= targetEnd {
+		return nil
+	}
+	exts, err := t.overlappingExtentsTx(ct, ino, checkStart, targetEnd)
+	if err != nil {
+		return err
+	}
+	cur := checkStart
+	for _, fe := range exts {
+		if fe.FileOffset > cur {
+			gap := fe.FileOffset - cur
+			hole := FileExtent{
+				FileOffset:  cur,
+				Generation:  t.gen,
+				RamBytes:    gap,
+				Compression: CompressNone,
+				Type:        FileExtentReg,
+				DiskBytenr:  0,
+				NumBytes:    gap,
+			}
+			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: cur}, MarshalFileExtent(hole)); err != nil {
+				return err
+			}
+		}
+		if end := fe.FileOffset + fe.NumBytes; end > cur {
+			cur = end
+		}
+	}
+	if cur < targetEnd {
+		gap := targetEnd - cur
+		hole := FileExtent{
+			FileOffset:  cur,
+			Generation:  t.gen,
+			RamBytes:    gap,
+			Compression: CompressNone,
+			Type:        FileExtentReg,
+			DiskBytenr:  0,
+			NumBytes:    gap,
+		}
+		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: cur}, MarshalFileExtent(hole)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureExplicitHolesIfNeededTx fills gaps in [0, alignUp(size, sectorSize)) with explicit DiskBytenr=0

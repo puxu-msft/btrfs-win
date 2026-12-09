@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"sync"
 )
 
 // CheckOptions configures an offline deep filesystem check and optional safe in-place repair.
@@ -992,6 +994,14 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	sort.Slice(sortedDataExts, func(i, j int) bool { return sortedDataExts[i].diskBytenr < sortedDataExts[j].diskBytenr })
 
 	csumRoot := fs.liveCsumRootLocked()
+	// Reusable chunk buffer for batched sequential reads (up to 4 MiB) to avoid per-sector ReadAt syscalls & heap allocs.
+	const maxCheckChunkBytes uint64 = 4 * 1024 * 1024
+	var checkReadBuf []byte
+	checkWorkers := runtime.GOMAXPROCS(0)
+	if checkWorkers > 8 {
+		checkWorkers = 8
+	}
+
 	for _, de := range sortedDataExts {
 		rep.CsumExtentsChecked++
 		numSectors := int((de.diskLen + sectorSize - 1) / sectorSize)
@@ -1022,47 +1032,166 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 		}
 
 		for _, seg := range segs {
-			for off := uint64(0); off < seg.Length; off += sectorSize {
-				secIdx := int((seg.BufOff + off) / sectorSize)
-				sLen := min(sectorSize, seg.Length-off)
-				wantSum := expectedCsums[secIdx*csumSz : (secIdx+1)*csumSz]
-				var goodData []byte
-				var badTargets []PhysTarget
+			chunkMax := (maxCheckChunkBytes / sectorSize) * sectorSize
+			if chunkMax < sectorSize {
+				chunkMax = sectorSize
+			}
+			for chunkOff := uint64(0); chunkOff < seg.Length; chunkOff += chunkMax {
+				chunkLen := min(chunkMax, seg.Length-chunkOff)
+				chunkSectors := int((chunkLen + sectorSize - 1) / sectorSize)
+				baseSecIdx := int((seg.BufOff + chunkOff) / sectorSize)
 
-				for _, tgt := range seg.Targets {
-					rep.DataSectorsChecked++
+				// Fast single-replica path (99% of SINGLE data chunks): one contiguous ReadAt + parallel sector verify.
+				if len(seg.Targets) == 1 {
+					tgt := seg.Targets[0]
+					rep.DataSectorsChecked += chunkSectors
 					dev, derr := fs.devices.Get(tgt.DevID)
 					if derr != nil {
-						badTargets = append(badTargets, tgt)
+						for s := 0; s < chunkSectors; s++ {
+							off := chunkOff + uint64(s)*sectorSize
+							rep.addIssue("csum", fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off)), false)
+						}
 						continue
 					}
-					buf := make([]byte, sLen)
-					if _, rerr := dev.ReadAt(buf, tgt.Offset+int64(off)); rerr != nil {
-						badTargets = append(badTargets, tgt)
+					if uint64(len(checkReadBuf)) < chunkLen {
+						checkReadBuf = make([]byte, chunkLen)
+					}
+					buf := checkReadBuf[:chunkLen]
+					if _, rerr := dev.ReadAt(buf, tgt.Offset+int64(chunkOff)); rerr != nil {
+						// Fall back to per-sector reads so a single bad sector doesn't taint healthy neighbors.
+						for s := 0; s < chunkSectors; s++ {
+							off := chunkOff + uint64(s)*sectorSize
+							sLen := min(sectorSize, seg.Length-off)
+							sBuf := buf[uint64(s)*sectorSize : uint64(s)*sectorSize+sLen]
+							wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+							if _, srerr := dev.ReadAt(sBuf, tgt.Offset+int64(off)); srerr != nil {
+								rep.addIssue("csum", fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off)), false)
+								continue
+							}
+							gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, sBuf)
+							if herr != nil || !bytes.Equal(gotSum[:gotLen], wantSum) {
+								rep.addIssue("csum", fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off)), false)
+							}
+						}
 						continue
 					}
-					gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, buf)
-					if herr != nil || !bytes.Equal(gotSum[:gotLen], wantSum) {
-						badTargets = append(badTargets, tgt)
-						continue
-					}
-					if goodData == nil {
-						goodData = buf
-					}
-				}
 
-				for _, bt := range badTargets {
-					msg := fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, bt.DevID, bt.Offset+int64(off))
-					repaired := false
-					if goodData != nil && opts.Repair {
-						if dev, derr := fs.devices.Get(bt.DevID); derr == nil && !dev.ReadOnly() {
-							if _, werr := dev.WriteAt(goodData, bt.Offset+int64(off)); werr == nil {
-								repaired = true
-								healedDevs[bt.DevID] = struct{}{}
+					badMask := make([]bool, chunkSectors)
+					if chunkSectors >= 64 && checkWorkers > 1 {
+						wCount := checkWorkers
+						if chunkSectors/32 < wCount {
+							wCount = max(1, chunkSectors/32)
+						}
+						perW := (chunkSectors + wCount - 1) / wCount
+						var wg sync.WaitGroup
+						for w := 0; w < wCount; w++ {
+							sStart := w * perW
+							if sStart >= chunkSectors {
+								break
+							}
+							sEnd := min(chunkSectors, sStart+perW)
+							wg.Add(1)
+							go func(start, end int) {
+								defer wg.Done()
+								for s := start; s < end; s++ {
+									relOff := uint64(s) * sectorSize
+									sLen := min(sectorSize, chunkLen-relOff)
+									wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+									gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, buf[relOff:relOff+sLen])
+									if herr != nil || !bytes.Equal(gotSum[:gotLen], wantSum) {
+										badMask[s] = true
+									}
+								}
+							}(sStart, sEnd)
+						}
+						wg.Wait()
+					} else {
+						for s := 0; s < chunkSectors; s++ {
+							relOff := uint64(s) * sectorSize
+							sLen := min(sectorSize, chunkLen-relOff)
+							wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+							gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, buf[relOff:relOff+sLen])
+							if herr != nil || !bytes.Equal(gotSum[:gotLen], wantSum) {
+								badMask[s] = true
 							}
 						}
 					}
-					rep.addIssue("csum", msg, repaired)
+					for s := 0; s < chunkSectors; s++ {
+						if badMask[s] {
+							off := chunkOff + uint64(s)*sectorSize
+							rep.addIssue("csum", fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off)), false)
+						}
+					}
+					continue
+				}
+
+				// Multi-replica path (DUP / RAID1 / RAID1C3 / RAID1C4 / RAID10): batch read each replica and heal any bad sector.
+				replicaBufs := make([][]byte, len(seg.Targets))
+				replicaOK := make([][]bool, len(seg.Targets))
+				for ti, tgt := range seg.Targets {
+					rep.DataSectorsChecked += chunkSectors
+					replicaOK[ti] = make([]bool, chunkSectors)
+					dev, derr := fs.devices.Get(tgt.DevID)
+					if derr != nil {
+						continue
+					}
+					rbuf := make([]byte, chunkLen)
+					if _, rerr := dev.ReadAt(rbuf, tgt.Offset+int64(chunkOff)); rerr != nil {
+						for s := 0; s < chunkSectors; s++ {
+							off := chunkOff + uint64(s)*sectorSize
+							sLen := min(sectorSize, seg.Length-off)
+							sBuf := rbuf[uint64(s)*sectorSize : uint64(s)*sectorSize+sLen]
+							if _, srerr := dev.ReadAt(sBuf, tgt.Offset+int64(off)); srerr != nil {
+								continue
+							}
+							wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+							gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, sBuf)
+							if herr == nil && bytes.Equal(gotSum[:gotLen], wantSum) {
+								replicaOK[ti][s] = true
+							}
+						}
+						replicaBufs[ti] = rbuf
+						continue
+					}
+					replicaBufs[ti] = rbuf
+					for s := 0; s < chunkSectors; s++ {
+						relOff := uint64(s) * sectorSize
+						sLen := min(sectorSize, chunkLen-relOff)
+						wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+						gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, rbuf[relOff:relOff+sLen])
+						if herr == nil && bytes.Equal(gotSum[:gotLen], wantSum) {
+							replicaOK[ti][s] = true
+						}
+					}
+				}
+
+				for s := 0; s < chunkSectors; s++ {
+					off := chunkOff + uint64(s)*sectorSize
+					relOff := uint64(s) * sectorSize
+					sLen := min(sectorSize, chunkLen-relOff)
+					var goodData []byte
+					for ti := range seg.Targets {
+						if replicaOK[ti][s] {
+							goodData = replicaBufs[ti][relOff : relOff+sLen]
+							break
+						}
+					}
+					for ti, tgt := range seg.Targets {
+						if replicaOK[ti][s] {
+							continue
+						}
+						msg := fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off))
+						repaired := false
+						if goodData != nil && opts.Repair {
+							if dev, derr := fs.devices.Get(tgt.DevID); derr == nil && !dev.ReadOnly() {
+								if _, werr := dev.WriteAt(goodData, tgt.Offset+int64(off)); werr == nil {
+									repaired = true
+									healedDevs[tgt.DevID] = struct{}{}
+								}
+							}
+						}
+						rep.addIssue("csum", msg, repaired)
+					}
 				}
 			}
 		}

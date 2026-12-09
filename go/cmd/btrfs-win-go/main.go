@@ -21,7 +21,6 @@ import (
 	"github.com/puxu/btrfs-win/go/pkg/defender"
 	"github.com/puxu/btrfs-win/go/pkg/vhdx"
 	"github.com/puxu/btrfs-win/go/pkg/webui"
-	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
 func main() {
@@ -90,6 +89,8 @@ func main() {
 		err = cmdUI(args)
 	case "mount":
 		err = cmdMount(args)
+	case "upgrade":
+		err = cmdUpgrade(args)
 	default:
 		usage()
 		os.Exit(2)
@@ -137,7 +138,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
@@ -1509,185 +1511,4 @@ func cmdUI(args []string) error {
 		srv.Close()
 		return nil
 	}
-}
-
-func cmdMount(args []string) error {
-	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
-	ro := fl.Bool("ro", false, "mount read-only")
-	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
-	discardMode := fl.Bool("discard", false, "enable online discard/TRIM of freed extents after commit")
-	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (default off)")
-	part := fl.Int("part", 0, "1-based partition index (0 = auto-detect)")
-	uncPrefix := fl.String("unc", "", "mount as WinFsp.Net UNC share prefix (e.g. \\btrfs\\share; drive letter optional)")
-	subvolSpec := fl.String("subvol", "", "mount specified subvolume ID or path as Windows root \\")
-	hideDotFiles := fl.Bool("hide-dot-files", false, "set FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)")
-	caseSensitive := fl.Bool("case-sensitive", false, "enable strict case-sensitive lookup (VolFlagCaseSensitiveSearch)")
-	enableStreams := fl.Bool("streams", true, "enable NTFS Alternate Data Streams backed by user.ads.* xattrs (default on; use -no-streams to disable)")
-	noStreams := fl.Bool("no-streams", false, "disable NTFS Alternate Data Streams backed by user.ads.* xattrs")
-	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
-	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
-	volName := fl.String("volname", "", "override Windows volume label")
-	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
-	debugLog := fl.Bool("debug", false, "enable WinFsp debug log")
-	readyFile := fl.String("ready-file", "", "write effective mountpoint to this file once mounted")
-	stopFile := fl.String("stop-file", "", "unmount cleanly and exit when this file appears")
-	if err := fl.Parse(args); err != nil {
-		return err
-	}
-	rest := fl.Args()
-	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-scan-dir DIR] [-debug] [-ready-file PATH] [-stop-file PATH] <devices> [mountpoint]")
-	}
-	compAlgo, err := btrfs.ParseCompression(*compressStr)
-	if err != nil {
-		return err
-	}
-	src := rest[0]
-	mountPoint := ""
-	if len(rest) == 2 {
-		mountPoint = rest[1]
-	}
-
-	devs, err := btrfs.OpenDevicesFull(src, *scanDir, *ro, vhdx.OpenOptions{
-		EnableWriteLog: *vhdxLog,
-	}, *part)
-	if err != nil {
-		return err
-	}
-	defer closeDevices(devs)
-
-	fs, err := btrfs.OpenMulti(devs)
-	if err != nil {
-		return err
-	}
-	defer fs.Close()
-
-	if *subvolSpec != "" {
-		svID, err := fs.ResolveSubvolSpec(*subvolSpec)
-		if err != nil {
-			return err
-		}
-		if err := fs.SetMountRootSubvol(svID); err != nil {
-			return err
-		}
-	}
-
-	effectiveRO := *ro || fs.ReadOnly()
-	if fs.ReadOnlyForced() {
-		fmt.Fprintf(os.Stderr, "warning: forcing read-only mount (%s)\n", fs.ReadOnlyReason())
-	}
-
-	if !effectiveRO {
-		if *syncMode {
-			if err := fs.SetSyncMode(true); err != nil {
-				return err
-			}
-		}
-		if *discardMode {
-			fs.SetDiscard(true)
-		}
-		if compAlgo != btrfs.CompressNone {
-			if err := fs.SetCompression(compAlgo); err != nil {
-				return err
-			}
-		}
-	}
-
-	host, err := winfsp.Mount(fs, devs[0], winfsp.MountOptions{
-		MountPoint:     mountPoint,
-		UncPrefix:      *uncPrefix,
-		VolumeName:     *volName,
-		ReadOnly:       effectiveRO,
-		SyncMode:       *syncMode,
-		HideDotFiles:   *hideDotFiles,
-		CaseSensitive:  *caseSensitive,
-		DisableStreams: !*enableStreams || *noStreams,
-		EnableACL:      *enableACL,
-		DebugLog:       *debugLog,
-	})
-	if err != nil {
-		return err
-	}
-
-	effectiveMP := host.MountPoint()
-	if effectiveMP == "" {
-		effectiveMP = mountPoint
-	}
-	if *readyFile != "" {
-		// Line 1: effective mountpoint (100% backward compatible with existing scripts).
-		// Line 2: structured effective mount mode metadata (mount-effective-mode).
-		metaBytes, _ := json.Marshal(struct {
-			MountPoint     string `json:"mountPoint"`
-			ReadOnly       bool   `json:"readOnly"`
-			ReadOnlyForced bool   `json:"readOnlyForced"`
-			ReadOnlyReason string `json:"readOnlyReason,omitempty"`
-		}{
-			MountPoint:     effectiveMP,
-			ReadOnly:       effectiveRO,
-			ReadOnlyForced: fs.ReadOnlyForced(),
-			ReadOnlyReason: fs.ReadOnlyReason(),
-		})
-		content := effectiveMP + "\nMETA=" + string(metaBytes) + "\n"
-		tmpReady := *readyFile + ".tmp"
-		if err := os.WriteFile(tmpReady, []byte(content), 0o600); err == nil {
-			_ = os.Rename(tmpReady, *readyFile)
-		}
-	}
-
-	modeStr := "read-write (writeback)"
-	if effectiveRO {
-		if fs.ReadOnlyForced() {
-			modeStr = fmt.Sprintf("read-only forced: %s", fs.ReadOnlyReason())
-		} else {
-			modeStr = "read-only"
-		}
-	} else if *syncMode {
-		modeStr = "read-write (sync)"
-	}
-	fmt.Printf("Mounted %s at %s (%s). Press Ctrl+C to unmount.\n", src, effectiveMP, modeStr)
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-
-	doneCh := make(chan struct{})
-	go func() {
-		host.Wait()
-		close(doneCh)
-	}()
-
-	stopFileCh := make(chan struct{})
-	if *stopFile != "" {
-		go func() {
-			ticker := time.NewTicker(50 * time.Millisecond)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-doneCh:
-					return
-				case <-ticker.C:
-					if _, err := os.Stat(*stopFile); err == nil {
-						close(stopFileCh)
-						return
-					}
-				}
-			}
-		}()
-	}
-
-	var stopErr error
-	select {
-	case <-sigCh:
-		fmt.Println("Unmounting...")
-		stopErr = host.Stop()
-	case <-stopFileCh:
-		fmt.Println("Stop signal received, unmounting...")
-		stopErr = host.Stop()
-	case <-doneCh:
-		fmt.Println("Dispatcher stopped.")
-		stopErr = host.Stop()
-	}
-	if closeErr := fs.Close(); closeErr != nil && stopErr == nil {
-		stopErr = closeErr
-	}
-	return stopErr
 }

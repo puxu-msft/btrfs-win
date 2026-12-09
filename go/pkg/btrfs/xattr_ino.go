@@ -192,11 +192,13 @@ func (fs *FS) setXattrByInoLocked(subvolID, ino uint64, name string, value []byt
 		return err
 	}
 	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[k]; ok {
 		df.ctime = now
 		df.baseInode.CTime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.xattrCacheInvalidate(k)
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
@@ -273,11 +275,13 @@ func (fs *FS) removeXattrByInoLocked(subvolID, ino uint64, name string) error {
 		return err
 	}
 	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[k]; ok {
 		df.ctime = now
 		df.baseInode.CTime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.xattrCacheInvalidate(k)
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()

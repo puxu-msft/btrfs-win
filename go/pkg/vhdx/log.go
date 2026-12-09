@@ -433,9 +433,35 @@ func randomGUID() ([16]byte, error) {
 	return g, nil
 }
 
+// logEntryBytesForCount computes the total [MS-VHDX] log entry byte length for descCount 4 KiB updates.
+func logEntryBytesForCount(descCount uint32) uint64 {
+	descSectors := uint64((64 + uint64(descCount)*32 + vhdxLogSectorSize - 1) / vhdxLogSectorSize)
+	if descSectors == 0 {
+		descSectors = 1
+	}
+	return (descSectors + uint64(descCount)) * vhdxLogSectorSize
+}
+
+// maxLogUpdatesForRegion computes the maximum number of 4 KiB data sector updates that fit in
+// a single valid [MS-VHDX] log entry without overflowing logLength.
+func maxLogUpdatesForRegion(logLength uint32) int {
+	if logLength < 2*vhdxLogSectorSize {
+		return 0
+	}
+	totalSectors := logLength / vhdxLogSectorSize
+	// Upper bound is totalSectors - 1; shrink until (descSectors + n) * 4096 <= logLength.
+	n := int(totalSectors) - 1
+	for n > 0 && logEntryBytesForCount(uint32(n)) > uint64(logLength) {
+		n--
+	}
+	return n
+}
+
 // writeJournaledSectorsLocked commits one or more 4 KiB metadata sectors atomically via the
 // [MS-VHDX] metadata log when EnableWriteLog is true (writing and syncing the log entry BEFORE
 // publishing the non-zero LogGuid into headers so a crash never leaves a header with an empty log!).
+// Large update batches exceeding the circular log capacity are automatically chunked into valid
+// consecutive journaled entries so circular log wrap-around can never overwrite its own header.
 func (d *Device) writeJournaledSectorsLocked(updates []logDataUpdate) error {
 	if d.ioBroken {
 		return d.ioBrokenErr
@@ -456,6 +482,30 @@ func (d *Device) writeJournaledSectorsLocked(updates []logDataUpdate) error {
 		return fmt.Errorf("vhdx: write log enabled but VHDX has no valid log region (off=0x%x len=%d)", d.logOffset, d.logLength)
 	}
 
+	maxPerEntry := maxLogUpdatesForRegion(d.logLength)
+	if maxPerEntry < 1 {
+		return fmt.Errorf("vhdx: log region too small (%d bytes) for journaled metadata commit", d.logLength)
+	}
+
+	for off := 0; off < len(updates); off += maxPerEntry {
+		end := off + maxPerEntry
+		if end > len(updates) {
+			end = len(updates)
+		}
+		if err := d.writeSingleJournaledEntryLocked(updates[off:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (d *Device) writeSingleJournaledEntryLocked(updates []logDataUpdate) error {
+	needBytes := logEntryBytesForCount(uint32(len(updates)))
+	if needBytes > uint64(d.logLength) {
+		return fmt.Errorf("vhdx: journaled log entry (%d bytes for %d sectors) exceeds log region capacity (%d bytes)",
+			needBytes, len(updates), d.logLength)
+	}
+
 	logGUID, err := randomGUID()
 	if err != nil {
 		return err
@@ -468,6 +518,9 @@ func (d *Device) writeJournaledSectorsLocked(updates []logDataUpdate) error {
 	// 1. Write and SYNC the complete [MS-VHDX] log entry into the log region FIRST (before setting LogGuid in headers!).
 	entryPos := d.logWritePos
 	entryBytes := buildLogEntryBytes(logGUID, d.logSeq, entryPos, uint64(d.fileEndOff), uint64(d.fileEndOff), updates)
+	if uint64(len(entryBytes)) > uint64(d.logLength) {
+		return fmt.Errorf("vhdx: encoded log entry (%d bytes) exceeds log region (%d bytes)", len(entryBytes), d.logLength)
+	}
 	if err := writeCircularLog(d.file, int64(d.logOffset), d.logLength, entryPos, entryBytes); err != nil {
 		return fmt.Errorf("vhdx: write metadata log entry: %w", err)
 	}

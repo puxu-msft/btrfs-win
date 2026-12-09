@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"path"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
@@ -104,16 +106,57 @@ type VerifyReport struct {
 	DataSectorsChecked int
 }
 
+// DirStamp captures a directory inode's immutable change-detection tuple for WinFspDirCaseCache validation.
+type DirStamp struct {
+	InodeGen  uint64
+	Sequence  uint64
+	Size      uint64
+	MTimeSec  int64
+	MTimeNsec uint32
+}
+
+// DirStampFromInode builds a DirStamp from an InodeItem.
+func DirStampFromInode(in InodeItem) DirStamp {
+	return DirStamp{
+		InodeGen:  in.Generation,
+		Sequence:  in.Sequence,
+		Size:      in.Size,
+		MTimeSec:  in.MTime.Sec,
+		MTimeNsec: in.MTime.Nsec,
+	}
+}
+
+// DirMutationStamp reports a parent directory's sequence transition after an atomic mutation.
+type DirMutationStamp struct {
+	SubvolID uint64
+	DirIno   uint64
+	PrevSeq  uint64
+	NewStamp DirStamp
+}
+
+// CaseInsensitiveDirLookup resolves a name inside a directory using an external bounded LRU cache.
+type CaseInsensitiveDirLookup func(
+	subvolID uint64,
+	dirIno uint64,
+	stamp DirStamp,
+	requestedName string,
+	scanDirNames func() ([]string, error),
+) (matchedName string, found bool, err error)
+
 const (
-	defaultDirtyByteLimit uint64 = 32 * 1024 * 1024 // 32 MiB dirty data triggers automatic COW commit
-	defaultDirtyMetaLimit int    = 2048             // 2048 dirty metadata ops triggers automatic COW commit
-	defaultFlushInterval         = 1 * time.Second  // background writeback flush interval
+	defaultDirtyByteLimit uint64 = 64 * 1024 * 1024 // 64 MiB dirty data triggers automatic COW commit
+	defaultDirtyMetaLimit int    = 4096             // 4096 dirty metadata ops triggers automatic COW commit
+	defaultFlushInterval         = 5 * time.Second  // background writeback flush interval
 )
 
 // FS represents an opened Btrfs filesystem (single- or multi-device).
+// Lock hierarchy (strictly acyclic): commitMu -> mu -> wbMu.
 type FS struct {
+	commitMu       sync.Mutex // serializes disk commits/flushes without blocking wbMu or concurrent reads
 	mu             sync.RWMutex
 	devices        *DeviceSet
+	opts           FSOptions
+	metrics        *Metrics
 	readOnly       bool
 	readOnlyForced bool
 	readOnlyReason string
@@ -157,8 +200,11 @@ type FS struct {
 	suppressSelfHeal bool
 
 	// Concurrent sharded LRU caches (safe under RLock without taking mu.Lock)
-	nodeCache *shardedNodeCache
-	compCache *shardedCompCache
+	nodeCache            *shardedNodeCache
+	compCache            *shardedCompCache
+	stagedNodeMap        atomic.Pointer[StagedNodeMap]
+	inFlightNodes        map[uint64]*TreeNode // immutable dirty tree nodes of a Phase-3 committing tx (guarded by mu)
+	inFlightCommitActive atomic.Bool          // true while a decoupled Phase-3 commit is persisting to disk under commitMu
 
 	// Concurrent per-directory lowercase name index for O(1) case-insensitive lookups on Windows
 	dirLowerMu sync.RWMutex
@@ -169,23 +215,35 @@ type FS struct {
 	xattrCache    map[inodeKey][]XattrPair
 	xattrCacheGen uint64 // bumped on every mutation/invalidation to prevent stale concurrent readers from publishing old values
 
-	// Persistent writeback & group-commit state (guarded by mu.Lock)
+	// Double-buffered writeback state (guarded by wbMu, strictly below mu in lock order).
+	wbMu            sync.Mutex
+	dirtyFiles      map[inodeKey]*dirtyFile
+	flushingFiles   map[inodeKey]*dirtyFile
+	totalDirtyBytes uint64
+	dirtyAtomic     atomic.Int64
+	flushingAtomic  atomic.Int64
+	hasDirtyAtomic  atomic.Bool
+
+	// Persistent transaction / staged metadata state (guarded by mu.Lock).
 	alloc           *spaceAllocator
 	activeTx        *tx
-	dirtyFiles      map[inodeKey]*dirtyFile
-	totalDirtyBytes uint64
 	dirtyMetaOps    int
 	syncMode        bool
 	dirtyByteLimit  uint64
 	dirtyMetaLimit  int
 	lastDirtyTime   time.Time
+
+	stickyErrMu     sync.Mutex
 	wbErr           error // sticky writeback/async flush failure returned by Sync/Close/writes
-	commitBroken    bool  // latched when superblock publication outcome is ambiguous; permanently blocks writes
+	hasStickyErr    atomic.Bool
+	commitBroken    bool // latched when superblock publication outcome is ambiguous; permanently blocks writes
 	commitBrokenErr error
 
-	bgStop    chan struct{}
-	bgDone    chan struct{}
-	closeOnce sync.Once
+	bgStop         chan struct{}
+	bgDone         chan struct{}
+	bgFlushTrigger chan WritebackTrigger
+	closedAtomic   atomic.Bool
+	closeOnce      sync.Once
 }
 
 type subvolLinkKey struct {
@@ -205,6 +263,11 @@ func Open(dev blockdev.Device) (*FS, error) {
 	return OpenMulti([]blockdev.Device{dev})
 }
 
+// OpenWithFSOptions mounts a single-device Btrfs filesystem with explicit Layer 2/3 FSOptions.
+func OpenWithFSOptions(dev blockdev.Device, opts FSOptions) (*FS, error) {
+	return OpenMultiWithFSOptions([]blockdev.Device{dev}, opts)
+}
+
 // OpenMulti mounts a single- or multi-device Btrfs volume from all member devices.
 func OpenMulti(devs []blockdev.Device) (*FS, error) {
 	return OpenMultiWithOptions(devs, OpenOptions{})
@@ -212,15 +275,67 @@ func OpenMulti(devs []blockdev.Device) (*FS, error) {
 
 // OpenMultiWithOptions mounts a single- or multi-device Btrfs volume with custom open options.
 func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error) {
+	fsOpts := DefaultFSOptions()
+	fsOpts.SuppressSelfHeal = opts.SuppressSelfHeal
+	return OpenMultiWithFSOptions(devs, fsOpts)
+}
+
+// OpenMultiWithFSOptions mounts a single- or multi-device Btrfs volume with full FSOptions.
+func OpenMultiWithFSOptions(devs []blockdev.Device, opts FSOptions) (*FS, error) {
 	ds, sb, err := NewDeviceSet(devs)
 	if err != nil {
 		return nil, err
+	}
+	return OpenDeviceSetWithFSOptions(ds, sb, opts)
+}
+
+// OpenDeviceSetWithFSOptions mounts a Btrfs volume from a pre-opened DeviceSet + authoritative Superblock
+// without re-reading superblocks from disk.
+func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (*FS, error) {
+	if ds == nil || sb == nil {
+		return nil, fmt.Errorf("btrfs: nil DeviceSet or Superblock")
 	}
 	if uint64(ds.Count()) < sb.NumDevices {
 		return nil, fmt.Errorf("btrfs: incomplete multi-device volume (provided %d of %d devices)", ds.Count(), sb.NumDevices)
 	}
 	if unknownIncompat := sb.IncompatFlags &^ IncompatSupportedMask; unknownIncompat != 0 {
 		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, unknownIncompat)
+	}
+
+	def := DefaultFSOptions()
+	if opts.DirtyFlushThresholdBytes <= 0 {
+		opts.DirtyFlushThresholdBytes = def.DirtyFlushThresholdBytes
+	}
+	if opts.DirtyBackpressureBytes <= 0 {
+		opts.DirtyBackpressureBytes = opts.EffectiveBackpressureBytes()
+	}
+	if opts.BackgroundFlushInterval == 0 {
+		opts.BackgroundFlushInterval = def.BackgroundFlushInterval
+	}
+	if opts.StagedMetaMaxOps <= 0 {
+		opts.StagedMetaMaxOps = def.StagedMetaMaxOps
+	}
+	if opts.StagedMetaMaxDirtyNodes <= 0 {
+		opts.StagedMetaMaxDirtyNodes = def.StagedMetaMaxDirtyNodes
+	}
+	if opts.StagedMetaMaxDelayedRefs <= 0 {
+		opts.StagedMetaMaxDelayedRefs = def.StagedMetaMaxDelayedRefs
+	}
+	if opts.MaxDataExtentBytes == 0 {
+		opts.MaxDataExtentBytes = def.MaxDataExtentBytes
+	}
+	if secSz := uint64(sb.SectorSize); secSz > 0 {
+		aligned := (opts.MaxDataExtentBytes / secSz) * secSz
+		if aligned < secSz {
+			aligned = secSz
+		}
+		opts.MaxDataExtentBytes = aligned
+	}
+	if opts.NodeCacheCapacity <= 0 {
+		opts.NodeCacheCapacity = def.NodeCacheCapacity
+	}
+	if opts.CompressedExtentCache <= 0 {
+		opts.CompressedExtentCache = def.CompressedExtentCache
 	}
 
 	readOnlyForced := false
@@ -230,41 +345,54 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 		readOnlyReason = fmt.Sprintf("unknown compat_ro_flags 0x%x", unknownCompatRO)
 	}
 
+	metrics := newMetrics()
+	metrics.VhdxOpenNs.Store(ds.OpenDurationNs())
+
 	fs := &FS{
 		devices:          ds,
+		opts:             opts,
+		metrics:          metrics,
 		readOnly:         ds.AnyReadOnly() || readOnlyForced,
 		readOnlyForced:   readOnlyForced,
 		readOnlyReason:   readOnlyReason,
 		sb:               sb,
 		chunks:           NewChunkMap(0),
 		subvols:          make(map[uint64]RootItem),
+		defaultCompress:  opts.Compression,
+		discardOnCommit:  !ds.AnyReadOnly() && !readOnlyForced && opts.DiscardOnFree,
 		suppressSelfHeal: opts.SuppressSelfHeal,
-		nodeCache:        newShardedNodeCache(defaultNodeCacheCap),
-		compCache:        newShardedCompCache(defaultCompCacheMaxByte),
+		nodeCache:        newShardedNodeCache(opts.NodeCacheCapacity),
+		compCache:        newShardedCompCache(int(opts.CompressedExtentCache)),
 		dirLower:         make(map[inodeKey]map[string]string),
 		xattrCache:       make(map[inodeKey][]XattrPair),
 		dirtyFiles:       make(map[inodeKey]*dirtyFile),
-		dirtyByteLimit:   defaultDirtyByteLimit,
-		dirtyMetaLimit:   defaultDirtyMetaLimit,
+		syncMode:         opts.SyncMode,
+		dirtyByteLimit:   uint64(opts.DirtyFlushThresholdBytes),
+		dirtyMetaLimit:   opts.StagedMetaMaxOps,
 	}
+	fs.stagedNodeMap.Store(EmptyStagedNodeMap)
 
-	// Bootstrap system chunks from superblock, then read full CHUNK_TREE.
+	// Bootstrap system chunks from superblock, then read full CHUNK_TREE in a single pass.
 	if err := fs.chunks.LoadSysChunkArray(sb.SysChunkArray[:sb.SysChunkArraySize]); err != nil {
 		return nil, err
 	}
+	chunkT0 := time.Now()
 	if err := fs.loadChunkTree(); err != nil {
 		return nil, err
 	}
+	fs.metrics.ChunkTreeLoadNs.Store(time.Since(chunkT0).Nanoseconds())
+
+	rootT0 := time.Now()
 	if err := fs.loadRootTree(); err != nil {
 		return nil, err
 	}
+	fs.metrics.RootTreeLoadNs.Store(time.Since(rootT0).Nanoseconds())
+
 	if err := fs.loadQuotaTreeLocked(); err != nil {
 		return nil, err
 	}
 
 	if fs.sb.LogRoot != 0 {
-		// Never discard or partially replay a non-zero Linux tree log: preserve log_root on disk
-		// and degrade gracefully to read-only so fsynced Linux updates are never lost.
 		if lerr := fs.inspectLogRootLocked(); lerr != nil {
 			fs.readOnly = true
 			if !fs.readOnlyForced {
@@ -284,12 +412,87 @@ func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error)
 		}
 	}
 
+	if fs.readOnlyForced && fs.readOnlyReason != "" {
+		opts.EventLog.LogForcedReadOnly(fs.readOnlyReason)
+	}
+
 	if !fs.readOnly {
 		fs.bgStop = make(chan struct{})
 		fs.bgDone = make(chan struct{})
+		fs.bgFlushTrigger = make(chan WritebackTrigger, 1)
 		go fs.bgFlusher()
 	}
 	return fs, nil
+}
+
+// Options returns the effective FSOptions for this filesystem instance.
+func (fs *FS) Options() FSOptions { return fs.opts }
+
+// Metrics returns the zero-allocation atomic metrics struct for this filesystem.
+func (fs *FS) Metrics() *Metrics { return fs.metrics }
+
+// DeviceSet returns the underlying DeviceSet.
+func (fs *FS) DeviceSet() *DeviceSet { return fs.devices }
+
+// CurrentDirtyBytes returns the current buffered dirty writeback bytes.
+func (fs *FS) CurrentDirtyBytes() int64 { return fs.dirtyAtomic.Load() }
+
+// CurrentFlushingBytes returns the current in-flight flushing writeback bytes.
+func (fs *FS) CurrentFlushingBytes() int64 { return fs.flushingAtomic.Load() }
+
+// NodeCacheStats returns (hits, misses, evictions) from the sharded B-tree node LRU cache.
+func (fs *FS) NodeCacheStats() (hits, misses, evictions int64) {
+	if fs.nodeCache == nil {
+		return 0, 0, 0
+	}
+	return fs.nodeCache.Stats()
+}
+
+func (fs *FS) effectiveAsyncWriteback() bool {
+	if fs.readOnly || fs.syncMode {
+		return false
+	}
+	if fs.opts.AsyncWriteback != nil {
+		return *fs.opts.AsyncWriteback
+	}
+	return fs.opts.BackgroundFlushInterval > 0
+}
+
+func (fs *FS) recordStickyWriteError(err error) {
+	if err == nil {
+		return
+	}
+	fs.stickyErrMu.Lock()
+	first := fs.wbErr == nil
+	if first {
+		fs.wbErr = err
+		fs.hasStickyErr.Store(true)
+	}
+	fs.stickyErrMu.Unlock()
+	if first {
+		fs.opts.EventLog.LogStickyWriteError(err)
+		fmt.Fprintf(os.Stderr, "[%s] btrfs: fatal writeback error recorded: %v\n", time.Now().Format("2006-01-02 15:04:05"), err)
+	}
+}
+
+func (fs *FS) getStickyWriteError() error {
+	if !fs.hasStickyErr.Load() {
+		return nil
+	}
+	fs.stickyErrMu.Lock()
+	err := fs.wbErr
+	fs.stickyErrMu.Unlock()
+	return err
+}
+
+func (fs *FS) triggerBackgroundFlush(trigger WritebackTrigger) {
+	if fs.closedAtomic.Load() || fs.readOnly || fs.hasStickyErr.Load() || fs.bgFlushTrigger == nil {
+		return
+	}
+	select {
+	case fs.bgFlushTrigger <- trigger:
+	default:
+	}
 }
 
 // ReadOnly reports whether the filesystem is mounted read-only (including forced read-only fallback).
@@ -323,22 +526,56 @@ func (fs *FS) SetDiscard(enabled bool) {
 
 func (fs *FS) bgFlusher() {
 	defer close(fs.bgDone)
-	ticker := time.NewTicker(defaultFlushInterval)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var tickCh <-chan time.Time
+	if fs.opts.BackgroundFlushInterval > 0 {
+		ticker = time.NewTicker(fs.opts.BackgroundFlushInterval)
+		tickCh = ticker.C
+		defer ticker.Stop()
+	}
 	for {
 		select {
 		case <-fs.bgStop:
 			return
-		case <-ticker.C:
-			fs.mu.Lock()
-			if !fs.commitBroken && fs.wbErr == nil && fs.hasDirtyLocked() && !fs.syncMode {
-				if err := fs.commitLocked(); err != nil && fs.wbErr == nil {
-					fs.wbErr = err
-				}
+		case <-tickCh:
+			if fs.closedAtomic.Load() || fs.readOnly || fs.hasStickyErr.Load() || fs.syncMode {
+				continue
 			}
-			fs.mu.Unlock()
+			if !fs.hasDirtyFast() {
+				continue
+			}
+			if err := fs.FlushInternal(TriggerTimer); err != nil {
+				fs.recordStickyWriteError(err)
+			}
+		case trig := <-fs.bgFlushTrigger:
+			if fs.closedAtomic.Load() || fs.readOnly || fs.hasStickyErr.Load() {
+				continue
+			}
+			for !fs.closedAtomic.Load() && !fs.readOnly && !fs.hasStickyErr.Load() {
+				if !fs.hasDirtyFast() {
+					break
+				}
+				if err := fs.FlushInternal(trig); err != nil {
+					fs.recordStickyWriteError(err)
+					break
+				}
+				if uint64(fs.dirtyAtomic.Load()) < fs.dirtyByteLimit {
+					break
+				}
+				trig = TriggerThreshold
+			}
 		}
 	}
+}
+
+func (fs *FS) hasDirtyFast() bool {
+	if fs.hasDirtyAtomic.Load() {
+		return true
+	}
+	fs.mu.RLock()
+	hasTx := fs.activeTx != nil
+	fs.mu.RUnlock()
+	return hasTx
 }
 
 // SetCompression sets the default transparent compression algorithm for subsequent file writes.
@@ -347,6 +584,7 @@ func (fs *FS) SetCompression(algo uint8) error {
 	case CompressNone, CompressZlib, CompressLZO, CompressZstd:
 		fs.mu.Lock()
 		fs.defaultCompress = algo
+		fs.opts.Compression = algo
 		fs.mu.Unlock()
 		return nil
 	default:
@@ -365,32 +603,51 @@ func (fs *FS) Compression() uint8 {
 // strict synchronous per-operation commit mode (true).
 func (fs *FS) SetSyncMode(syncMode bool) error {
 	fs.mu.Lock()
-	defer fs.mu.Unlock()
 	fs.syncMode = syncMode
-	if syncMode && fs.hasDirtyLocked() {
-		return fs.commitLocked()
+	fs.opts.SyncMode = syncMode
+	fs.mu.Unlock()
+	if syncMode {
+		return fs.FlushInternal(TriggerExplicitFlush)
 	}
 	return nil
 }
 
 // Sync atomically commits all buffered writeback data and dirty metadata to disk.
 func (fs *FS) Sync() error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.commitBroken {
-		return fs.commitBrokenErr
+	return fs.FlushInternal(TriggerExplicitFlush)
+}
+
+// FlushInternal atomically commits all buffered dirty files and staged metadata under commitMu.
+func (fs *FS) FlushInternal(trigger WritebackTrigger) error {
+	if err := fs.getStickyWriteError(); err != nil {
+		return err
 	}
-	if fs.wbErr != nil {
-		return fs.wbErr
-	}
-	if fs.readOnly || !fs.hasDirtyLocked() {
+	if fs.readOnly {
 		return nil
 	}
-	return fs.commitLocked()
+	fs.metrics.RecordTrigger(trigger)
+
+	waitT0 := time.Now()
+	fs.commitMu.Lock()
+	if wait := time.Since(waitT0).Nanoseconds(); wait > 0 {
+		fs.metrics.FlushingWaitNs.Add(wait)
+	}
+	defer fs.commitMu.Unlock()
+
+	if err := fs.getStickyWriteError(); err != nil {
+		return err
+	}
+	return fs.commitStagedAndDirtyUnderCommitMu(trigger)
 }
 
 func (fs *FS) hasDirtyLocked() bool {
-	return fs.activeTx != nil || len(fs.dirtyFiles) > 0
+	if fs.activeTx != nil || fs.inFlightCommitActive.Load() {
+		return true
+	}
+	fs.wbMu.Lock()
+	n := len(fs.dirtyFiles) + len(fs.flushingFiles)
+	fs.wbMu.Unlock()
+	return n > 0
 }
 
 func (fs *FS) ensureAllocatorLocked() (*spaceAllocator, error) {
@@ -464,32 +721,27 @@ func (fs *FS) loadChunkTree() error {
 	}
 	fs.chunkTreeUUID = rootNode.Header.ChunkTreeUUID
 
-	// Load authoritative DEV_ITEMs for all devices and verify every expected device is open.
-	devMin := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: 0}
-	devMax := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: math.MaxUint64}
-	if err := fs.ScanRange(fs.sb.ChunkRoot, devMin, devMax, func(item LeafItem) error {
-		di, err := ParseDevItem(item.Data)
-		if err != nil {
-			return err
-		}
-		m, ok := fs.devices.Member(di.DevID)
-		if !ok {
-			return fmt.Errorf("btrfs: missing member device devid=%d (%s)", di.DevID, FormatUUID(di.UUID))
-		}
-		m.DevItem = di
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	minKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: 0}
+	// Single-pass CHUNK_TREE scan for both DEV_ITEMs (objid=1) and CHUNK_ITEMs (objid=256).
+	minKey := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: 0}
 	maxKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: math.MaxUint64}
 	return fs.ScanRange(fs.sb.ChunkRoot, minKey, maxKey, func(item LeafItem) error {
-		chunk, _, err := ParseChunkItem(item.Key.Offset, item.Data)
-		if err != nil {
-			return err
+		if item.Key.ObjectID == DevItemsObjectID && item.Key.Type == DevItemKey {
+			di, err := ParseDevItem(item.Data)
+			if err != nil {
+				return err
+			}
+			m, ok := fs.devices.Member(di.DevID)
+			if !ok {
+				return fmt.Errorf("btrfs: missing member device devid=%d (%s)", di.DevID, FormatUUID(di.UUID))
+			}
+			m.DevItem = di
+		} else if item.Key.ObjectID == FirstChunkTreeObjectID && item.Key.Type == ChunkItemKey {
+			chunk, _, err := ParseChunkItem(item.Key.Offset, item.Data)
+			if err != nil {
+				return err
+			}
+			fs.chunks.Add(chunk)
 		}
-		fs.chunks.Add(chunk)
 		return nil
 	})
 }
@@ -607,19 +859,29 @@ func (fs *FS) DefaultSubvolID() uint64 {
 func (fs *FS) Close() error {
 	var commitErr error
 	fs.closeOnce.Do(func() {
+		fs.closedAtomic.Store(true)
 		if fs.bgStop != nil {
 			close(fs.bgStop)
 			<-fs.bgDone
 		}
+		if !fs.readOnly {
+			commitErr = fs.FlushInternal(TriggerUnmount)
+		}
 		fs.mu.Lock()
 		defer fs.mu.Unlock()
-		if fs.commitBroken {
+		if fs.commitBroken && commitErr == nil {
 			commitErr = fs.commitBrokenErr
-		} else if fs.wbErr != nil {
-			commitErr = fs.wbErr
-		} else if !fs.readOnly && fs.hasDirtyLocked() {
-			commitErr = fs.commitLocked()
+		} else if sticky := fs.getStickyWriteError(); sticky != nil && commitErr == nil {
+			commitErr = sticky
 		}
+		fs.wbMu.Lock()
+		clear(fs.dirtyFiles)
+		fs.flushingFiles = nil
+		fs.totalDirtyBytes = 0
+		fs.dirtyAtomic.Store(0)
+		fs.flushingAtomic.Store(0)
+		fs.hasDirtyAtomic.Store(false)
+		fs.wbMu.Unlock()
 		if fs.nodeCache != nil {
 			fs.nodeCache.Clear()
 		}
@@ -802,9 +1064,32 @@ func (fs *FS) getInode(subvolID, ino uint64) (InodeItem, error) {
 	if ino == emptySubvolDirObjectID {
 		return InodeItem{Mode: ModeDir | 0o555, NLink: 2}, nil
 	}
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok && df.hasBase {
-		return df.liveInode(), nil
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	fs.wbMu.Lock()
+	dirty := fs.dirtyFiles[k]
+	var flushing *dirtyFile
+	if fs.flushingFiles != nil {
+		flushing = fs.flushingFiles[k]
 	}
+	if dirty != nil && dirty.hasBase {
+		in := dirty.liveInode()
+		if !dirty.hasATime && flushing != nil && flushing.hasATime {
+			in.ATime = flushing.atime
+		}
+		if !dirty.hasTimes && flushing != nil && flushing.hasTimes {
+			in.MTime = flushing.mtime
+			in.CTime = flushing.ctime
+		}
+		fs.wbMu.Unlock()
+		return in, nil
+	}
+	if dirty == nil && flushing != nil && flushing.hasBase {
+		in := flushing.liveInode()
+		fs.wbMu.Unlock()
+		return in, nil
+	}
+	fs.wbMu.Unlock()
+
 	rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
 	if !ok {
 		return InodeItem{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
@@ -821,13 +1106,37 @@ func (fs *FS) getInode(subvolID, ino uint64) (InodeItem, error) {
 	if err != nil {
 		return InodeItem{}, err
 	}
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
-		in.Size = df.size
-		if df.hasTimes {
-			in.MTime = df.mtime
-			in.CTime = df.ctime
+	fs.wbMu.Lock()
+	dirty = fs.dirtyFiles[k]
+	flushing = nil
+	if fs.flushingFiles != nil {
+		flushing = fs.flushingFiles[k]
+	}
+	if primary := dirty; primary != nil {
+		in.Size = primary.size
+		if dirty.hasATime {
+			in.ATime = dirty.atime
+		} else if flushing != nil && flushing.hasATime {
+			in.ATime = flushing.atime
+		}
+		if dirty.hasTimes {
+			in.MTime = dirty.mtime
+			in.CTime = dirty.ctime
+		} else if flushing != nil && flushing.hasTimes {
+			in.MTime = flushing.mtime
+			in.CTime = flushing.ctime
+		}
+	} else if flushing != nil {
+		in.Size = flushing.size
+		if flushing.hasATime {
+			in.ATime = flushing.atime
+		}
+		if flushing.hasTimes {
+			in.MTime = flushing.mtime
+			in.CTime = flushing.ctime
 		}
 	}
+	fs.wbMu.Unlock()
 	return in, nil
 }
 
@@ -901,9 +1210,9 @@ func (fs *FS) dirLowerClear() {
 	fs.dirLowerMu.Unlock()
 }
 
-// ResolveCaseInsensitive resolves p case-insensitively under a single RLock using O(1) directory caches.
+// ResolveCaseInsensitiveWithCache resolves p with optional external bounded LRU case cache and DirStamp validation.
 // Returns (canonicalBtrfsPath, FileInfo, parentMissing, err).
-func (fs *FS) ResolveCaseInsensitive(p string) (string, FileInfo, bool, error) {
+func (fs *FS) ResolveCaseInsensitiveWithCache(p string, caseSensitive bool, caseLookup CaseInsensitiveDirLookup) (string, FileInfo, bool, error) {
 	parts, err := splitPath(p)
 	if err != nil {
 		return "", FileInfo{}, false, err
@@ -932,9 +1241,35 @@ func (fs *FS) ResolveCaseInsensitive(p string) (string, FileInfo, bool, error) {
 		if !in.IsDir() {
 			return "", FileInfo{}, false, fmt.Errorf("%w: %s", ErrNotDir, comp)
 		}
-		di, found, err := fs.lookupInDirCaseInsensitiveLocked(curSubvol, curIno, comp)
+		di, found, err := fs.lookupInDir(curSubvol, curIno, comp)
 		if err != nil {
 			return "", FileInfo{}, false, err
+		}
+		if !found {
+			if caseSensitive {
+				return "", FileInfo{}, i < len(parts)-1, fmt.Errorf("%w: %s", ErrNotFound, p)
+			}
+			if caseLookup != nil {
+				stamp := DirStampFromInode(in)
+				scanSv, scanIno := curSubvol, curIno
+				matched, ok, cerr := caseLookup(scanSv, scanIno, stamp, comp, func() ([]string, error) {
+					return fs.readDirNamesByInoLocked(scanSv, scanIno)
+				})
+				if cerr != nil {
+					return "", FileInfo{}, false, cerr
+				}
+				if ok && matched != "" {
+					di, found, err = fs.lookupInDir(curSubvol, curIno, matched)
+					if err != nil {
+						return "", FileInfo{}, false, err
+					}
+				}
+			} else {
+				di, found, err = fs.lookupInDirCaseInsensitiveLocked(curSubvol, curIno, comp)
+				if err != nil {
+					return "", FileInfo{}, false, err
+				}
+			}
 		}
 		if !found {
 			return "", FileInfo{}, i < len(parts)-1, fmt.Errorf("%w: %s", ErrNotFound, p)
@@ -984,6 +1319,118 @@ func (fs *FS) ResolveCaseInsensitive(p string) (string, FileInfo, bool, error) {
 		isEmptySubvolStub: curStub,
 	})
 	return canonical, fi, false, nil
+}
+
+// LookupChildByInoWithCaseCache performs a fast child lookup inside a directory inode with optional
+// bounded LRU case cache (used by WinFsp GetDirInfoByName).
+func (fs *FS) LookupChildByInoWithCaseCache(
+	subvolID, dirIno uint64,
+	childName string,
+	caseSensitive bool,
+	caseLookup CaseInsensitiveDirLookup,
+) (string, FileInfo, bool, error) {
+	if dirIno == emptySubvolDirObjectID || childName == "" {
+		return "", FileInfo{}, false, nil
+	}
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+
+	di, found, err := fs.lookupInDir(subvolID, dirIno, childName)
+	if err != nil {
+		return "", FileInfo{}, false, err
+	}
+	if !found && !caseSensitive {
+		if caseLookup != nil {
+			dirInode, ierr := fs.getInode(subvolID, dirIno)
+			if ierr != nil {
+				return "", FileInfo{}, false, nil
+			}
+			stamp := DirStampFromInode(dirInode)
+			matched, ok, cerr := caseLookup(subvolID, dirIno, stamp, childName, func() ([]string, error) {
+				return fs.readDirNamesByInoLocked(subvolID, dirIno)
+			})
+			if cerr != nil {
+				return "", FileInfo{}, false, cerr
+			}
+			if ok && matched != "" {
+				di, found, err = fs.lookupInDir(subvolID, dirIno, matched)
+				if err != nil {
+					return "", FileInfo{}, false, err
+				}
+			}
+		} else {
+			di, found, err = fs.lookupInDirCaseInsensitiveLocked(subvolID, dirIno, childName)
+			if err != nil {
+				return "", FileInfo{}, false, err
+			}
+		}
+	}
+	if !found {
+		return "", FileInfo{}, false, nil
+	}
+
+	targetSubvol := subvolID
+	targetIno := di.Location.ObjectID
+	isStub := false
+	if di.Location.Type == RootItemKey {
+		linkID, linked := fs.subvolLinks[subvolLinkKey{
+			parentSubvol: subvolID,
+			dirID:        dirIno,
+			name:         di.Name,
+		}]
+		if linked && linkID == di.Location.ObjectID {
+			if childSV, ok := fs.subvols[di.Location.ObjectID]; ok {
+				targetSubvol = di.Location.ObjectID
+				targetIno = childSV.RootDirID
+			} else {
+				return "", FileInfo{}, false, nil
+			}
+		} else {
+			targetIno = emptySubvolDirObjectID
+			isStub = true
+		}
+	} else if di.Location.ObjectID == emptySubvolDirObjectID {
+		isStub = true
+	}
+
+	in, err := fs.getInode(targetSubvol, targetIno)
+	if err != nil {
+		return "", FileInfo{}, false, err
+	}
+	return di.Name, fileInfoFromResolved(resolvedInode{
+		subvolID:          targetSubvol,
+		ino:               targetIno,
+		name:              di.Name,
+		item:              in,
+		isEmptySubvolStub: isStub,
+	}), true, nil
+}
+
+func (fs *FS) readDirNamesByInoLocked(subvolID, dirIno uint64) ([]string, error) {
+	rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
+	if !ok {
+		return nil, nil
+	}
+	var names []string
+	minKey := DiskKey{ObjectID: dirIno, Type: DirIndexKey, Offset: 0}
+	maxKey := DiskKey{ObjectID: dirIno, Type: DirIndexKey, Offset: math.MaxUint64}
+	err := fs.ScanRange(rootBytenr, minKey, maxKey, func(item LeafItem) error {
+		dis, err := ParseDirItems(item.Data)
+		if err != nil {
+			return err
+		}
+		for _, di := range dis {
+			names = append(names, di.Name)
+		}
+		return nil
+	})
+	return names, err
+}
+
+// ResolveCaseInsensitive resolves p case-insensitively under a single RLock using O(1) directory caches.
+// Returns (canonicalBtrfsPath, FileInfo, parentMissing, err).
+func (fs *FS) ResolveCaseInsensitive(p string) (string, FileInfo, bool, error) {
+	return fs.ResolveCaseInsensitiveWithCache(p, false, nil)
 }
 
 func (fs *FS) resolvePath(startSubvol uint64, p string) (resolvedInode, error) {
@@ -1116,6 +1563,17 @@ func (fs *FS) StatInSubvol(subvolID uint64, p string) (FileInfo, error) {
 		return FileInfo{}, err
 	}
 	return fileInfoFromResolved(r), nil
+}
+
+// DirStampByIno returns the current DirStamp of a directory inode for WinFspDirCaseCache sync.
+func (fs *FS) DirStampByIno(subvolID, dirIno uint64) (DirStamp, bool) {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	in, err := fs.getInode(subvolID, dirIno)
+	if err != nil {
+		return DirStamp{}, false
+	}
+	return DirStampFromInode(in), true
 }
 
 // StatByIno returns metadata directly by (subvolID, ino) without path resolution.
@@ -1394,26 +1852,89 @@ func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte
 	}
 	out := dst[:toRead]
 
-	// Fast path: check in-memory writeback dirty buffer before touching B-tree or disk.
-	df := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]
-	if df != nil {
-		if covered, ok := df.fullyCovered(off, toRead); ok {
+	// Fast path: check double-buffered in-memory writeback buffers (dirty > flushing > committed)
+	// before touching B-tree or disk.
+	k := inodeKey{subvolID: subvolID, ino: ino}
+	type overlayPiece struct {
+		dstOff uint64
+		data   []byte
+	}
+	var overlays []overlayPiece
+	endOff := off + toRead
+	diskEnd := endOff
+
+	fs.wbMu.Lock()
+	dirty := fs.dirtyFiles[k]
+	var flushing *dirtyFile
+	if fs.flushingFiles != nil {
+		flushing = fs.flushingFiles[k]
+	}
+	if dirty != nil {
+		if covered, ok := dirty.fullyCovered(off, toRead); ok {
 			copy(out, covered)
+			fs.wbMu.Unlock()
 			if eof {
 				return int(toRead), io.EOF
 			}
 			return int(toRead), nil
 		}
+		if dirty.hasTruncate && dirty.truncatedTo < diskEnd {
+			diskEnd = dirty.truncatedTo
+		}
 	}
+	if flushing != nil {
+		if dirty == nil {
+			if covered, ok := flushing.fullyCovered(off, toRead); ok {
+				copy(out, covered)
+				fs.wbMu.Unlock()
+				if eof {
+					return int(toRead), io.EOF
+				}
+				return int(toRead), nil
+			}
+		}
+		if flushing.hasTruncate && flushing.truncatedTo < diskEnd {
+			diskEnd = flushing.truncatedTo
+		}
+		// Snapshot intersecting slices from flushing (older, clamped by newer dirty.truncatedTo)
+		// so we can release wbMu before disk I/O.
+		flushLimit := endOff
+		if dirty != nil && dirty.hasTruncate && dirty.truncatedTo < flushLimit {
+			flushLimit = dirty.truncatedTo
+		}
+		if flushLimit > off {
+			idx := sort.Search(len(flushing.segs), func(i int) bool { return flushing.segs[i].end() > off })
+			for i := idx; i < len(flushing.segs); i++ {
+				seg := flushing.segs[i]
+				if seg.off >= flushLimit {
+					break
+				}
+				ovStart := max(seg.off, off)
+				ovEnd := min(seg.end(), flushLimit)
+				cp := make([]byte, ovEnd-ovStart)
+				copy(cp, seg.data[ovStart-seg.off:ovEnd-seg.off])
+				overlays = append(overlays, overlayPiece{dstOff: ovStart - off, data: cp})
+			}
+		}
+	}
+	if dirty != nil {
+		idx := sort.Search(len(dirty.segs), func(i int) bool { return dirty.segs[i].end() > off })
+		for i := idx; i < len(dirty.segs); i++ {
+			seg := dirty.segs[i]
+			if seg.off >= endOff {
+				break
+			}
+			ovStart := max(seg.off, off)
+			ovEnd := min(seg.end(), endOff)
+			cp := make([]byte, ovEnd-ovStart)
+			copy(cp, seg.data[ovStart-seg.off:ovEnd-seg.off])
+			overlays = append(overlays, overlayPiece{dstOff: ovStart - off, data: cp})
+		}
+	}
+	fs.wbMu.Unlock()
 
 	// Pre-zero output so gaps (NO_HOLES / sparse / prealloc / post-truncate) naturally read as zero.
 	clear(out)
-
-	endOff := off + toRead
-	diskEnd := endOff
-	if df != nil && df.hasTruncate && df.truncatedTo < diskEnd {
-		diskEnd = df.truncatedTo
-	}
 
 	if off < diskEnd {
 		rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
@@ -1541,8 +2062,8 @@ func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte
 		}
 	}
 
-	if df != nil {
-		df.overlayRead(out, off)
+	for _, ov := range overlays {
+		copy(out[ov.dstOff:], ov.data)
 	}
 
 	if eof {
@@ -1855,7 +2376,7 @@ func (fs *FS) StatFS() (StatFSInfo, error) {
 	total := fs.sb.TotalBytes
 	used := fs.sb.BytesUsed
 	if fs.alloc != nil {
-		used = fs.alloc.totalUsedBytes() + fs.totalDirtyBytes
+		used = fs.alloc.totalUsedBytes() + uint64(fs.dirtyAtomic.Load()) + uint64(fs.flushingAtomic.Load())
 	}
 	var free uint64
 	if total > used {

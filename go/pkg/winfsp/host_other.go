@@ -10,19 +10,25 @@ import (
 )
 
 type MountOptions struct {
-	MountPoint     string
-	UncPrefix      string
-	VolumeName     string
-	ReadOnly       bool
-	SyncMode       bool
-	HideDotFiles   bool
-	CaseSensitive  bool
-	DisableStreams bool
-	EnableACL      bool
-	DebugLog       bool
+	MountPoint             string
+	UncPrefix              string
+	VolumeName             string
+	ReadOnly               bool
+	SyncMode               bool
+	HideDotFiles           bool
+	CaseSensitive          bool
+	DisableStreams         bool
+	EnableACL              bool
+	DebugLog               bool
+	FileInfoTimeoutMs      *uint32
+	DirCaseCacheMaxDirs    int
+	DirCaseCacheMaxEntries int
+	EnableLiveUpgrade      bool
 }
 
-type Host struct{}
+type Host struct {
+	metrics btrfs.WinFspMetrics
+}
 
 func Mount(_ *btrfs.FS, _ blockdev.Device, _ MountOptions) (*Host, error) {
 	return nil, fmt.Errorf("winfsp: mounting is only supported on Windows")

@@ -5,7 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type delayedRefKind uint8
@@ -91,8 +96,27 @@ type tx struct {
 	// on-disk generation is ambiguous and further writes must be permanently halted.
 	sbPublishAmbiguous bool
 
+	// Set during later Commit() convergence iterations (iter >= 4) to suppress opportunistic
+	// non-empty leaf merges and prevent merge<->split 2-cycle oscillations across EXTENT_TREE & FST.
+	suppressNonEmptyLeafMerge bool
+
+	lastCommitIters int
+	lastCommitStats commitTimingStats
+
 	// Active operation-level savepoint for atomic per-op rollback without disturbing prior dirty work.
 	opUndo *txOpUndo
+}
+
+type commitTimingStats struct {
+	iterations   int
+	dirtyNodes   int
+	delayedRefs  int64
+	totalNs      int64
+	convergeNs   int64
+	treeWriteNs  int64
+	preSbSyncNs  int64
+	sbWriteNs    int64
+	postSbSyncNs int64
 }
 
 type treeSnap struct {
@@ -152,7 +176,6 @@ func (t *tx) beginOp() {
 		usedVerity:        t.usedVerity,
 		usedSimpleQuota:   t.usedSimpleQuota,
 		uuidTreeDirty:     t.uuidTreeDirty,
-		prevTotalDirty:    t.fs.totalDirtyBytes,
 		prevDirtyMetaOps:  t.fs.dirtyMetaOps,
 		devBytesUsed:      make(map[uint64]uint64),
 		droppedDirtyFiles: make(map[inodeKey]*dirtyFile),
@@ -169,6 +192,9 @@ func (t *tx) beginOp() {
 	for _, m := range t.fs.devices.Members() {
 		u.devBytesUsed[m.DevItem.DevID] = m.DevItem.BytesUsed
 	}
+	t.fs.wbMu.Lock()
+	u.prevTotalDirty = t.fs.totalDirtyBytes
+	t.fs.wbMu.Unlock()
 	t.opUndo = u
 }
 
@@ -257,10 +283,14 @@ func (t *tx) rollbackOp() {
 	t.usedSimpleQuota = u.usedSimpleQuota
 	t.uuidTreeDirty = u.uuidTreeDirty
 	t.quotaDeltas = u.quotaDeltas
+	t.fs.wbMu.Lock()
 	for k, df := range u.droppedDirtyFiles {
 		t.fs.dirtyFiles[k] = df
 	}
 	t.fs.totalDirtyBytes = u.prevTotalDirty
+	t.fs.dirtyAtomic.Store(int64(u.prevTotalDirty))
+	t.fs.hasDirtyAtomic.Store(len(t.fs.dirtyFiles) > 0 || len(t.fs.flushingFiles) > 0)
+	t.fs.wbMu.Unlock()
 	t.fs.dirtyMetaOps = u.prevDirtyMetaOps
 	t.fs.dirLowerClear()
 	t.fs.xattrCacheClear()
@@ -459,13 +489,17 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 }
 
 func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsum bool) (uint64, error) {
+	return t.allocDataExtentPrecomputed(data, nil, owner, ino, origOffset, withCsum)
+}
+
+func (t *tx) allocDataExtentPrecomputed(data []byte, precomputedCsums []byte, owner, ino, origOffset uint64, withCsum bool) (uint64, error) {
 	if t.fs.simpleQuotaEnabled {
 		sectorSize := uint64(t.fs.sb.SectorSize)
 		if err := t.fs.checkQuotaLimitLocked(owner, alignUp(uint64(len(data)), sectorSize)); err != nil {
 			return 0, err
 		}
 	}
-	addr, length, err := t.allocRawDataExtent(data, withCsum)
+	addr, length, err := t.allocRawDataExtentPrecomputed(data, precomputedCsums, withCsum)
 	if err != nil {
 		return 0, err
 	}
@@ -480,25 +514,16 @@ func (t *tx) allocDataExtent(data []byte, owner, ino, origOffset uint64, withCsu
 	return addr, nil
 }
 
-// allocRawDataExtent allocates space, queues disk write, CSUMs, and RAID_STRIPE_TREE entries
-// without adding an EXTENT_TREE backref (caller queues per-FileExtent refs).
+// allocRawDataExtent allocates space, queues disk write, CSUMs (parallel on multi-core),
+// and RAID_STRIPE_TREE entries without adding an EXTENT_TREE backref.
 func (t *tx) allocRawDataExtent(data []byte, withCsum bool) (uint64, uint64, error) {
+	return t.allocRawDataExtentPrecomputed(data, nil, withCsum)
+}
+
+func (t *tx) allocRawDataExtentPrecomputed(data []byte, precomputedCsums []byte, withCsum bool) (uint64, uint64, error) {
 	sectorSize := uint64(t.fs.sb.SectorSize)
 	length := alignUp(uint64(len(data)), sectorSize)
-	addr, err := t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
-	if err != nil && errors.Is(err, ErrNoSpace) {
-		var cerr error
-		if t.hasOverrideDataProfile {
-			_, cerr = t.allocateNewChunkWithProfile(BlockGroupData, t.overrideDataProfile)
-		} else {
-			cerr = t.allocateNewChunk(BlockGroupData)
-		}
-		if cerr == nil {
-			addr, err = t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
-		} else {
-			err = cerr
-		}
-	}
+	addr, err := t.allocDataRange(length)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -518,13 +543,82 @@ func (t *tx) allocRawDataExtent(data []byte, withCsum bool) (uint64, uint64, err
 	}
 
 	if withCsum {
-		csums, err := ComputeSectorCsums(t.fs.sb.CsumType, padded, sectorSize)
-		if err != nil {
-			return 0, 0, err
+		if len(precomputedCsums) > 0 && uint64(len(data)) == length {
+			t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: precomputedCsums})
+		} else {
+			csT0 := time.Now()
+			csums, err := ComputeSectorCsumsParallel(t.fs.sb.CsumType, padded, sectorSize)
+			if err != nil {
+				return 0, 0, err
+			}
+			if t.fs.metrics != nil {
+				t.fs.metrics.CsumNs.Add(time.Since(csT0).Nanoseconds())
+				t.fs.metrics.CsumBytes.Add(int64(len(padded)))
+			}
+			t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: csums})
 		}
-		t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: csums})
 	}
 	return addr, length, nil
+}
+
+func (t *tx) allocDataRange(length uint64) (uint64, error) {
+	sectorSize := uint64(t.fs.sb.SectorSize)
+	addr, err := t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
+	if err != nil && errors.Is(err, ErrNoSpace) {
+		var cerr error
+		if t.hasOverrideDataProfile {
+			_, cerr = t.allocateNewChunkWithProfile(BlockGroupData, t.overrideDataProfile)
+		} else {
+			cerr = t.allocateNewChunk(BlockGroupData)
+		}
+		if cerr == nil {
+			addr, err = t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
+		} else {
+			err = cerr
+		}
+	}
+	return addr, err
+}
+
+// registerPreparedDataExtent registers an already-padded (and optionally compressed) data buffer
+// with precomputed sector checksums so parallel compression/csum workers can run lock-free.
+func (t *tx) registerPreparedDataExtent(
+	diskData []byte,
+	algo uint8,
+	precomputedCsums []byte,
+	owner, ino, origOffset uint64,
+) (uint64, error) {
+	diskLen := uint64(len(diskData))
+	if t.fs.simpleQuotaEnabled {
+		if err := t.fs.checkQuotaLimitLocked(owner, diskLen); err != nil {
+			return 0, err
+		}
+	}
+	addr, err := t.allocDataRange(diskLen)
+	if err != nil {
+		return 0, err
+	}
+	t.pendingDataIO = append(t.pendingDataIO, dataWrite{logical: addr, data: diskData})
+	if len(precomputedCsums) > 0 {
+		t.csumWrites = append(t.csumWrites, csumWrite{logical: addr, csums: precomputedCsums})
+	}
+	if t.fs.hasRaidStripe {
+		if err := t.queueRaidStripeInsert(addr, diskLen); err != nil {
+			return 0, err
+		}
+	}
+	if algo != CompressNone {
+		t.usedCompressMask |= 1 << algo
+	}
+	t.delayedRefs = append(t.delayedRefs, delayedRef{
+		kind:       refDataAlloc,
+		bytenr:     addr,
+		length:     diskLen,
+		owner:      owner,
+		dataObjID:  ino,
+		dataOffset: origOffset,
+	})
+	return addr, nil
 }
 
 func (t *tx) queueDataFree(bytenr, length, owner, ino, origOffset uint64) {
@@ -817,19 +911,37 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 		return candidates[i].member.DevItem.DevID < candidates[j].member.DevItem.DevID
 	})
 
-	desiredStripe := uint64(32 * oneMiB)
-	minStripe := uint64(1 * oneMiB)
-	switch kind {
-	case BlockGroupMetadata:
-		desiredStripe = uint64(16 * oneMiB)
-		minStripe = uint64(1 * oneMiB)
-	case BlockGroupSystem:
-		desiredStripe = uint64(8 * oneMiB)
-		minStripe = uint64(1 * oneMiB)
+	var maxDevTotal uint64
+	for _, c := range candidates {
+		if c.member.DevItem.TotalBytes > maxDevTotal {
+			maxDevTotal = c.member.DevItem.TotalBytes
+		}
 	}
-	// Cap desiredStripe proportionally on smaller devices so balance keeps headroom.
-	if len(candidates) > 0 {
-		capLen := alignUp(candidates[0].member.DevItem.TotalBytes/8, oneMiB)
+	var desiredStripe uint64
+	minStripe := uint64(1 * oneMiB)
+	switch {
+	case kind == BlockGroupSystem:
+		desiredStripe = 8 * oneMiB
+	case (kind&BlockGroupMetadata) != 0 && (kind&BlockGroupData) == 0:
+		scaled := ((maxDevTotal / 128) / oneMiB) * oneMiB
+		if scaled < 16*oneMiB {
+			scaled = 16 * oneMiB
+		} else if scaled > 64*oneMiB {
+			scaled = 64 * oneMiB
+		}
+		desiredStripe = scaled
+	default:
+		scaled := ((maxDevTotal / 32) / oneMiB) * oneMiB
+		if scaled < 16*oneMiB {
+			scaled = 16 * oneMiB
+		} else if scaled > 256*oneMiB {
+			scaled = 256 * oneMiB
+		}
+		desiredStripe = scaled
+	}
+	// Cap desiredStripe proportionally on smaller devices (< 512 MiB) so balance/tests keep headroom.
+	if maxDevTotal > 0 && maxDevTotal < 512*oneMiB {
+		capLen := alignUp(maxDevTotal/8, oneMiB)
 		if capLen < 4*oneMiB {
 			capLen = 4 * oneMiB
 		}
@@ -1071,15 +1183,207 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 	return newChunk, nil
 }
 
-// commit executes the complete COW commit pipeline:
-//   1. Write all new data extents to disk (into newly allocated, uncommitted blocks).
-//   2. Flush CSUM_TREE additions.
-//   3. Run convergence loop across EXTENT_TREE -> CSUM_TREE (removals) -> BLOCK_GROUP_TREE -> FREE_SPACE_TREE -> ROOT_TREE.
-//   4. Serialize & write all dirty gen==tx.gen tree blocks (to all DUP mirrors).
-//   5. Sync device.
-//   6. Update & write Superblock (with rotated backup roots) to all valid superblock offsets.
-//   7. Sync device and update in-memory FS state.
+var coalesce1MPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 1024*1024)
+		return &b
+	},
+}
+
+var coalesce8MPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 8*1024*1024)
+		return &b
+	},
+}
+
+func (t *tx) writeDataLogicalWithMetrics(logical uint64, data []byte) error {
+	t0 := time.Now()
+	err := t.fs.chunks.WriteLogical(t.fs.devices, logical, data)
+	if t.fs.metrics != nil {
+		t.fs.metrics.DataWriteNs.Add(time.Since(t0).Nanoseconds())
+		t.fs.metrics.DataWriteCalls.Add(1)
+		t.fs.metrics.DataWriteBytes.Add(int64(len(data)))
+	}
+	return err
+}
+
+func (t *tx) flushPendingDataIO() error {
+	if len(t.pendingDataIO) == 0 {
+		return nil
+	}
+	if len(t.pendingDataIO) > 1 {
+		sort.Slice(t.pendingDataIO, func(i, j int) bool {
+			return t.pendingDataIO[i].logical < t.pendingDataIO[j].logical
+		})
+	}
+	const maxCoalescedData = 8 * 1024 * 1024
+	i := 0
+	for i < len(t.pendingDataIO) {
+		runStart := t.pendingDataIO[i].logical
+		runLen := uint64(len(t.pendingDataIO[i].data))
+		runChunk, err := t.fs.chunks.FindChunk(runStart, runLen)
+		if err != nil {
+			return err
+		}
+		runChunkEnd := runChunk.Logical + runChunk.Length
+		j := i + 1
+		for j < len(t.pendingDataIO) {
+			next := t.pendingDataIO[j]
+			nextLen := uint64(len(next.data))
+			if next.logical != runStart+runLen || runStart+runLen+nextLen > runChunkEnd || runLen+nextLen > maxCoalescedData {
+				break
+			}
+			runLen += nextLen
+			j++
+		}
+		if j-i == 1 {
+			if err := t.writeDataLogicalWithMetrics(runStart, t.pendingDataIO[i].data); err != nil {
+				return err
+			}
+		} else {
+			bufPtr := coalesce8MPool.Get().(*[]byte)
+			buf := (*bufPtr)[:runLen]
+			dst := 0
+			for k := i; k < j; k++ {
+				dst += copy(buf[dst:], t.pendingDataIO[k].data)
+			}
+			err := t.writeDataLogicalWithMetrics(runStart, buf)
+			coalesce8MPool.Put(bufPtr)
+			if err != nil {
+				return err
+			}
+		}
+		i = j
+	}
+	t.pendingDataIO = nil
+	return nil
+}
+
+func (t *tx) buildConvergenceFailureMessage(maxIters int, iterTrace []string) string {
+	start := len(iterTrace) - 12
+	if start < 0 {
+		start = 0
+	}
+	tail := strings.Join(iterTrace[start:], " | ")
+	dirtyBGs := 0
+	for _, bg := range t.alloc.groups {
+		if bg.dirty {
+			dirtyBGs++
+		}
+	}
+	return fmt.Sprintf("btrfs: transaction commit failed to converge after %d iterations (gen=%d, pendingRefs=%d, csumRem=%d, rstRem=%d, dirtyBgs=%d/%d, dirtyNodes=%d; lastIters: %s)",
+		maxIters, t.gen, len(t.delayedRefs), len(t.csumRemoves), len(t.rstRemoves), dirtyBGs, len(t.alloc.groups), len(t.dirtyNodes), tail)
+}
+
+type dirtyNodePair struct {
+	bytenr uint64
+	node   *TreeNode
+}
+
+type memberDevSnapshot struct {
+	member  *DeviceMember
+	devItem DevItem
+}
+
+type preCommitFSState struct {
+	sb             *Superblock
+	extentRoot     RootItem
+	devRoot        RootItem
+	csumRoot       RootItem
+	quotaRoot      RootItem
+	uuidRoot       RootItem
+	freeSpaceRoot  RootItem
+	blockGroupRoot RootItem
+	raidStripeRoot RootItem
+	subvols        map[uint64]RootItem
+	quotaStatus    QgroupStatus
+	qgroupInfos    map[uint64]QgroupInfo
+	qgroupLimits   map[uint64]QgroupLimit
+}
+
+type preparedCommitPlan struct {
+	commitT0         time.Time
+	convergeNs       int64
+	totalDelayedRefs int64
+	sortedNodes      []dirtyNodePair
+	rawNodes         [][]byte
+	newSB            Superblock
+	memberSnaps      []memberDevSnapshot
+	treeWriteNs      int64
+	preSbSyncNs      int64
+	sbWriteNs        int64
+	postSbSyncNs     int64
+}
+
+func (fs *FS) capturePreCommitStateLocked() *preCommitFSState {
+	sbCopy := *fs.sb
+	svCopy := make(map[uint64]RootItem, len(fs.subvols))
+	for k, v := range fs.subvols {
+		svCopy[k] = v
+	}
+	qiCopy := make(map[uint64]QgroupInfo, len(fs.qgroupInfos))
+	for k, v := range fs.qgroupInfos {
+		qiCopy[k] = v
+	}
+	qlCopy := make(map[uint64]QgroupLimit, len(fs.qgroupLimits))
+	for k, v := range fs.qgroupLimits {
+		qlCopy[k] = v
+	}
+	return &preCommitFSState{
+		sb:             &sbCopy,
+		extentRoot:     fs.extentRoot,
+		devRoot:        fs.devRoot,
+		csumRoot:       fs.csumRoot,
+		quotaRoot:      fs.quotaRoot,
+		uuidRoot:       fs.uuidRoot,
+		freeSpaceRoot:  fs.freeSpaceRoot,
+		blockGroupRoot: fs.blockGroupRoot,
+		raidStripeRoot: fs.raidStripeRoot,
+		subvols:        svCopy,
+		quotaStatus:    fs.quotaStatus,
+		qgroupInfos:    qiCopy,
+		qgroupLimits:   qlCopy,
+	}
+}
+
+func (fs *FS) restorePreCommitStateLocked(st *preCommitFSState) {
+	if st == nil {
+		return
+	}
+	fs.sb = st.sb
+	fs.extentRoot = st.extentRoot
+	fs.devRoot = st.devRoot
+	fs.csumRoot = st.csumRoot
+	fs.quotaRoot = st.quotaRoot
+	fs.uuidRoot = st.uuidRoot
+	fs.freeSpaceRoot = st.freeSpaceRoot
+	fs.blockGroupRoot = st.blockGroupRoot
+	fs.raidStripeRoot = st.raidStripeRoot
+	fs.subvols = st.subvols
+	fs.quotaStatus = st.quotaStatus
+	fs.qgroupInfos = st.qgroupInfos
+	fs.qgroupLimits = st.qgroupLimits
+}
+
+// commit executes the complete COW commit pipeline synchronously while caller holds fs.mu.Lock().
 func (t *tx) commit() error {
+	plan, err := t.commitPhase1PrepareInMemory()
+	if err != nil || plan == nil {
+		return err
+	}
+	if err := t.commitPhase2PersistToDisk(plan); err != nil {
+		return err
+	}
+	t.publishProvisionalStateLocked(plan)
+	t.commitPhase3FinalizeInMemory(plan, true)
+	return nil
+}
+
+// commitPhase1PrepareInMemory runs pure in-memory B-tree convergence, root verification,
+// parallel tree node marshaling, and superblock/member snapshotting under fs.mu.Lock()
+// with ZERO disk I/O so fs.mu can be released before data/tree writes and disk barriers.
+func (t *tx) commitPhase1PrepareInMemory() (*preparedCommitPlan, error) {
 	// Skip no-op transactions so an empty activeTx never bumps sb.Generation without COWing ROOT_TREE.
 	anyDirtyTree := false
 	for _, ct := range t.trees {
@@ -1091,22 +1395,17 @@ func (t *tx) commit() error {
 	if !anyDirtyTree && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 && len(t.csumWrites) == 0 &&
 		len(t.csumRemoves) == 0 && len(t.rstInserts) == 0 && len(t.rstRemoves) == 0 &&
 		!t.clearLogRoot && !t.forceCommit && !t.usedVerity && !t.usedSimpleQuota && !t.chunkTreeDirty {
-		return nil
+		return nil, nil
 	}
 
-	// 1. Write all new file data blocks to disk (unreferenced by committed superblock -> safe COW).
-	for _, dw := range t.pendingDataIO {
-		if err := t.fs.chunks.WriteLogical(t.fs.devices, dw.logical, dw.data); err != nil {
-			return err
-		}
-	}
+	commitT0 := time.Now()
 
-	// 2. Apply pending CSUM_TREE & RAID_STRIPE_TREE additions.
+	// 1. Apply pending CSUM_TREE & RAID_STRIPE_TREE additions (in-memory B-tree updates).
 	if err := t.flushCsumWrites(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := t.flushRaidStripeWrites(); err != nil {
-		return err
+		return nil, err
 	}
 
 	// Ensure ROOT_TREE root block is COWed whenever we commit a new superblock generation
@@ -1115,24 +1414,27 @@ func (t *tx) commit() error {
 	if t.clearLogRoot || t.forceCommit {
 		rt, err := t.tree(RootTreeObjectID)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rn, err := rt.cowNode(rt.root)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rt.root = rn.Header.Bytenr
 	}
 
-	// 3. Convergence loop: resolves delayed extent refs, data csum removals, block group items,
-	// free space tree, and root tree updates until a fixed point is reached.
-	const maxIters = 16
+	// 3. Phased convergence loop:
+	//    Phase A: EXTENT_TREE (delayedRefs) + CSUM/RST removals + non-skinny first-key fixes + Quota
+	//    Phase B: BLOCK_GROUP_TREE / EXTENT_TREE BG items + incremental-diff FREE_SPACE_TREE sync
+	//    Phase C: ROOT_TREE updates (only once Phase A & B are quiesced)
+	//    Hysteresis: after iter >= 4, suppress opportunistic non-empty leaf merges (tryMergeSiblings).
+	convergeT0 := time.Now()
+	const maxIters = 64
 	isSkinny := (t.fs.sb.IncompatFlags & IncompatSkinnyMetadata) != 0
 	hasFST := (t.fs.sb.CompatROFlags&CompatROFreeSpaceTree != 0) &&
 		(t.fs.sb.CompatROFlags&CompatROFreeSpaceTreeValid != 0) && t.fs.hasFreeSpace
 	hasBGT := (t.fs.sb.CompatROFlags&CompatROBlockGroupTree != 0) && t.fs.hasBlockGroup
 
-	// Snapshot last-written root snapshots to detect convergence.
 	type rootSnap struct {
 		bytenr    uint64
 		level     uint8
@@ -1141,62 +1443,91 @@ func (t *tx) commit() error {
 	writtenRoots := make(map[uint64]rootSnap)
 	writtenBGUsed := make(map[uint64]uint64)
 	writtenNonSkinnyFirstKey := make(map[uint64]DiskKey)
-	writtenFST := make(map[uint64]string) // bg.Start -> fingerprint of free intervals
+	writtenFST := make(map[uint64]string)
 	appliedQuotaDeltas := make(map[uint64]int64)
+	iterTrace := make([]string, 0, 16)
+	var totalDelayedRefs int64
+
+	prevSuppress := t.suppressNonEmptyLeafMerge
+	defer func() { t.suppressNonEmptyLeafMerge = prevSuppress }()
 
 	for iter := 0; iter < maxIters; iter++ {
-		changed := false
+		if iter >= 4 {
+			t.suppressNonEmptyLeafMerge = true
+		}
 
-		// 3a. Drain delayedRefs into EXTENT_TREE (may generate new delayedRefs if EXTENT_TREE COWs/splits).
+		changed := false
+		iterRefs := 0
+		iterCsumRems := 0
+		iterRstRems := 0
+		iterQuota := 0
+		iterBgtUpd := 0
+		iterFstUpd := 0
+		iterFstPuts := 0
+		iterFstDels := 0
+		iterRootUpd := 0
+
+		// Phase A: drain delayedRefs, csumRemoves, rstRemoves, non-skinny first keys, and Quota first
+		// so BG Used and free intervals settle before touching BGT/FST/ROOT_TREE.
 		if len(t.delayedRefs) > 0 {
 			refs := t.delayedRefs
 			t.delayedRefs = nil
+			iterRefs = len(refs)
+			totalDelayedRefs += int64(len(refs))
 			if err := t.applyDelayedRefs(refs, isSkinny, writtenNonSkinnyFirstKey); err != nil {
-				return err
+				return nil, err
 			}
 			changed = true
 		}
 
-		// 3b. Remove CSUMs & RAID_STRIPE_TREE entries for any data extents that reached refcount 0 in step 3a.
 		if len(t.csumRemoves) > 0 {
 			rems := t.csumRemoves
 			t.csumRemoves = nil
+			iterCsumRems = len(rems)
 			if err := t.applyCsumRemoves(rems); err != nil {
-				return err
+				return nil, err
 			}
 			changed = true
 		}
 		if len(t.rstRemoves) > 0 {
 			rems := t.rstRemoves
 			t.rstRemoves = nil
+			iterRstRems = len(rems)
 			if err := t.applyRaidStripeRemoves(rems); err != nil {
-				return err
+				return nil, err
 			}
 			changed = true
 		}
 
-		// 3c. For non-skinny metadata, ensure every dirty node's EXTENT_ITEM.FirstKey matches its live firstKeyOf(node).
 		if !isSkinny {
 			extTree, err := t.tree(ExtentTreeObjectID)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			nodeSize := uint64(t.fs.sb.NodeSize)
-			for bytenr, node := range t.dirtyNodes {
+			dirtyKeys := make([]uint64, 0, len(t.dirtyNodes))
+			for bytenr := range t.dirtyNodes {
+				dirtyKeys = append(dirtyKeys, bytenr)
+			}
+			for _, bytenr := range dirtyKeys {
+				node, ok := t.dirtyNodes[bytenr]
+				if !ok {
+					continue
+				}
 				fk := firstKeyOf(node)
 				if prev, ok := writtenNonSkinnyFirstKey[bytenr]; ok && prev != fk {
 					key := DiskKey{ObjectID: bytenr, Type: ExtentItemKey, Offset: nodeSize}
 					if item, found, err := extTree.Get(key); err != nil {
-						return err
+						return nil, err
 					} else if found {
 						ei, err := ParseExtentItem(key, item.Data, nodeSize)
 						if err != nil {
-							return err
+							return nil, err
 						}
 						ei.FirstKey = fk
 						k2, raw := MarshalExtentItem(ei)
 						if err := extTree.Put(k2, raw); err != nil {
-							return err
+							return nil, err
 						}
 						writtenNonSkinnyFirstKey[bytenr] = fk
 						changed = true
@@ -1205,12 +1536,34 @@ func (t *tx) commit() error {
 			}
 		}
 
-		// 3d. Update dirty BLOCK_GROUP_ITEMs in BLOCK_GROUP_TREE (or EXTENT_TREE).
+		if t.fs.simpleQuotaEnabled && t.fs.hasQuotaTree {
+			qChanged, err := t.syncQuotaTreeTx(appliedQuotaDeltas)
+			if err != nil {
+				return nil, err
+			}
+			if qChanged {
+				iterQuota++
+				changed = true
+			}
+		}
+
+		// If Phase A generated new delayed refs/removals, drain them BEFORE mutating BGT/FST/ROOT_TREE.
+		if len(t.delayedRefs) > 0 || len(t.csumRemoves) > 0 || len(t.rstRemoves) > 0 {
+			iterTrace = append(iterTrace, fmt.Sprintf("i%d[A]:refs=%d->+%d,csumR=%d,rstR=%d,q=%d,dirty=%d,bgs=%d",
+				iter, iterRefs, len(t.delayedRefs), iterCsumRems, iterRstRems, iterQuota, len(t.dirtyNodes), len(t.alloc.groups)))
+			if iter == maxIters-1 {
+				return nil, errors.New(t.buildConvergenceFailureMessage(maxIters, iterTrace))
+			}
+			continue
+		}
+
+		// Phase B: sync BLOCK_GROUP_ITEMs and incremental-diff FREE_SPACE_TREE once extent refs are settled.
 		bgTreeID := ExtentTreeObjectID
 		if hasBGT {
 			bgTreeID = BlockGroupTreeObjectID
 		}
-		for _, bg := range t.alloc.groups {
+		groupsSnap := append([]*bgState(nil), t.alloc.groups...)
+		for _, bg := range groupsSnap {
 			if !bg.dirty {
 				continue
 			}
@@ -1220,19 +1573,20 @@ func (t *tx) commit() error {
 			}
 			bgTree, err := t.tree(bgTreeID)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			bgKey := DiskKey{ObjectID: bg.item.Start, Type: BlockGroupItemKey, Offset: bg.item.Length}
 			if err := bgTree.Put(bgKey, MarshalBlockGroupItem(bg.item)); err != nil {
-				return err
+				return nil, err
 			}
 			writtenBGUsed[bg.item.Start] = bg.item.Used
+			iterBgtUpd++
 			changed = true
 		}
 
-		// 3e. Update FREE_SPACE_TREE for every dirty block group.
 		if hasFST {
-			for _, bg := range t.alloc.groups {
+			groupsSnap = append([]*bgState(nil), t.alloc.groups...)
+			for _, bg := range groupsSnap {
 				if !bg.dirty {
 					continue
 				}
@@ -1241,26 +1595,29 @@ func (t *tx) commit() error {
 				if prev, ok := writtenFST[bg.item.Start]; ok && prev == fp {
 					continue
 				}
-				if err := t.syncFreeSpaceTreeForBG(bg, freeIvs); err != nil {
-					return err
+				puts, dels, err := t.syncFreeSpaceTreeForBG(bg, freeIvs)
+				if err != nil {
+					return nil, err
 				}
 				writtenFST[bg.item.Start] = fp
+				iterFstUpd++
+				iterFstPuts += puts
+				iterFstDels += dels
 				changed = true
 			}
 		}
 
-		// 3e2. Update QUOTA_TREE when simple quota (squota) is active.
-		if t.fs.simpleQuotaEnabled && t.fs.hasQuotaTree {
-			qChanged, err := t.syncQuotaTreeTx(appliedQuotaDeltas)
-			if err != nil {
-				return err
+		// If Phase B generated new delayed refs (e.g., BGT/FST COW or split), drain them before updating ROOT_TREE.
+		if len(t.delayedRefs) > 0 || len(t.csumRemoves) > 0 || len(t.rstRemoves) > 0 {
+			iterTrace = append(iterTrace, fmt.Sprintf("i%d[B]:refs=%d,bgt=%d,fst=%d(+%d/-%d)->+%d,dirty=%d,bgs=%d",
+				iter, iterRefs, iterBgtUpd, iterFstUpd, iterFstPuts, iterFstDels, len(t.delayedRefs), len(t.dirtyNodes), len(t.alloc.groups)))
+			if iter == maxIters-1 {
+				return nil, errors.New(t.buildConvergenceFailureMessage(maxIters, iterTrace))
 			}
-			if qChanged {
-				changed = true
-			}
+			continue
 		}
 
-		// 3f. Update ROOT_TREE with latest ROOT_ITEMs for every dirty non-ROOT/non-CHUNK tree.
+		// Phase C: update ROOT_TREE items once all child trees and space trees are quiescent.
 		var dirtyOwners []uint64
 		for owner, ct := range t.trees {
 			if !ct.dirty || owner == RootTreeObjectID || owner == ChunkTreeObjectID {
@@ -1277,14 +1634,14 @@ func (t *tx) commit() error {
 				continue
 			}
 			if err := t.updateRootItem(owner, ct); err != nil {
-				return err
+				return nil, err
 			}
 			writtenRoots[owner] = snap
+			iterRootUpd++
 			changed = true
 		}
 
-		// 3g. When evacuating a metadata block group during balance, ensure all system trees
-		// (EXTENT_TREE, BLOCK_GROUP_TREE, FREE_SPACE_TREE, ROOT_TREE) have zero remaining nodes in that range.
+		// When evacuating a metadata block group during balance, ensure all system trees have zero remaining nodes in that range.
 		if t.evacuateMetaRange != nil && !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 && len(t.rstRemoves) == 0 {
 			sysTrees := []uint64{ExtentTreeObjectID}
 			if hasBGT {
@@ -1297,11 +1654,11 @@ func (t *tx) commit() error {
 			for _, owner := range sysTrees {
 				ct, err := t.tree(owner)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				moved, err := ct.relocateNodesInRange(t.evacuateMetaRange.start, t.evacuateMetaRange.end)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				if moved {
 					changed = true
@@ -1309,12 +1666,32 @@ func (t *tx) commit() error {
 			}
 		}
 
+		iterTrace = append(iterTrace, fmt.Sprintf("i%d[C]:refs=%d,bgt=%d,fst=%d(+%d/-%d),roots=%d->+%d,dirty=%d,bgs=%d",
+			iter, iterRefs, iterBgtUpd, iterFstUpd, iterFstPuts, iterFstDels, iterRootUpd, len(t.delayedRefs), len(t.dirtyNodes), len(t.alloc.groups)))
+
 		if !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 && len(t.rstRemoves) == 0 {
+			t.lastCommitIters = iter + 1
 			break
 		}
 		if iter == maxIters-1 {
-			return fmt.Errorf("btrfs: transaction commit failed to converge after %d iterations", maxIters)
+			return nil, errors.New(t.buildConvergenceFailureMessage(maxIters, iterTrace))
 		}
+	}
+
+	convergeNs := time.Since(convergeT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.BtreeConvergeNs.Add(convergeNs)
+		t.fs.metrics.BtreeDelayedRefsTotal.Add(totalDelayedRefs)
+		t.fs.metrics.BtreeDirtyNodesTotal.Add(int64(len(t.dirtyNodes)))
+	}
+	if t.fs.opts.EventLog != nil {
+		t.fs.opts.EventLog.LogConvergenceHighItersIfExceeded(
+			t.lastCommitIters,
+			len(t.dirtyNodes),
+			totalDelayedRefs,
+			len(t.alloc.groups),
+			iterTrace,
+		)
 	}
 
 	// 3h. Hard pre-commit squota enforcement across every subvolume with net positive allocation
@@ -1332,11 +1709,11 @@ func (t *tx) commit() error {
 			newRfer := applySignedDelta(info.Referenced, delta)
 			newExcl := applySignedDelta(info.Exclusive, delta)
 			if lim.Flags&QgroupLimitMaxRfer != 0 && newRfer > lim.MaxReferenced {
-				return fmt.Errorf("%w: pre-commit qgroup 0/%d max_referenced limit exceeded (%d > %d)",
+				return nil, fmt.Errorf("%w: pre-commit qgroup 0/%d max_referenced limit exceeded (%d > %d)",
 					ErrNoSpace, svID, newRfer, lim.MaxReferenced)
 			}
 			if lim.Flags&QgroupLimitMaxExcl != 0 && newExcl > lim.MaxExclusive {
-				return fmt.Errorf("%w: pre-commit qgroup 0/%d max_exclusive limit exceeded (%d > %d)",
+				return nil, fmt.Errorf("%w: pre-commit qgroup 0/%d max_exclusive limit exceeded (%d > %d)",
 					ErrNoSpace, svID, newExcl, lim.MaxExclusive)
 			}
 		}
@@ -1349,33 +1726,77 @@ func (t *tx) commit() error {
 		}
 		rn, rerr := t.readNodeAny(ct.root)
 		if rerr != nil {
-			return fmt.Errorf("btrfs: verify dirty root for owner %d at 0x%x: %w", owner, ct.root, rerr)
+			return nil, fmt.Errorf("btrfs: verify dirty root for owner %d at 0x%x: %w", owner, ct.root, rerr)
 		}
 		if rn.Header.Generation != t.gen || rn.Header.Level != ct.level {
-			return fmt.Errorf("btrfs: root generation/level mismatch for owner %d: block has gen=%d level=%d, expected gen=%d level=%d",
+			return nil, fmt.Errorf("btrfs: root generation/level mismatch for owner %d: block has gen=%d level=%d, expected gen=%d level=%d",
 				owner, rn.Header.Generation, rn.Header.Level, t.gen, ct.level)
 		}
 	}
 
-	// 4. Serialize and write all dirty tree blocks (to every physical stripe/mirror).
+	// 4a. Sort and parallel-marshal all dirty tree blocks in memory (zero disk I/O).
+	var sortedNodes []dirtyNodePair
+	var rawNodes [][]byte
 	nodeSize := int(t.fs.sb.NodeSize)
 	csumType := t.fs.sb.CsumType
-	for bytenr, node := range t.dirtyNodes {
-		raw, err := MarshalTreeNode(node, nodeSize, csumType)
-		if err != nil {
-			return fmt.Errorf("btrfs: marshal tree block 0x%x: %w", bytenr, err)
+	if len(t.dirtyNodes) > 0 {
+		sortedNodes = make([]dirtyNodePair, 0, len(t.dirtyNodes))
+		for bytenr, node := range t.dirtyNodes {
+			sortedNodes = append(sortedNodes, dirtyNodePair{bytenr: bytenr, node: node})
 		}
-		if err := t.fs.chunks.WriteLogical(t.fs.devices, bytenr, raw); err != nil {
-			return fmt.Errorf("btrfs: write tree block 0x%x: %w", bytenr, err)
+		if len(sortedNodes) > 1 {
+			sort.Slice(sortedNodes, func(i, j int) bool { return sortedNodes[i].bytenr < sortedNodes[j].bytenr })
+		}
+
+		rawNodes = make([][]byte, len(sortedNodes))
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 8 {
+			workers = 8
+		}
+		if len(sortedNodes) >= 8 && workers > 1 {
+			var wg sync.WaitGroup
+			var cursor atomic.Int64
+			var firstErr error
+			var errOnce sync.Once
+			if workers > len(sortedNodes) {
+				workers = len(sortedNodes)
+			}
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(cursor.Add(1) - 1)
+						if idx >= len(sortedNodes) {
+							return
+						}
+						raw, err := MarshalTreeNode(sortedNodes[idx].node, nodeSize, csumType)
+						if err != nil {
+							errOnce.Do(func() {
+								firstErr = fmt.Errorf("btrfs: marshal tree block 0x%x: %w", sortedNodes[idx].bytenr, err)
+							})
+							return
+						}
+						rawNodes[idx] = raw
+					}
+				}()
+			}
+			wg.Wait()
+			if firstErr != nil {
+				return nil, firstErr
+			}
+		} else {
+			for i, p := range sortedNodes {
+				raw, err := MarshalTreeNode(p.node, nodeSize, csumType)
+				if err != nil {
+					return nil, fmt.Errorf("btrfs: marshal tree block 0x%x: %w", p.bytenr, err)
+				}
+				rawNodes[i] = raw
+			}
 		}
 	}
 
-	// 5. Barrier sync all member devices before updating superblocks (true COW crash-consistency ordering).
-	if err := t.fs.devices.SyncAll(); err != nil {
-		return fmt.Errorf("btrfs: sync data/metadata before superblock write: %w", err)
-	}
-
-	// 6. Prepare updated superblock and write all mirrors on EVERY member device with each device's own DevItem.
+	// 4b. Prepare immutable superblock & per-member DevItem snapshot for lock-free Phase 3 disk persistence.
 	newSB := *t.fs.sb
 	newSB.Generation = t.gen
 	newSB.BytesUsed = t.alloc.totalUsedBytes()
@@ -1391,7 +1812,7 @@ func (t *tx) commit() error {
 	if t.sysChunkDirty {
 		arr, sz, err := RebuildSysChunkArray(t.fs.chunks.Chunks())
 		if err != nil {
-			return err
+			return nil, err
 		}
 		newSB.SysChunkArray = arr
 		newSB.SysChunkArraySize = sz
@@ -1422,55 +1843,38 @@ func (t *tx) commit() error {
 		newSB.LogRootTransID = 0
 		newSB.LogRootLevel = 0
 	}
-	// Invalidate v1 free space cache generation on classic layouts so Linux ignores stale v1 space cache.
 	if !hasFST {
 		newSB.CacheGeneration = 0
 	}
-
-	// Update super_roots backup ring buffer.
 	t.updateSuperRoots(&newSB)
 
-	// Once we begin writing superblock mirrors, any failure leaves the published generation
-	// ambiguous on disk; mark sbPublishAmbiguous so the caller permanently halts writes.
-	t.sbPublishAmbiguous = true
-	for _, m := range t.fs.devices.Members() {
-		devSB := newSB
-		devSB.DevItem = m.DevItem
-		for _, sbOff := range SuperblockOffsets {
-			if sbOff+SuperblockSize > m.Dev.Size() {
-				continue
-			}
-			rawSB, err := devSB.Marshal(uint64(sbOff))
-			if err != nil {
-				return fmt.Errorf("btrfs: marshal superblock devid=%d at 0x%x: %w", m.DevItem.DevID, sbOff, err)
-			}
-			if _, err := m.Dev.WriteAt(rawSB, sbOff); err != nil {
-				return fmt.Errorf("btrfs: write superblock devid=%d at 0x%x: %w", m.DevItem.DevID, sbOff, err)
-			}
+	members := t.fs.devices.Members()
+	memberSnaps := make([]memberDevSnapshot, len(members))
+	for i, m := range members {
+		memberSnaps[i] = memberDevSnapshot{member: m, devItem: m.DevItem}
+		if m.DevItem.DevID == newSB.DevItem.DevID {
+			newSB.DevItem = m.DevItem
 		}
-		cp := devSB
-		cp.Bytenr = SuperblockOffset0
-		m.Superblock = &cp
 	}
-
-	// 7. Final barrier sync across all member devices.
-	if err := t.fs.devices.SyncAll(); err != nil {
-		return fmt.Errorf("btrfs: sync superblocks: %w", err)
-	}
-	t.sbPublishAmbiguous = false
-
-	// 8. Commit in-memory FS state incrementally (no full ROOT_TREE rescan).
 	newSB.Bytenr = SuperblockOffset0
-	if primaryM, ok := t.fs.devices.Member(newSB.DevItem.DevID); ok {
-		newSB.DevItem = primaryM.DevItem
-	}
-	t.fs.sb = &newSB
-	for _, oldBytenr := range t.freedTreeBlocks {
-		t.fs.nodeCache.Delete(oldBytenr)
-	}
-	for bytenr, node := range t.dirtyNodes {
-		t.fs.nodeCache.Put(bytenr, node)
-	}
+
+	return &preparedCommitPlan{
+		commitT0:         commitT0,
+		convergeNs:       convergeNs,
+		totalDelayedRefs: totalDelayedRefs,
+		sortedNodes:      sortedNodes,
+		rawNodes:         rawNodes,
+		newSB:            newSB,
+		memberSnaps:      memberSnaps,
+	}, nil
+}
+
+// publishProvisionalStateLocked publishes the prepared generation's roots, superblock, and quota updates
+// to in-memory FS state under fs.mu.Lock() so concurrent metadata operations can proceed at gen+1
+// while Phase 3 persists data/tree blocks and barriers to disk outside fs.mu.
+func (t *tx) publishProvisionalStateLocked(plan *preparedCommitPlan) {
+	sbCopy := plan.newSB
+	t.fs.sb = &sbCopy
 	for owner, ct := range t.trees {
 		if !ct.dirty {
 			continue
@@ -1545,13 +1949,153 @@ func (t *tx) commit() error {
 			}
 		}
 	}
-	t.alloc.unpinAll()
+}
 
-	// 9. Online discard/TRIM of newly freed data extents (only AFTER superblocks are safely synced!).
+// commitPhase2PersistToDisk executes ALL disk I/O and barriers (data writes, coalesced tree writes,
+// pre-SB SyncAll, superblock mirror writes, and post-SB SyncAll) completely OUTSIDE fs.mu.
+func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan) error {
+	// 1. Write all new file data blocks to disk (coalesced up to 8 MiB per run).
+	if err := t.flushPendingDataIO(); err != nil {
+		return err
+	}
+
+	// 2. Write all dirty tree blocks in sorted coalesced runs (up to 1 MiB).
+	treeWriteT0 := time.Now()
+	nodeSize := int(plan.newSB.NodeSize)
+	if len(plan.sortedNodes) > 0 {
+		maxNodesPerRun := (1024 * 1024) / nodeSize
+		if maxNodesPerRun < 1 {
+			maxNodesPerRun = 1
+		}
+		iNode := 0
+		for iNode < len(plan.sortedNodes) {
+			runStart := plan.sortedNodes[iNode].bytenr
+			runChunk, err := t.fs.chunks.FindChunk(runStart, uint64(nodeSize))
+			if err != nil {
+				return fmt.Errorf("btrfs: find chunk for tree block 0x%x: %w", runStart, err)
+			}
+			runChunkEnd := runChunk.Logical + runChunk.Length
+			runCount := 1
+			for iNode+runCount < len(plan.sortedNodes) &&
+				runCount < maxNodesPerRun &&
+				plan.sortedNodes[iNode+runCount].bytenr == runStart+uint64(runCount)*uint64(nodeSize) &&
+				runStart+uint64(runCount+1)*uint64(nodeSize) <= runChunkEnd {
+				runCount++
+			}
+			if runCount == 1 {
+				if err := t.fs.chunks.WriteLogical(t.fs.devices, runStart, plan.rawNodes[iNode]); err != nil {
+					return fmt.Errorf("btrfs: write tree block 0x%x: %w", runStart, err)
+				}
+			} else {
+				runBytes := runCount * nodeSize
+				bufPtr := coalesce1MPool.Get().(*[]byte)
+				buf := (*bufPtr)[:runBytes]
+				for k := 0; k < runCount; k++ {
+					copy(buf[k*nodeSize:(k+1)*nodeSize], plan.rawNodes[iNode+k])
+				}
+				err := t.fs.chunks.WriteLogical(t.fs.devices, runStart, buf)
+				coalesce1MPool.Put(bufPtr)
+				if err != nil {
+					return fmt.Errorf("btrfs: write coalesced tree blocks 0x%x (%d blocks): %w", runStart, runCount, err)
+				}
+			}
+			iNode += runCount
+		}
+	}
+	plan.treeWriteNs = time.Since(treeWriteT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.TreeWriteNs.Add(plan.treeWriteNs)
+	}
+
+	// 3. Barrier sync all member devices before updating superblocks (true COW crash-consistency ordering).
+	preSbT0 := time.Now()
+	if err := t.fs.devices.SyncAll(); err != nil {
+		return fmt.Errorf("btrfs: sync data/metadata before superblock write: %w", err)
+	}
+	plan.preSbSyncNs = time.Since(preSbT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.PreSbSyncNs.Add(plan.preSbSyncNs)
+		t.fs.metrics.PreSbSyncLatency.RecordNs(plan.preSbSyncNs)
+	}
+
+	// 4. Write superblock mirrors on EVERY member device using the immutable DevItem snapshots.
+	sbWriteT0 := time.Now()
+	t.sbPublishAmbiguous = true
+	for _, ms := range plan.memberSnaps {
+		devSB := plan.newSB
+		devSB.DevItem = ms.devItem
+		for _, sbOff := range SuperblockOffsets {
+			if sbOff+SuperblockSize > ms.member.Dev.Size() {
+				continue
+			}
+			rawSB, err := devSB.Marshal(uint64(sbOff))
+			if err != nil {
+				return fmt.Errorf("btrfs: marshal superblock devid=%d at 0x%x: %w", ms.devItem.DevID, sbOff, err)
+			}
+			if _, err := ms.member.Dev.WriteAt(rawSB, sbOff); err != nil {
+				return fmt.Errorf("btrfs: write superblock devid=%d at 0x%x: %w", ms.devItem.DevID, sbOff, err)
+			}
+		}
+	}
+	plan.sbWriteNs = time.Since(sbWriteT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.SbWriteNs.Add(plan.sbWriteNs)
+	}
+
+	// 5. Final barrier sync across all member devices.
+	postSbT0 := time.Now()
+	if err := t.fs.devices.SyncAll(); err != nil {
+		return fmt.Errorf("btrfs: sync superblocks: %w", err)
+	}
+	plan.postSbSyncNs = time.Since(postSbT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.PostSbSyncNs.Add(plan.postSbSyncNs)
+	}
+	t.sbPublishAmbiguous = false
+	return nil
+}
+
+// commitPhase3FinalizeInMemory completes cache warming, unpins freed extents, updates per-member
+// superblock metadata, and records final commit latency under short fs.mu.Lock().
+func (t *tx) commitPhase3FinalizeInMemory(plan *preparedCommitPlan, fullUnpin bool) {
+	for _, ms := range plan.memberSnaps {
+		cp := plan.newSB
+		cp.DevItem = ms.devItem
+		cp.Bytenr = SuperblockOffset0
+		ms.member.Superblock = &cp
+	}
+	for _, oldBytenr := range t.freedTreeBlocks {
+		t.fs.nodeCache.Delete(oldBytenr)
+	}
+	for bytenr, node := range t.dirtyNodes {
+		t.fs.nodeCache.Put(bytenr, node)
+	}
+	if fullUnpin {
+		t.alloc.unpinAll()
+	} else {
+		t.alloc.clearInFlightPinned()
+	}
+
+	// Online discard/TRIM of newly freed data extents (only AFTER superblocks are safely synced!).
 	if t.fs.discardOnCommit && len(t.freedDataExtents) > 0 {
 		t.fs.discardLogicalIntervalsLocked(t.freedDataExtents)
 	}
-	return nil
+
+	totalCommitNs := time.Since(plan.commitT0).Nanoseconds()
+	if t.fs.metrics != nil {
+		t.fs.metrics.CommitTotalLatency.RecordNs(totalCommitNs)
+	}
+	t.lastCommitStats = commitTimingStats{
+		iterations:   t.lastCommitIters,
+		dirtyNodes:   len(t.dirtyNodes),
+		delayedRefs:  plan.totalDelayedRefs,
+		totalNs:      totalCommitNs,
+		convergeNs:   plan.convergeNs,
+		treeWriteNs:  plan.treeWriteNs,
+		preSbSyncNs:  plan.preSbSyncNs,
+		sbWriteNs:    plan.sbWriteNs,
+		postSbSyncNs: plan.postSbSyncNs,
+	}
 }
 
 func (t *tx) updateSuperRoots(sb *Superblock) {
@@ -2210,18 +2754,75 @@ func (t *tx) flushCsumWrites() error {
 	if maxSectorsPerItem < 1 {
 		maxSectorsPerItem = 1
 	}
+	maxChunkBytes := maxSectorsPerItem * csumSz
 
-	for _, cw := range t.csumWrites {
-		totalSectors := len(cw.csums) / csumSz
-		for sec := 0; sec < totalSectors; sec += maxSectorsPerItem {
-			n := min(maxSectorsPerItem, totalSectors-sec)
-			addr := cw.logical + uint64(sec)*sectorSize
-			slice := cw.csums[sec*csumSz : (sec+n)*csumSz]
-			key := DiskKey{ObjectID: ExtentCsumObjectID, Type: ExtentCsumKey, Offset: addr}
-			if err := csumTree.Put(key, slice); err != nil {
+	if len(t.csumWrites) > 1 {
+		sort.Slice(t.csumWrites, func(i, j int) bool {
+			return t.csumWrites[i].logical < t.csumWrites[j].logical
+		})
+	}
+
+	var itemsWritten int64
+	idx := 0
+	for idx < len(t.csumWrites) {
+		runStart := t.csumWrites[idx].logical
+		runEnd := runStart + uint64(len(t.csumWrites[idx].csums)/csumSz)*sectorSize
+		runCount := 1
+		runBytes := len(t.csumWrites[idx].csums)
+
+		for idx+runCount < len(t.csumWrites) {
+			next := t.csumWrites[idx+runCount]
+			if next.logical != runEnd {
+				break
+			}
+			runEnd += uint64(len(next.csums)/csumSz) * sectorSize
+			runBytes += len(next.csums)
+			runCount++
+		}
+
+		if runCount == 1 && runBytes <= maxChunkBytes {
+			key := DiskKey{ObjectID: ExtentCsumObjectID, Type: ExtentCsumKey, Offset: runStart}
+			if err := csumTree.Put(key, t.csumWrites[idx].csums); err != nil {
 				return err
 			}
+			itemsWritten++
+			idx++
+			continue
 		}
+
+		// Stream the coalesced logical run into exact <= maxChunkBytes per-item slices.
+		srcItem := idx
+		srcByteOff := 0
+		remaining := runBytes
+		curAddr := runStart
+		for remaining > 0 {
+			take := min(maxChunkBytes, remaining)
+			chunk := make([]byte, take)
+			dstOff := 0
+			for dstOff < take {
+				srcArr := t.csumWrites[srcItem].csums
+				avail := len(srcArr) - srcByteOff
+				cp := min(take-dstOff, avail)
+				copy(chunk[dstOff:dstOff+cp], srcArr[srcByteOff:srcByteOff+cp])
+				dstOff += cp
+				srcByteOff += cp
+				if srcByteOff == len(srcArr) {
+					srcItem++
+					srcByteOff = 0
+				}
+			}
+			key := DiskKey{ObjectID: ExtentCsumObjectID, Type: ExtentCsumKey, Offset: curAddr}
+			if err := csumTree.Put(key, chunk); err != nil {
+				return err
+			}
+			itemsWritten++
+			curAddr += uint64(take/csumSz) * sectorSize
+			remaining -= take
+		}
+		idx += runCount
+	}
+	if t.fs.metrics != nil {
+		t.fs.metrics.BtreeCsumItemsTotal.Add(itemsWritten)
 	}
 	t.csumWrites = nil
 	return nil
@@ -2305,46 +2906,87 @@ func (t *tx) applyCsumRemoves(rems []interval) error {
 	return nil
 }
 
-func (t *tx) syncFreeSpaceTreeForBG(bg *bgState, freeIvs []interval) error {
+// syncFreeSpaceTreeForBG incrementally synchronizes FREE_SPACE_TREE items for bg:
+// computes exact diff against existing FREE_SPACE_INFO / FREE_SPACE_EXTENT / FREE_SPACE_BITMAP items,
+// inserts/updates new entries BEFORE deleting obsolete ones to avoid whole-BG delete-then-reinsert churn.
+func (t *tx) syncFreeSpaceTreeForBG(bg *bgState, freeIvs []interval) (int, int, error) {
 	fst, err := t.tree(FreeSpaceTreeObjectID)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	bgStart := bg.item.Start
 	bgEnd := bg.item.Start + bg.item.Length
 
-	// Collect all existing FST keys in [bgStart, bgEnd).
-	var toDelete []DiskKey
+	existingExtents := make(map[DiskKey]struct{})
+	var staleNonExtents []DiskKey
+	hasMatchingInfo := false
+	infoKey := DiskKey{ObjectID: bgStart, Type: FreeSpaceInfoKey, Offset: bg.item.Length}
+
 	minKey := DiskKey{ObjectID: bgStart, Type: 0, Offset: 0}
 	maxKey := DiskKey{ObjectID: bgEnd - 1, Type: math.MaxUint8, Offset: math.MaxUint64}
 	if err := fst.ScanRange(minKey, maxKey, func(item LeafItem) error {
 		switch item.Key.Type {
-		case FreeSpaceInfoKey, FreeSpaceExtentKey, FreeSpaceBitmapKey:
-			toDelete = append(toDelete, item.Key)
+		case FreeSpaceExtentKey:
+			existingExtents[item.Key] = struct{}{}
+		case FreeSpaceInfoKey:
+			if item.Key == infoKey && len(item.Data) >= 8 {
+				cnt := binary.LittleEndian.Uint32(item.Data[0:4])
+				flags := binary.LittleEndian.Uint32(item.Data[4:8])
+				if cnt == uint32(len(freeIvs)) && flags == 0 {
+					hasMatchingInfo = true
+				}
+			} else {
+				staleNonExtents = append(staleNonExtents, item.Key)
+			}
+		case FreeSpaceBitmapKey:
+			staleNonExtents = append(staleNonExtents, item.Key)
 		}
 		return nil
 	}); err != nil {
-		return err
+		return 0, 0, err
 	}
-	for _, k := range toDelete {
-		if _, err := fst.Delete(k); err != nil {
-			return err
+
+	puts := 0
+	deletes := 0
+
+	// 1. Update FREE_SPACE_INFO only if missing, stale, or count/flags changed.
+	if !hasMatchingInfo {
+		info := FreeSpaceInfo{ExtentCount: uint32(len(freeIvs)), Flags: 0}
+		if err := fst.Put(infoKey, MarshalFreeSpaceInfo(info)); err != nil {
+			return puts, deletes, err
+		}
+		puts++
+	}
+
+	// 2. Insert ONLY newly appearing FREE_SPACE_EXTENT keys BEFORE deleting removed ones.
+	desiredExtents := make(map[DiskKey]struct{}, len(freeIvs))
+	for _, iv := range freeIvs {
+		extKey := DiskKey{ObjectID: iv.start, Type: FreeSpaceExtentKey, Offset: iv.end - iv.start}
+		desiredExtents[extKey] = struct{}{}
+		if _, exists := existingExtents[extKey]; !exists {
+			if err := fst.Put(extKey, nil); err != nil {
+				return puts, deletes, err
+			}
+			puts++
 		}
 	}
 
-	// Write FREE_SPACE_INFO + FREE_SPACE_EXTENT items.
-	infoKey := DiskKey{ObjectID: bgStart, Type: FreeSpaceInfoKey, Offset: bg.item.Length}
-	info := FreeSpaceInfo{ExtentCount: uint32(len(freeIvs)), Flags: 0}
-	if err := fst.Put(infoKey, MarshalFreeSpaceInfo(info)); err != nil {
-		return err
-	}
-	for _, iv := range freeIvs {
-		extKey := DiskKey{ObjectID: iv.start, Type: FreeSpaceExtentKey, Offset: iv.end - iv.start}
-		if err := fst.Put(extKey, nil); err != nil {
-			return err
+	// 3. Delete ONLY obsolete FREE_SPACE_EXTENT / FREE_SPACE_BITMAP / stale INFO keys.
+	for k := range existingExtents {
+		if _, want := desiredExtents[k]; !want {
+			if _, err := fst.Delete(k); err != nil {
+				return puts, deletes, err
+			}
+			deletes++
 		}
 	}
-	return nil
+	for _, k := range staleNonExtents {
+		if _, err := fst.Delete(k); err != nil {
+			return puts, deletes, err
+		}
+		deletes++
+	}
+	return puts, deletes, nil
 }
 
 func intervalsFingerprint(ivs []interval) string {

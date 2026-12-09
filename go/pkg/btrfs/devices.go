@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 	"github.com/puxu/btrfs-win/go/pkg/vhdx"
@@ -103,11 +104,42 @@ type DeviceMember struct {
 
 // DeviceSet manages all member devices of a single- or multi-device Btrfs volume, indexed by DevID.
 type DeviceSet struct {
-	fsid        [16]byte
-	singleDev   blockdev.Device // fast path when len(members) == 1
-	singleDevID uint64
-	members     map[uint64]*DeviceMember
-	order       []uint64 // sorted ascending by DevID
+	fsid           [16]byte
+	singleDev      blockdev.Device // fast path when len(members) == 1
+	singleDevID    uint64
+	members        map[uint64]*DeviceMember
+	order          []uint64 // sorted ascending by DevID
+	openDurationNs int64
+}
+
+// OpenDurationNs returns the wall-clock duration in nanoseconds spent opening and probing devices.
+func (ds *DeviceSet) OpenDurationNs() int64 {
+	if ds == nil {
+		return 0
+	}
+	return ds.openDurationNs
+}
+
+// DevIDs returns all member device IDs sorted ascending.
+func (ds *DeviceSet) DevIDs() []uint64 {
+	if ds == nil {
+		return nil
+	}
+	return ds.order
+}
+
+// Close closes every member block device in the set.
+func (ds *DeviceSet) Close() error {
+	if ds == nil {
+		return nil
+	}
+	var firstErr error
+	for _, id := range ds.order {
+		if err := ds.members[id].Dev.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
 // NewDeviceSet inspects superblocks on all provided devices, validates matching FSID and unique DevIDs,
@@ -344,4 +376,155 @@ func OpenDevicesFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx.O
 	}
 
 	return devs, nil
+}
+
+// OpenDeviceSetFull opens all member devices in spec (plus optional scanDir discovery),
+// reuses the superblocks read during discovery (zero redundant superblock reads), and
+// records the open duration on the returned DeviceSet.
+func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx.OpenOptions, partIndex int) (*DeviceSet, *Superblock, error) {
+	openT0 := time.Now()
+	paths := SplitDevicePaths(spec)
+	if len(paths) == 0 {
+		return nil, nil, fmt.Errorf("btrfs: empty device specification")
+	}
+
+	type openedDev struct {
+		dev blockdev.Device
+		sb  *Superblock
+	}
+	opened := make([]openedDev, 0, len(paths))
+	openedAbs := make(map[string]struct{}, len(paths))
+	seenDevID := make(map[uint64]struct{}, len(paths))
+	var targetFSID [16]byte
+	var expectedNum uint64
+
+	closeAll := func() {
+		for _, o := range opened {
+			_ = o.dev.Close()
+		}
+	}
+
+	for i, p := range paths {
+		d, err := openBlockPathWithOptions(p, readOnly, vhdxOpts, partIndex)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		sb, err := readBestSuperblock(d)
+		if err != nil {
+			_ = d.Close()
+			closeAll()
+			return nil, nil, fmt.Errorf("btrfs: open %q: %w", p, err)
+		}
+		if i == 0 {
+			targetFSID = sb.FSID
+			expectedNum = sb.NumDevices
+		} else if sb.FSID != targetFSID {
+			_ = d.Close()
+			closeAll()
+			return nil, nil, fmt.Errorf("btrfs: %q FSID %s does not match %s", p, FormatUUID(sb.FSID), FormatUUID(targetFSID))
+		}
+		if _, dup := seenDevID[sb.DevItem.DevID]; dup {
+			_ = d.Close()
+			continue
+		}
+		opened = append(opened, openedDev{dev: d, sb: sb})
+		seenDevID[sb.DevItem.DevID] = struct{}{}
+		if abs, err := filepath.Abs(p); err == nil {
+			openedAbs[strings.ToLower(abs)] = struct{}{}
+		}
+	}
+
+	// Fast path for single-device volumes: skip scanDir and redundant superblock re-read.
+	if len(opened) == 1 && expectedNum == 1 {
+		sb := opened[0].sb
+		devID := sb.DevItem.DevID
+		cp := *sb
+		ds := &DeviceSet{
+			fsid:           sb.FSID,
+			singleDev:      opened[0].dev,
+			singleDevID:    devID,
+			members:        map[uint64]*DeviceMember{devID: {Dev: opened[0].dev, DevItem: sb.DevItem, Superblock: sb}},
+			order:          []uint64{devID},
+			openDurationNs: time.Since(openT0).Nanoseconds(),
+		}
+		return ds, &cp, nil
+	}
+
+	if scanDir != "" && uint64(len(opened)) < expectedNum {
+		entries, err := os.ReadDir(scanDir)
+		if err != nil {
+			closeAll()
+			return nil, nil, fmt.Errorf("btrfs: scan-dir %q: %w", scanDir, err)
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			full := filepath.Join(scanDir, e.Name())
+			abs, err := filepath.Abs(full)
+			if err == nil {
+				if _, already := openedAbs[strings.ToLower(abs)]; already {
+					continue
+				}
+			}
+			info, err := e.Info()
+			if err != nil || info.Size() < SuperblockOffset0+SuperblockSize {
+				continue
+			}
+			probeDev, err := openBlockPath(full, true)
+			if err != nil {
+				continue
+			}
+			sb, err := readBestSuperblock(probeDev)
+			_ = probeDev.Close()
+			if err != nil || sb.FSID != targetFSID {
+				continue
+			}
+			if _, dup := seenDevID[sb.DevItem.DevID]; dup {
+				continue
+			}
+			d, err := openBlockPathWithOptions(full, readOnly, vhdxOpts, partIndex)
+			if err != nil {
+				closeAll()
+				return nil, nil, err
+			}
+			opened = append(opened, openedDev{dev: d, sb: sb})
+			seenDevID[sb.DevItem.DevID] = struct{}{}
+			if abs != "" {
+				openedAbs[strings.ToLower(abs)] = struct{}{}
+			}
+			if uint64(len(opened)) >= expectedNum {
+				break
+			}
+		}
+	}
+
+	ds := &DeviceSet{
+		fsid:           targetFSID,
+		members:        make(map[uint64]*DeviceMember, len(opened)),
+		order:          make([]uint64, 0, len(opened)),
+		openDurationNs: time.Since(openT0).Nanoseconds(),
+	}
+	var bestSB *Superblock
+	for _, o := range opened {
+		devID := o.sb.DevItem.DevID
+		ds.members[devID] = &DeviceMember{
+			Dev:        o.dev,
+			DevItem:    o.sb.DevItem,
+			Superblock: o.sb,
+		}
+		ds.order = append(ds.order, devID)
+		if bestSB == nil || o.sb.Generation > bestSB.Generation ||
+			(o.sb.Generation == bestSB.Generation && devID < bestSB.DevItem.DevID) {
+			cp := *o.sb
+			bestSB = &cp
+		}
+	}
+	sort.Slice(ds.order, func(i, j int) bool { return ds.order[i] < ds.order[j] })
+	if len(ds.order) == 1 {
+		ds.singleDevID = ds.order[0]
+		ds.singleDev = ds.members[ds.singleDevID].Dev
+	}
+	return ds, bestSB, nil
 }

@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
@@ -150,9 +152,16 @@ type Device struct {
 	logLength       uint32
 	fileGUIDRotated bool
 	dataGUIDRotated bool
+	dataGUIDReady   atomic.Bool // lock-free fast-path indicator for concurrent RLock writes to already-allocated blocks
 	logReplayed     bool
 	ioBroken        bool
 	ioBrokenErr     error
+
+	// Deferred batched BAT publication for standalone dynamic VHDX allocations.
+	pendingBat map[uint64]struct{}
+
+	// Zero-allocation atomic metrics for VHDX I/O, BAT batching, sync barriers, and lock waits.
+	metrics blockdev.VhdxMetrics
 
 	// Read-only dirty log sector overlay (nil in common clean case -> zero hot-path overhead).
 	logOverlay       map[int64][]byte
@@ -173,6 +182,17 @@ type Device struct {
 	// Sparse punch state (Windows FSCTL_SET_SPARSE / FSCTL_SET_ZERO_DATA).
 	sparseTried bool
 	sparseOK    bool
+}
+
+// VhdxMetrics returns the zero-allocation atomic metrics struct for this VHDX device.
+func (d *Device) VhdxMetrics() *blockdev.VhdxMetrics { return &d.metrics }
+
+// PendingBatCount returns the number of newly allocated dynamic blocks awaiting batched BAT publication.
+func (d *Device) PendingBatCount() int {
+	d.mu.RLock()
+	n := len(d.pendingBat)
+	d.mu.RUnlock()
+	return n
 }
 
 // ChainPaths returns the file paths of this VHDX and every opened parent VHDX in its differencing chain.
@@ -204,13 +224,9 @@ func headerSlotOffset(slot int) int64 {
 }
 
 func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int) (*Device, error) {
-	flags := os.O_RDWR
-	if readOnly {
-		flags = os.O_RDONLY
-	}
-	f, err := os.OpenFile(path, flags, 0)
+	f, err := openVhdxFile(path, readOnly)
 	if err != nil {
-		return nil, fmt.Errorf("vhdx: open %q: %w", path, err)
+		return nil, err
 	}
 	closeOnErr := func() { _ = f.Close() }
 
@@ -872,11 +888,35 @@ func (d *Device) ensureDataWriteGUIDRotatedLocked() error {
 	}
 	d.fileGUIDRotated = true
 	d.dataGUIDRotated = true
+	d.dataGUIDReady.Store(true)
 	return nil
 }
 
 func (d *Device) payloadBATIndex(blockIdx uint64) uint64 {
 	return blockIdx + (blockIdx / d.chunkRatio)
+}
+
+var batRunPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 512*8)
+		return &b
+	},
+}
+
+func isAllZeroSlice(b []byte) bool {
+	// Fast word-at-a-time scan reduces loop overhead by 8x on large buffers.
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *Device) ReadAt(p []byte, off int64) (int, error) {
@@ -888,8 +928,15 @@ func (d *Device) ReadAt(p []byte, off int64) (int, error) {
 		return 0, fmt.Errorf("%w: vhdx read off=%d len=%d size=%d", blockdev.ErrOutOfBounds, off, len(p), d.virtualSize)
 	}
 
+	lockT0 := time.Now()
 	d.mu.RLock()
+	if wait := time.Since(lockT0).Nanoseconds(); wait > 0 {
+		d.metrics.RwLockWaitNs.Add(wait)
+	}
 	defer d.mu.RUnlock()
+
+	d.metrics.ReadCalls.Add(1)
+	d.metrics.ReadBytes.Add(nReq)
 
 	done := 0
 	for done < len(p) {
@@ -945,11 +992,68 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 		return 0, fmt.Errorf("%w: vhdx write off=%d len=%d size=%d", blockdev.ErrOutOfBounds, off, len(p), d.virtualSize)
 	}
 
+	// Concurrent fast path for already-allocated standalone dynamic/fixed blocks:
+	// Once GUIDs are rotated, multiple goroutines can write concurrently to distinct already-present blocks
+	// under RLock via OS positioned WriteAt without serializing on the global VHDX write lock!
+	if !d.hasParent && d.dataGUIDReady.Load() {
+		lockT0 := time.Now()
+		d.mu.RLock()
+		if wait := time.Since(lockT0).Nanoseconds(); wait > 0 {
+			d.metrics.RwLockWaitNs.Add(wait)
+		}
+		if d.ioBroken {
+			err := d.ioBrokenErr
+			d.mu.RUnlock()
+			return 0, err
+		}
+		allPresent := true
+		for check := 0; check < len(p); {
+			curOff := uint64(off + int64(check))
+			blkIdx := curOff / d.blockSize
+			inBlk := curOff % d.blockSize
+			n := min(uint64(len(p)-check), d.blockSize-inBlk)
+			if (d.batEntries[d.payloadBATIndex(blkIdx)] & 0x7) != batStateFullyPresent {
+				allPresent = false
+				break
+			}
+			check += int(n)
+		}
+		if allPresent {
+			d.metrics.WriteCalls.Add(1)
+			d.metrics.WriteBytes.Add(nReq)
+			done := 0
+			var writeErr error
+			for done < len(p) {
+				curOff := uint64(off + int64(done))
+				blkIdx := curOff / d.blockSize
+				inBlk := curOff % d.blockSize
+				n := min(uint64(len(p)-done), d.blockSize-inBlk)
+				entry := d.batEntries[d.payloadBATIndex(blkIdx)]
+				physBlkOff := int64((entry >> 20) << 20)
+				if _, err := d.file.WriteAt(p[done:done+int(n)], physBlkOff+int64(inBlk)); err != nil {
+					writeErr = err
+					break
+				}
+				done += int(n)
+			}
+			d.mu.RUnlock()
+			return done, writeErr
+		}
+		d.mu.RUnlock()
+	}
+
+	lockT0 := time.Now()
 	d.mu.Lock()
+	if wait := time.Since(lockT0).Nanoseconds(); wait > 0 {
+		d.metrics.RwLockWaitNs.Add(wait)
+	}
 	defer d.mu.Unlock()
 	if d.ioBroken {
 		return 0, d.ioBrokenErr
 	}
+
+	d.metrics.WriteCalls.Add(1)
+	d.metrics.WriteBytes.Add(nReq)
 
 	if err := d.ensureDataWriteGUIDRotatedLocked(); err != nil {
 		return 0, err
@@ -976,31 +1080,33 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 		state := entry & 0x7
 
 		if state != batStateFullyPresent {
-			allZero := true
-			for _, b := range slice {
-				if b != 0 {
-					allZero = false
-					break
-				}
-			}
-			if allZero {
+			// Standalone dynamic VHDX allocation path: extend file & write payload now,
+			// deferring BAT publication until Sync()/Discard()/Compact()/Close() so all blocks allocated
+			// in a transaction share ONE payload Sync barrier -> ONE coalesced BAT write -> ONE BAT Sync barrier.
+			// On crash before Sync(), on-disk BAT remains NotPresent so BAT never points to unflushed payload.
+			if isAllZeroSlice(slice) {
 				done += int(n)
 				continue
 			}
 
 			physBlkOff := d.fileEndOff
 			newEnd := physBlkOff + int64(d.blockSize)
+			slT0 := time.Now()
 			if err := d.file.Truncate(newEnd); err != nil {
 				return done, fmt.Errorf("vhdx: grow file for block %d: %w", blkIdx, err)
 			}
+			d.metrics.SetLengthNs.Add(time.Since(slT0).Nanoseconds())
 			d.fileEndOff = newEnd
 			if _, err := d.file.WriteAt(slice, physBlkOff+int64(inBlk)); err != nil {
 				return done, err
 			}
 			newEntry := (uint64(physBlkOff/vhdxMiB) << 20) | batStateFullyPresent
-			if err := d.writeBATEntryLocked(batIdx, newEntry); err != nil {
-				return done, err
+			d.batEntries[batIdx] = newEntry
+			if d.pendingBat == nil {
+				d.pendingBat = make(map[uint64]struct{}, 16)
 			}
+			d.pendingBat[batIdx] = struct{}{}
+			d.metrics.BlocksAllocated.Add(1)
 		} else {
 			physBlkOff := int64((entry >> 20) << 20)
 			if _, err := d.file.WriteAt(slice, physBlkOff+int64(inBlk)); err != nil {
@@ -1012,6 +1118,106 @@ func (d *Device) WriteAt(p []byte, off int64) (int, error) {
 	return done, nil
 }
 
+// flushPendingBatLocked publishes all deferred dynamic BAT entries in a single coalesced batch:
+// Barrier 1: Sync all newly allocated payload blocks and file extension BEFORE publishing BAT.
+// Then write coalesced BAT runs (or single journaled transaction when enableWriteLog is true) and Barrier 2: Sync.
+func (d *Device) flushPendingBatLocked() error {
+	count := len(d.pendingBat)
+	if count == 0 {
+		return nil
+	}
+	if d.file == nil {
+		return nil
+	}
+	if d.ioBroken {
+		return d.ioBrokenErr
+	}
+
+	// Barrier 1: Flush all newly allocated payload blocks and file length extension BEFORE publishing BAT.
+	allocT0 := time.Now()
+	if err := d.file.Sync(); err != nil {
+		return fmt.Errorf("vhdx: sync allocated payload blocks: %w", err)
+	}
+	d.metrics.AllocFlushNs.Add(time.Since(allocT0).Nanoseconds())
+
+	batT0 := time.Now()
+	sorted := make([]uint64, 0, count)
+	for idx := range d.pendingBat {
+		sorted = append(sorted, idx)
+	}
+	if len(sorted) > 1 {
+		sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
+	}
+
+	if !d.enableWriteLog {
+		var eb [8]byte
+		bufPtr := batRunPool.Get().(*[]byte)
+		runBuf := *bufPtr
+		defer batRunPool.Put(bufPtr)
+
+		i := 0
+		for i < len(sorted) {
+			firstIdx := sorted[i]
+			run := 1
+			for i+run < len(sorted) && sorted[i+run] == firstIdx+uint64(run) && run < 512 {
+				run++
+			}
+			if run == 1 {
+				binary.LittleEndian.PutUint64(eb[:], d.batEntries[firstIdx])
+				if _, err := d.file.WriteAt(eb[:], d.batFileOff+int64(firstIdx)*8); err != nil {
+					return fmt.Errorf("vhdx: write BAT[%d]: %w", firstIdx, err)
+				}
+			} else {
+				for k := 0; k < run; k++ {
+					binary.LittleEndian.PutUint64(runBuf[k*8:(k+1)*8], d.batEntries[firstIdx+uint64(k)])
+				}
+				if _, err := d.file.WriteAt(runBuf[:run*8], d.batFileOff+int64(firstIdx)*8); err != nil {
+					return fmt.Errorf("vhdx: write BAT[%d..%d]: %w", firstIdx, firstIdx+uint64(run-1), err)
+				}
+			}
+			i += run
+		}
+
+		// Barrier 2: Flush published BAT entries to disk.
+		if err := d.file.Sync(); err != nil {
+			return fmt.Errorf("vhdx: sync published BAT: %w", err)
+		}
+	} else {
+		// Merge all pending BAT entries by 4 KiB sector and commit via a single MS-VHDX journal transaction.
+		secMap := make(map[int64]*logDataUpdate, len(sorted))
+		secOrder := make([]int64, 0, len(sorted))
+		for _, batIdx := range sorted {
+			entryOff := d.batFileOff + int64(batIdx)*8
+			secOff := entryOff &^ int64(vhdxLogSectorSize-1)
+			u, ok := secMap[secOff]
+			if !ok {
+				var sec [vhdxLogSectorSize]byte
+				if _, err := d.file.ReadAt(sec[:], secOff); err != nil {
+					return fmt.Errorf("vhdx: read BAT sector 0x%x: %w", secOff, err)
+				}
+				u = &logDataUpdate{fileOffset: secOff, sectorData: sec}
+				secMap[secOff] = u
+				secOrder = append(secOrder, secOff)
+			}
+			inSec := entryOff - secOff
+			binary.LittleEndian.PutUint64(u.sectorData[inSec:inSec+8], d.batEntries[batIdx])
+		}
+		updates := make([]logDataUpdate, len(secOrder))
+		for i, off := range secOrder {
+			updates[i] = *secMap[off]
+		}
+		if err := d.writeJournaledSectorsLocked(updates); err != nil {
+			return err
+		}
+	}
+
+	d.metrics.BatFlushNs.Add(time.Since(batT0).Nanoseconds())
+	d.metrics.BatEntriesPublished.Add(int64(count))
+	d.metrics.BatBatchFlushes.Add(1)
+	clear(d.pendingBat)
+	return nil
+}
+
 func (d *Device) Size() int64     { return d.virtualSize }
 func (d *Device) SectorSize() int { return d.sectorSize }
 func (d *Device) ReadOnly() bool  { return d.readOnly }
@@ -1020,9 +1226,27 @@ func (d *Device) Sync() error {
 	if d.readOnly {
 		return nil
 	}
+	lockT0 := time.Now()
 	d.mu.Lock()
+	if wait := time.Since(lockT0).Nanoseconds(); wait > 0 {
+		d.metrics.RwLockWaitNs.Add(wait)
+	}
 	defer d.mu.Unlock()
-	return d.file.Sync()
+	if d.file == nil {
+		return nil
+	}
+	syncT0 := time.Now()
+	var err error
+	if len(d.pendingBat) > 0 {
+		err = d.flushPendingBatLocked()
+	} else {
+		err = d.file.Sync()
+	}
+	syncDt := time.Since(syncT0).Nanoseconds()
+	d.metrics.SyncCalls.Add(1)
+	d.metrics.SyncNs.Add(syncDt)
+	d.metrics.SyncLatency.RecordNs(syncDt)
+	return err
 }
 
 func (d *Device) Discard(off, length int64) error {
@@ -1039,6 +1263,11 @@ func (d *Device) Discard(off, length int64) error {
 	defer d.mu.Unlock()
 	if d.ioBroken {
 		return d.ioBrokenErr
+	}
+	if len(d.pendingBat) > 0 {
+		if err := d.flushPendingBatLocked(); err != nil {
+			return err
+		}
 	}
 	if d.leaveAlloc {
 		return nil
@@ -1072,8 +1301,13 @@ func (d *Device) Close() error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var firstErr error
+	if d.file != nil && !d.readOnly && len(d.pendingBat) > 0 {
+		if err := d.flushPendingBatLocked(); err != nil {
+			firstErr = err
+		}
+	}
 	if d.parent != nil {
-		if err := d.parent.Close(); err != nil {
+		if err := d.parent.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		d.parent = nil

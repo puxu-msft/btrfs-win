@@ -54,6 +54,12 @@ func Compact(path string) (CompactReport, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	if len(d.pendingBat) > 0 {
+		if err := d.flushPendingBatLocked(); err != nil {
+			return rep, err
+		}
+	}
+
 	// Compact only rearranges physical blocks without altering any virtual disk bytes,
 	// so rotate FileWriteGuid ONLY (preserving DataWriteGuid so differencing children stay valid!).
 	if err := d.ensureFileWriteGUIDRotatedLocked(); err != nil {

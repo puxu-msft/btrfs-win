@@ -442,12 +442,14 @@ func (fs *FS) Link(existingPath, newLinkPath string) error {
 	if err := fsTree.Put(DiskKey{ObjectID: srcRes.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: srcRes.subvolID, ino: srcRes.ino}]; ok {
 		df.baseInode.NLink = in.NLink
 		df.ctime = now
 		df.baseInode.CTime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }
@@ -617,12 +619,14 @@ func (fs *FS) SetInodeFlags(p string, addFlags, clearFlags uint64) error {
 	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
 		df.baseInode.Flags = in.Flags
 		df.ctime = now
 		df.baseInode.CTime = now
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }

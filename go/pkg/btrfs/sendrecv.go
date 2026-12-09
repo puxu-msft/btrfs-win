@@ -1650,10 +1650,12 @@ func (fs *FS) chownInSubvol(subvolID uint64, p string, uid, gid uint32) error {
 	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
 		df.baseInode.UID = uid
 		df.baseInode.GID = gid
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }
@@ -1694,6 +1696,7 @@ func (fs *FS) utimesInSubvol(subvolID uint64, p string, c parsedSendCmd) error {
 	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
 		return err
 	}
+	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
 		df.baseInode.ATime = in.ATime
 		df.baseInode.MTime = in.MTime
@@ -1703,6 +1706,7 @@ func (fs *FS) utimesInSubvol(subvolID uint64, p string, c parsedSendCmd) error {
 		df.ctime = in.CTime
 		df.hasTimes = true
 	}
+	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
 	return fs.maybeAutoCommitLocked()
 }

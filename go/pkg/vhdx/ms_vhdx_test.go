@@ -644,6 +644,9 @@ func TestOptInWriteLogJournalingAndSimulatedCrashReplay(t *testing.T) {
 	if _, err := dev.WriteAt(pat1, blkSize); err != nil {
 		t.Fatal(err)
 	}
+	if err := dev.Sync(); err != nil {
+		t.Fatal(err)
+	}
 	var zeroGUID [16]byte
 	if dev.Info().LogGUID != zeroGUID {
 		t.Fatalf("expected LogGUID to be cleared after committed journaled BAT writes")

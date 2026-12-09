@@ -2,16 +2,20 @@ package btrfs
 
 import (
 	"sync"
+	"sync/atomic"
 )
 
 const (
 	nodeCacheShards         = 64
-	defaultNodeCacheCap     = 4096 // 4096 * 16 KiB = 64 MiB max metadata cache
+	nodeCacheHotTableSize   = 512
+	defaultNodeCacheCap     = 16384            // 16384 * 16 KiB = 256 MiB max metadata cache
 	compCacheShards         = 16
-	defaultCompCacheMaxByte = 16 * 1024 * 1024 // 16 MiB max decompressed extent cache
+	defaultCompCacheMaxByte = 64 * 1024 * 1024 // 64 MiB max decompressed extent cache
 )
 
 // --- Sharded concurrent LRU cache for decoded B-tree nodes ---
+// Each shard is padded to a full 64-byte cache line boundary to prevent false sharing
+// across concurrent reader goroutines, with a lock-free direct-mapped hot table in front.
 
 type nodeLRUEntry struct {
 	key        uint64
@@ -19,19 +23,32 @@ type nodeLRUEntry struct {
 	prev, next *nodeLRUEntry
 }
 
+type nodeHotEntry struct {
+	key uint64
+	val *TreeNode
+}
+
 type nodeCacheShard struct {
-	mu      sync.Mutex
-	cap     int
-	entries map[uint64]*nodeLRUEntry
-	head    *nodeLRUEntry // most recently used
-	tail    *nodeLRUEntry // least recently used
+	mu        sync.Mutex
+	cap       int
+	entries   map[uint64]*nodeLRUEntry
+	head      *nodeLRUEntry // most recently used
+	tail      *nodeLRUEntry // least recently used
+	hits      atomic.Int64  // shard-local counters eliminate global atomic cacheline ping-pong
+	misses    atomic.Int64
+	evictions atomic.Int64
+	_pad      [64]byte // prevent cross-shard false sharing
 }
 
 type shardedNodeCache struct {
-	shards [nodeCacheShards]nodeCacheShard
+	shards   [nodeCacheShards]nodeCacheShard
+	hotTable [nodeCacheHotTableSize]atomic.Pointer[nodeHotEntry]
 }
 
 func newShardedNodeCache(totalCap int) *shardedNodeCache {
+	if totalCap <= 0 {
+		totalCap = defaultNodeCacheCap
+	}
 	perShard := totalCap / nodeCacheShards
 	if perShard < 8 {
 		perShard = 8
@@ -44,10 +61,16 @@ func newShardedNodeCache(totalCap int) *shardedNodeCache {
 	return c
 }
 
+func mixNodeHash(bytenr uint64) uint64 {
+	return (bytenr >> 12) * 11400714819323198485
+}
+
+func (c *shardedNodeCache) shardForHash(mixed uint64) *nodeCacheShard {
+	return &c.shards[(mixed>>58)&(nodeCacheShards-1)]
+}
+
 func (c *shardedNodeCache) shardFor(bytenr uint64) *nodeCacheShard {
-	// Tree blocks are typically 16 KiB aligned; mix high and mid bits for even distribution.
-	h := (bytenr >> 14) ^ (bytenr >> 22)
-	return &c.shards[h&(nodeCacheShards-1)]
+	return c.shardForHash(mixNodeHash(bytenr))
 }
 
 func (s *nodeCacheShard) moveToFront(e *nodeLRUEntry) {
@@ -86,41 +109,65 @@ func (s *nodeCacheShard) unlink(e *nodeLRUEntry) {
 }
 
 func (c *shardedNodeCache) Get(bytenr uint64) (*TreeNode, bool) {
-	s := c.shardFor(bytenr)
+	mixed := mixNodeHash(bytenr)
+	hotIdx := (mixed >> 49) & (nodeCacheHotTableSize - 1)
+	s := c.shardForHash(mixed)
+	if hot := c.hotTable[hotIdx].Load(); hot != nil && hot.key == bytenr {
+		s.hits.Add(1)
+		return hot.val, true
+	}
+
 	s.mu.Lock()
 	e, ok := s.entries[bytenr]
 	if !ok {
 		s.mu.Unlock()
+		s.misses.Add(1)
 		return nil, false
 	}
 	s.moveToFront(e)
 	val := e.val
 	s.mu.Unlock()
+	s.hits.Add(1)
+	c.hotTable[hotIdx].Store(&nodeHotEntry{key: bytenr, val: val})
 	return val, true
 }
 
 func (c *shardedNodeCache) Put(bytenr uint64, node *TreeNode) {
-	s := c.shardFor(bytenr)
+	mixed := mixNodeHash(bytenr)
+	hotIdx := (mixed >> 49) & (nodeCacheHotTableSize - 1)
+	s := c.shardForHash(mixed)
 	s.mu.Lock()
 	if e, ok := s.entries[bytenr]; ok {
 		e.val = node
 		s.moveToFront(e)
 		s.mu.Unlock()
+		c.hotTable[hotIdx].Store(&nodeHotEntry{key: bytenr, val: node})
 		return
 	}
 	e := &nodeLRUEntry{key: bytenr, val: node}
 	s.entries[bytenr] = e
 	s.pushFront(e)
+	var evicted int64
 	for len(s.entries) > s.cap && s.tail != nil {
 		ev := s.tail
 		s.unlink(ev)
 		delete(s.entries, ev.key)
+		evicted++
 	}
 	s.mu.Unlock()
+	if evicted > 0 {
+		s.evictions.Add(evicted)
+	}
+	c.hotTable[hotIdx].Store(&nodeHotEntry{key: bytenr, val: node})
 }
 
 func (c *shardedNodeCache) Delete(bytenr uint64) {
-	s := c.shardFor(bytenr)
+	mixed := mixNodeHash(bytenr)
+	hotIdx := (mixed >> 49) & (nodeCacheHotTableSize - 1)
+	if hot := c.hotTable[hotIdx].Load(); hot != nil && hot.key == bytenr {
+		c.hotTable[hotIdx].CompareAndSwap(hot, nil)
+	}
+	s := c.shardForHash(mixed)
 	s.mu.Lock()
 	if e, ok := s.entries[bytenr]; ok {
 		s.unlink(e)
@@ -130,6 +177,9 @@ func (c *shardedNodeCache) Delete(bytenr uint64) {
 }
 
 func (c *shardedNodeCache) Clear() {
+	for i := range c.hotTable {
+		c.hotTable[i].Store(nil)
+	}
 	for i := range c.shards {
 		s := &c.shards[i]
 		s.mu.Lock()
@@ -138,6 +188,16 @@ func (c *shardedNodeCache) Clear() {
 		s.tail = nil
 		s.mu.Unlock()
 	}
+}
+
+// Stats aggregates shard-local atomic hits, misses, and evictions.
+func (c *shardedNodeCache) Stats() (hits, misses, evictions int64) {
+	for i := range c.shards {
+		hits += c.shards[i].hits.Load()
+		misses += c.shards[i].misses.Load()
+		evictions += c.shards[i].evictions.Load()
+	}
+	return hits, misses, evictions
 }
 
 // --- Sharded concurrent byte-bounded LRU cache for decompressed data extents ---
@@ -160,6 +220,7 @@ type compCacheShard struct {
 	entries  map[compKey]*compLRUEntry
 	head     *compLRUEntry
 	tail     *compLRUEntry
+	_pad     [64]byte // prevent false sharing across shards
 }
 
 type shardedCompCache struct {

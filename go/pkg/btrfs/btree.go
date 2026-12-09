@@ -158,6 +158,14 @@ func (fs *FS) readNodeExpected(logical uint64, exp TreeExpectation) (*TreeNode, 
 			return n, nil
 		}
 	}
+	if fs.inFlightNodes != nil {
+		if n, ok := fs.inFlightNodes[logical]; ok {
+			if err := validateTreeNodeExpectation(n, exp); err != nil {
+				return nil, err
+			}
+			return n, nil
+		}
+	}
 	if cached, ok := fs.nodeCache.Get(logical); ok {
 		if err := validateTreeNodeExpectation(cached, exp); err == nil {
 			return cached, nil
@@ -311,18 +319,30 @@ var errStopScan = fmt.Errorf("stop scan")
 
 // ScanRange visits all leaf items with minKey <= key <= maxKey in ascending key order.
 func (fs *FS) ScanRange(rootBytenr uint64, minKey, maxKey DiskKey, fn func(LeafItem) error) error {
-	err := fs.scanRangeNode(rootBytenr, minKey, maxKey, fs.rootExpectationLocked(rootBytenr), fn)
+	var ignored int64
+	err := fs.scanRangeNode(rootBytenr, minKey, maxKey, fs.rootExpectationLocked(rootBytenr), fn, &ignored)
 	if err == errStopScan {
 		return nil
 	}
 	return err
 }
 
-func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, exp TreeExpectation, fn func(LeafItem) error) error {
+// scanRangeCounted is like ScanRange and additionally counts the number of B-tree nodes visited.
+func (fs *FS) scanRangeCounted(rootBytenr uint64, minKey, maxKey DiskKey, fn func(LeafItem) error) (int64, error) {
+	var visited int64
+	err := fs.scanRangeNode(rootBytenr, minKey, maxKey, fs.rootExpectationLocked(rootBytenr), fn, &visited)
+	if err == errStopScan {
+		return visited, nil
+	}
+	return visited, err
+}
+
+func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, exp TreeExpectation, fn func(LeafItem) error, visited *int64) error {
 	node, err := fs.readNodeExpected(bytenr, exp)
 	if err != nil {
 		return err
 	}
+	*visited++
 	if node.Header.Level == 0 {
 		start := sort.Search(len(node.Items), func(i int) bool {
 			return node.Items[i].Key.Compare(minKey) >= 0
@@ -360,7 +380,7 @@ func (fs *FS) scanRangeNode(bytenr uint64, minKey, maxKey DiskKey, exp TreeExpec
 			HasExpectedGen:   kp.Generation != 0,
 			ExpectedFirstKey: &fk,
 		}
-		if err := fs.scanRangeNode(kp.BlockPtr, minKey, maxKey, childExp, fn); err != nil {
+		if err := fs.scanRangeNode(kp.BlockPtr, minKey, maxKey, childExp, fn, visited); err != nil {
 			return err
 		}
 	}

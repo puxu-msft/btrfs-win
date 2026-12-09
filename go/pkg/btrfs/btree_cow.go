@@ -565,9 +565,11 @@ func (ct *cowTree) deleteRec(bytenr uint64, key DiskKey) (*TreeNode, bool, error
 		Generation: child.Header.Generation,
 	}
 
-	// Try merging underfull adjacent siblings to avoid fragmented trees.
-	if err := ct.tryMergeSiblings(node, idx); err != nil {
-		return nil, false, err
+	// Try merging underfull adjacent siblings to avoid fragmented trees unless hysteresis suppressed it.
+	if !ct.tx.suppressNonEmptyLeafMerge {
+		if err := ct.tryMergeSiblings(node, idx); err != nil {
+			return nil, false, err
+		}
 	}
 	return node, true, nil
 }
