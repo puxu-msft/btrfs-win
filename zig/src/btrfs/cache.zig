@@ -5,9 +5,11 @@ const btree = @import("btree.zig");
 /// 16-shard concurrent Clock-LRU cache for immutable zero-copy B-tree BlockNodes.
 /// Read hits take only a shared SRWLOCK and bump atomic refcount + clock bit, allowing
 /// near-linear multi-core scaling with zero UAF under concurrent eviction.
+/// Each shard is 64-byte cacheline aligned with shard-local atomic hit/miss/eviction counters
+/// to completely eliminate cross-core cacheline false sharing.
 pub const ShardedNodeCache = struct {
     pub const num_shards: usize = 16;
-    pub const default_max_entries: usize = 4096; // 4096 * 16 KiB = 64 MiB
+    pub const default_max_entries: usize = 16384; // 16384 * 16 KiB = 256 MiB
 
     const Slot = struct {
         bytenr: u64 = 0,
@@ -21,13 +23,17 @@ pub const ShardedNodeCache = struct {
         slots: []Slot = &.{},
         count: usize = 0,
         clock_hand: usize = 0,
+        hits: std.atomic.Value(u64) = .init(0),
+        misses: std.atomic.Value(u64) = .init(0),
+        evictions: std.atomic.Value(u64) = .init(0),
     };
 
     allocator: std.mem.Allocator,
-    shards: [num_shards]Shard = undefined,
+    max_entries: usize = default_max_entries,
+    shards: [num_shards]Shard align(64) = undefined,
 
     pub fn init(allocator: std.mem.Allocator, max_entries: usize) std.mem.Allocator.Error!ShardedNodeCache {
-        var self: ShardedNodeCache = .{ .allocator = allocator };
+        var self: ShardedNodeCache = .{ .allocator = allocator, .max_entries = max_entries };
         for (&self.shards) |*sh| sh.* = .{};
         const per_shard = @max(@as(usize, 16), (max_entries + num_shards - 1) / num_shards);
         var initialized: usize = 0;
@@ -70,13 +76,42 @@ pub const ShardedNodeCache = struct {
         const sh = &self.shards[shardIndex(bytenr)];
         sh.lock.lockShared();
         defer sh.lock.unlockShared();
-        const idx = sh.map.get(bytenr) orelse return null;
+        const idx = sh.map.get(bytenr) orelse {
+            _ = sh.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
         const sl = &sh.slots[idx];
-        const node = sl.node orelse return null;
+        const node = sl.node orelse {
+            _ = sh.misses.fetchAdd(1, .monotonic);
+            return null;
+        };
         if (sl.referenced.load(.monotonic) == 0) {
             sl.referenced.store(1, .monotonic);
         }
+        _ = sh.hits.fetchAdd(1, .monotonic);
         return node.acquire();
+    }
+
+    pub fn hits(self: *const ShardedNodeCache) u64 {
+        var total: u64 = 0;
+        for (&self.shards) |*sh| total += sh.hits.load(.monotonic);
+        return total;
+    }
+
+    pub fn misses(self: *const ShardedNodeCache) u64 {
+        var total: u64 = 0;
+        for (&self.shards) |*sh| total += sh.misses.load(.monotonic);
+        return total;
+    }
+
+    pub fn evictions(self: *const ShardedNodeCache) u64 {
+        var total: u64 = 0;
+        for (&self.shards) |*sh| total += sh.evictions.load(.monotonic);
+        return total;
+    }
+
+    pub fn capacity(self: *const ShardedNodeCache) usize {
+        return self.max_entries;
     }
 
     /// Inserts or replaces `bytenr -> node` (cache acquires its own reference; caller keeps/releases theirs).
@@ -131,6 +166,7 @@ pub const ShardedNodeCache = struct {
                 vn.release();
                 victim.node = null;
             }
+            _ = sh.evictions.fetchAdd(1, .monotonic);
         }
 
         try sh.map.put(self.allocator, bytenr, @intCast(target_idx));
@@ -209,7 +245,7 @@ pub const CompKey = struct {
 /// Eliminates redundant 128 KiB decompression on sequential 4 KiB / 64 KiB reads.
 pub const CompressedExtentCache = struct {
     pub const num_shards: usize = 8;
-    pub const default_max_bytes: usize = 32 * 1024 * 1024; // 32 MiB total
+    pub const default_max_bytes: usize = 64 * 1024 * 1024; // 64 MiB total
 
     const Slot = struct {
         key: CompKey = .{ .disk_bytenr = 0, .generation = 0 },
@@ -224,10 +260,11 @@ pub const CompressedExtentCache = struct {
         used_bytes: usize = 0,
         max_bytes: usize = 0,
         clock_hand: usize = 0,
+        _pad: [16]u8 = undefined,
     };
 
     allocator: std.mem.Allocator,
-    shards: [num_shards]Shard = undefined,
+    shards: [num_shards]Shard align(64) = undefined,
 
     pub fn init(allocator: std.mem.Allocator, max_bytes: usize) std.mem.Allocator.Error!CompressedExtentCache {
         var self: CompressedExtentCache = .{ .allocator = allocator };

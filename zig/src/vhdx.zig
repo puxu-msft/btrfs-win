@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const blockdev = @import("blockdev.zig");
 const simd_bytes = @import("btrfs/simd_bytes.zig");
+const btrfs_metrics = @import("btrfs/metrics.zig");
 
 pub const VhdxError = error{
     AlreadyExists,
@@ -1063,6 +1064,7 @@ pub fn buildLogEntry(
 /// strict header/region/metadata validation, first-write GUID rotation, dirty log replay (RW replay + RO overlay),
 /// Sector Bitmap partial blocks, sparse discard hole-punching, compaction, and opt-in metadata log journaling.
 pub const VhdxDevice = if (builtin.os.tag == .windows) WindowsVhdxDevice else struct {
+    metrics: btrfs_metrics.VhdxMetrics = .{},
     pub fn open(_: std.mem.Allocator, _: []const u8, _: bool) blockdev.Error!@This() {
         return blockdev.Error.OpenFailed;
     }
@@ -1151,6 +1153,12 @@ const WindowsVhdxDevice = struct {
     journal_guid: [16]u8 = @splat(0),
     journal_seq: u64 = 0,
     journal_head: u32 = 0,
+
+    // Delayed batched BAT publication (standalone dynamic VHDX): flushed on sync/discard/close
+    pending_bat_indices: std.ArrayList(usize) = .empty,
+
+    // Zero-allocation atomic metrics (64B cacheline separated)
+    metrics: btrfs_metrics.VhdxMetrics = .{},
 
     // Test-only fault-injection hooks (compiled away in non-test builds)
     inject_home_write_fail: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
@@ -1533,6 +1541,7 @@ const WindowsVhdxDevice = struct {
         for (0..bat_entries.len) |idx| {
             const entry = std.mem.readInt(u64, bat_raw[idx * 8 ..][0..8], .little);
             bat_entries[idx] = entry;
+            if (((entry >> 3) & 0x1FFFF) != 0) return blockdev.Error.IoFailed;
             const is_sb_slot = ((idx + 1) % chunk_stride) == 0;
             const state = entry & 0x7;
             const has_phys = if (is_sb_slot)
@@ -1639,11 +1648,15 @@ const WindowsVhdxDevice = struct {
     pub fn close(self: *VhdxDevice) void {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
+        if (!self.read_only and self.handle != INVALID_HANDLE_VALUE and self.pending_bat_indices.items.len > 0 and self.sticky_err == null) {
+            self.flushPendingBatLocked() catch {};
+        }
         // Only clear LogGuid during destructor cleanup if NO home write is pending and NO sticky error occurred;
         // otherwise preserve the dirty header on disk so the next open can safely replay the log!
         if (!self.read_only and self.handle != INVALID_HANDLE_VALUE and self.journal_active and !self.journal_home_dirty and self.sticky_err == null) {
             self.checkpointLocked() catch {};
         }
+        self.pending_bat_indices.deinit(self.allocator);
         if (self.parent) |pd| {
             pd.close();
             self.allocator.destroy(pd);
@@ -2090,11 +2103,100 @@ const WindowsVhdxDevice = struct {
         .close = closeImpl,
     };
 
+    /// Publishes all newly allocated dynamic VHDX payload blocks in a single crash-safe sequence:
+    ///   1. FlushFileBuffers (payload durability barrier)
+    ///   2. Sort & deduplicate pending BAT indices, coalescing contiguous runs (or grouped 4 KiB journal sectors)
+    ///   3. FlushFileBuffers (BAT durability barrier)
+    fn flushPendingBatLocked(self: *VhdxDevice) blockdev.Error!void {
+        if (self.pending_bat_indices.items.len == 0) return;
+
+        // 1. Barrier: guarantee all newly written payload data is durable BEFORE BAT references it.
+        const af_t0 = btrfs_metrics.monotonicNs();
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+        _ = self.metrics.alloc_flush_ns.fetchAdd(btrfs_metrics.elapsedNs(af_t0), .monotonic);
+
+        // 2. Sort and deduplicate pending BAT indices.
+        const indices = self.pending_bat_indices.items;
+        if (indices.len > 1) {
+            std.mem.sort(usize, indices, {}, std.sort.asc(usize));
+        }
+        var uniq_len: usize = 0;
+        for (indices) |bi| {
+            if (uniq_len == 0 or indices[uniq_len - 1] != bi) {
+                indices[uniq_len] = bi;
+                uniq_len += 1;
+            }
+        }
+        const uniq = indices[0..uniq_len];
+
+        const bf_t0 = btrfs_metrics.monotonicNs();
+        if (!self.enable_log_journal) {
+            // Coalesce contiguous BAT entries (up to 4096 entries = 32 KiB per WriteFile).
+            var run_buf: [4096 * 8]u8 = undefined;
+            var i: usize = 0;
+            while (i < uniq.len) {
+                const start_bi = uniq[i];
+                var run_cnt: usize = 1;
+                while (i + run_cnt < uniq.len and run_cnt < 4096 and uniq[i + run_cnt] == start_bi + run_cnt) {
+                    run_cnt += 1;
+                }
+                for (0..run_cnt) |k| {
+                    std.mem.writeInt(u64, run_buf[k * 8 ..][0..8], self.bat_entries[start_bi + k], .little);
+                }
+                const run_off = self.bat_file_off + @as(u64, start_bi) * 8;
+                if (!writeExactAt(self.handle, run_buf[0 .. run_cnt * 8], run_off)) {
+                    self.sticky_err = blockdev.Error.IoFailed;
+                    return blockdev.Error.IoFailed;
+                }
+                i += run_cnt;
+            }
+            if (FlushFileBuffers(self.handle) == 0) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
+        } else {
+            // Group modified BAT entries by 4 KiB sector and commit via [MS-VHDX] metadata journal.
+            var j_secs: std.ArrayList(JournalSector) = .empty;
+            defer j_secs.deinit(self.allocator);
+
+            var i: usize = 0;
+            while (i < uniq.len) {
+                const first_off = self.bat_file_off + @as(u64, uniq[i]) * 8;
+                const sec_off = (first_off / log_sector_size) * log_sector_size;
+                var sec_buf: [log_sector_size]u8 = undefined;
+                if (!readExactAt(self.handle, &sec_buf, sec_off)) return blockdev.Error.IoFailed;
+
+                while (i < uniq.len) {
+                    const e_off = self.bat_file_off + @as(u64, uniq[i]) * 8;
+                    if ((e_off / log_sector_size) * log_sector_size != sec_off) break;
+                    const in_sec: usize = @intCast(e_off - sec_off);
+                    std.mem.writeInt(u64, sec_buf[in_sec..][0..8], self.bat_entries[uniq[i]], .little);
+                    i += 1;
+                }
+                j_secs.append(self.allocator, .{ .file_off = sec_off, .data = sec_buf }) catch return blockdev.Error.OutOfMemory;
+            }
+            try self.writeJournaledMetadataSectorsLocked(j_secs.items);
+        }
+        _ = self.metrics.bat_flush_ns.fetchAdd(btrfs_metrics.elapsedNs(bf_t0), .monotonic);
+        _ = self.metrics.bat_entries_published.fetchAdd(uniq.len, .monotonic);
+        _ = self.metrics.bat_batch_flushes.fetchAdd(1, .monotonic);
+        self.pending_bat_indices.clearRetainingCapacity();
+    }
+
     fn readAtImpl(ctx: *anyopaque, buf: []u8, off: u64) blockdev.Error!usize {
         const self: *VhdxDevice = @ptrCast(@alignCast(ctx));
-        // ZIG-VHDX-READ-POS: Synchronous Win32 HANDLE shares file pointer state; serialize all reads exclusively.
-        self.lock.lockExclusive();
-        defer self.lock.unlockExclusive();
+        // Shared RwLock allows concurrent multi-thread reads via explicit OVERLAPPED offsets!
+        const lt0 = btrfs_metrics.monotonicNs();
+        self.lock.lockShared();
+        const ldt = btrfs_metrics.elapsedNs(lt0);
+        if (ldt > 0) _ = self.metrics.rwlock_wait_ns.fetchAdd(ldt, .monotonic);
+        defer self.lock.unlockShared();
+
+        _ = self.metrics.read_calls.fetchAdd(1, .monotonic);
+        _ = self.metrics.read_bytes.fetchAdd(buf.len, .monotonic);
         return self.readAtLocked(buf, off);
     }
 
@@ -2104,7 +2206,61 @@ const WindowsVhdxDevice = struct {
         if (data.len == 0) return 0;
         if (off > self.virtual_size or data.len > self.virtual_size - off) return blockdev.Error.OutOfBounds;
 
+        _ = self.metrics.write_calls.fetchAdd(1, .monotonic);
+        _ = self.metrics.write_bytes.fetchAdd(data.len, .monotonic);
+
+        // Concurrent lock-shared fast path: when GUID is already rotated and ALL spanned blocks are
+        // already `bat_state_fully_present`, multiple threads write distinct payload blocks in parallel!
+        if (!self.has_parent) {
+            const st0 = btrfs_metrics.monotonicNs();
+            self.lock.lockShared();
+            const sdt = btrfs_metrics.elapsedNs(st0);
+            if (sdt > 0) _ = self.metrics.rwlock_wait_ns.fetchAdd(sdt, .monotonic);
+
+            if (self.sticky_err) |e| {
+                self.lock.unlockShared();
+                return e;
+            }
+            if (self.write_guid_rotated) {
+                var all_present = true;
+                var scan: usize = 0;
+                while (scan < data.len) {
+                    const cur = off + scan;
+                    const blk_idx = cur / self.block_size;
+                    const in_blk = cur % self.block_size;
+                    const n: usize = @intCast(@min(@as(u64, data.len - scan), self.block_size - in_blk));
+                    const entry = self.bat_entries[self.payloadBatIndex(blk_idx)];
+                    if ((entry & 0x7) != bat_state_fully_present) {
+                        all_present = false;
+                        break;
+                    }
+                    scan += n;
+                }
+                if (all_present) {
+                    defer self.lock.unlockShared();
+                    var done: usize = 0;
+                    while (done < data.len) {
+                        const cur = off + done;
+                        const blk_idx = cur / self.block_size;
+                        const in_blk = cur % self.block_size;
+                        const n: usize = @intCast(@min(@as(u64, data.len - done), self.block_size - in_blk));
+                        const entry = self.bat_entries[self.payloadBatIndex(blk_idx)];
+                        const phys_blk_off = (entry >> 20) << 20;
+                        if (!writeExactAt(self.handle, data[done .. done + n], phys_blk_off + in_blk)) {
+                            return blockdev.Error.IoFailed;
+                        }
+                        done += n;
+                    }
+                    return done;
+                }
+            }
+            self.lock.unlockShared();
+        }
+
+        const lt0 = btrfs_metrics.monotonicNs();
         self.lock.lockExclusive();
+        const ldt = btrfs_metrics.elapsedNs(lt0);
+        if (ldt > 0) _ = self.metrics.rwlock_wait_ns.fetchAdd(ldt, .monotonic);
         defer self.lock.unlockExclusive();
         if (self.sticky_err) |e| return e;
 
@@ -2135,19 +2291,45 @@ const WindowsVhdxDevice = struct {
                     done += n;
                     continue;
                 }
+                if (!self.enable_log_journal) {
+                    // Reserve BAT queue slot BEFORE extending file or mutating in-memory BAT so OOM can never
+                    // leave an in-memory BAT entry that will not be flushed to disk on sync().
+                    self.pending_bat_indices.ensureUnusedCapacity(self.allocator, 1) catch return blockdev.Error.OutOfMemory;
+                }
+                // Standalone dynamic VHDX: extend file & write payload now, deferring BAT publication
+                // until sync/discard/close so all blocks allocated in a tx share ONE payload flush ->
+                // ONE batched BAT write -> ONE BAT flush (crash-safe: on-disk BAT stays NotPresent until sync).
                 const phys_blk_off = self.file_end_off;
                 const new_end = phys_blk_off + self.block_size;
+                const sl_t0 = btrfs_metrics.monotonicNs();
                 if (SetFilePointerEx(self.handle, @intCast(new_end), null, FILE_BEGIN) == 0 or
                     SetEndOfFile(self.handle) == 0)
                 {
                     return blockdev.Error.IoFailed;
                 }
+                _ = self.metrics.set_length_ns.fetchAdd(btrfs_metrics.elapsedNs(sl_t0), .monotonic);
                 self.file_end_off = new_end;
                 if (!writeExactAt(self.handle, slice, phys_blk_off + in_blk)) {
                     return blockdev.Error.IoFailed;
                 }
                 const new_entry: u64 = ((phys_blk_off / vhdx_mib) << 20) | bat_state_fully_present;
-                try self.commitBatEntryLocked(bat_idx, new_entry);
+                if (self.enable_log_journal) {
+                    const af_t0 = btrfs_metrics.monotonicNs();
+                    if (FlushFileBuffers(self.handle) == 0) {
+                        self.sticky_err = blockdev.Error.IoFailed;
+                        return blockdev.Error.IoFailed;
+                    }
+                    _ = self.metrics.alloc_flush_ns.fetchAdd(btrfs_metrics.elapsedNs(af_t0), .monotonic);
+                    const bf_t0 = btrfs_metrics.monotonicNs();
+                    try self.commitBatEntryLocked(bat_idx, new_entry);
+                    _ = self.metrics.bat_flush_ns.fetchAdd(btrfs_metrics.elapsedNs(bf_t0), .monotonic);
+                    _ = self.metrics.bat_entries_published.fetchAdd(1, .monotonic);
+                    _ = self.metrics.bat_batch_flushes.fetchAdd(1, .monotonic);
+                } else {
+                    self.bat_entries[bat_idx] = new_entry;
+                    self.pending_bat_indices.appendAssumeCapacity(bat_idx);
+                }
+                _ = self.metrics.blocks_allocated.fetchAdd(1, .monotonic);
             } else {
                 const phys_blk_off = (entry >> 20) << 20;
                 if (!writeExactAt(self.handle, slice, phys_blk_off + in_blk)) {
@@ -2168,6 +2350,9 @@ const WindowsVhdxDevice = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         if (self.sticky_err) |e| return e;
+        if (self.pending_bat_indices.items.len > 0) {
+            try self.flushPendingBatLocked();
+        }
         if (self.leave_alloc) return;
 
         if (!self.write_guid_rotated) {
@@ -2207,13 +2392,24 @@ const WindowsVhdxDevice = struct {
     fn syncImpl(ctx: *anyopaque) blockdev.Error!void {
         const self: *VhdxDevice = @ptrCast(@alignCast(ctx));
         if (self.read_only) return;
+        const lt0 = btrfs_metrics.monotonicNs();
         self.lock.lockExclusive();
+        const ldt = btrfs_metrics.elapsedNs(lt0);
+        if (ldt > 0) _ = self.metrics.rwlock_wait_ns.fetchAdd(ldt, .monotonic);
         defer self.lock.unlockExclusive();
         if (self.sticky_err) |e| return e;
-        if (FlushFileBuffers(self.handle) == 0) {
+
+        const st0 = btrfs_metrics.monotonicNs();
+        if (self.pending_bat_indices.items.len > 0) {
+            try self.flushPendingBatLocked();
+        } else if (FlushFileBuffers(self.handle) == 0) {
             self.sticky_err = blockdev.Error.IoFailed;
             return blockdev.Error.IoFailed;
         }
+        const sdt = btrfs_metrics.elapsedNs(st0);
+        _ = self.metrics.sync_calls.fetchAdd(1, .monotonic);
+        _ = self.metrics.sync_ns.fetchAdd(sdt, .monotonic);
+        self.metrics.sync_latency.recordNs(sdt);
     }
 
     fn closeImpl(ctx: *anyopaque) void {

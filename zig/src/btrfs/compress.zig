@@ -4,6 +4,13 @@ const zstd_encode = @import("zstd_encode.zig");
 pub const codec_backend = @import("backend_options").codec_backend;
 
 const BuiltinCodec = struct {
+    pub const ZstdThreadCtx = struct {
+        pub fn init() @This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+    };
+
     const compressZlib = builtinCompressZlib;
     const decompressZlib = builtinDecompressZlib;
     const decompressZstd = builtinDecompressZstd;
@@ -13,12 +20,113 @@ const BuiltinCodec = struct {
     fn compressZstd(allocator: std.mem.Allocator, src: []const u8) CompressError![]u8 {
         return zstd_encode.compress(allocator, src);
     }
+
+    pub fn tryCompressZstdInto(_: ?*ZstdThreadCtx, src: []const u8, dest: []u8) ?usize {
+        // Fallback through page allocator only for builtin backend.
+        const out = zstd_encode.compress(std.heap.page_allocator, src) catch return null;
+        defer std.heap.page_allocator.free(out);
+        if (out.len == 0 or out.len > dest.len) return null;
+        @memcpy(dest[0..out.len], out);
+        return out.len;
+    }
+
+    pub fn tryCompressZlibInto(src: []const u8, dest: []u8) ?usize {
+        const out = builtinCompressZlib(std.heap.page_allocator, src) catch return null;
+        defer std.heap.page_allocator.free(out);
+        if (out.len == 0 or out.len > dest.len) return null;
+        @memcpy(dest[0..out.len], out);
+        return out.len;
+    }
 };
 
 const CodecBackend = switch (codec_backend) {
     .oss => @import("oss_codec.zig"),
     .builtin => BuiltinCodec,
 };
+
+pub const max_compressed_extent_bytes: usize = 128 * 1024;
+pub const ThreadCompressCtx = CodecBackend.ZstdThreadCtx;
+
+/// Fast compressibility micro-probe (~1.5 us per 128 KiB) inspired by Linux btrfs_compress_heuristic.
+/// Samples 16 evenly spaced 256-byte windows (4 KiB total) to measure byte alphabet spread and 4-byte repetition.
+/// Returns false only when data exhibits near-uniform high entropy (>= 244 distinct byte values)
+/// AND negligible 4-byte matches (< 16 hits out of 1024 probes), letting incompressible data skip codec overhead
+/// and coalesce into large uncompressed extents up to 8 MiB.
+pub fn isLikelyCompressible(src: []const u8) bool {
+    const len = src.len;
+    if (len < 8192) return true;
+
+    const num_samples: usize = 16;
+    const sample_len: usize = 256;
+    const stride = (len - sample_len) / (num_samples - 1);
+
+    var seen: [256]u8 = @splat(0);
+    var hash_table: [256]u32 = @splat(0);
+    var unique_bytes: usize = 0;
+    var match_hits: usize = 0;
+
+    for (0..num_samples) |s| {
+        const win = src[s * stride .. s * stride + sample_len];
+        for (win) |b| {
+            if (seen[b] == 0) {
+                seen[b] = 1;
+                unique_bytes += 1;
+            }
+        }
+        var i: usize = 0;
+        while (i + 4 <= sample_len) : (i += 4) {
+            const v = std.mem.readInt(u32, win[i..][0..4], .little);
+            if (v == 0) {
+                match_hits += 1;
+            } else {
+                const h: usize = @intCast(((v *% 2654435761) >> 24) & 0xFF);
+                if (hash_table[h] == v) {
+                    match_hits += 1;
+                } else {
+                    hash_table[h] = v;
+                }
+            }
+        }
+    }
+
+    return unique_bytes < 244 or match_hits >= 16;
+}
+
+/// Attempts to compress `src` (<= 128 KiB) into `dest`, succeeding ONLY when sector-aligned output
+/// strictly saves at least one full sector. Trailing padding up to the returned disk length is zero-filled.
+pub fn tryCompressExtentInto(
+    ctx_opt: ?*ThreadCompressCtx,
+    allocator: std.mem.Allocator,
+    algo: u8,
+    src: []const u8,
+    sector_size: usize,
+    dest: []u8,
+) ?usize {
+    if (algo == c.compress_none or src.len <= sector_size or src.len > max_compressed_extent_bytes) return null;
+    const uncomp_aligned = ((src.len + sector_size - 1) / sector_size) * sector_size;
+    if (uncomp_aligned <= sector_size) return null;
+    const max_allowed = uncomp_aligned - sector_size;
+    if (dest.len < max_allowed) return null;
+
+    const comp_len: usize = switch (algo) {
+        c.compress_zstd => CodecBackend.tryCompressZstdInto(ctx_opt, src, dest[0..max_allowed]) orelse return null,
+        c.compress_zlib => CodecBackend.tryCompressZlibInto(src, dest[0..max_allowed]) orelse return null,
+        c.compress_lzo => blk: {
+            const lzo_out = compressBtrfsLzo(CodecBackend, allocator, src, sector_size) catch return null;
+            defer allocator.free(lzo_out);
+            if (lzo_out.len == 0 or lzo_out.len > max_allowed) return null;
+            @memcpy(dest[0..lzo_out.len], lzo_out);
+            break :blk lzo_out.len;
+        },
+        else => return null,
+    };
+
+    if (comp_len == 0 or comp_len > max_allowed) return null;
+    const aligned = ((comp_len + sector_size - 1) / sector_size) * sector_size;
+    if (aligned >= uncomp_aligned or aligned > dest.len) return null;
+    if (aligned > comp_len) @memset(dest[comp_len..aligned], 0);
+    return aligned;
+}
 
 pub const DecompressError = error{
     UnsupportedCompression,

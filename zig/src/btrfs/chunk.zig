@@ -59,6 +59,7 @@ pub const DevicePool = struct {
 /// chunks across multiple devices, supporting cross-stripe I/O, mirror failover, and read-time self-healing.
 pub const ChunkMap = struct {
     allocator: std.mem.Allocator,
+    lock: blockdev.RwLock = .{},
     chunks: std.ArrayList(ondisk.ChunkItem) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) ChunkMap {
@@ -73,6 +74,8 @@ pub const ChunkMap = struct {
     }
 
     pub fn clear(self: *ChunkMap) void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
         for (self.chunks.items) |*ch| {
             ch.deinit(self.allocator);
         }
@@ -81,6 +84,8 @@ pub const ChunkMap = struct {
 
     /// Inserts or replaces a chunk entry (takes ownership of `chunk`'s stripes slice).
     pub fn addOwned(self: *ChunkMap, chunk: ondisk.ChunkItem) std.mem.Allocator.Error!void {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
         var lo: usize = 0;
         var hi: usize = self.chunks.items.len;
         while (lo < hi) {
@@ -110,6 +115,8 @@ pub const ChunkMap = struct {
 
     /// Removes the chunk starting at `logical` (used after balance relocates a block group).
     pub fn removeChunk(self: *ChunkMap, logical: u64) bool {
+        self.lock.lockExclusive();
+        defer self.lock.unlockExclusive();
         var lo: usize = 0;
         var hi: usize = self.chunks.items.len;
         while (lo < hi) {
@@ -161,10 +168,24 @@ pub const ChunkMap = struct {
         return ch;
     }
 
+    pub const ChunkRange = struct { logical: u64, length: u64 };
+
+    /// Thread-safe value lookup of chunk logical bounds covering `[logical, logical + length)`.
+    pub fn findChunkRange(self: *const ChunkMap, logical: u64, length: u64) ChunkError!ChunkRange {
+        const mut_self: *ChunkMap = @constCast(self);
+        mut_self.lock.lockShared();
+        defer mut_self.lock.unlockShared();
+        const ch = try self.findChunk(logical, length);
+        return .{ .logical = ch.logical, .length = ch.length };
+    }
+
     /// Maps the largest contiguous stripe segment starting at `logical` (up to `rem_len` bytes)
     /// into 1..4 physical `(devid, offset)` copies.
     pub fn mapSegment(self: *const ChunkMap, logical: u64, rem_len: u64) ChunkError!SegmentMapping {
         if (rem_len == 0) return .{};
+        const mut_self: *ChunkMap = @constCast(self);
+        mut_self.lock.lockShared();
+        defer mut_self.lock.unlockShared();
         const ch = try self.findChunk(logical, rem_len);
         return mapChunkSegment(ch, logical, rem_len);
     }

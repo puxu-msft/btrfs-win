@@ -339,6 +339,7 @@ pub const CowTree = struct {
 
     pub fn cowNode(self: *CowTree, bytenr: u64) !*btree.TreeNode {
         if (self.tx.dirty_nodes.get(bytenr)) |existing| {
+            try self.tx.recordOpModifyDirtyNode(bytenr, existing);
             self.dirty = true;
             return existing;
         }
@@ -362,6 +363,7 @@ pub const CowTree = struct {
         cloned.header.chunk_tree_uuid = self.tx.fs.chunk_tree_uuid;
 
         try self.tx.dirty_nodes.put(self.tx.allocator, new_bytenr, cloned);
+        try self.tx.recordOpAddDirtyNode(new_bytenr);
         try self.tx.queueTreeAlloc(new_bytenr, self.owner, cloned.header.level, cloned.firstKey());
         try self.tx.queueTreeFree(bytenr, self.owner, blk.header.level, blk.header.generation);
         self.dirty = true;
@@ -383,6 +385,7 @@ pub const CowTree = struct {
             },
         };
         try self.tx.dirty_nodes.put(self.tx.allocator, bytenr, node);
+        try self.tx.recordOpAddDirtyNode(bytenr);
         self.bytes_used += self.tx.fs.sb.nodesize;
         self.dirty = true;
         return node;
@@ -392,7 +395,9 @@ pub const CowTree = struct {
         const bytenr = view.bytenr();
         const level = view.level();
         const orig_gen = view.generation();
-        _ = self.tx.dirty_nodes.remove(bytenr);
+        if (self.tx.dirty_nodes.fetchRemove(bytenr)) |kv| {
+            try self.tx.recordOpRemoveDirtyNode(bytenr, kv.value);
+        }
         try self.tx.queueTreeFree(bytenr, self.owner, level, orig_gen);
         const node_size: u64 = self.tx.fs.sb.nodesize;
         if (self.bytes_used >= node_size) self.bytes_used -= node_size;
@@ -818,7 +823,9 @@ pub const CowTree = struct {
             .blockptr = child.header.bytenr,
             .generation = child.header.generation,
         };
-        try self.tryMergeSiblings(node, child_idx);
+        if (!self.tx.suppress_non_empty_leaf_merge) {
+            try self.tryMergeSiblings(node, child_idx);
+        }
         return .{ .node = node, .deleted = true };
     }
 

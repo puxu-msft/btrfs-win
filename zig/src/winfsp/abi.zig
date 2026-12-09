@@ -148,6 +148,47 @@ pub const vol_flag_v1_security_timeout_valid: u32 = 1 << 2;
 pub const vol_flag_v1_stream_info_timeout_valid: u32 = 1 << 3;
 pub const vol_flag_v1_ea_timeout_valid: u32 = 1 << 4;
 
+pub const file_info_timeout_infinite: u32 = 0xFFFFFFFF;
+pub const fsp_fsctl_transact_code: u32 = 0x00092150;
+pub const fsp_ioctl_transact_code: u32 = 0xC6572150;
+pub const status_pending: NTSTATUS = 0x00000103;
+pub const transact_req_size_max: usize = 16 * 1024 - 64;
+pub const transact_rsp_size_max: usize = 16 * 1024;
+pub const transact_rsp_header_size: usize = 128;
+
+pub const FspMountDesc = extern struct {
+    volume_handle: ?*anyopaque = null,
+    volume_name: ?[*]u16 = null,
+    security: ?*anyopaque = null,
+    reserved: u64 = 0,
+    mount_point: ?[*:0]u16 = null,
+    mount_handle: ?*anyopaque = null,
+};
+
+pub const FspTransactReqHeader = extern struct {
+    version: u16 = 0,
+    size: u16 = 0,
+    kind: u32 = 0,
+    hint: u64 = 0,
+};
+
+pub const FspTransactRspHeader = extern struct {
+    version: u16 = 0,
+    size: u16 = 0,
+    kind: u32 = 0,
+    hint: u64 = 0,
+    io_status_information: u32 = 0,
+    io_status_status: u32 = 0,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(FspTransactReqHeader) == 16);
+    std.debug.assert(@sizeOf(FspTransactRspHeader) == 24);
+    if (@sizeOf(usize) == 8) {
+        std.debug.assert(@sizeOf(FspMountDesc) == 48);
+    }
+}
+
 pub const disk_device_name_w = std.unicode.utf8ToUtf16LeStringLiteral("WinFsp.Disk");
 pub const net_device_name_w = std.unicode.utf8ToUtf16LeStringLiteral("WinFsp.Net");
 pub const fsp_fsctl_transact_kind_count: usize = 22;

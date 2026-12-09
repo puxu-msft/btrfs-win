@@ -245,6 +245,11 @@ pub fn main(init: std.process.Init) !void {
         try out.flush();
         return;
     }
+    if (args.len == 2 and (std.mem.eql(u8, args[1], "--concurrency") or std.mem.eql(u8, args[1], "-concurrency"))) {
+        try runConcurrencyBench(alloc, out);
+        try out.flush();
+        return;
+    }
 
     try out.print("=== btrfs-win-zig Phase 3 Local Microbenchmark (SSE4.2={}) ===\n", .{btrfs.csum.hasHardwareCrc32c()});
 
@@ -454,4 +459,306 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try out.flush();
+}
+
+fn runConcurrencyBench(alloc: std.mem.Allocator, out: *Io.Writer) !void {
+    const builtin = @import("builtin");
+    const winfsp = bw.winfsp;
+
+    try out.writeAll("=== btrfs-win-zig Extreme Concurrency & Cacheline Optimization Benchmarks ===\n");
+    try out.print("CPUs={d} codec={s} hash={s}\n", .{
+        std.Thread.getCpuCount() catch 1,
+        @tagName(btrfs.compress.codec_backend),
+        @tagName(btrfs.csum.hash_backend),
+    });
+
+    // 1. ShardedNodeCache (align(64) 16 shards + shard-local atomic counters): 1T vs 8T hit scaling
+    {
+        var cache = try btrfs.cache.ShardedNodeCache.init(alloc, 16384);
+        defer cache.deinit();
+        const num_keys: usize = 2048;
+        for (0..num_keys) |i| {
+            const blk = try btrfs.btree.BlockNode.allocRaw(alloc, 4096);
+            defer blk.release();
+            blk.header.bytenr = @as(u64, i) * 4096;
+            try cache.put(blk.header.bytenr, blk);
+        }
+
+        const iters_per_thread: usize = 400_000;
+        const Worker = struct {
+            cache: *btrfs.cache.ShardedNodeCache,
+            seed: u64,
+            iters: usize,
+            fn run(ctx: @This()) void {
+                var rng = ctx.seed;
+                for (0..ctx.iters) |_| {
+                    rng = rng *% 6364136223846793005 +% 1442695040888963407;
+                    const k: u64 = ((rng >> 32) % num_keys) * 4096;
+                    if (ctx.cache.get(k)) |n| n.release();
+                }
+            }
+        };
+
+        const t1 = Timer.begin();
+        Worker.run(.{ .cache = &cache, .seed = 1, .iters = iters_per_thread });
+        const s1 = t1.elapsedSec();
+        const mops1 = (@as(f64, @floatFromInt(iters_per_thread)) / s1) / 1e6;
+
+        const t8 = Timer.begin();
+        var ths: [8]std.Thread = undefined;
+        for (&ths, 0..) |*th, tid| {
+            th.* = try std.Thread.spawn(.{}, Worker.run, .{Worker{
+                .cache = &cache,
+                .seed = @as(u64, tid + 1) * 0x9e3779b97f4a7c15,
+                .iters = iters_per_thread,
+            }});
+        }
+        for (&ths) |*th| th.join();
+        const s8 = t8.elapsedSec();
+        const mops8 = (@as(f64, @floatFromInt(iters_per_thread * 8)) / s8) / 1e6;
+
+        try out.print("[NodeCache align(64)] 1T: {d:.2} Mops/s | 8T: {d:.2} Mops/s ({d:.2}x scaling, hits={d})\n", .{
+            mops1, mops8, mops8 / mops1, cache.hits(),
+        });
+    }
+
+    // 2. Parallel Sector Checksums (8 MiB extent: 1T vs Parallel for CRC32C, XXHash64, SHA256, BLAKE2b)
+    {
+        const sz: usize = 8 * 1024 * 1024;
+        const buf = try alloc.alloc(u8, sz);
+        defer alloc.free(buf);
+        fillPattern(buf, 0x123456);
+        const out_buf = try alloc.alloc(u8, (sz / 4096) * 32);
+        defer alloc.free(out_buf);
+
+        inline for ([_]struct { name: []const u8, ct: u16 }{
+            .{ .name = "CRC32C ", .ct = btrfs.constants.csum_type_crc32c },
+            .{ .name = "XXHash ", .ct = btrfs.constants.csum_type_xxhash },
+            .{ .name = "SHA256 ", .ct = btrfs.constants.csum_type_sha256 },
+            .{ .name = "BLAKE2b", .ct = btrfs.constants.csum_type_blake2 },
+        }) |algo| {
+            const loops: usize = 8;
+            const t_seq = Timer.begin();
+            for (0..loops) |_| try btrfs.csum.computeSectorCsums(algo.ct, buf, 4096, out_buf);
+            const s_seq = t_seq.elapsedSec();
+
+            const t_par = Timer.begin();
+            for (0..loops) |_| try btrfs.csum.computeSectorCsumsParallel(algo.ct, buf, 4096, out_buf);
+            const s_par = t_par.elapsedSec();
+
+            const total_gb = (@as(f64, @floatFromInt(sz * loops))) / (1024.0 * 1024.0 * 1024.0);
+            try out.print("[Csum {s}]        1T: {d:.2} GB/s | Parallel: {d:.2} GB/s ({d:.2}x)\n", .{
+                algo.name, total_gb / s_seq, total_gb / s_par, s_seq / s_par,
+            });
+        }
+    }
+
+    // 3. Thread-local ZSTD_CCtx parallel compression + 4 KiB entropy micro-probe on 16 MiB compressible & random
+    {
+        const total_sz: usize = 16 * 1024 * 1024;
+        const step: usize = 128 * 1024;
+        const nchunks = total_sz / step;
+
+        const comp_src = try alloc.alloc(u8, total_sz);
+        defer alloc.free(comp_src);
+        for (comp_src, 0..) |*b, i| b.* = @truncate((i % 96) + 32);
+
+        const rand_src = try alloc.alloc(u8, total_sz);
+        defer alloc.free(rand_src);
+        var prng = std.Random.DefaultPrng.init(0xfeedface01234567);
+        prng.random().bytes(rand_src);
+
+        // Micro-probe speed on 16 MiB incompressible data
+        const t_probe = Timer.begin();
+        var skipped: usize = 0;
+        for (0..nchunks) |i| {
+            if (!btrfs.compress.isLikelyCompressible(rand_src[i * step .. (i + 1) * step])) skipped += 1;
+        }
+        const s_probe = t_probe.elapsedSec();
+        try out.print("[Entropy 4K Probe]    16 MiB random: {d:.2} ms ({d:.2} GB/s, skipped={d}/{d})\n", .{
+            s_probe * 1000.0,
+            (16.0 / 1024.0) / s_probe,
+            skipped,
+            nchunks,
+        });
+
+        // 1T vs 8T reusable ZSTD_CCtx compression on 16 MiB compressible data
+        const CompWorker = struct {
+            alloc: std.mem.Allocator,
+            src: []const u8,
+            start_chunk: usize,
+            end_chunk: usize,
+            out_bytes: *std.atomic.Value(u64),
+            fn run(ctx: @This()) void {
+                var cctx = btrfs.compress.ThreadCompressCtx.init();
+                defer cctx.deinit();
+                var dst: [128 * 1024]u8 = undefined;
+                var local_out: u64 = 0;
+                for (ctx.start_chunk..ctx.end_chunk) |i| {
+                    if (btrfs.compress.tryCompressExtentInto(&cctx, ctx.alloc, btrfs.constants.compress_zstd, ctx.src[i * step .. (i + 1) * step], 4096, &dst)) |n| {
+                        local_out += n;
+                    }
+                }
+                _ = ctx.out_bytes.fetchAdd(local_out, .monotonic);
+            }
+        };
+
+        var out1: std.atomic.Value(u64) = .init(0);
+        const tc1 = Timer.begin();
+        CompWorker.run(.{ .alloc = alloc, .src = comp_src, .start_chunk = 0, .end_chunk = nchunks, .out_bytes = &out1 });
+        const sc1 = tc1.elapsedSec();
+
+        var out8: std.atomic.Value(u64) = .init(0);
+        const tc8 = Timer.begin();
+        var cths: [8]std.Thread = undefined;
+        const per = nchunks / 8;
+        for (&cths, 0..) |*th, tid| {
+            th.* = try std.Thread.spawn(.{}, CompWorker.run, .{CompWorker{
+                .alloc = alloc,
+                .src = comp_src,
+                .start_chunk = tid * per,
+                .end_chunk = if (tid == 7) nchunks else (tid + 1) * per,
+                .out_bytes = &out8,
+            }});
+        }
+        for (&cths) |*th| th.join();
+        const sc8 = tc8.elapsedSec();
+        try out.print("[Zstd CCtx Reuse]     16 MiB 1T: {d:.1} MB/s | 8T: {d:.1} MB/s ({d:.2}x, ratio={d:.1}x)\n", .{
+            16.0 / sc1,
+            16.0 / sc8,
+            sc1 / sc8,
+            @as(f64, @floatFromInt(total_sz)) / @as(f64, @floatFromInt(@max(out8.load(.monotonic), 1))),
+        });
+    }
+
+    // 4. DirCaseCache 2,000-file directory lookup throughput
+    {
+        var wf_m: btrfs.metrics.WinFspMetrics = .{};
+        var dcc = winfsp.dir_case_cache.DirCaseCache.init(alloc, &wf_m, 1024, 262_144);
+        defer dcc.deinit();
+
+        const Scanner = struct {
+            fn scan(_: void, a: std.mem.Allocator) anyerror![][]u8 {
+                var list = try a.alloc([]u8, 2000);
+                for (0..2000) |i| list[i] = try std.fmt.allocPrint(a, "SmallFile_{d:0>4}.Txt", .{i});
+                return list;
+            }
+        };
+        const stamp: btrfs.fs.DirStamp = .{ .inode_gen = 1, .sequence = 1, .size = 2000, .mtime_sec = 100, .mtime_nsec = 0 };
+        const warm = (try dcc.lookupOrLoad(alloc, 5, 256, stamp, "smallfile_0000.txt", {}, Scanner.scan)).?;
+        alloc.free(warm);
+
+        const lookup_iters: usize = 50_000;
+        const td = Timer.begin();
+        for (0..lookup_iters) |i| {
+            var qbuf: [32]u8 = undefined;
+            const q = std.fmt.bufPrint(&qbuf, "SMALLFILE_{d:0>4}.TXT", .{i % 2000}) catch unreachable;
+            if (try dcc.lookupOrLoad(alloc, 5, 256, stamp, q, {}, Scanner.scan)) |hit| alloc.free(hit);
+        }
+        const sd = td.elapsedSec();
+        try out.print("[DirCaseCache 2000]   50k CI lookups: {d:.2} ms ({d:.0} ops/s, scans={d})\n", .{
+            sd * 1000.0,
+            @as(f64, @floatFromInt(lookup_iters)) / sd,
+            wf_m.case_cache_dir_scans.load(.monotonic),
+        });
+    }
+
+    // 5. Double-Buffered Async Writeback 64 MiB (MemoryDevice) with zstd on mixed compressible + random
+    {
+        const raw = try alloc.alloc(u8, 128 * 1024 * 1024);
+        defer alloc.free(raw);
+        @memset(raw, 0);
+        var mem = blockdev.MemoryDevice.init(raw, 512, false);
+        _ = try btrfs.mkfs.format(alloc, &.{mem.device()}, .{ .label = "bench-async" });
+
+        const fs = try btrfs.FS.openWithOptions(alloc, mem.device(), .{
+            .writeback = true,
+            .async_writeback = true,
+            .compress = btrfs.constants.compress_zstd,
+            .dirty_threshold_bytes = 16 * 1024 * 1024,
+            .dirty_backpressure_bytes = 64 * 1024 * 1024,
+            .flush_interval_ms = 2000,
+        });
+        defer fs.close();
+
+        const chunk = try alloc.alloc(u8, 65536);
+        defer alloc.free(chunk);
+        var prng = std.Random.DefaultPrng.init(0x99aabbcc);
+        prng.random().bytes(chunk);
+
+        const st = try fs.createFileReturningStat("/async_64m.bin", 0o644);
+        const tw = Timer.begin();
+        var off: u64 = 0;
+        for (0..1024) |_| {
+            _ = try fs.writeAtByInoExt(st.subvol_id, st.ino, chunk, off, false, false);
+            off += chunk.len;
+        }
+        try fs.flush(true);
+        const sw = tw.elapsedSec();
+        try out.print("[Async WB + zstd]     64 MiB random (entropy skip + 8M coalesce): {d:.2} ms ({d:.1} MB/s, commits={d}, skips={d})\n", .{
+            sw * 1000.0,
+            64.0 / sw,
+            fs.metrics.commits_total.load(.monotonic),
+            fs.metrics.compress_heuristic_skips.load(.monotonic),
+        });
+    }
+
+    // 6. Windows VHDX Delayed Batched BAT + 8T Concurrent Allocated-Block R/W
+    if (comptime builtin.os.tag == .windows) {
+        const vp = "C:\\Temp\\btrfs-zig-parity\\bench_conc.vhdx";
+        vhdx.create(alloc, vp, 128 * 1024 * 1024, false, true) catch |err| {
+            try out.print("[VHDX Concurrent]     skipped ({s})\n", .{@errorName(err)});
+            return;
+        };
+        defer {
+            const wvp = std.unicode.wtf8ToWtf16LeAllocZ(alloc, vp) catch null;
+            if (wvp) |w| {
+                defer alloc.free(w);
+                const K32 = struct {
+                    extern "kernel32" fn DeleteFileW([*:0]const u16) callconv(.winapi) i32;
+                };
+                _ = K32.DeleteFileW(w.ptr);
+            }
+        }
+
+        var vd = try vhdx.VhdxDevice.open(alloc, vp, false);
+        defer vd.close();
+
+        const blk = try alloc.alloc(u8, 65536);
+        defer alloc.free(blk);
+        fillPattern(blk, 0x4242);
+
+        const ta = Timer.begin();
+        for (0..16) |i| {
+            _ = try vd.device().writeAt(blk, @as(u64, i) * 2 * 1024 * 1024);
+        }
+        try vd.device().sync();
+        const sa = ta.elapsedSec();
+
+        const VhdxWorker = struct {
+            dev: blockdev.Device,
+            tid: usize,
+            fn run(ctx: @This()) void {
+                var lb: [65536]u8 = @splat(@truncate(ctx.tid + 1));
+                const base = @as(u64, ctx.tid) * 2 * 1024 * 1024 + 65536;
+                for (0..256) |_| {
+                    _ = ctx.dev.writeAt(&lb, base) catch return;
+                    _ = ctx.dev.readAt(&lb, base) catch return;
+                }
+            }
+        };
+        const tv = Timer.begin();
+        var vths: [8]std.Thread = undefined;
+        for (&vths, 0..) |*th, tid| {
+            th.* = try std.Thread.spawn(.{}, VhdxWorker.run, .{VhdxWorker{ .dev = vd.device(), .tid = tid }});
+        }
+        for (&vths) |*th| th.join();
+        const sv = tv.elapsedSec();
+        // 8 threads * 256 * (64K W + 64K R) = 256 MiB total
+        try out.print("[VHDX Batched+8T RW]  16-block alloc+sync: {d:.2} ms (bat_flushes={d}) | 8T 256 MiB RW: {d:.1} MB/s\n", .{
+            sa * 1000.0,
+            vd.metrics.bat_batch_flushes.load(.monotonic),
+            256.0 / sv,
+        });
+    }
 }

@@ -339,6 +339,52 @@ pub fn marshalToBlockNode(
     return blk;
 }
 
+/// Fast in-memory serialization of a mutable TreeNode into an immutable BlockNode for `StagedNodeMap`
+/// live read visibility before disk flush (skips disk checksum & unused-gap zero-fill).
+pub fn marshalToStagedBlockNode(
+    allocator: std.mem.Allocator,
+    node: *const TreeNode,
+    node_size: usize,
+) TreeError!*BlockNode {
+    const blk = try BlockNode.allocRaw(allocator, node_size);
+    errdefer blk.release();
+
+    const raw = blk.rawBufMut();
+    var hdr = node.header;
+    if (hdr.level == 0) {
+        hdr.nritems = @intCast(node.items.items.len);
+        const headers_end = c.header_size + node.items.items.len * c.item_size;
+        var data_cursor = node_size;
+        for (node.items.items, 0..) |item, i| {
+            if (item.data.len > data_cursor or data_cursor - item.data.len < headers_end) {
+                return TreeError.NodeOverflow;
+            }
+            data_cursor -= item.data.len;
+            if (item.data.len > 0) {
+                @memcpy(raw[data_cursor .. data_cursor + item.data.len], item.data);
+            }
+            const ih: ondisk.ItemHeader = .{
+                .key = item.key,
+                .offset = @intCast(data_cursor - c.header_size),
+                .size = @intCast(item.data.len),
+            };
+            ih.write(raw[c.header_size + i * c.item_size ..][0..c.item_size]);
+        }
+    } else {
+        hdr.nritems = @intCast(node.key_ptrs.items.len);
+        if (c.header_size + node.key_ptrs.items.len * c.key_ptr_size > node_size) {
+            return TreeError.NodeOverflow;
+        }
+        for (node.key_ptrs.items, 0..) |kp, i| {
+            kp.write(raw[c.header_size + i * c.key_ptr_size ..][0..c.key_ptr_size]);
+        }
+    }
+
+    hdr.write(raw[0..c.header_size]);
+    blk.header = hdr;
+    return blk;
+}
+
 /// Binary search: first index i where items[i].key >= target.
 pub fn lowerBoundItems(items: []const LeafItem, target: ondisk.DiskKey) usize {
     var lo: usize = 0;

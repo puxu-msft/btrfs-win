@@ -391,6 +391,105 @@ pub fn extentDataRefHash(root: u64, objectid: u64, offset: u64) u64 {
     return (@as(u64, hi) << 31) ^ @as(u64, lo);
 }
 
+/// Computes sector checksums for a sector-aligned buffer into `out` (single-threaded fast path).
+pub fn computeSectorCsums(csum_type: u16, aligned_data: []const u8, sector_size: usize, out: []u8) CsumError!void {
+    const csum_sz = try csumSize(csum_type);
+    const num_sectors = aligned_data.len / sector_size;
+    std.debug.assert(out.len >= num_sectors * csum_sz);
+    switch (csum_type) {
+        c.csum_type_crc32c => {
+            for (0..num_sectors) |i| {
+                const sum = crc32c(aligned_data[i * sector_size .. (i + 1) * sector_size]);
+                std.mem.writeInt(u32, out[i * 4 ..][0..4], sum, .little);
+            }
+        },
+        c.csum_type_xxhash => {
+            for (0..num_sectors) |i| {
+                const sum = xxhash64(aligned_data[i * sector_size .. (i + 1) * sector_size]);
+                std.mem.writeInt(u64, out[i * 8 ..][0..8], sum, .little);
+            }
+        },
+        c.csum_type_sha256 => {
+            if (sector_size == 4096) {
+                const pages: [*]const [4096]u8 = @ptrCast(aligned_data.ptr);
+                const hashes: [*][32]u8 = @ptrCast(out.ptr);
+                sha256Pages(pages[0..num_sectors], hashes[0..num_sectors]);
+            } else {
+                for (0..num_sectors) |i| {
+                    std.crypto.hash.sha2.Sha256.hash(aligned_data[i * sector_size .. (i + 1) * sector_size], out[i * 32 ..][0..32], .{});
+                }
+            }
+        },
+        c.csum_type_blake2 => {
+            for (0..num_sectors) |i| {
+                std.crypto.hash.blake2.Blake2b256.hash(aligned_data[i * sector_size .. (i + 1) * sector_size], out[i * 32 ..][0..32], .{});
+            }
+        },
+        else => return CsumError.UnsupportedCsumType,
+    }
+}
+
+/// Multi-core parallel sector checksum computation (zero heap allocation, stack thread pool up to 8 cores).
+/// Scales BLAKE2b / SHA256 / CRC32C / XXHash64 across CPU cores for large coalesced data extents.
+pub fn computeSectorCsumsParallel(csum_type: u16, aligned_data: []const u8, sector_size: usize, out: []u8) CsumError!void {
+    const csum_sz = try csumSize(csum_type);
+    const num_sectors = aligned_data.len / sector_size;
+    if (num_sectors == 0) return;
+
+    const min_parallel_bytes: usize = switch (csum_type) {
+        c.csum_type_blake2, c.csum_type_sha256 => 256 * 1024,
+        else => 32 * 1024 * 1024,
+    };
+    const cpu_cnt = std.Thread.getCpuCount() catch 1;
+    if (cpu_cnt <= 1 or aligned_data.len < min_parallel_bytes or num_sectors < 32) {
+        return computeSectorCsums(csum_type, aligned_data, sector_size, out);
+    }
+
+    const max_workers: usize = @min(@min(cpu_cnt, @as(usize, 8)), (num_sectors + 15) / 16);
+    if (max_workers <= 1) return computeSectorCsums(csum_type, aligned_data, sector_size, out);
+
+    const WorkerCtx = struct {
+        csum_type: u16,
+        data: []const u8,
+        out: []u8,
+        sector_size: usize,
+        fn run(ctx: @This()) void {
+            computeSectorCsums(ctx.csum_type, ctx.data, ctx.sector_size, ctx.out) catch {};
+        }
+    };
+
+    var threads: [8]?std.Thread = @splat(null);
+    const sectors_per_worker = (num_sectors + max_workers - 1) / max_workers;
+    var spawned: usize = 0;
+
+    // Run workers 1..max_workers-1 on threads and chunk 0 on the calling thread.
+    var w_idx: usize = 1;
+    while (w_idx < max_workers) : (w_idx += 1) {
+        const s_start = w_idx * sectors_per_worker;
+        if (s_start >= num_sectors) break;
+        const s_end = @min(num_sectors, s_start + sectors_per_worker);
+        const wctx: WorkerCtx = .{
+            .csum_type = csum_type,
+            .data = aligned_data[s_start * sector_size .. s_end * sector_size],
+            .out = out[s_start * csum_sz .. s_end * csum_sz],
+            .sector_size = sector_size,
+        };
+        if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, WorkerCtx.run, .{wctx})) |t| {
+            threads[spawned] = t;
+            spawned += 1;
+        } else |_| {
+            try computeSectorCsums(csum_type, wctx.data, sector_size, wctx.out);
+        }
+    }
+
+    const s0_end = @min(num_sectors, sectors_per_worker);
+    try computeSectorCsums(csum_type, aligned_data[0 .. s0_end * sector_size], sector_size, out[0 .. s0_end * csum_sz]);
+
+    for (threads[0..spawned]) |t_opt| {
+        if (t_opt) |t| t.join();
+    }
+}
+
 test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
     const crc = try computeCsum(c.csum_type_crc32c, "123456789");
     try std.testing.expectEqual(@as(u32, 0xe3069283), std.mem.readInt(u32, crc.bytes[0..4], .little));

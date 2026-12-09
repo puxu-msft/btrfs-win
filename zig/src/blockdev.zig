@@ -74,6 +74,84 @@ pub const RwLock = if (builtin.os.tag == .windows) struct {
     }
 };
 
+/// Zero-allocation cross-platform condition variable paired with `RwLock` (exclusive mode).
+/// Uses native Win32 CONDITION_VARIABLE on Windows and futex wait/wake on Linux.
+pub const CondVar = if (builtin.os.tag == .windows) struct {
+    const WinCondVar = extern struct {
+        ptr: ?*anyopaque = null,
+    };
+    cv: WinCondVar = .{},
+
+    extern "kernel32" fn SleepConditionVariableSRW(
+        cond_var: *WinCondVar,
+        srw_lock: *anyopaque,
+        dwMilliseconds: u32,
+        flags: u32,
+    ) callconv(.winapi) i32;
+    extern "kernel32" fn WakeConditionVariable(cond_var: *WinCondVar) callconv(.winapi) void;
+    extern "kernel32" fn WakeAllConditionVariable(cond_var: *WinCondVar) callconv(.winapi) void;
+
+    pub fn wait(self: *CondVar, lock: *RwLock) void {
+        _ = SleepConditionVariableSRW(&self.cv, &lock.lock, 0xFFFFFFFF, 0);
+    }
+
+    pub fn timedWaitMs(self: *CondVar, lock: *RwLock, timeout_ms: u32) bool {
+        return SleepConditionVariableSRW(&self.cv, &lock.lock, timeout_ms, 0) != 0;
+    }
+
+    pub fn signal(self: *CondVar) void {
+        WakeConditionVariable(&self.cv);
+    }
+
+    pub fn broadcast(self: *CondVar) void {
+        WakeAllConditionVariable(&self.cv);
+    }
+} else struct {
+    seq: std.atomic.Value(u32) = .init(0),
+
+    pub fn wait(self: *CondVar, lock: *RwLock) void {
+        const s = self.seq.load(.acquire);
+        lock.unlockExclusive();
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.futex_3arg(&self.seq.raw, .{ .cmd = .WAIT, .private = true }, s);
+        } else {
+            while (self.seq.load(.acquire) == s) std.atomic.spinLoopHint();
+        }
+        lock.lockExclusive();
+    }
+
+    pub fn timedWaitMs(self: *CondVar, lock: *RwLock, timeout_ms: u32) bool {
+        const s = self.seq.load(.acquire);
+        lock.unlockExclusive();
+        if (comptime builtin.os.tag == .linux) {
+            const ts: std.os.linux.timespec = .{
+                .sec = @intCast(timeout_ms / 1000),
+                .nsec = @intCast((timeout_ms % 1000) * 1_000_000),
+            };
+            _ = std.os.linux.futex_4arg(&self.seq.raw, .{ .cmd = .WAIT, .private = true }, s, &ts);
+        } else {
+            var i: usize = 0;
+            while (self.seq.load(.acquire) == s and i < 1000) : (i += 1) std.atomic.spinLoopHint();
+        }
+        lock.lockExclusive();
+        return self.seq.load(.acquire) != s;
+    }
+
+    pub fn signal(self: *CondVar) void {
+        _ = self.seq.fetchAdd(1, .release);
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.futex_3arg(&self.seq.raw, .{ .cmd = .WAKE, .private = true }, 1);
+        }
+    }
+
+    pub fn broadcast(self: *CondVar) void {
+        _ = self.seq.fetchAdd(1, .release);
+        if (comptime builtin.os.tag == .linux) {
+            _ = std.os.linux.futex_3arg(&self.seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(u32));
+        }
+    }
+};
+
 /// Abstract block device interface (vtable-backed so FileDevice, WindowsRawDevice, and MemoryDevice are interchangeable).
 pub const Device = struct {
     ptr: *anyopaque,
@@ -384,6 +462,7 @@ pub const OpenedDeviceSet = struct {
     holders: []OpenedDevice,
     slices: []?partition.PartitionSliceDevice,
     devs: []Device,
+    open_duration_ns: u64 = 0,
 
     pub fn openSpec(allocator: std.mem.Allocator, spec: []const u8, read_only: bool) Error!OpenedDeviceSet {
         return openSpecWithOptions(allocator, spec, read_only, .{}, 0);
@@ -438,6 +517,7 @@ pub const OpenedDeviceSet = struct {
         errdefer allocator.free(slices);
         @memset(slices, null);
 
+        const open_t0 = @import("btrfs/metrics.zig").monotonicNs();
         var opened: usize = 0;
         errdefer {
             for (0..opened) |i| holders[i].close();
@@ -446,6 +526,7 @@ pub const OpenedDeviceSet = struct {
             holders[i] = try OpenedDevice.openWithVhdxOptions(allocator, p, read_only, vhdx_opts);
             opened += 1;
         }
+        const open_ns = @import("btrfs/metrics.zig").elapsedNs(open_t0);
 
         const devs = allocator.alloc(Device, paths.len) catch return Error.OutOfMemory;
         errdefer allocator.free(devs);
@@ -470,7 +551,19 @@ pub const OpenedDeviceSet = struct {
             .holders = holders,
             .slices = slices,
             .devs = devs,
+            .open_duration_ns = open_ns,
         };
+    }
+
+    pub fn aggregateVhdxMetrics(self: *const OpenedDeviceSet) @import("btrfs/metrics.zig").VhdxAggregateMetrics {
+        var agg: @import("btrfs/metrics.zig").VhdxAggregateMetrics = .{};
+        for (self.holders) |*h| {
+            switch (h.*) {
+                .vhdx => |vd| agg.add(&vd.metrics),
+                else => {},
+            }
+        }
+        return agg;
     }
 
     /// Appends any additional sibling `.img` files in `scan_dir` that share the same Btrfs FSID

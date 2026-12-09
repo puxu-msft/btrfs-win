@@ -10,6 +10,8 @@ pub const extent_ondisk = @import("extent_ondisk.zig");
 pub const chunk = @import("chunk.zig");
 pub const btree = @import("btree.zig");
 pub const cache = @import("cache.zig");
+pub const staged_map = @import("staged_map.zig");
+pub const metrics = @import("metrics.zig");
 pub const writeback = @import("writeback.zig");
 pub const fs = @import("fs.zig");
 pub const allocator_mod = @import("allocator.zig");
@@ -78,6 +80,8 @@ test {
     _ = compress;
     _ = chunk;
     _ = cache;
+    _ = staged_map;
+    _ = metrics;
     _ = writeback;
     _ = @import("wsl_test_util.zig");
     _ = @import("readonly_test.zig");
@@ -89,4 +93,5 @@ test {
     _ = @import("mkfs_test.zig");
     _ = @import("phase8_test.zig");
     _ = @import("phase9_test.zig");
+    _ = @import("parity_test.zig");
 }

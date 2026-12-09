@@ -12,21 +12,40 @@ const CowTree = cow_mod.CowTree;
 const tx_mod = @import("tx.zig");
 const Tx = tx_mod.Tx;
 const wb = @import("writeback.zig");
+const staged_map_mod = @import("staged_map.zig");
 const quota = @import("quota.zig");
+const metrics = @import("metrics.zig");
 
 const default_file_mode: u32 = c.mode_reg | 0o644;
 const default_dir_mode: u32 = c.mode_dir | 0o755;
 const max_data_extent: u64 = 8 * 1024 * 1024; // 8 MiB per allocated data extent (16x fewer extent items!)
-const max_dirty_files: usize = 64;
+
+inline fn maxDirtyFilesLimit(fs: *const FS) usize {
+    return @max(fs.staged_max_ops, @as(usize, 256));
+}
 
 pub const WriteOpts = struct {
     compress: ?u8 = null, // null => use fs.default_compress
     nocow: bool = false,
 };
 
+fn waitForInFlightCommitLocked(fs: *FS) void {
+    while (fs.in_flight_commit_active.load(.acquire)) {
+        fs.lock.unlockExclusive();
+        fs.commit_lock.lockExclusive();
+        fs.commit_lock.unlockExclusive();
+        fs.lock.lockExclusive();
+    }
+}
+
 pub fn runTxLocked(fs: *FS, do_sync: bool, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
+    waitForInFlightCommitLocked(fs);
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    // Commit any active staged metadata transaction first so exclusive transactions see coherent committed roots.
+    if (fs.staged_tx != null) {
+        try flushLockedWithTrigger(fs, false, .staged_meta);
+    }
     const t = try Tx.begin(fs);
     defer t.deinit();
 
@@ -41,71 +60,454 @@ pub fn runTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) any
     try runTxLocked(fs, do_sync, ctx, fn_body);
 }
 
-fn getOrCreateDirtyFileLocked(fs: *FS, subvol_id: u64, ino: u64, disk_inode: ondisk.InodeItem) !*wb.DirtyFile {
-    try fs.checkSubvolWritableLocked(subvol_id);
+fn publishStagedOpLocked(fs: *FS, stx: *Tx) !void {
+    const node_size: usize = fs.sb.nodesize;
+    var puts: std.ArrayList(staged_map_mod.StagedNodeMap.Entry) = .empty;
+    defer {
+        for (puts.items) |e| e.node.release();
+        puts.deinit(fs.allocator);
+    }
+
+    // Deduplicate touched node keys and serialize ONLY nodes modified/added in this single op!
+    try puts.ensureTotalCapacity(fs.allocator, stx.op_undo.touched_nodes.items.len);
+    for (stx.op_undo.touched_nodes.items) |bytenr| {
+        const node = stx.dirty_nodes.get(bytenr) orelse continue;
+        var dup = false;
+        for (puts.items) |existing| {
+            if (existing.key == bytenr) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        const blk = try btree.marshalToStagedBlockNode(fs.allocator, node, node_size);
+        puts.appendAssumeCapacity(.{ .key = bytenr, .node = blk });
+    }
+
+    var next_map = try fs.staged_nodes.withUpdates(fs.allocator, puts.items, stx.op_undo.freed_nodes.items);
+    errdefer next_map.deinit();
+
+    // Update staged subvolume root items so readers immediately see the newly staged roots.
+    var tit = stx.trees.iterator();
+    while (tit.next()) |e| {
+        const owner = e.key_ptr.*;
+        const ct = e.value_ptr.*;
+        if (!ct.dirty) continue;
+        const base_ri = fs.subvols.get(owner) orelse continue;
+        var staged_ri = base_ri;
+        staged_ri.bytenr = ct.root;
+        staged_ri.level = ct.level;
+        staged_ri.bytes_used = ct.bytes_used;
+        staged_ri.generation = stx.gen;
+        if (staged_ri.is_v2) {
+            staged_ri.generation_v2 = stx.gen;
+            staged_ri.ctransid = stx.gen;
+        }
+        try fs.staged_subvols.put(fs.allocator, owner, staged_ri);
+    }
+
+    var old_map = fs.staged_nodes;
+    fs.staged_nodes = next_map;
+    old_map.deinit();
+
+    // Apply newly queued directory case-cache updates right away so subsequent CI lookups see them.
+    for (stx.dir_cache_ops.items[stx.dir_cache_ops_applied..]) |op| {
+        if (op.is_add) {
+            fs.dirCaseCacheOnAddLocked(op.subvol_id, op.dir_ino, op.name);
+        } else {
+            fs.dirCaseCacheOnRemoveLocked(op.subvol_id, op.dir_ino, op.name);
+        }
+    }
+    stx.dir_cache_ops_applied = stx.dir_cache_ops.items.len;
+    fs.staged_ops += 1;
+    fs.has_staged_tx_atomic.store(true, .release);
+    _ = fs.dirty_since_ms.cmpxchgStrong(0, ondisk.monotonicMillis(), .acq_rel, .monotonic);
+}
+
+/// Runs a pure FS-tree metadata mutation (CreateFile/Mkdir/Unlink/Rename/Symlink/Link/Xattr/Chmod).
+/// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction with
+/// 64-shard `StagedNodeMap` live read visibility and O(touched) `OpUndo` rollback, flushing automatically
+/// when `staged_max_ops`, `staged_max_dirty_nodes`, or `staged_max_delayed_refs` thresholds are reached.
+pub fn runMetadataTxLocked(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
+    try fs.checkStickyErrorLocked();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    if (!fs.writeback_enabled or fs.simple_quota_enabled) {
+        try runTxLocked(fs, !fs.writeback_enabled, ctx, fn_body);
+        return;
+    }
+
+    // Ensure metadata free-space headroom before staging onto an existing staged_tx so an op won't
+    // need a mid-op chunk allocation (which cannot be undone incrementally without discarding prior ops).
+    if (fs.staged_tx != null) {
+        if (fs.space) |sp| {
+            if (sp.freeBytesForType(c.block_group_metadata) < 2 * 1024 * 1024) {
+                try flushLockedWithTrigger(fs, false, .staged_meta);
+            }
+        }
+    }
+
+    if (fs.staged_tx == null) {
+        fs.staged_tx = try Tx.begin(fs);
+        fs.staged_ops = 0;
+    }
+    const stx = fs.staged_tx.?;
+
+    try stx.beginOpUndo();
+    fn_body(stx, ctx) catch |err| {
+        const ok = stx.rollbackOpUndo();
+        if (!ok) {
+            if (fs.staged_ops == 0) {
+                fs.clearStagedStateLocked(true);
+            } else {
+                fs.setForcedReadOnlyFmt("staged metadata op rollback overflow ({s})", .{@errorName(err)});
+                fs.recordWriteErrorLocked(err);
+            }
+        }
+        return err;
+    };
+    stx.commitOpUndo();
+
+    publishStagedOpLocked(fs, stx) catch |err| {
+        // OOM publishing into StagedNodeMap: flush staged_tx synchronously to commit acknowledged state cleanly.
+        flushLockedWithTrigger(fs, false, .staged_meta) catch |ferr| {
+            fs.recordWriteErrorLocked(ferr);
+            return ferr;
+        };
+        return err;
+    };
+
+    if (fs.staged_ops >= fs.staged_max_ops or
+        stx.dirty_nodes.count() >= fs.staged_max_dirty_nodes or
+        stx.delayed_refs.items.len >= fs.staged_max_delayed_refs)
+    {
+        if (fs.async_writeback_enabled and
+            fs.staged_ops < fs.staged_max_ops * 2 and
+            stx.dirty_nodes.count() < fs.staged_max_dirty_nodes * 2 and
+            stx.delayed_refs.items.len < fs.staged_max_delayed_refs * 2)
+        {
+            fs.wb_lock.lockExclusive();
+            fs.bg_flusher_kick = true;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+        } else {
+            try flushLockedWithTrigger(fs, false, .staged_meta);
+        }
+    }
+}
+
+pub fn runMetadataTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    try runMetadataTxLocked(fs, ctx, fn_body);
+}
+
+fn getOrCreateDirtyFileWbLocked(fs: *FS, subvol_id: u64, ino: u64, disk_inode: ondisk.InodeItem) !*wb.DirtyFile {
     const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
     const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
     if (!gop.found_existing) {
-        gop.value_ptr.* = wb.DirtyFile.init(subvol_id, ino, disk_inode.size, ondisk.monotonicMillis());
+        if (fs.flushing_files.getPtr(key)) |fl| {
+            gop.value_ptr.* = wb.DirtyFile.initLayeredAfterFlushing(fl, ondisk.monotonicMillis());
+        } else {
+            gop.value_ptr.* = wb.DirtyFile.initWithInode(subvol_id, ino, disk_inode, ondisk.monotonicMillis());
+        }
     }
     return gop.value_ptr;
 }
 
 fn maybeAutoFlushLocked(fs: *FS) !void {
-    if (fs.dirty_bytes_total >= fs.dirty_threshold_bytes or fs.dirty_files.count() >= max_dirty_files) {
-        try flushLocked(fs, false);
+    fs.wb_lock.lockShared();
+    const dirty_bytes = fs.dirty_bytes_total;
+    const dirty_cnt = fs.dirty_files.count();
+    fs.wb_lock.unlockShared();
+
+    if (dirty_bytes >= fs.dirty_threshold_bytes or dirty_cnt >= maxDirtyFilesLimit(fs)) {
+        if (fs.async_writeback_enabled) {
+            fs.wb_lock.lockExclusive();
+            fs.bg_flusher_kick = true;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+        } else {
+            try flushLockedWithTrigger(fs, false, .threshold);
+        }
+    }
+}
+
+/// Background double-buffered flusher loop: wakes on threshold kick, timer interval, or shutdown.
+pub fn backgroundFlusherLoop(fs: *FS) void {
+    while (true) {
+        var trigger: metrics.WritebackTrigger = .timer;
+        var should_flush = false;
+
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+
+            while (!fs.bg_flusher_stop.load(.acquire)) {
+                const now_ms = ondisk.monotonicMillis();
+                const since = fs.dirty_since_ms.load(.acquire);
+                const has_work = fs.dirty_files.count() > 0 or fs.has_staged_tx_atomic.load(.acquire);
+                const aged = has_work and since != 0 and now_ms >= since and
+                    (now_ms - since) >= fs.flush_interval_ms;
+
+                if (fs.bg_flusher_kick) {
+                    fs.bg_flusher_kick = false;
+                    if (has_work) {
+                        trigger = if (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes)
+                            .backpressure
+                        else
+                            .threshold;
+                        should_flush = true;
+                        break;
+                    }
+                } else if (aged) {
+                    trigger = .timer;
+                    should_flush = true;
+                    break;
+                }
+
+                const wait_ms: u32 = if (has_work and fs.flush_interval_ms > 0)
+                    @intCast(@min(fs.flush_interval_ms, @as(u64, 250)))
+                else
+                    250;
+                _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, wait_ms);
+            }
+            if (fs.bg_flusher_stop.load(.acquire)) return;
+        }
+
+        if (should_flush) {
+            flushWithTrigger(fs, false, trigger) catch {};
+        }
     }
 }
 
 /// Commits all buffered writeback DirtyFiles in a single atomic COW transaction.
 pub fn flush(fs: *FS, do_sync: bool) !void {
+    return flushWithTrigger(fs, do_sync, .explicit_flush);
+}
+
+pub fn flushWithTrigger(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigger) !void {
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    try flushLocked(fs, do_sync);
+    try flushLockedWithTriggerEx(fs, do_sync, trigger, true);
 }
 
 pub fn flushLocked(fs: *FS, do_sync: bool) !void {
-    try fs.checkStickyErrorLocked();
-    if (fs.read_only) return;
-    if (fs.dirty_files.count() == 0) {
-        if (do_sync) {
-            fs.syncAllDevices() catch |err| {
-                fs.recordWriteErrorLocked(err);
-                return err;
-            };
-        }
-        return;
-    }
-
-    flushDirtyFilesInnerLocked(fs, do_sync) catch |err| {
-        // Latch sticky write error so background flusher failures are never silently dropped on subsequent flush/write/close!
-        fs.recordWriteErrorLocked(err);
-        return err;
-    };
+    return flushLockedWithTrigger(fs, do_sync, .explicit_flush);
 }
 
-fn flushDirtyFilesInnerLocked(fs: *FS, do_sync: bool) !void {
+pub fn flushLockedWithTrigger(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigger) !void {
+    waitForInFlightCommitLocked(fs);
+    return flushLockedWithTriggerEx(fs, do_sync, trigger, false);
+}
 
+fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigger, decouple_fs_lock: bool) !void {
+    try fs.checkStickyErrorLocked();
+    if (fs.isReadOnlyAtomic()) return;
+
+    const has_staged = fs.staged_tx != null;
+
+    // Atomically swap dirty_files -> flushing_files under wb_lock, then release wb_lock so writers
+    // (including writes to the SAME inode!) can keep buffering concurrently while disk I/O runs!
+    var batch_bytes: usize = 0;
+    var batch_files: usize = 0;
+    var swapped_dirty = false;
+    {
+        const w_t0 = metrics.monotonicNs();
+        fs.wb_lock.lockExclusive();
+        const w_dt = metrics.elapsedNs(w_t0);
+        if (w_dt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(w_dt, .monotonic);
+        defer fs.wb_lock.unlockExclusive();
+
+        if (fs.dirty_files.count() == 0 and !has_staged) {
+            if (do_sync) {
+                fs.syncAllDevices() catch |err| {
+                    fs.recordWriteErrorLocked(err);
+                    return err;
+                };
+            }
+            return;
+        }
+
+        if (fs.dirty_files.count() > 0) {
+            std.debug.assert(fs.flushing_files.count() == 0);
+            std.mem.swap(std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile), &fs.dirty_files, &fs.flushing_files);
+            batch_bytes = fs.dirty_bytes_total;
+            batch_files = fs.flushing_files.count();
+            fs.flushing_bytes_total = batch_bytes;
+            fs.flushing_bytes_atomic.store(batch_bytes, .release);
+            fs.flushing_active = true;
+            fs.dirty_bytes_total = 0;
+            fs.dirty_bytes_atomic.store(0, .release);
+            fs.dirty_count_atomic.store(0, .release);
+            swapped_dirty = true;
+        }
+        fs.dirty_since_ms.store(0, .release);
+    }
+
+    fs.metrics.recordTrigger(trigger);
+    _ = fs.metrics.batch_bytes_total.fetchAdd(batch_bytes, .monotonic);
+    _ = fs.metrics.batch_files_total.fetchAdd(batch_files, .monotonic);
+
+    flushFlushingMapInnerLocked(fs, do_sync, trigger, batch_bytes, batch_files, decouple_fs_lock) catch |err| {
+        // Publish sticky error FIRST (atomically!) BEFORE waking any waiting writers so woken threads
+        // immediately observe the failure instead of admitting new writes!
+        fs.recordWriteErrorLocked(err);
+
+        if (swapped_dirty) {
+            // Zero-loss rollback: preserve every acknowledged byte in flushing_files UNDER newer dirty_files!
+            fs.wb_lock.lockExclusive();
+            if (fs.dirty_files.count() == 0) {
+                // Fast zero-allocation infallible swap when no concurrent writes raced with the failed flush.
+                std.mem.swap(std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile), &fs.dirty_files, &fs.flushing_files);
+                fs.dirty_bytes_total = fs.flushing_bytes_total;
+                fs.dirty_bytes_atomic.store(fs.dirty_bytes_total, .release);
+                fs.dirty_count_atomic.store(fs.dirty_files.count(), .release);
+                fs.flushing_bytes_total = 0;
+                fs.flushing_bytes_atomic.store(0, .release);
+                fs.flushing_active = false;
+            } else {
+                // Non-destructive two-phase rollback: build all merged DirtyFiles and reserve map capacity
+                // BEFORE mutating or freeing anything. On OOM, keep BOTH dirty_files and flushing_files
+                // intact (reads overlay dirty > flushing > disk) and latch forced RO so ZERO data is lost!
+                const MergedItem = struct { key: wb.FileKey, df: wb.DirtyFile };
+                var merged_list: std.ArrayList(MergedItem) = .empty;
+                var rollback_ok = true;
+
+                fs.dirty_files.ensureUnusedCapacity(fs.allocator, fs.flushing_files.count()) catch {
+                    rollback_ok = false;
+                };
+                if (rollback_ok) {
+                    var fit = fs.flushing_files.iterator();
+                    while (fit.next()) |entry| {
+                        const fk = entry.key_ptr.*;
+                        if (fs.dirty_files.getPtr(fk)) |new_df| {
+                            const combined = new_df.buildMergedOlderUnderSelf(fs.allocator, entry.value_ptr) catch {
+                                rollback_ok = false;
+                                break;
+                            };
+                            merged_list.append(fs.allocator, .{ .key = fk, .df = combined }) catch {
+                                var c_drop = combined;
+                                c_drop.deinit(fs.allocator);
+                                rollback_ok = false;
+                                break;
+                            };
+                        }
+                    }
+                }
+
+                if (rollback_ok) {
+                    // Infallible commit of prepared rollback state!
+                    for (merged_list.items) |mi| {
+                        const existing = fs.dirty_files.getPtr(mi.key).?;
+                        const old_b = existing.buffered_bytes;
+                        existing.deinit(fs.allocator);
+                        existing.* = mi.df;
+                        const delta: isize = @as(isize, @intCast(mi.df.buffered_bytes)) - @as(isize, @intCast(old_b));
+                        fs.applyDirtyDeltaWbLocked(delta);
+                        if (fs.flushing_files.fetchRemove(mi.key)) |old_kv| {
+                            var old_fl = old_kv.value;
+                            old_fl.deinit(fs.allocator);
+                        }
+                    }
+                    merged_list.deinit(fs.allocator);
+
+                    var fit2 = fs.flushing_files.iterator();
+                    while (fit2.next()) |entry| {
+                        const b = entry.value_ptr.buffered_bytes;
+                        fs.dirty_files.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+                        fs.applyDirtyDeltaWbLocked(@intCast(b));
+                    }
+                    fs.flushing_files.clearRetainingCapacity();
+                    fs.flushing_bytes_total = 0;
+                    fs.flushing_bytes_atomic.store(0, .release);
+                    fs.flushing_active = false;
+                } else {
+                    for (merged_list.items) |*mi| mi.df.deinit(fs.allocator);
+                    merged_list.deinit(fs.allocator);
+                    // Preserve BOTH layers intact; forced RO + sticky error prevent any further mutations.
+                    fs.setForcedReadOnlyFmt("writeback rollback OOM; preserving dirty & flushing layers", .{});
+                    fs.flushing_active = false;
+                }
+            }
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+        } else {
+            fs.wb_lock.lockExclusive();
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+        }
+
+        return err;
+    };
+
+    // Commit succeeded: free flushing_files and wake any backpressured writers!
+    if (swapped_dirty) {
+        fs.wb_lock.lockExclusive();
+        var fit = fs.flushing_files.valueIterator();
+        while (fit.next()) |df| df.deinit(fs.allocator);
+        fs.flushing_files.clearRetainingCapacity();
+        fs.flushing_bytes_total = 0;
+        fs.flushing_bytes_atomic.store(0, .release);
+        fs.flushing_active = false;
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+    }
+}
+
+fn flushFlushingMapInnerLocked(
+    fs: *FS,
+    do_sync: bool,
+    trigger: metrics.WritebackTrigger,
+    batch_bytes: usize,
+    batch_files: usize,
+    decouple_fs_lock: bool,
+) !void {
     var keys: std.ArrayList(wb.FileKey) = .empty;
     defer keys.deinit(fs.allocator);
-    try keys.ensureTotalCapacity(fs.allocator, fs.dirty_files.count());
-    var kit = fs.dirty_files.keyIterator();
-    while (kit.next()) |k| keys.appendAssumeCapacity(k.*);
-    std.mem.sort(wb.FileKey, keys.items, {}, struct {
-        fn lt(_: void, a: wb.FileKey, b: wb.FileKey) bool {
-            if (a.subvol_id != b.subvol_id) return a.subvol_id < b.subvol_id;
-            return a.ino < b.ino;
-        }
-    }.lt);
+    if (fs.flushing_files.count() > 0) {
+        try keys.ensureTotalCapacity(fs.allocator, fs.flushing_files.count());
+        var kit = fs.flushing_files.keyIterator();
+        while (kit.next()) |k| keys.appendAssumeCapacity(k.*);
+        std.mem.sort(wb.FileKey, keys.items, {}, struct {
+            fn lt(_: void, a: wb.FileKey, b: wb.FileKey) bool {
+                if (a.subvol_id != b.subvol_id) return a.subvol_id < b.subvol_id;
+                return a.ino < b.ino;
+            }
+        }.lt);
+    }
 
-    const t = try Tx.begin(fs);
-    defer t.deinit();
+    const using_staged = (fs.staged_tx != null);
+    const had_staged_ops = fs.staged_ops;
+    const t = if (fs.staged_tx) |stx| stx else try Tx.begin(fs);
+    defer {
+        if (using_staged and t.commit_state != .committed) {
+            // Staged tx failed during commit: detach tx pointer so it is never reused in a half-converged state.
+            // Keep staged_nodes/staged_subvols read-only if acknowledged ops existed so readers remain consistent!
+            if (had_staged_ops > 0) {
+                fs.setForcedReadOnlyFmt("staged metadata commit failed at gen {d}", .{t.gen});
+                fs.staged_tx = null;
+            } else {
+                fs.clearStagedStateLocked(false);
+            }
+        }
+        t.deinit();
+    }
     t.is_dirty_flush = true;
+    t.defer_data_io = decouple_fs_lock;
+    t.trigger = trigger;
+    t.batch_dirty_bytes = batch_bytes;
+    t.batch_files = batch_files;
 
     const now = ondisk.Timespec.nowUtc();
     for (keys.items) |fk| {
-        const df = fs.dirty_files.getPtr(fk) orelse continue;
+        const df = fs.flushing_files.getPtr(fk) orelse continue;
         const fs_tree = try t.tree(df.subvol_id);
+
+        // Defensive check in case inode was deleted before flush ran.
+        const in_hit = (try fs_tree.get(.{ .objectid = df.ino, .key_type = c.inode_item_key, .offset = 0 })) orelse continue;
+        in_hit.deinit();
 
         if (df.min_disk_size < df.committed_size) {
             try truncateInodeTx(t, df.subvol_id, fs_tree, df.ino, df.min_disk_size, now);
@@ -134,8 +536,7 @@ fn flushDirtyFilesInnerLocked(fs: *FS, do_sync: bool) !void {
         }
     }
 
-    try t.commit(do_sync);
-    fs.clearDirtyFilesLocked();
+    try t.commitEx(do_sync, decouple_fs_lock);
 }
 
 // --- Public Write Operations ---
@@ -148,7 +549,7 @@ pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.Sta
     const mode = if (mode_in == 0) default_file_mode else (c.mode_reg | (mode_in & 0o7777));
     var out_stat: fs_mod.StatInfo = .{};
     const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out: *fs_mod.StatInfo };
-    try runTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
+    try runMetadataTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -277,7 +678,7 @@ pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u
                 out_ino: *u64,
                 out_in: *ondisk.InodeItem,
             };
-            try runTxLocked(fs, false, Ctx{
+            try runMetadataTxLocked(fs, Ctx{
                 .subvol_id = subvol_id,
                 .p = p,
                 .mode = mode,
@@ -304,12 +705,16 @@ pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u
         }
 
         const now = ondisk.Timespec.nowUtc();
-        const df = try getOrCreateDirtyFileLocked(fs, target_subvol, target_ino, disk_inode);
-        const d1 = df.truncate(fs.allocator, 0, now);
-        fs.applyDirtyDeltaLocked(d1);
-        if (data.len > 0) {
-            const d2 = try df.write(fs.allocator, 0, data, now);
-            fs.applyDirtyDeltaLocked(d2);
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            const df = try getOrCreateDirtyFileWbLocked(fs, target_subvol, target_ino, disk_inode);
+            const d1 = df.truncate(fs.allocator, 0, now);
+            fs.applyDirtyDeltaWbLocked(d1);
+            if (data.len > 0) {
+                const d2 = try df.write(fs.allocator, 0, data, now);
+                fs.applyDirtyDeltaWbLocked(d2);
+            }
         }
         try maybeAutoFlushLocked(fs);
         return;
@@ -364,9 +769,13 @@ pub fn writeAtInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u8,
         try quota.checkQuotaLimitLocked(fs, null, r.subvol_id, q_delta);
         const disk_inode = try fs.getInodeLocked(r.subvol_id, r.ino);
         const now = ondisk.Timespec.nowUtc();
-        const df = try getOrCreateDirtyFileLocked(fs, r.subvol_id, r.ino, disk_inode);
-        const delta = try df.write(fs.allocator, off, data, now);
-        fs.applyDirtyDeltaLocked(delta);
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            const df = try getOrCreateDirtyFileWbLocked(fs, r.subvol_id, r.ino, disk_inode);
+            const delta = try df.write(fs.allocator, off, data, now);
+            fs.applyDirtyDeltaWbLocked(delta);
+        }
         try maybeAutoFlushLocked(fs);
         return data.len;
     }
@@ -382,7 +791,11 @@ pub fn writeAtInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u8,
     return data.len;
 }
 
-/// High-speed inode-bound write used directly by WinFsp cbWrite (1 lock, 0 path lookups, returns updated StatInfo).
+/// High-speed inode-bound write used directly by WinFsp cbWrite.
+/// Double-buffered zero-contention fast path: when writeback is enabled and the inode is already
+/// present in `dirty_files` or `flushing_files`, writes complete solely under `wb_lock` without
+/// touching `fs.lock` — allowing writers to keep pumping to the SAME inode even while a prior
+/// batch is committing to disk! Backpressures smoothly at `dirty_backpressure_bytes` (default 192 MiB).
 pub fn writeAtByInoExt(
     fs: *FS,
     subvol_id: u64,
@@ -392,6 +805,177 @@ pub fn writeAtByInoExt(
     write_to_eof: bool,
     constrained_io: bool,
 ) !fs_mod.WriteByInoResult {
+    if (fs.writeback_enabled and !fs.simple_quota_enabled) {
+        const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
+        var fast_done = false;
+        var fast_res: fs_mod.WriteByInoResult = undefined;
+        var need_sync_flush = false;
+
+        // Try ultra-fast wb_lock-only path when file already has a cached base_inode in dirty/flushing.
+        {
+            const wt0 = metrics.monotonicNs();
+            fs.wb_lock.lockExclusive();
+            const wdt = metrics.elapsedNs(wt0);
+            if (wdt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(wdt, .monotonic);
+            defer fs.wb_lock.unlockExclusive();
+
+            if (fs.hasStickyErrorAtomic()) |err| return err;
+            if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+            const existing_df = fs.dirty_files.getPtr(key);
+            const existing_fl = fs.flushing_files.getPtr(key);
+            const has_cached = (existing_df != null and existing_df.?.has_base_inode) or
+                (existing_fl != null and existing_fl.?.has_base_inode);
+            if (has_cached) {
+                const df = if (existing_df) |d| d else blk: {
+                    const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
+                    gop.value_ptr.* = wb.DirtyFile.initLayeredAfterFlushing(existing_fl.?, ondisk.monotonicMillis());
+                    break :blk gop.value_ptr;
+                };
+                var base = df.base_inode;
+                if ((base.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
+                if (base.isDir()) return fs_mod.FsError.IsDir;
+
+                var write_off = off;
+                if (write_to_eof) write_off = df.virtual_size;
+                var req_len: usize = data.len;
+                if (constrained_io) {
+                    if (write_off >= df.virtual_size) {
+                        base.size = df.virtual_size;
+                        return .{ .written = 0, .stat = fs_mod.statInfoFromInode(subvol_id, ino, base) };
+                    }
+                    if (write_off + req_len > df.virtual_size) {
+                        req_len = @intCast(df.virtual_size - write_off);
+                    }
+                }
+                if (req_len > 0) {
+                    const now = ondisk.Timespec.nowUtc();
+                    const delta = try df.write(fs.allocator, write_off, data[0..req_len], now);
+                    fs.applyDirtyDeltaWbLocked(delta);
+                }
+
+                base.size = df.virtual_size;
+                if (df.atime) |at| base.atime = at;
+                if (df.mtime) |mt| base.mtime = mt;
+                if (df.ctime) |ct_val| base.ctime = ct_val;
+                if (df.perm) |p| base.mode = (base.mode & c.mode_type_mask) | (p & 0o7777);
+                fast_res = .{ .written = req_len, .stat = fs_mod.statInfoFromInode(subvol_id, ino, base) };
+                fast_done = true;
+
+                // Threshold & backpressure check under wb_lock.
+                const hit_threshold = fs.dirty_bytes_total >= fs.dirty_threshold_bytes or fs.dirty_files.count() >= maxDirtyFilesLimit(fs);
+                if (fs.async_writeback_enabled) {
+                    if (hit_threshold) {
+                        fs.bg_flusher_kick = true;
+                        fs.wb_cond.broadcast();
+                    }
+                    if (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes) {
+                        fs.metrics.recordTrigger(.backpressure);
+                        const bp_t0 = metrics.monotonicNs();
+                        while (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes and
+                            fs.hasStickyErrorAtomic() == null and !fs.isReadOnlyAtomic() and !fs.bg_flusher_stop.load(.acquire))
+                        {
+                            fs.bg_flusher_kick = true;
+                            fs.wb_cond.broadcast();
+                            _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, 100);
+                        }
+                        _ = fs.metrics.flushing_wait_ns.fetchAdd(metrics.elapsedNs(bp_t0), .monotonic);
+                        if (fs.hasStickyErrorAtomic()) |err| return err;
+                        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+                    }
+                } else if (hit_threshold) {
+                    need_sync_flush = true;
+                }
+            }
+        }
+        if (fast_done) {
+            if (need_sync_flush) try flushWithTrigger(fs, false, .threshold);
+            return fast_res;
+        }
+
+        // Cold path (first write to this inode): keep fs.lock (shared) held across wb_lock acquisition,
+        // DirtyFile installation, and EOF offset resolution (strict lock order: fs.lock -> wb_lock) so
+        // concurrent appends/truncates/flushes cannot race with a stale disk_inode.size!
+        // Release fs.lock BEFORE entering any backpressure wait so background flusher never deadlocks.
+        var res_stat: fs_mod.StatInfo = undefined;
+        var req_len: usize = data.len;
+        {
+            fs.lock.lockShared();
+            var fs_locked = true;
+            defer if (fs_locked) fs.lock.unlockShared();
+
+            try fs.checkSubvolWritableLocked(subvol_id);
+            const disk_inode = try fs.getInodeLocked(subvol_id, ino);
+            if (disk_inode.isDir()) return fs_mod.FsError.IsDir;
+            if ((disk_inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
+
+            const wt0 = metrics.monotonicNs();
+            fs.wb_lock.lockExclusive();
+            const wdt = metrics.elapsedNs(wt0);
+            if (wdt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(wdt, .monotonic);
+            defer fs.wb_lock.unlockExclusive();
+
+            if (fs.hasStickyErrorAtomic()) |err| return err;
+            if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+            var write_off = off;
+            if (write_to_eof) write_off = df.virtual_size;
+            if (constrained_io) {
+                if (write_off >= df.virtual_size) {
+                    var eff = disk_inode;
+                    eff.size = df.virtual_size;
+                    return .{ .written = 0, .stat = fs_mod.statInfoFromInode(subvol_id, ino, eff) };
+                }
+                if (write_off + req_len > df.virtual_size) {
+                    req_len = @intCast(df.virtual_size - write_off);
+                }
+            }
+            if (req_len > 0) {
+                const now = ondisk.Timespec.nowUtc();
+                const delta = try df.write(fs.allocator, write_off, data[0..req_len], now);
+                fs.applyDirtyDeltaWbLocked(delta);
+            }
+            var updated = disk_inode;
+            updated.size = df.virtual_size;
+            if (df.atime) |at| updated.atime = at;
+            if (df.mtime) |mt| updated.mtime = mt;
+            if (df.ctime) |ct_val| updated.ctime = ct_val;
+            if (df.perm) |p| updated.mode = (updated.mode & c.mode_type_mask) | (p & 0o7777);
+            res_stat = fs_mod.statInfoFromInode(subvol_id, ino, updated);
+
+            // Release fs.lock BEFORE any backpressure wait so background flusher can acquire fs.lock exclusively.
+            fs.lock.unlockShared();
+            fs_locked = false;
+
+            const hit_threshold = fs.dirty_bytes_total >= fs.dirty_threshold_bytes or fs.dirty_files.count() >= maxDirtyFilesLimit(fs);
+            if (fs.async_writeback_enabled) {
+                if (hit_threshold) {
+                    fs.bg_flusher_kick = true;
+                    fs.wb_cond.broadcast();
+                }
+                if (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes) {
+                    fs.metrics.recordTrigger(.backpressure);
+                    const bp_t0 = metrics.monotonicNs();
+                    while (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes and
+                        fs.hasStickyErrorAtomic() == null and !fs.isReadOnlyAtomic() and !fs.bg_flusher_stop.load(.acquire))
+                    {
+                        fs.bg_flusher_kick = true;
+                        fs.wb_cond.broadcast();
+                        _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, 100);
+                    }
+                    _ = fs.metrics.flushing_wait_ns.fetchAdd(metrics.elapsedNs(bp_t0), .monotonic);
+                    if (fs.hasStickyErrorAtomic()) |err| return err;
+                    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+                }
+            } else if (hit_threshold) {
+                need_sync_flush = true;
+            }
+        }
+        if (need_sync_flush) try flushWithTrigger(fs, false, .threshold);
+        return .{ .written = req_len, .stat = res_stat };
+    }
+
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
@@ -424,9 +1008,13 @@ pub fn writeAtByInoExt(
         const q_delta = quota.estimateWriteQuotaDeltaLocked(fs, subvol_id, ino, write_off, slice.len);
         try quota.checkQuotaLimitLocked(fs, null, subvol_id, q_delta);
         const now = ondisk.Timespec.nowUtc();
-        const df = try getOrCreateDirtyFileLocked(fs, subvol_id, ino, disk_inode);
-        const delta = try df.write(fs.allocator, write_off, slice, now);
-        fs.applyDirtyDeltaLocked(delta);
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+            const delta = try df.write(fs.allocator, write_off, slice, now);
+            fs.applyDirtyDeltaWbLocked(delta);
+        }
 
         var updated = disk_inode;
         fs.applyDirtyToInodeLocked(subvol_id, ino, &updated);
@@ -487,9 +1075,13 @@ fn truncateByInoLocked(fs: *FS, subvol_id: u64, ino: u64, new_size: u64, set_all
 
     if (fs.writeback_enabled) {
         const now = ondisk.Timespec.nowUtc();
-        const df = try getOrCreateDirtyFileLocked(fs, subvol_id, ino, disk_inode);
-        const delta = df.truncate(fs.allocator, new_size, now);
-        fs.applyDirtyDeltaLocked(delta);
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+            const delta = df.truncate(fs.allocator, new_size, now);
+            fs.applyDirtyDeltaWbLocked(delta);
+        }
         var updated = disk_inode;
         fs.applyDirtyToInodeLocked(subvol_id, ino, &updated);
         return fs_mod.statInfoFromInode(subvol_id, ino, updated);
@@ -516,7 +1108,7 @@ pub fn mkdirReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.StatInfo
     const mode = if (mode_in == 0) default_dir_mode else (c.mode_dir | (mode_in & 0o7777));
     var out_stat: fs_mod.StatInfo = .{};
     const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out: *fs_mod.StatInfo };
-    try runTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
+    try runMetadataTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -538,7 +1130,7 @@ pub fn symlink(fs: *FS, target: []const u8, link_path: []const u8) !void {
 pub fn symlinkInSubvol(fs: *FS, subvol_id: u64, target: []const u8, link_path: []const u8) !void {
     if (target.len >= @min(fs.superblock().sectorsize, @as(u32, 4096))) return fs_mod.FsError.InvalidPath;
     const Ctx = struct { subvol_id: u64, target: []const u8, link_path: []const u8 };
-    try runTx(fs, Ctx{ .subvol_id = subvol_id, .target = target, .link_path = link_path }, struct {
+    try runMetadataTx(fs, Ctx{ .subvol_id = subvol_id, .target = target, .link_path = link_path }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.link_path);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -575,11 +1167,9 @@ pub fn remove(fs: *FS, p: []const u8) !void {
 pub fn removeInSubvol(fs: *FS, subvol_id: u64, p: []const u8) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     const Ctx = struct { subvol_id: u64, p: []const u8 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .p = p }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .p = p }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -597,11 +1187,9 @@ pub fn link(fs: *FS, existing_path: []const u8, new_link_path: []const u8) !void
 pub fn linkInSubvol(fs: *FS, subvol_id: u64, existing_path: []const u8, new_link_path: []const u8) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     const Ctx = struct { subvol_id: u64, existing_path: []const u8, new_link_path: []const u8 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .existing_path = existing_path, .new_link_path = new_link_path }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .existing_path = existing_path, .new_link_path = new_link_path }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const src = try resolvePathTx(t, ctx.subvol_id, ctx.existing_path);
             if (src.is_empty_subvol_stub) return fs_mod.FsError.Unsupported;
@@ -825,17 +1413,15 @@ pub fn applyEaBatchByIno(fs: *FS, subvol_id: u64, ino: u64, ops: []const EaOp) !
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     if (ops.len == 0) return fs.queryXattrMetaByInoLocked(subvol_id, ino, false);
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
 
     const Ctx = struct {
         subvol_id: u64,
         ino: u64,
         ops: []const EaOp,
     };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .ino = ino, .ops = ops }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .ops = ops }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -858,12 +1444,10 @@ pub fn setXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8, value:
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, value: []const u8 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .value = value }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .value = value }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -883,13 +1467,11 @@ pub fn removeXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8) !bo
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var removed = false;
     const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, removed: *bool };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .removed = &removed }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .removed = &removed }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -924,8 +1506,7 @@ pub fn createSymlinkFull(
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var eff_dos: ?u32 = dos_attrib;
     if (is_dir_symlink) {
@@ -948,7 +1529,7 @@ pub fn createSymlinkFull(
         out_ino: *u64,
         out_inode: *ondisk.InodeItem,
     };
-    try runTxLocked(fs, do_sync, Ctx{
+    try runMetadataTxLocked(fs, Ctx{
         .start_sv = fs.default_subvol,
         .p = target_path,
         .target = symlink_target,
@@ -1021,8 +1602,7 @@ pub fn createInodeFull(
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     const mode: u32 = if (is_dir)
         (if (mode_in == 0) default_dir_mode else (c.mode_dir | (mode_in & 0o7777)))
@@ -1049,7 +1629,7 @@ pub fn createInodeFull(
         out_ino: *u64,
         out_inode: *ondisk.InodeItem,
     };
-    try runTxLocked(fs, do_sync, Ctx{
+    try runMetadataTxLocked(fs, Ctx{
         .start_sv = fs.default_subvol,
         .p = target_path,
         .mode = mode,
@@ -1531,9 +2111,7 @@ pub fn unlinkPathKeepOrphanExpected(
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var res: UnlinkResult = .{};
     const Ctx = struct {
@@ -1544,7 +2122,7 @@ pub fn unlinkPathKeepOrphanExpected(
         keep_orphan: bool,
         out: *UnlinkResult,
     };
-    try runTxLocked(fs, do_sync, Ctx{
+    try runMetadataTxLocked(fs, Ctx{
         .start_sv = fs.default_subvol,
         .p = p,
         .exp_sv = expected_subvol,
@@ -1578,11 +2156,10 @@ pub fn purgeOrphanInode(fs: *FS, subvol_id: u64, ino: u64) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     const Ctx = struct { subvol_id: u64, ino: u64 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = subvol_id, .ino = ino }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const orphan_hit = (try fs_tree.get(.{
@@ -1627,9 +2204,7 @@ pub fn renameKeepOrphanExpected(
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var out_res: RenameOrphanResult = .{};
     const Ctx = struct {
@@ -1641,7 +2216,7 @@ pub fn renameKeepOrphanExpected(
         keep_victim: bool,
         out: *RenameOrphanResult,
     };
-    try runTxLocked(fs, do_sync, Ctx{
+    try runMetadataTxLocked(fs, Ctx{
         .start_sv = fs.default_subvol,
         .old_path = old_path,
         .new_path = new_path,
@@ -1736,9 +2311,6 @@ pub fn setBasicWithDosAttribByIno(
         };
     }
 
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
-
     var out_inode: ondisk.InodeItem = .{};
     var dos_buf: [16]u8 = undefined;
     const dos_str = fs_mod.formatDosAttrib(dos_attrib_update.?, &dos_buf);
@@ -1753,7 +2325,7 @@ pub fn setBasicWithDosAttribByIno(
         dos_str: []const u8,
         out: *ondisk.InodeItem,
     };
-    try runTxLocked(fs, do_sync, Ctx{
+    try runMetadataTxLocked(fs, Ctx{
         .subvol_id = subvol_id,
         .ino = ino,
         .atime = atime,
@@ -1785,6 +2357,19 @@ pub fn setBasicWithDosAttribByIno(
         }
     }.exec);
 
+    // Keep any buffered DirtyFile metadata for this inode synchronized with the staged basic info update.
+    {
+        fs.wb_lock.lockExclusive();
+        defer fs.wb_lock.unlockExclusive();
+        if (fs.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino })) |df| {
+            if (atime) |at| df.atime = at;
+            if (mtime) |mt| df.mtime = mt;
+            if (ctime) |ct_val| df.ctime = ct_val;
+            if (new_perm) |p| df.perm = p & 0o7777;
+            out_inode.size = df.virtual_size;
+        }
+    }
+
     return .{
         .stat = fs_mod.statInfoFromInode(subvol_id, ino, out_inode),
         .xattr_meta = fs.queryXattrMetaByInoLocked(subvol_id, ino, false),
@@ -1796,12 +2381,10 @@ pub fn setXattr(fs: *FS, p: []const u8, name: []const u8, value: []const u8) !vo
     if (name.len == 0) return fs_mod.FsError.InvalidPath;
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8, value: []const u8 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name, .value = value }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name, .value = value }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
             if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
@@ -1869,12 +2452,10 @@ pub fn removeXattr(fs: *FS, p: []const u8, name: []const u8) !void {
     if (name.len == 0) return fs_mod.FsError.InvalidPath;
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
-    const do_sync = !fs.writeback_enabled;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8 };
-    try runTxLocked(fs, do_sync, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
             if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
@@ -2032,7 +2613,7 @@ pub fn rename(fs: *FS, old_path: []const u8, new_path: []const u8) !void {
 
 pub fn renameInSubvol(fs: *FS, subvol_id: u64, old_path: []const u8, new_path: []const u8) !void {
     const Ctx = struct { subvol_id: u64, old_path: []const u8, new_path: []const u8 };
-    try runTx(fs, Ctx{ .subvol_id = subvol_id, .old_path = old_path, .new_path = new_path }, struct {
+    try runMetadataTx(fs, Ctx{ .subvol_id = subvol_id, .old_path = old_path, .new_path = new_path }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const old_parent = try resolveParent(t, ctx.subvol_id, ctx.old_path);
             const new_parent = try resolveParent(t, ctx.subvol_id, ctx.new_path);
@@ -2147,16 +2728,20 @@ fn setBasicByInoLocked(
     const disk_inode = try fs.getInodeLocked(subvol_id, ino);
 
     if (fs.writeback_enabled) {
-        const df = try getOrCreateDirtyFileLocked(fs, subvol_id, ino, disk_inode);
-        if (atime) |at| df.atime = at;
-        if (mtime) |mt| df.mtime = mt;
-        if (ctime) |ct_val| {
-            df.ctime = ct_val;
-        } else if (atime != null or mtime != null or new_perm != null) {
-            df.ctime = ondisk.Timespec.nowUtc();
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+            if (atime) |at| df.atime = at;
+            if (mtime) |mt| df.mtime = mt;
+            if (ctime) |ct_val| {
+                df.ctime = ct_val;
+            } else if (atime != null or mtime != null or new_perm != null) {
+                df.ctime = ondisk.Timespec.nowUtc();
+            }
+            if (new_perm) |p| df.perm = p & 0o7777;
+            fs.applyDirtyDeltaWbLocked(0);
         }
-        if (new_perm) |p| df.perm = p & 0o7777;
-        fs.applyDirtyDeltaLocked(0);
 
         var updated = disk_inode;
         fs.applyDirtyToInodeLocked(subvol_id, ino, &updated);
@@ -3066,11 +3651,11 @@ fn readInodeRangeTx(t: *Tx, ct: *CowTree, ino: u64, inode: ondisk.InodeItem, off
     return out;
 }
 
-pub fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, inode: ondisk.InodeItem) !void {
-    const hit = (try ct.get(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 })) orelse return;
+pub fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, inode: ondisk.InodeItem) !i64 {
+    const hit = (try ct.get(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 })) orelse return 0;
     defer hit.deinit();
     const fe = try ondisk.FileExtent.parse(0, hit.data);
-    if (fe.extent_type != c.file_extent_inline) return;
+    if (fe.extent_type != c.file_extent_inline) return 0;
 
     const sector_size: u64 = t.fs.sb.sectorsize;
     const block = try t.allocator.alloc(u8, @intCast(sector_size));
@@ -3100,6 +3685,579 @@ pub fn promoteInlineToRegularTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
     };
     const reg_bytes = try reg_fe.marshal(t.allocator);
     try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, reg_bytes);
+    return @as(i64, @intCast(sector_size)) - @as(i64, @intCast(fe.ram_bytes));
+}
+
+inline fn extentNBytesContribution(fe: ondisk.FileExtent) u64 {
+    return switch (fe.extent_type) {
+        c.file_extent_inline => fe.ram_bytes,
+        c.file_extent_reg => if (fe.disk_bytenr != 0) fe.num_bytes else 0,
+        c.file_extent_prealloc => fe.num_bytes,
+        else => 0,
+    };
+}
+
+inline fn applyNBytesDelta(cur: u64, delta: i64) u64 {
+    if (delta >= 0) return cur + @as(u64, @intCast(delta));
+    const sub: u64 = @intCast(-delta);
+    return if (cur >= sub) cur - sub else 0;
+}
+
+/// O(log N) lookup of the highest extent end offset for `ino` (enables O(1) sequential append skip!).
+fn getMaxExtentEndTx(ct: *CowTree, ino: u64, has_any: *bool) !u64 {
+    has_any.* = false;
+    const hit = (try ct.searchLower(.{
+        .objectid = ino,
+        .key_type = c.extent_data_key,
+        .offset = std.math.maxInt(u64),
+    })) orelse return 0;
+    defer hit.deinit();
+    if (hit.key.objectid != ino or hit.key.key_type != c.extent_data_key) return 0;
+    has_any.* = true;
+    const fe = try ondisk.FileExtent.parse(hit.key.offset, hit.data);
+    if (fe.extent_type == c.file_extent_inline) return fe.ram_bytes;
+    return fe.file_offset + fe.num_bytes;
+}
+
+/// O(log N) probe for an inline extent at offset 0.
+fn tryGetInlineExtentTx(t: *Tx, ct: *CowTree, ino: u64) !?ondisk.FileExtent {
+    const hit = (try ct.get(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 })) orelse return null;
+    defer hit.deinit();
+    var fe = try ondisk.FileExtent.parse(0, hit.data);
+    if (fe.extent_type != c.file_extent_inline) return null;
+    if (fe.inline_data.len > 0) fe.inline_data = try t.allocator.dupe(u8, fe.inline_data);
+    return fe;
+}
+
+/// Local range scan returning ONLY file extents overlapping `[win_start, win_end)`.
+/// Eliminates O(N^2) full-inode extent scans on large files!
+fn listOverlappingExtentsTx(t: *Tx, ct: *CowTree, ino: u64, win_start: u64, win_end: u64) !std.ArrayList(ondisk.FileExtent) {
+    const t0 = metrics.monotonicNs();
+    var out: std.ArrayList(ondisk.FileExtent) = .empty;
+    var scanned: u64 = 0;
+
+    // 1. Check the single extent starting <= win_start that may straddle win_start.
+    if (try ct.searchLower(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = win_start })) |prev| {
+        defer prev.deinit();
+        if (prev.key.objectid == ino and prev.key.key_type == c.extent_data_key) {
+            scanned += 1;
+            var fe = try ondisk.FileExtent.parse(prev.key.offset, prev.data);
+            const ext_end = if (fe.extent_type == c.file_extent_inline) fe.ram_bytes else fe.file_offset + fe.num_bytes;
+            if (ext_end > win_start and fe.file_offset < win_end) {
+                if (fe.inline_data.len > 0) fe.inline_data = try t.allocator.dupe(u8, fe.inline_data);
+                try out.append(t.allocator, fe);
+            }
+        }
+    }
+
+    // 2. Scan extents strictly inside (win_start, win_end - 1].
+    if (win_end > win_start + 1) {
+        const min_off = win_start + 1;
+        const max_off = win_end - 1;
+        const Ctx = struct {
+            alloc: std.mem.Allocator,
+            list: *std.ArrayList(ondisk.FileExtent),
+            scanned: *u64,
+            fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                ctx.scanned.* += 1;
+                var fe = try ondisk.FileExtent.parse(item.key.offset, item.data);
+                if (fe.inline_data.len > 0) fe.inline_data = try ctx.alloc.dupe(u8, fe.inline_data);
+                try ctx.list.append(ctx.alloc, fe);
+            }
+        };
+        var sctx: Ctx = .{ .alloc = t.allocator, .list = &out, .scanned = &scanned };
+        try ct.scanRange(
+            .{ .objectid = ino, .key_type = c.extent_data_key, .offset = min_off },
+            .{ .objectid = ino, .key_type = c.extent_data_key, .offset = max_off },
+            &sctx,
+            Ctx.onItem,
+        );
+    }
+
+    _ = t.fs.metrics.list_extents_ns.fetchAdd(metrics.elapsedNs(t0), .monotonic);
+    _ = t.fs.metrics.list_extents_calls.fetchAdd(1, .monotonic);
+    _ = t.fs.metrics.list_extents_items_scanned.fetchAdd(scanned, .monotonic);
+    return out;
+}
+
+/// Trims/splits/deletes extents overlapping `[win_start, win_end)` and returns the signed delta to `inode.nbytes`.
+fn trimOverlappingExtentsTx(
+    t: *Tx,
+    subvol_id: u64,
+    ct: *CowTree,
+    ino: u64,
+    exts: []const ondisk.FileExtent,
+    win_start: u64,
+    win_end: u64,
+) !i64 {
+    var delta: i64 = 0;
+    for (exts) |fe| {
+        const ext_start = fe.file_offset;
+        const ext_end = fe.file_offset + fe.num_bytes;
+        if (ext_end <= win_start or ext_start >= win_end) continue;
+
+        const is_real = (fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0;
+        const old_contrib: i64 = @intCast(extentNBytesContribution(fe));
+
+        if (ext_start >= win_start and ext_end <= win_end) {
+            _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
+            if (is_real) {
+                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
+            }
+            delta -= old_contrib;
+        } else if (ext_start < win_start and ext_end <= win_end) {
+            var trimmed = fe;
+            trimmed.generation = t.gen;
+            trimmed.num_bytes = win_start - ext_start;
+            if (!is_real) trimmed.ram_bytes = trimmed.num_bytes;
+            const tb = try trimmed.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start }, tb);
+            delta += @as(i64, @intCast(extentNBytesContribution(trimmed))) - old_contrib;
+        } else if (ext_start >= win_start and ext_end > win_end) {
+            _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
+            const skip = win_end - ext_start;
+            var trimmed = fe;
+            trimmed.file_offset = win_end;
+            trimmed.generation = t.gen;
+            trimmed.num_bytes = ext_end - win_end;
+            if (is_real) {
+                trimmed.offset += skip;
+            } else {
+                trimmed.ram_bytes = trimmed.num_bytes;
+            }
+            const tb = try trimmed.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = win_end }, tb);
+            delta += @as(i64, @intCast(extentNBytesContribution(trimmed))) - old_contrib;
+        } else {
+            var left_fe = fe;
+            left_fe.generation = t.gen;
+            left_fe.num_bytes = win_start - ext_start;
+            if (!is_real) left_fe.ram_bytes = left_fe.num_bytes;
+            const lb = try left_fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start }, lb);
+
+            var right_fe = fe;
+            right_fe.file_offset = win_end;
+            right_fe.generation = t.gen;
+            right_fe.num_bytes = ext_end - win_end;
+            if (is_real) {
+                right_fe.offset += win_end - ext_start;
+                try t.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
+            } else {
+                right_fe.ram_bytes = right_fe.num_bytes;
+            }
+            const rb = try right_fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = win_end }, rb);
+
+            const new_contrib: i64 = @intCast(extentNBytesContribution(left_fe) + extentNBytesContribution(right_fe));
+            delta += new_contrib - old_contrib;
+        }
+    }
+    return delta;
+}
+
+/// Emits regular (uncompressed or parallel-compressed) extents for sector-aligned `win_slice` at `win_start`.
+/// Returns exact bytes added to `inode.nbytes` (excluding sparse zero skips).
+/// - Uncompressed: up to 8 MiB extents with parallel sector checksums.
+/// - Compressed: runs 4 KiB entropy micro-probe + multi-core parallel compression (reusing per-thread `ZSTD_CCtx`!)
+///   + merges consecutive incompressible 128 KiB chunks into up to 8 MiB contiguous uncompressed extents
+///   + coalesces adjacent compressed extent disk writes up to 4 MiB!
+fn emitRegularExtentsTx(
+    t: *Tx,
+    subvol_id: u64,
+    ct: *CowTree,
+    ino: u64,
+    win_slice: []const u8,
+    win_start: u64,
+    with_csum: bool,
+    is_nocow: bool,
+    comp_algo: u8,
+) !u64 {
+    const sector_size: u64 = t.fs.sb.sectorsize;
+    const ss_usize: usize = @intCast(sector_size);
+    const win_len: u64 = win_slice.len;
+    var added_nbytes: u64 = 0;
+
+    if (comp_algo == c.compress_none) {
+        var pos: u64 = 0;
+        while (pos < win_len) {
+            var chunk_len: u64 = @min(max_data_extent, win_len - pos);
+            const file_off = win_start + pos;
+            const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
+            if (!is_nocow and @import("simd_bytes.zig").allZero(plain_slice)) {
+                pos += chunk_len;
+                continue;
+            }
+            var addr: u64 = 0;
+            while (true) {
+                addr = t.allocDataExtent(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum) catch |err| {
+                    if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
+                        chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
+                        continue;
+                    }
+                    return err;
+                };
+                break;
+            }
+            const fe: ondisk.FileExtent = .{
+                .file_offset = file_off,
+                .generation = t.gen,
+                .ram_bytes = chunk_len,
+                .compression = c.compress_none,
+                .extent_type = c.file_extent_reg,
+                .disk_bytenr = addr,
+                .disk_num_bytes = chunk_len,
+                .offset = 0,
+                .num_bytes = chunk_len,
+            };
+            const feb = try fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
+            added_nbytes += chunk_len;
+            pos += chunk_len;
+        }
+        return added_nbytes;
+    }
+
+    // Parallel compressed pipeline over <= 128 KiB chunks.
+    const step: usize = compress.max_compressed_extent_bytes;
+    const num_chunks: usize = (win_slice.len + step - 1) / step;
+    const csum_type = t.fs.sb.csum_type;
+    const csum_sz: usize = if (with_csum) try csum.csumSize(csum_type) else 0;
+
+    const PreparedChunk = struct {
+        buf_off: usize = 0,
+        file_off: u64 = 0,
+        uncomp_len: usize = 0,
+        is_zero: bool = false,
+        heuristic_skipped: bool = false,
+        compress_failed: bool = false,
+        is_compressed: bool = false,
+        comp_buf: ?[]u8 = null,
+        comp_disk_len: usize = 0,
+        csums: ?[]u8 = null,
+        logical_addr: u64 = 0,
+    };
+
+    const chunks = try t.fs.allocator.alloc(PreparedChunk, num_chunks);
+    for (chunks) |*ch| ch.* = .{};
+    defer {
+        for (chunks) |*ch| {
+            if (ch.comp_buf) |b| t.fs.allocator.free(b);
+            if (ch.csums) |cs| t.fs.allocator.free(cs);
+        }
+        t.fs.allocator.free(chunks);
+    }
+
+    const WorkerCtx = struct {
+        backing_alloc: std.mem.Allocator,
+        win_slice: []const u8,
+        win_start: u64,
+        chunks: []PreparedChunk,
+        algo: u8,
+        sector_size: usize,
+        csum_type: u16,
+        csum_sz: usize,
+        with_csum: bool,
+        is_nocow: bool,
+        start_idx: usize,
+        end_idx: usize,
+
+        fn run(ctx: @This()) void {
+            var comp_ctx = compress.ThreadCompressCtx.init();
+            defer comp_ctx.deinit();
+
+            for (ctx.start_idx..ctx.end_idx) |i| {
+                const rel_off = i * step;
+                const chunk_len = @min(step, ctx.win_slice.len - rel_off);
+                var ch = &ctx.chunks[i];
+                ch.buf_off = rel_off;
+                ch.file_off = ctx.win_start + @as(u64, rel_off);
+                ch.uncomp_len = chunk_len;
+
+                const src = ctx.win_slice[rel_off .. rel_off + chunk_len];
+                if (!ctx.is_nocow and @import("simd_bytes.zig").allZero(src)) {
+                    ch.is_zero = true;
+                    continue;
+                }
+                if (chunk_len <= ctx.sector_size) continue;
+
+                if (!compress.isLikelyCompressible(src)) {
+                    ch.heuristic_skipped = true;
+                    continue;
+                }
+
+                const comp_buf = ctx.backing_alloc.alloc(u8, chunk_len) catch {
+                    ch.compress_failed = true;
+                    continue;
+                };
+                if (compress.tryCompressExtentInto(&comp_ctx, ctx.backing_alloc, ctx.algo, src, ctx.sector_size, comp_buf)) |disk_len| {
+                    ch.is_compressed = true;
+                    ch.comp_buf = comp_buf;
+                    ch.comp_disk_len = disk_len;
+                    if (ctx.with_csum) {
+                        const cs_buf = ctx.backing_alloc.alloc(u8, (disk_len / ctx.sector_size) * ctx.csum_sz) catch {
+                            ctx.backing_alloc.free(comp_buf);
+                            ch.comp_buf = null;
+                            ch.is_compressed = false;
+                            ch.compress_failed = true;
+                            continue;
+                        };
+                        csum.computeSectorCsums(ctx.csum_type, comp_buf[0..disk_len], ctx.sector_size, cs_buf) catch {
+                            ctx.backing_alloc.free(cs_buf);
+                            ctx.backing_alloc.free(comp_buf);
+                            ch.comp_buf = null;
+                            ch.is_compressed = false;
+                            ch.compress_failed = true;
+                            continue;
+                        };
+                        ch.csums = cs_buf;
+                    }
+                } else {
+                    ctx.backing_alloc.free(comp_buf);
+                    ch.compress_failed = true;
+                }
+            }
+        }
+    };
+
+    const prep_t0 = metrics.monotonicNs();
+    const cpu_cnt = std.Thread.getCpuCount() catch 1;
+    const max_workers: usize = if (num_chunks > 1 and cpu_cnt > 1)
+        @min(@min(cpu_cnt, @as(usize, 8)), num_chunks)
+    else
+        1;
+
+    if (max_workers <= 1) {
+        WorkerCtx.run(.{
+            .backing_alloc = t.fs.allocator,
+            .win_slice = win_slice,
+            .win_start = win_start,
+            .chunks = chunks,
+            .algo = comp_algo,
+            .sector_size = ss_usize,
+            .csum_type = csum_type,
+            .csum_sz = csum_sz,
+            .with_csum = with_csum,
+            .is_nocow = is_nocow,
+            .start_idx = 0,
+            .end_idx = num_chunks,
+        });
+    } else {
+        var threads: [8]?std.Thread = @splat(null);
+        var spawned: usize = 0;
+        const per_worker = (num_chunks + max_workers - 1) / max_workers;
+        var w_i: usize = 1;
+        while (w_i < max_workers) : (w_i += 1) {
+            const s_idx = w_i * per_worker;
+            if (s_idx >= num_chunks) break;
+            const e_idx = @min(num_chunks, s_idx + per_worker);
+            const wctx: WorkerCtx = .{
+                .backing_alloc = t.fs.allocator,
+                .win_slice = win_slice,
+                .win_start = win_start,
+                .chunks = chunks,
+                .algo = comp_algo,
+                .sector_size = ss_usize,
+                .csum_type = csum_type,
+                .csum_sz = csum_sz,
+                .with_csum = with_csum,
+                .is_nocow = is_nocow,
+                .start_idx = s_idx,
+                .end_idx = e_idx,
+            };
+            if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, WorkerCtx.run, .{wctx})) |th| {
+                threads[spawned] = th;
+                spawned += 1;
+            } else |_| {
+                WorkerCtx.run(wctx);
+            }
+        }
+        WorkerCtx.run(.{
+            .backing_alloc = t.fs.allocator,
+            .win_slice = win_slice,
+            .win_start = win_start,
+            .chunks = chunks,
+            .algo = comp_algo,
+            .sector_size = ss_usize,
+            .csum_type = csum_type,
+            .csum_sz = csum_sz,
+            .with_csum = with_csum,
+            .is_nocow = is_nocow,
+            .start_idx = 0,
+            .end_idx = @min(num_chunks, per_worker),
+        });
+        for (threads[0..spawned]) |th_opt| {
+            if (th_opt) |th| th.join();
+        }
+    }
+    const prep_ns = metrics.elapsedNs(prep_t0);
+
+    var attempts: u64 = 0;
+    var hits: u64 = 0;
+    var misses: u64 = 0;
+    var skips: u64 = 0;
+    var in_bytes: u64 = 0;
+    var out_bytes: u64 = 0;
+    var comp_csum_bytes: u64 = 0;
+    for (chunks) |ch| {
+        if (ch.heuristic_skipped) {
+            skips += 1;
+        } else if (ch.is_compressed) {
+            attempts += 1;
+            hits += 1;
+            in_bytes += ch.uncomp_len;
+            out_bytes += ch.comp_disk_len;
+            if (with_csum) comp_csum_bytes += ch.comp_disk_len;
+        } else if (ch.compress_failed) {
+            attempts += 1;
+            misses += 1;
+            in_bytes += ch.uncomp_len;
+        }
+    }
+    if (prep_ns > 0) _ = t.fs.metrics.compress_ns.fetchAdd(prep_ns, .monotonic);
+    if (attempts > 0) _ = t.fs.metrics.compress_attempts.fetchAdd(attempts, .monotonic);
+    if (hits > 0) _ = t.fs.metrics.compress_hits.fetchAdd(hits, .monotonic);
+    if (misses > 0) _ = t.fs.metrics.compress_misses.fetchAdd(misses, .monotonic);
+    if (skips > 0) _ = t.fs.metrics.compress_heuristic_skips.fetchAdd(skips, .monotonic);
+    if (in_bytes > 0) _ = t.fs.metrics.compress_in_bytes.fetchAdd(in_bytes, .monotonic);
+    if (out_bytes > 0) _ = t.fs.metrics.compress_out_bytes.fetchAdd(out_bytes, .monotonic);
+    if (comp_csum_bytes > 0) _ = t.fs.metrics.csum_bytes.fetchAdd(comp_csum_bytes, .monotonic);
+
+    // Emit extents: coalesce consecutive incompressible chunks up to 8 MiB; coalesce adjacent compressed writes up to 4 MiB!
+    const max_ext_usize: usize = @intCast(max_data_extent);
+    var idx: usize = 0;
+    while (idx < num_chunks) {
+        if (chunks[idx].is_zero) {
+            idx += 1;
+            continue;
+        }
+        if (!chunks[idx].is_compressed) {
+            const run_buf_off = chunks[idx].buf_off;
+            const run_file_off = chunks[idx].file_off;
+            var run_len = chunks[idx].uncomp_len;
+            var next_idx = idx + 1;
+            while (next_idx < num_chunks and !chunks[next_idx].is_compressed and !chunks[next_idx].is_zero and
+                run_len + chunks[next_idx].uncomp_len <= max_ext_usize)
+            {
+                run_len += chunks[next_idx].uncomp_len;
+                next_idx += 1;
+            }
+
+            // Subdivide gracefully if fragmented free space prevents allocating the whole run at once.
+            var sub_pos: usize = 0;
+            while (sub_pos < run_len) {
+                var take: u64 = run_len - sub_pos;
+                const f_off = run_file_off + sub_pos;
+                var addr: u64 = 0;
+                while (true) {
+                    addr = t.allocDataExtent(win_slice[run_buf_off + sub_pos .. run_buf_off + sub_pos + @as(usize, @intCast(take))], subvol_id, ino, f_off, with_csum) catch |err| {
+                        if (err == fs_mod.FsError.NoSpace and take > sector_size) {
+                            take = alloc_mod.alignUp(take / 2, sector_size);
+                            continue;
+                        }
+                        return err;
+                    };
+                    break;
+                }
+                const fe: ondisk.FileExtent = .{
+                    .file_offset = f_off,
+                    .generation = t.gen,
+                    .ram_bytes = take,
+                    .compression = c.compress_none,
+                    .extent_type = c.file_extent_reg,
+                    .disk_bytenr = addr,
+                    .disk_num_bytes = take,
+                    .offset = 0,
+                    .num_bytes = take,
+                };
+                const feb = try fe.marshal(t.allocator);
+                try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = f_off }, feb);
+                added_nbytes += take;
+                sub_pos += @intCast(take);
+            }
+            idx = next_idx;
+            continue;
+        }
+
+        // Contiguous run of compressed chunks: register extents first, then coalesce adjacent physical writes (up to 4 MiB)!
+        var comp_end = idx + 1;
+        while (comp_end < num_chunks and chunks[comp_end].is_compressed) : (comp_end += 1) {}
+
+        for (idx..comp_end) |k| {
+            var ch = &chunks[k];
+            const arena_csums: ?[]u8 = if (ch.csums) |cs| try t.allocator.dupe(u8, cs) else null;
+            const addr = try t.registerPreparedCompressedExtent(ch.comp_disk_len, comp_algo, arena_csums, subvol_id, ino, ch.file_off);
+            ch.logical_addr = addr;
+            const fe: ondisk.FileExtent = .{
+                .file_offset = ch.file_off,
+                .generation = t.gen,
+                .ram_bytes = ch.uncomp_len,
+                .compression = comp_algo,
+                .extent_type = c.file_extent_reg,
+                .disk_bytenr = addr,
+                .disk_num_bytes = ch.comp_disk_len,
+                .offset = 0,
+                .num_bytes = ch.uncomp_len,
+            };
+            const feb = try fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ch.file_off }, feb);
+            added_nbytes += ch.uncomp_len;
+        }
+
+        if (t.defer_data_io) {
+            for (idx..comp_end) |k| {
+                const ch = &chunks[k];
+                try t.queueRawDataWrite(ch.logical_addr, ch.comp_buf.?[0..ch.comp_disk_len]);
+            }
+            idx = comp_end;
+            continue;
+        }
+
+        const max_coalesced_comp_write: usize = 4 * 1024 * 1024;
+        var batch_buf: ?[]u8 = null;
+        defer if (batch_buf) |bb| t.fs.allocator.free(bb);
+
+        var p = idx;
+        while (p < comp_end) {
+            const run_logical = chunks[p].logical_addr;
+            const run_chunk = try t.fs.chunks.findChunk(run_logical, chunks[p].comp_disk_len);
+            const run_chunk_end = run_chunk.logical + run_chunk.length;
+            var run_logical_end = run_logical + chunks[p].comp_disk_len;
+            var run_write_bytes = chunks[p].comp_disk_len;
+            var q = p + 1;
+            while (q < comp_end and
+                chunks[q].logical_addr == run_logical_end and
+                run_logical_end + chunks[q].comp_disk_len <= run_chunk_end and
+                run_write_bytes + chunks[q].comp_disk_len <= max_coalesced_comp_write)
+            {
+                run_logical_end += chunks[q].comp_disk_len;
+                run_write_bytes += chunks[q].comp_disk_len;
+                q += 1;
+            }
+
+            if (q - p == 1) {
+                try t.writeDataLogicalWithMetrics(run_logical, chunks[p].comp_buf.?[0..chunks[p].comp_disk_len]);
+            } else {
+                if (batch_buf == null or batch_buf.?.len < run_write_bytes) {
+                    if (batch_buf) |old| t.fs.allocator.free(old);
+                    batch_buf = try t.fs.allocator.alloc(u8, run_write_bytes);
+                }
+                const dst = batch_buf.?[0..run_write_bytes];
+                var d_off: usize = 0;
+                for (p..q) |k| {
+                    const n = chunks[k].comp_disk_len;
+                    @memcpy(dst[d_off .. d_off + n], chunks[k].comp_buf.?[0..n]);
+                    d_off += n;
+                }
+                try t.writeDataLogicalWithMetrics(run_logical, dst);
+            }
+            p = q;
+        }
+
+        idx = comp_end;
+    }
+
+    return added_nbytes;
 }
 
 pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec) !void {
@@ -3109,7 +4267,9 @@ pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []
 pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec, opts: WriteOpts) !void {
     var inode = try getInodeTx(ct, ino);
     if ((inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
-    const new_size = @max(inode.size, off + data.len);
+    const old_size = inode.size;
+    var cur_nbytes = inode.nbytes;
+    const new_size = @max(old_size, off + data.len);
     const max_inline = t.fs.maxInlineSize();
     const sector_size: u64 = t.fs.sb.sectorsize;
     const is_nocow = (inode.flags & c.inode_nodatacow) != 0;
@@ -3121,15 +4281,16 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         comp_algo = c.compress_none;
     }
 
-    var exts = try listInodeExtentsTx(t, ct, ino);
+    var has_any_extent = false;
+    var max_existing_end = try getMaxExtentEndTx(ct, ino, &has_any_extent);
+    const inline_fe_opt = if (has_any_extent) try tryGetInlineExtentTx(t, ct, ino) else null;
+    const has_inline = inline_fe_opt != null;
 
-    const can_inline = !is_nocow and new_size <= max_inline and
-        (exts.items.len == 0 or (exts.items.len == 1 and exts.items[0].extent_type == c.file_extent_inline and exts.items[0].file_offset == 0));
+    const can_inline = !is_nocow and new_size <= max_inline and (!has_any_extent or has_inline);
     if (can_inline) {
         const buf = try t.allocator.alloc(u8, @intCast(new_size));
         @memset(buf, 0);
-        if (exts.items.len == 1) {
-            const ex = exts.items[0];
+        if (inline_fe_opt) |ex| {
             if (ex.compression != c.compress_none) {
                 const plain = try compress.decompressExtent(t.allocator, ex.compression, ex.inline_data, @intCast(ex.ram_bytes), @intCast(sector_size));
                 const take = @min(buf.len, plain.len);
@@ -3163,14 +4324,23 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         return;
     }
 
-    if (exts.items.len == 1 and exts.items[0].extent_type == c.file_extent_inline) {
-        try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
-        exts = try listInodeExtentsTx(t, ct, ino);
+    if (has_inline) {
+        const promo_delta = try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
+        cur_nbytes = applyNBytesDelta(cur_nbytes, promo_delta);
+        if (sector_size > max_existing_end) max_existing_end = sector_size;
     }
 
     const win_start = (off / sector_size) * sector_size;
     const win_end = alloc_mod.alignUp(off + data.len, sector_size);
     const win_len = win_end - win_start;
+
+    // Sequential append O(1) skip: when writing strictly at/after max_existing_end, zero overlapping extents exist!
+    var overlapping: std.ArrayList(ondisk.FileExtent) = .empty;
+    if (win_start >= max_existing_end) {
+        _ = t.fs.metrics.append_fast_path_hits.fetchAdd(1, .monotonic);
+    } else {
+        overlapping = try listOverlappingExtentsTx(t, ct, ino, win_start, win_end);
+    }
 
     // Zero-copy fast path when write is already sector-aligned!
     const aligned_write = (win_start == off and win_end == off + data.len);
@@ -3193,13 +4363,12 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
     // True NOCOW in-place overwrite fast path:
     // Allowed ONLY when inode has INODE_NODATACOW|INODE_NODATASUM AND every overlapping extent covering
     // [win_start, win_end) is regular, uncompressed, created AFTER the subvol's last_snapshot, AND unshared (refs == 1).
-    // Automatically falls back to COW whenever snapshotted or reflinked!
-    if (is_nocow and is_nodatasum and exts.items.len > 0) {
+    if (is_nocow and is_nodatasum and overlapping.items.len > 0) {
         const subvol_ri = t.fs.subvols.get(subvol_id);
         const last_snap: u64 = if (subvol_ri) |ri| ri.last_snapshot else 0;
         var covered = win_start;
         var can_inplace = true;
-        for (exts.items) |fe| {
+        for (overlapping.items) |fe| {
             const ext_start = fe.file_offset;
             const ext_end = fe.file_offset + fe.num_bytes;
             if (ext_end <= covered) continue;
@@ -3215,8 +4384,6 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
                 can_inplace = false;
                 break;
             }
-            // Deep-snapshot safety: verify every tree block from root to the leaf holding this EXTENT_DATA
-            // is owned by this subvolume and has tree-block refcount == 1 (never shared by parent/sibling snapshots!).
             const ext_key: ondisk.DiskKey = .{ .objectid = ino, .key_type = c.extent_data_key, .offset = fe.file_offset };
             if (!try ct.isKeyPathUnshared(ext_key)) {
                 can_inplace = false;
@@ -3231,7 +4398,7 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
             if (covered >= win_end) break;
         }
         if (can_inplace and covered >= win_end) {
-            for (exts.items) |fe| {
+            for (overlapping.items) |fe| {
                 const ext_start = fe.file_offset;
                 const ext_end = fe.file_offset + fe.num_bytes;
                 if (ext_end <= win_start or ext_start >= win_end) continue;
@@ -3242,6 +4409,7 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
                 try t.queueRawDataWrite(logical, src_slice);
             }
             inode.size = new_size;
+            inode.nbytes = cur_nbytes;
             inode.transid = t.gen;
             inode.sequence += 1;
             inode.mtime = now;
@@ -3252,141 +4420,21 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         }
     }
 
-    // Split / trim / drop existing extents overlapping [win_start, win_end).
-    for (exts.items) |fe| {
-        const ext_start = fe.file_offset;
-        const ext_end = fe.file_offset + fe.num_bytes;
-        if (ext_end <= win_start or ext_start >= win_end) continue;
-
-        const is_real = (fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0;
-
-        if (ext_start >= win_start and ext_end <= win_end) {
-            _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
-            if (is_real) {
-                try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
-            }
-        } else if (ext_start < win_start and ext_end <= win_end) {
-            var trimmed = fe;
-            trimmed.generation = t.gen;
-            trimmed.num_bytes = win_start - ext_start;
-            if (!is_real) trimmed.ram_bytes = trimmed.num_bytes;
-            const tb = try trimmed.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start }, tb);
-        } else if (ext_start >= win_start and ext_end > win_end) {
-            _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
-            const delta = win_end - ext_start;
-            var trimmed = fe;
-            trimmed.file_offset = win_end;
-            trimmed.generation = t.gen;
-            trimmed.num_bytes = ext_end - win_end;
-            if (is_real) {
-                trimmed.offset += delta;
-            } else {
-                trimmed.ram_bytes = trimmed.num_bytes;
-            }
-            const tb = try trimmed.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = win_end }, tb);
-        } else {
-            var left_fe = fe;
-            left_fe.generation = t.gen;
-            left_fe.num_bytes = win_start - ext_start;
-            if (!is_real) left_fe.ram_bytes = left_fe.num_bytes;
-            const lb = try left_fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start }, lb);
-
-            var right_fe = fe;
-            right_fe.file_offset = win_end;
-            right_fe.generation = t.gen;
-            right_fe.num_bytes = ext_end - win_end;
-            if (is_real) {
-                right_fe.offset += win_end - ext_start;
-                try t.queueDataRefAdd(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
-            } else {
-                right_fe.ram_bytes = right_fe.num_bytes;
-            }
-            const rb = try right_fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = win_end }, rb);
-        }
+    // Local trim/split/delete of overlapping extents + incremental nbytes delta.
+    if (overlapping.items.len > 0) {
+        const trim_delta = try trimOverlappingExtentsTx(t, subvol_id, ct, ino, overlapping.items, win_start, win_end);
+        cur_nbytes = applyNBytesDelta(cur_nbytes, trim_delta);
     }
 
-    // Allocate new data extents:
-    // - Compressed path: split into <= 128 KiB uncompressed windows; write compressed extent + compressed CSUM
-    //   only if compressed size saves >= 1 sector, else fall back to uncompressed!
-    // - Uncompressed path: up to 8 MiB extents, subdividing gracefully on fragmented free space.
-    const with_csum = !is_nodatasum;
-    const max_chunk = if (comp_algo != c.compress_none) c.max_compressed_extent else max_data_extent;
-    var pos: u64 = 0;
-    while (pos < win_len) {
-        var chunk_len: u64 = @min(max_chunk, win_len - pos);
-        const file_off = win_start + pos;
-        const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
-
-        if (!is_nocow and @import("simd_bytes.zig").allZero(plain_slice)) {
-            pos += chunk_len;
-            continue;
-        }
-
-        var wrote_compressed = false;
-        if (comp_algo != c.compress_none and chunk_len >= 2 * sector_size) {
-            if (compress.compressExtent(t.allocator, comp_algo, plain_slice, @intCast(sector_size))) |comp_bytes| {
-                const disk_len = alloc_mod.alignUp(comp_bytes.len, sector_size);
-                if (disk_len + sector_size <= chunk_len) {
-                    const addr = try t.allocDataExtent(comp_bytes, subvol_id, ino, file_off, with_csum);
-                    if (comp_algo == c.compress_zstd) {
-                        t.setIncompatFlag(c.incompat_compress_zstd);
-                    } else if (comp_algo == c.compress_lzo) {
-                        t.setIncompatFlag(c.incompat_compress_lzo);
-                    }
-                    const fe: ondisk.FileExtent = .{
-                        .file_offset = file_off,
-                        .generation = t.gen,
-                        .ram_bytes = chunk_len,
-                        .compression = comp_algo,
-                        .extent_type = c.file_extent_reg,
-                        .disk_bytenr = addr,
-                        .disk_num_bytes = disk_len,
-                        .offset = 0,
-                        .num_bytes = chunk_len,
-                    };
-                    const feb = try fe.marshal(t.allocator);
-                    try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
-                    wrote_compressed = true;
-                }
-            } else |_| {}
-        }
-
-        if (!wrote_compressed) {
-            var addr: u64 = 0;
-            while (true) {
-                addr = t.allocDataExtent(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum) catch |err| {
-                    if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
-                        chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
-                        continue;
-                    }
-                    return err;
-                };
-                break;
-            }
-            const fe: ondisk.FileExtent = .{
-                .file_offset = file_off,
-                .generation = t.gen,
-                .ram_bytes = chunk_len,
-                .compression = c.compress_none,
-                .extent_type = c.file_extent_reg,
-                .disk_bytenr = addr,
-                .disk_num_bytes = chunk_len,
-                .offset = 0,
-                .num_bytes = chunk_len,
-            };
-            const feb = try fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
-        }
-        pos += chunk_len;
-    }
+    // Emit new extents (parallel compression + 4 KiB micro-probe + 8 MiB coalescing) and update nbytes incrementally!
+    const added_nbytes = try emitRegularExtentsTx(t, subvol_id, ct, ino, win_slice, win_start, !is_nodatasum, is_nocow, comp_algo);
+    cur_nbytes += added_nbytes;
 
     inode.size = new_size;
-    try ensureExplicitHolesIfNeededTx(t, ct, ino, inode.size);
-    inode.nbytes = try computeInodeNBytesTx(t, ct, ino);
+    // Fill explicit holes ONLY in the touched/grown range [min(old_size, win_start), new_size) when NO_HOLES is unset!
+    const hole_start = @min(old_size, win_start);
+    try ensureExplicitHolesForRangeTx(t, ct, ino, hole_start, @max(new_size, win_end));
+    inode.nbytes = cur_nbytes;
     inode.transid = t.gen;
     inode.sequence += 1;
     inode.mtime = now;
@@ -3402,9 +4450,10 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
     if (new_size == old_size) return;
 
     const sector_size: u64 = t.fs.sb.sectorsize;
-    var exts = try listInodeExtentsTx(t, ct, ino);
+    var cur_nbytes = inode.nbytes;
 
     if (new_size == 0) {
+        const exts = try listInodeExtentsTx(t, ct, ino);
         for (exts.items) |fe| {
             _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = fe.file_offset });
             if ((fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0) {
@@ -3422,9 +4471,8 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
         return;
     }
 
-    if (exts.items.len == 1 and exts.items[0].extent_type == c.file_extent_inline) {
+    if (try tryGetInlineExtentTx(t, ct, ino)) |ex| {
         if (new_size <= t.fs.maxInlineSize()) {
-            const ex = exts.items[0];
             const buf = try t.allocator.alloc(u8, @intCast(new_size));
             @memset(buf, 0);
             if (ex.compression != c.compress_none) {
@@ -3456,8 +4504,11 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
             try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
             return;
         }
-        try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
-        exts = try listInodeExtentsTx(t, ct, ino);
+        const promo_delta = try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
+        cur_nbytes = applyNBytesDelta(cur_nbytes, promo_delta);
+        inode.nbytes = cur_nbytes;
+        const in_b = inode.toBytes();
+        try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_b);
     }
 
     if (new_size < old_size) {
@@ -3466,19 +4517,23 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
             const zeros = try t.allocator.alloc(u8, @intCast(keep_end - new_size));
             @memset(zeros, 0);
             try writeInodeDataTx(t, subvol_id, ct, ino, zeros, new_size, now);
-            exts = try listInodeExtentsTx(t, ct, ino);
             inode = try getInodeTx(ct, ino);
+            cur_nbytes = inode.nbytes;
         }
 
-        for (exts.items) |fe| {
+        // Local range scan ONLY over [keep_end, maxInt) instead of full-file scan!
+        const tail_exts = try listOverlappingExtentsTx(t, ct, ino, keep_end, std.math.maxInt(u64));
+        for (tail_exts.items) |fe| {
             const ext_start = fe.file_offset;
             const ext_end = fe.file_offset + fe.num_bytes;
             const is_real = (fe.extent_type == c.file_extent_reg or fe.extent_type == c.file_extent_prealloc) and fe.disk_bytenr != 0;
+            const old_contrib: i64 = @intCast(extentNBytesContribution(fe));
             if (ext_start >= keep_end) {
                 _ = try ct.delete(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start });
                 if (is_real) {
                     try t.queueDataFree(fe.disk_bytenr, fe.disk_num_bytes, subvol_id, ino, ext_start -% fe.offset);
                 }
+                cur_nbytes = applyNBytesDelta(cur_nbytes, -old_contrib);
             } else if (ext_end > keep_end) {
                 var trimmed = fe;
                 trimmed.generation = t.gen;
@@ -3486,13 +4541,16 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
                 if (!is_real) trimmed.ram_bytes = trimmed.num_bytes;
                 const tb = try trimmed.marshal(t.allocator);
                 try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ext_start }, tb);
+                const new_contrib: i64 = @intCast(extentNBytesContribution(trimmed));
+                cur_nbytes = applyNBytesDelta(cur_nbytes, new_contrib - old_contrib);
             }
         }
+    } else if (new_size > old_size) {
+        try ensureExplicitHolesForRangeTx(t, ct, ino, old_size, new_size);
     }
 
     inode.size = new_size;
-    try ensureExplicitHolesIfNeededTx(t, ct, ino, inode.size);
-    inode.nbytes = try computeInodeNBytesTx(t, ct, ino);
+    inode.nbytes = cur_nbytes;
     inode.transid = t.gen;
     inode.sequence += 1;
     inode.mtime = now;
@@ -3501,34 +4559,42 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
     try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
 }
 
-pub fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: u64) !void {
-    if ((t.fs.sb.incompat_flags & c.incompat_no_holes) != 0 or file_size == 0) return;
+/// Local explicit-hole filler scanning ONLY `[alignDown(range_start), alignUp(range_end))` when NO_HOLES is unset.
+pub fn ensureExplicitHolesForRangeTx(t: *Tx, ct: *CowTree, ino: u64, range_start: u64, range_end: u64) !void {
+    if ((t.fs.sb.incompat_flags & c.incompat_no_holes) != 0 or range_end == 0) return;
     const sector_size: u64 = t.fs.sb.sectorsize;
-    const target_end = alloc_mod.alignUp(file_size, sector_size);
-    const exts = try listInodeExtentsTx(t, ct, ino);
+    const win_start = (range_start / sector_size) * sector_size;
+    const win_end = alloc_mod.alignUp(range_end, sector_size);
+    if (win_end <= win_start) return;
+
+    const exts = try listOverlappingExtentsTx(t, ct, ino, win_start, win_end);
     if (exts.items.len == 1 and exts.items[0].extent_type == c.file_extent_inline) return;
 
-    var cur: u64 = 0;
+    var cur = win_start;
     for (exts.items) |fe| {
-        if (fe.file_offset > cur) {
-            const gap = fe.file_offset - cur;
-            const hole: ondisk.FileExtent = .{
-                .file_offset = cur,
-                .generation = t.gen,
-                .ram_bytes = gap,
-                .compression = c.compress_none,
-                .extent_type = c.file_extent_reg,
-                .disk_bytenr = 0,
-                .num_bytes = gap,
-            };
-            const hb = try hole.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = cur }, hb);
+        const ext_start = fe.file_offset;
+        const ext_end = fe.file_offset + fe.num_bytes;
+        if (ext_start > cur) {
+            const gap = @min(ext_start, win_end) - cur;
+            if (gap > 0) {
+                const hole: ondisk.FileExtent = .{
+                    .file_offset = cur,
+                    .generation = t.gen,
+                    .ram_bytes = gap,
+                    .compression = c.compress_none,
+                    .extent_type = c.file_extent_reg,
+                    .disk_bytenr = 0,
+                    .num_bytes = gap,
+                };
+                const hb = try hole.marshal(t.allocator);
+                try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = cur }, hb);
+            }
         }
-        const end = fe.file_offset + fe.num_bytes;
-        if (end > cur) cur = end;
+        if (ext_end > cur) cur = ext_end;
+        if (cur >= win_end) break;
     }
-    if (cur < target_end) {
-        const gap = target_end - cur;
+    if (cur < win_end) {
+        const gap = win_end - cur;
         const hole: ondisk.FileExtent = .{
             .file_offset = cur,
             .generation = t.gen,
@@ -3541,6 +4607,10 @@ pub fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: 
         const hb = try hole.marshal(t.allocator);
         try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = cur }, hb);
     }
+}
+
+pub fn ensureExplicitHolesIfNeededTx(t: *Tx, ct: *CowTree, ino: u64, file_size: u64) !void {
+    return ensureExplicitHolesForRangeTx(t, ct, ino, 0, file_size);
 }
 
 pub fn computeInodeNBytesTx(t: *Tx, ct: *CowTree, ino: u64) !u64 {

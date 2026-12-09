@@ -2,7 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const blockdev = @import("../blockdev.zig");
 const btrfs = @import("../btrfs/btrfs.zig");
+const btrfs_metrics = btrfs.metrics;
 const abi = @import("abi.zig");
+const dir_case_cache = @import("dir_case_cache.zig");
+const live_upgrade = @import("live_upgrade.zig");
 
 const winfsp_dll_name = switch (builtin.cpu.arch) {
     .aarch64 => "winfsp-a64.dll",
@@ -36,15 +39,44 @@ const FILE_ATTRIBUTE_NORMAL: DWORD = 0x00000080;
 const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x02000000;
 const PROCESS_DUP_HANDLE: DWORD = 0x0040;
 const DUPLICATE_SAME_ACCESS: DWORD = 0x00000002;
+const ERROR_IO_PENDING: DWORD = 997;
+const ERROR_OPERATION_ABORTED: DWORD = 995;
+
+const WinOverlapped = extern struct {
+    internal: usize = 0,
+    internal_high: usize = 0,
+    offset: u32 = 0,
+    offset_high: u32 = 0,
+    h_event: ?HANDLE = null,
+};
 
 extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn LocalFree(hMem: ?*anyopaque) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn CreateEventW(lpAttr: ?*anyopaque, bManualReset: BOOL, bInitialState: BOOL, lpName: ?[*:0]const u16) callconv(.winapi) ?HANDLE;
 extern "kernel32" fn SetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
+extern "kernel32" fn ResetEvent(hEvent: HANDLE) callconv(.winapi) BOOL;
 extern "kernel32" fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) callconv(.winapi) DWORD;
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 extern "kernel32" fn Sleep(dwMilliseconds: DWORD) callconv(.winapi) void;
+extern "kernel32" fn GetLastError() callconv(.winapi) DWORD;
+extern "kernel32" fn GetFileAttributesW(lpFileName: [*:0]const u16) callconv(.winapi) DWORD;
+extern "kernel32" fn DeviceIoControl(
+    hDevice: HANDLE,
+    dwIoControlCode: DWORD,
+    lpInBuffer: ?*const anyopaque,
+    nInBufferSize: DWORD,
+    lpOutBuffer: ?*anyopaque,
+    nOutBufferSize: DWORD,
+    lpBytesReturned: ?*DWORD,
+    lpOverlapped: ?*WinOverlapped,
+) callconv(.winapi) BOOL;
+extern "kernel32" fn GetOverlappedResult(
+    hFile: HANDLE,
+    lpOverlapped: *WinOverlapped,
+    lpNumberOfBytesTransferred: *DWORD,
+    bWait: BOOL,
+) callconv(.winapi) BOOL;
 extern "kernel32" fn CreateFileW(
     lpFileName: [*:0]const u16,
     dwDesiredAccess: DWORD,
@@ -94,12 +126,16 @@ pub const MountOptions = struct {
     sync_mode: bool = false,
     discard: bool = false,
     compress: u8 = btrfs.constants.compress_none,
-    flush_interval_ms: u64 = 1000,
+    flush_interval_ms: u64 = 5000,
     hide_dot_files: bool = false,
     case_sensitive: bool = false,
     enable_streams: bool = true,
     enable_acl: bool = false,
     debug_log: bool = false,
+    file_info_timeout_ms: ?u32 = null,
+    dir_case_cache_max_dirs: usize = dir_case_cache.DirCaseCache.default_max_dirs,
+    dir_case_cache_max_entries: usize = dir_case_cache.DirCaseCache.default_max_total_entries,
+    enable_live_upgrade: bool = true,
 };
 
 pub const VolumeParamOpts = struct {
@@ -107,6 +143,7 @@ pub const VolumeParamOpts = struct {
     case_sensitive: bool = false,
     enable_streams: bool = true,
     enable_acl: bool = false,
+    file_info_timeout_ms: ?u32 = null,
 };
 
 pub const WinFspError = error{
@@ -120,6 +157,9 @@ pub const WinFspError = error{
     InvalidPath,
     InvalidUncPrefix,
     UncPrefixTooLong,
+    LiveUpgradeUnsupported,
+    LiveUpgradeNotActive,
+    HandleDuplicateFailed,
     OutOfMemory,
 };
 
@@ -141,7 +181,14 @@ const FnFsMountPointF = *const fn (*abi.FileSystem) callconv(.winapi) ?[*:0]cons
 const FnFsSetGuardStrategyF = *const fn (*abi.FileSystem, u32) callconv(.winapi) void;
 const FnFsSetDebugLogF = *const fn (*abi.FileSystem, u32) callconv(.winapi) void;
 
-const WinFspApi = struct {
+// Plan D low-level Fsctl / Mount / Op marshaller exports (WinFsp 2.x ABI)
+const FnFsctlStop0 = *const fn (HANDLE) callconv(.winapi) abi.NTSTATUS;
+const FnFsctlStop = *const fn (HANDLE) callconv(.winapi) abi.NTSTATUS;
+const FnFsctlServiceVersion = *const fn (*u32) callconv(.winapi) abi.NTSTATUS;
+const FnMountRemove = *const fn (*abi.FspMountDesc) callconv(.winapi) abi.NTSTATUS;
+const FnFsOp = *const fn (*abi.FileSystem, *anyopaque, *anyopaque) callconv(.winapi) abi.NTSTATUS;
+
+pub const WinFspApi = struct {
     module: HMODULE,
     fs_create: FnFsCreate,
     fs_delete: FnFsDelete,
@@ -159,6 +206,19 @@ const WinFspApi = struct {
     fs_mount_point_f: ?FnFsMountPointF,
     fs_set_guard_strategy_f: ?FnFsSetGuardStrategyF,
     fs_set_debug_log_f: ?FnFsSetDebugLogF,
+
+    // Plan D live-upgrade exports & ABI gate
+    fsctl_stop0: ?FnFsctlStop0 = null,
+    fsctl_stop: ?FnFsctlStop = null,
+    fsctl_service_version: ?FnFsctlServiceVersion = null,
+    mount_remove: ?FnMountRemove = null,
+    op_enter: ?*const anyopaque = null,
+    op_leave: ?*const anyopaque = null,
+    operations: [abi.fsp_fsctl_transact_kind_count]?*const anyopaque = @splat(null),
+    service_version: u32 = 0,
+    transact_control_code: u32 = abi.fsp_ioctl_transact_code,
+    live_upgrade_supported: bool = false,
+    live_upgrade_fallback_reason: []const u8 = "",
 };
 
 fn getProc(comptime T: type, mod: HMODULE, name: [*:0]const u8) WinFspError!T {
@@ -241,7 +301,7 @@ fn loadWinFspApi(allocator: std.mem.Allocator) WinFspError!WinFspApi {
     }
 
     const mod = mod_opt orelse return WinFspError.WinFspNotFound;
-    return .{
+    var api: WinFspApi = .{
         .module = mod,
         .fs_create = try getProc(FnFsCreate, mod, "FspFileSystemCreate"),
         .fs_delete = try getProc(FnFsDelete, mod, "FspFileSystemDelete"),
@@ -259,6 +319,79 @@ fn loadWinFspApi(allocator: std.mem.Allocator) WinFspError!WinFspApi {
         .fs_mount_point_f = getProcOpt(FnFsMountPointF, mod, "FspFileSystemMountPointF"),
         .fs_set_guard_strategy_f = getProcOpt(FnFsSetGuardStrategyF, mod, "FspFileSystemSetOperationGuardStrategyF"),
         .fs_set_debug_log_f = getProcOpt(FnFsSetDebugLogF, mod, "FspFileSystemSetDebugLogF"),
+        .fsctl_stop0 = getProcOpt(FnFsctlStop0, mod, "FspFsctlStop0"),
+        .fsctl_stop = getProcOpt(FnFsctlStop, mod, "FspFsctlStop"),
+        .fsctl_service_version = getProcOpt(FnFsctlServiceVersion, mod, "FspFsctlServiceVersion"),
+        .mount_remove = getProcOpt(FnMountRemove, mod, "FspMountRemove"),
+        .op_enter = GetProcAddress(mod, "FspFileSystemOpEnter"),
+        .op_leave = GetProcAddress(mod, "FspFileSystemOpLeave"),
+    };
+
+    api.operations[1] = GetProcAddress(mod, "FspFileSystemOpCreate");
+    api.operations[2] = GetProcAddress(mod, "FspFileSystemOpOverwrite");
+    api.operations[3] = GetProcAddress(mod, "FspFileSystemOpCleanup");
+    api.operations[4] = GetProcAddress(mod, "FspFileSystemOpClose");
+    api.operations[5] = GetProcAddress(mod, "FspFileSystemOpRead");
+    api.operations[6] = GetProcAddress(mod, "FspFileSystemOpWrite");
+    api.operations[7] = GetProcAddress(mod, "FspFileSystemOpQueryInformation");
+    api.operations[8] = GetProcAddress(mod, "FspFileSystemOpSetInformation");
+    api.operations[9] = GetProcAddress(mod, "FspFileSystemOpQueryEa");
+    api.operations[10] = GetProcAddress(mod, "FspFileSystemOpSetEa");
+    api.operations[11] = GetProcAddress(mod, "FspFileSystemOpFlushBuffers");
+    api.operations[12] = GetProcAddress(mod, "FspFileSystemOpQueryVolumeInformation");
+    api.operations[13] = GetProcAddress(mod, "FspFileSystemOpSetVolumeInformation");
+    api.operations[14] = GetProcAddress(mod, "FspFileSystemOpQueryDirectory");
+    api.operations[15] = GetProcAddress(mod, "FspFileSystemOpFileSystemControl");
+    api.operations[16] = GetProcAddress(mod, "FspFileSystemOpDeviceControl");
+    api.operations[19] = GetProcAddress(mod, "FspFileSystemOpQuerySecurity");
+    api.operations[20] = GetProcAddress(mod, "FspFileSystemOpSetSecurity");
+    api.operations[21] = GetProcAddress(mod, "FspFileSystemOpQueryStreamInformation");
+
+    var ver: u32 = 0;
+    if (api.fsctl_service_version) |sv_fn| {
+        _ = sv_fn(&ver);
+    }
+    api.service_version = ver;
+    api.transact_control_code = if (ver >= 0x0001000B) abi.fsp_ioctl_transact_code else abi.fsp_fsctl_transact_code;
+
+    // Evaluate WinFsp 2.x Plan D ABI support gate.
+    const required_ops = [_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21 };
+    if (@sizeOf(abi.FileSystem) != 792) {
+        api.live_upgrade_supported = false;
+        api.live_upgrade_fallback_reason = "unexpected sizeof(FileSystem) != 792";
+    } else if (ver < 0x00020000 or ver >= 0x00030000) {
+        api.live_upgrade_supported = false;
+        api.live_upgrade_fallback_reason = "WinFsp service version outside verified 2.x ABI range";
+    } else if (api.fsctl_stop0 == null or api.fsctl_stop == null or api.mount_remove == null or api.op_enter == null or api.op_leave == null) {
+        api.live_upgrade_supported = false;
+        api.live_upgrade_fallback_reason = "WinFsp DLL missing FspFsctlStop*/FspMountRemove/FspFileSystemOpEnter/Leave exports";
+    } else {
+        var all_ops = true;
+        for (required_ops) |k| {
+            if (api.operations[k] == null) {
+                all_ops = false;
+                break;
+            }
+        }
+        api.live_upgrade_supported = all_ops;
+        if (!all_ops) {
+            api.live_upgrade_fallback_reason = "WinFsp DLL missing required FspFileSystemOp* exports";
+        }
+    }
+    return api;
+}
+
+/// Public ABI probe helper for tests and standby prewarm.
+pub fn probeLiveUpgradeAbi(allocator: std.mem.Allocator) WinFspError!struct {
+    supported: bool,
+    service_version: u32,
+    fallback_reason: []const u8,
+} {
+    const api = try loadWinFspApi(allocator);
+    return .{
+        .supported = api.live_upgrade_supported,
+        .service_version = api.service_version,
+        .fallback_reason = api.live_upgrade_fallback_reason,
     };
 }
 
@@ -392,6 +525,7 @@ const NodeKey = struct {
 /// Shared per-inode lifecycle state tracking ALL live opens (main stream + every ADS named stream!)
 /// and the inode-level orphan flag (ZIG-WIN-ADS-ORPHAN, ZIG-WIN-RENAME-VICTIM).
 const InodeState = struct {
+    fcb_id: u64 = 0, // stable opaque integer FCB identity for WinFsp UserContext across live upgrades
     subvol_id: u64,
     ino: u64,
     open_count: u32 = 0, // protected by Host.handle_lock (counts BOTH main and ADS handles!)
@@ -401,11 +535,11 @@ const InodeState = struct {
     xattr_meta_packed: std.atomic.Value(u64) = .init(0),
 };
 
-/// Per-open WinFsp handle context (CCB, `vol_flag_um_file_context_is_user_context2`).
-/// Each Open/Create gets its own exact `path`, `stream_name`, and immutable `granted_access`
-/// while sharing `inode: *InodeState` for cross-handle/ADS orphan lifecycle (ZIG-WIN-CLONE-AUTH,
-/// ZIG-WIN-NAME-IDENTITY, ZIG-WIN-ADS-ORPHAN).
+/// Per-open WinFsp handle context (CCB, `vol_flag_um_file_context_is_full_context`).
+/// Each Open/Create gets its own stable integer `id`, exact `path`, `stream_name`, and immutable `granted_access`
+/// while sharing `inode: *InodeState` for cross-handle/ADS orphan lifecycle and Cache Manager FCB sharing.
 const FileNode = struct {
+    id: u64 = 0, // stable opaque integer handle ID for WinFsp UserContext2 across live upgrades
     lock: blockdev.RwLock = .{}, // protects `path` (updated only on rename of this path) and `dir_snap`
     inode: *InodeState,
     deleted: bool = false, // protected by Host.handle_lock
@@ -522,11 +656,36 @@ pub const Host = struct {
     params: abi.VolumeParams = .{},
     iface: abi.FileSystemInterface = .{},
 
-    // Registry of live per-open *FileNode handles and shared per-inode *InodeState lifecycle records.
+    // Registry of live per-open *FileNode handles (keyed by process-stable integer ID) and shared *InodeState records.
     handle_lock: blockdev.RwLock = .{},
     handles: std.AutoHashMapUnmanaged(*FileNode, void) = .empty,
+    handles_by_id: std.AutoHashMapUnmanaged(u64, *FileNode) = .empty,
     inodes: std.AutoHashMapUnmanaged(NodeKey, *InodeState) = .empty,
+    next_handle_id: std.atomic.Value(u64) = .init(1),
     cleanup_failed_count: std.atomic.Value(u64) = .init(0),
+
+    // Layer 1/3 bounded LRU directory case-folding cache & zero-allocation callback metrics.
+    metrics: btrfs_metrics.WinFspMetrics = .{},
+    case_cache: dir_case_cache.DirCaseCache = undefined,
+    case_cache_max_dirs: usize = dir_case_cache.DirCaseCache.default_max_dirs,
+    case_cache_max_entries: usize = dir_case_cache.DirCaseCache.default_max_total_entries,
+    effective_file_info_timeout_ms: u32 = INFINITE,
+
+    // Plan D custom OVERLAPPED FSP_IOCTL_TRANSACT dispatcher & live-upgrade state.
+    use_custom_dispatcher: bool = false,
+    owns_custom_fs_struct: bool = false,
+    custom_mount_point_buf: ?[:0]u16 = null,
+    custom_threads: [16]?std.Thread = @splat(null),
+    custom_thread_alive: [16]std.atomic.Value(bool) = @splat(.init(false)),
+    custom_thread_count: usize = 0,
+    custom_gate_lock: blockdev.RwLock = .{},
+    custom_gate_cond: blockdev.CondVar = .{},
+    custom_gate_state: enum(u8) { waiting, go, abort } = .waiting,
+    standard_dispatcher_active: std.atomic.Value(bool) = .init(false),
+    custom_draining: std.atomic.Value(bool) = .init(false),
+    handed_off: std.atomic.Value(bool) = .init(false),
+    live_upgrade_fallback_reason: []const u8 = "",
+    drain_probe_seq: std.atomic.Value(u64) = .init(0),
 
     flusher_thread: ?std.Thread = null,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -535,16 +694,42 @@ pub const Host = struct {
     stopped: std.atomic.Value(bool) = .init(false),
     stop_err: ?anyerror = null,
 
+    pub fn defaultDispatcherThreadCount() usize {
+        const cpus = std.Thread.getCpuCount() catch 4;
+        return std.math.clamp(cpus, 4, 16);
+    }
+
+    pub fn liveUpgradeActive(self: *const Host) bool {
+        return self.use_custom_dispatcher;
+    }
+
+    pub fn wasHandedOff(self: *const Host) bool {
+        return self.handed_off.load(.acquire);
+    }
+
+    pub fn openHandleCount(self: *Host) usize {
+        self.handle_lock.lockShared();
+        defer self.handle_lock.unlockShared();
+        return self.handles.count();
+    }
+
+    pub fn currentVolumeLabelAlloc(self: *Host, allocator: std.mem.Allocator) ![]u8 {
+        self.label_lock.lockShared();
+        defer self.label_lock.unlockShared();
+        return allocator.dupe(u8, self.vol_label);
+    }
+
+    pub fn kernelVolumeNameAlloc(self: *const Host, allocator: std.mem.Allocator) ![]u8 {
+        const fp = self.fs_ptr orelse return allocator.alloc(u8, 0);
+        const wptr: [*:0]const u16 = @ptrCast(&fp.volume_name);
+        return readWideStringAlloc(allocator, wptr);
+    }
+
     pub fn buildVolumeParams(sb: btrfs.ondisk.Superblock, read_only: bool, sync_mode: bool) abi.VolumeParams {
         return buildVolumeParamsEx(sb, read_only, sync_mode, .{});
     }
 
     pub fn buildVolumeParamsEx(sb: btrfs.ondisk.Superblock, read_only: bool, sync_mode: bool, vopts: VolumeParamOpts) abi.VolumeParams {
-        // Full-context WinFsp model (`UmFileContextIsFullContext = 1`, `UmFileContextIsUserContext2 = 0`):
-        // - `UserContext` holds the shared `*InodeState` (main stream) so WinFsp FSD / Windows Cache Manager
-        //   shares FCB & clean page cache across opens (preserving 3,900+ MB/s hot reads & 230k+ IOPS FastIo).
-        // - `UserContext2` holds the per-open `*FileNode` preserving exact per-handle path, `granted_access`,
-        //   stream identity, and `delete_pending` state.
         var flags: u32 = abi.vol_flag_case_preserved_names |
             abi.vol_flag_unicode_on_disk |
             abi.vol_flag_extended_attributes |
@@ -561,11 +746,8 @@ pub const Host = struct {
         if (vopts.enable_streams) flags |= abi.vol_flag_named_streams;
         if (vopts.enable_acl) flags |= abi.vol_flag_persistent_acls;
 
-        // FileInfoTimeout = INFINITE (0xFFFFFFFF) enables full Windows Cache Manager (FO_CACHE_SUPPORTED)
-        // because our Btrfs engine exclusively owns the backing image/device (just like NTFS & memfs).
-        // In -sync mode, use 1000ms so writes bypass Cache Manager lazy writer and commit synchronously.
-        // Keep VolumeInfoTimeout at 1000ms via V1 flags so free-space queries stay fresh.
-        const file_info_timeout: u32 = if (!read_only and sync_mode) 1000 else INFINITE;
+        const file_info_timeout: u32 = vopts.file_info_timeout_ms orelse
+            (if (!read_only and sync_mode) @as(u32, 1000) else INFINITE);
         const win_sector_size: u16 = if (sb.sectorsize > 4096) 4096 else @intCast(sb.sectorsize);
         const sectors_per_alloc_unit: u16 = if (sb.sectorsize > 4096) @intCast(sb.sectorsize / 4096) else 1;
         var params: abi.VolumeParams = .{
@@ -587,6 +769,43 @@ pub const Host = struct {
         return params;
     }
 
+    fn makeInterface(enable_streams: bool) abi.FileSystemInterface {
+        return .{
+            .get_volume_info = cbGetVolumeInfo,
+            .set_volume_label = cbSetVolumeLabel,
+            .get_security_by_name = cbGetSecurityByName,
+            .create = cbCreate,
+            .open = cbOpen,
+            .overwrite = cbOverwrite,
+            .cleanup = cbCleanup,
+            .close = cbClose,
+            .read = cbRead,
+            .write = cbWrite,
+            .flush = cbFlush,
+            .get_file_info = cbGetFileInfo,
+            .set_basic_info = cbSetBasicInfo,
+            .set_file_size = cbSetFileSize,
+            .can_delete = cbCanDelete,
+            .rename = cbRename,
+            .get_security = cbGetSecurity,
+            .set_security = cbSetSecurity,
+            .read_directory = cbReadDirectory,
+            .resolve_reparse_points = cbResolveReparsePoints,
+            .get_reparse_point = cbGetReparsePoint,
+            .set_reparse_point = cbSetReparsePoint,
+            .delete_reparse_point = cbDeleteReparsePoint,
+            .get_stream_info = if (enable_streams) cbGetStreamInfo else null,
+            .get_dir_info_by_name = cbGetDirInfoByName,
+            .control = cbControl,
+            .set_delete = cbSetDelete,
+            .create_ex = cbCreateEx,
+            .overwrite_ex = cbOverwriteEx,
+            .get_ea = cbGetEa,
+            .set_ea = cbSetEa,
+            .dispatcher_stopped = cbDispatcherStopped,
+        };
+    }
+
     pub fn mount(allocator: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, opts: MountOptions) !*Host {
         const norm_unc = if (opts.unc_prefix.len > 0)
             abi.normalizeUncPrefix(allocator, opts.unc_prefix) catch |err| switch (err) {
@@ -599,7 +818,6 @@ pub const Host = struct {
         errdefer allocator.free(norm_unc);
 
         const api = try loadWinFspApi(allocator);
-        // ZIG-WIN-ACL-READ: Persistent ACL mode strictly requires WinFsp's SD merge/delete helpers.
         if (opts.enable_acl and (api.fsp_set_sd == null or api.fsp_delete_sd == null)) {
             return WinFspError.MissingExport;
         }
@@ -634,6 +852,14 @@ pub const Host = struct {
         const host = try allocator.create(Host);
         errdefer allocator.destroy(host);
 
+        const params = buildVolumeParamsEx(sb, read_only, sync_mode, .{
+            .unc_prefix = norm_unc,
+            .case_sensitive = opts.case_sensitive,
+            .enable_streams = opts.enable_streams,
+            .enable_acl = opts.enable_acl,
+            .file_info_timeout_ms = opts.file_info_timeout_ms,
+        });
+
         host.* = .{
             .allocator = allocator,
             .api = api,
@@ -647,54 +873,26 @@ pub const Host = struct {
             .case_sensitive = opts.case_sensitive,
             .enable_streams = opts.enable_streams,
             .enable_acl = opts.enable_acl,
-            .flush_interval_ms = if (opts.flush_interval_ms == 0) 1000 else opts.flush_interval_ms,
+            .flush_interval_ms = if (opts.flush_interval_ms == 0) 5000 else opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
             .unc_prefix = norm_unc,
             .mount_point_req = mp_req,
             .default_sd = sd_bytes,
-            .params = buildVolumeParamsEx(sb, read_only, sync_mode, .{
-                .unc_prefix = norm_unc,
-                .case_sensitive = opts.case_sensitive,
-                .enable_streams = opts.enable_streams,
-                .enable_acl = opts.enable_acl,
-            }),
-            .iface = .{
-                .get_volume_info = cbGetVolumeInfo,
-                .set_volume_label = cbSetVolumeLabel,
-                .get_security_by_name = cbGetSecurityByName,
-                .create = cbCreate,
-                .open = cbOpen,
-                .overwrite = cbOverwrite,
-                .cleanup = cbCleanup,
-                .close = cbClose,
-                .read = cbRead,
-                .write = cbWrite,
-                .flush = cbFlush,
-                .get_file_info = cbGetFileInfo,
-                .set_basic_info = cbSetBasicInfo,
-                .set_file_size = cbSetFileSize,
-                .can_delete = cbCanDelete,
-                .rename = cbRename,
-                .get_security = cbGetSecurity,
-                .set_security = cbSetSecurity,
-                .read_directory = cbReadDirectory,
-                .resolve_reparse_points = cbResolveReparsePoints,
-                .get_reparse_point = cbGetReparsePoint,
-                .set_reparse_point = cbSetReparsePoint,
-                .delete_reparse_point = cbDeleteReparsePoint,
-                .get_stream_info = if (opts.enable_streams) cbGetStreamInfo else null,
-                .get_dir_info_by_name = cbGetDirInfoByName,
-                .control = cbControl,
-                .set_delete = cbSetDelete,
-                .create_ex = cbCreateEx,
-                .overwrite_ex = cbOverwriteEx,
-                .get_ea = cbGetEa,
-                .set_ea = cbSetEa,
-                .dispatcher_stopped = cbDispatcherStopped,
-            },
+            .params = params,
+            .iface = makeInterface(opts.enable_streams),
+            .case_cache_max_dirs = opts.dir_case_cache_max_dirs,
+            .case_cache_max_entries = opts.dir_case_cache_max_entries,
+            .effective_file_info_timeout_ms = params.file_info_timeout,
             .stopped_event = ev,
         };
+        host.case_cache = dir_case_cache.DirCaseCache.init(
+            allocator,
+            &host.metrics,
+            opts.dir_case_cache_max_dirs,
+            opts.dir_case_cache_max_entries,
+        );
+        errdefer host.case_cache.deinit();
 
         const dev_name_w = if (norm_unc.len > 0) abi.net_device_name_w else abi.disk_device_name_w;
         var fs_ptr: ?*abi.FileSystem = null;
@@ -713,7 +911,6 @@ pub const Host = struct {
             }
         }
 
-        // Fine-grained guard strategy allows multi-threaded concurrent reads across WinFsp worker threads.
         if (api.fs_set_guard_strategy_f) |set_guard| {
             set_guard(fs_ptr.?, abi.op_guard_strategy_fine);
         }
@@ -741,14 +938,36 @@ pub const Host = struct {
             }
         }
 
-        const st_start = api.fs_start_dispatcher(fs_ptr.?, 0);
-        if (st_start != abi.status_success) {
-            if (set_mp) api.fs_remove_mount_point(fs_ptr.?);
-            return WinFspError.StartDispatcherFailed;
+        // Plan D ABI gate: use custom OVERLAPPED FSP_IOCTL_TRANSACT dispatcher when enabled & supported,
+        // automatically falling back to standard WinFsp dispatcher otherwise!
+        if (opts.enable_live_upgrade and api.live_upgrade_supported) {
+            host.use_custom_dispatcher = true;
+            host.startCustomOverlappedThreads(defaultDispatcherThreadCount()) catch {
+                host.use_custom_dispatcher = false;
+                host.live_upgrade_fallback_reason = "failed to spawn custom OVERLAPPED dispatcher threads";
+                const st_start = api.fs_start_dispatcher(fs_ptr.?, 0);
+                if (st_start != abi.status_success) {
+                    if (set_mp) api.fs_remove_mount_point(fs_ptr.?);
+                    return WinFspError.StartDispatcherFailed;
+                }
+                host.standard_dispatcher_active.store(true, .release);
+            };
+        } else {
+            host.live_upgrade_fallback_reason = if (!opts.enable_live_upgrade)
+                "disabled via -no-live-upgrade"
+            else
+                api.live_upgrade_fallback_reason;
+            const st_start = api.fs_start_dispatcher(fs_ptr.?, 0);
+            if (st_start != abi.status_success) {
+                if (set_mp) api.fs_remove_mount_point(fs_ptr.?);
+                return WinFspError.StartDispatcherFailed;
+            }
+            host.standard_dispatcher_active.store(true, .release);
         }
 
-        if (writeback) {
-            host.flusher_thread = std.Thread.spawn(.{}, flusherLoop, .{host}) catch null;
+        // Start FS background flusher if not already running in async writeback mode.
+        if (writeback and !fs.async_writeback_enabled) {
+            host.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{host}) catch null;
         }
 
         return host;
@@ -847,6 +1066,11 @@ pub const Host = struct {
             if (self.stop_err) |e| return e;
             return;
         }
+        if (self.handed_off.load(.acquire)) {
+            self.stopped.store(true, .release);
+            _ = SetEvent(self.stopped_event);
+            return;
+        }
 
         var first_err: ?anyerror = null;
         const recordErr = struct {
@@ -855,16 +1079,21 @@ pub const Host = struct {
             }
         }.set;
 
-        // 1. Force Windows Cache Manager to flush every dirty page while WinFsp dispatcher is live.
-        if (self.fs_ptr != null and !self.read_only) {
+        // 1. Force Windows Cache Manager to flush every dirty page ONLY when an active WinFsp dispatcher
+        //    is servicing IRPs (calling FlushFileBuffers with 0 active dispatcher threads would deadlock!).
+        if (self.hasActiveDispatcher() and !self.read_only) {
             if (!self.flushVolumeCache()) {
                 recordErr(&first_err, error.IoFailed);
             }
         }
 
-        // 2. Stop WinFsp dispatcher so all in-flight callbacks complete cleanly.
+        // 2. Stop WinFsp dispatcher (custom OVERLAPPED or standard) so all in-flight callbacks complete cleanly.
         if (self.fs_ptr) |fp| {
-            self.api.fs_stop_dispatcher(fp);
+            if (self.use_custom_dispatcher) {
+                self.stopCustomDispatcherForUnmount(fp);
+            } else if (self.standard_dispatcher_active.swap(false, .acq_rel)) {
+                self.api.fs_stop_dispatcher(fp);
+            }
         }
 
         // 3. Join background writeback flusher thread cleanly.
@@ -886,7 +1115,7 @@ pub const Host = struct {
                     }
                 }
             }
-            self.fs.flush(true) catch |err| recordErr(&first_err, err);
+            btrfs.write.flushWithTrigger(self.fs, true, .unmount) catch |err| recordErr(&first_err, err);
             if (self.fs.lastWriteError()) |we| recordErr(&first_err, we);
             if (self.discard_on_unmount) {
                 _ = self.fs.discard() catch |err| recordErr(&first_err, err);
@@ -895,9 +1124,13 @@ pub const Host = struct {
 
         // 5. Remove mount point and free WinFsp object.
         if (self.fs_ptr) |fp| {
-            self.api.fs_remove_mount_point(fp);
-            fp.user_context = null;
-            self.api.fs_delete(fp);
+            if (self.owns_custom_fs_struct) {
+                self.cleanupOwnedCustomFsStruct(fp);
+            } else {
+                self.api.fs_remove_mount_point(fp);
+                fp.user_context = null;
+                self.api.fs_delete(fp);
+            }
             self.fs_ptr = null;
         }
         self.stop_err = first_err;
@@ -909,6 +1142,7 @@ pub const Host = struct {
     pub fn deinit(self: *Host) void {
         self.stop() catch {};
         const alloc = self.allocator;
+        self.case_cache.deinit();
         {
             self.handle_lock.lockExclusive();
             defer self.handle_lock.unlockExclusive();
@@ -918,11 +1152,16 @@ pub const Host = struct {
                 alloc.destroy(node_ptr.*);
             }
             self.handles.deinit(alloc);
+            self.handles_by_id.deinit(alloc);
             var iit = self.inodes.valueIterator();
             while (iit.next()) |st_ptr| {
                 alloc.destroy(st_ptr.*);
             }
             self.inodes.deinit(alloc);
+        }
+        if (self.custom_mount_point_buf) |mpb| {
+            alloc.free(mpb);
+            self.custom_mount_point_buf = null;
         }
         _ = CloseHandle(self.stopped_event);
         alloc.free(self.default_sd);
@@ -948,6 +1187,7 @@ pub const Host = struct {
             self.handle_lock.lockExclusive();
             defer self.handle_lock.unlockExclusive();
             try self.handles.ensureUnusedCapacity(self.allocator, 1);
+            try self.handles_by_id.ensureUnusedCapacity(self.allocator, 1);
             try self.inodes.ensureUnusedCapacity(self.allocator, 1);
         }
 
@@ -986,7 +1226,9 @@ pub const Host = struct {
             st.xattr_meta_packed.store(xattr_meta.pack(), .release);
             break :blk st;
         } else blk: {
+            const fcb_id = self.next_handle_id.fetchAdd(1, .monotonic);
             prep.spare_inode.* = .{
+                .fcb_id = fcb_id,
                 .subvol_id = subvol_id,
                 .ino = ino,
                 .open_count = 1,
@@ -998,7 +1240,9 @@ pub const Host = struct {
             break :blk prep.spare_inode;
         };
 
+        const handle_id = self.next_handle_id.fetchAdd(1, .monotonic);
         prep.node.* = .{
+            .id = handle_id,
             .inode = inode_st,
             .deleted = false,
             .path = prep.path_dup,
@@ -1011,6 +1255,8 @@ pub const Host = struct {
             .granted_access = granted_access,
         };
         self.handles.putAssumeCapacity(prep.node, {});
+        self.handles_by_id.putAssumeCapacity(handle_id, prep.node);
+        self.metrics.setOpenHandleCount(self.handles.count());
         prep.committed = true;
         return prep.node;
     }
@@ -1033,20 +1279,22 @@ pub const Host = struct {
         return self.commitPreparedOpen(&prep, subvol_id, ino, is_dir, is_symlink, is_dir_symlink, is_stub, .{}, granted_access);
     }
 
-    /// Writes `FullContext { user_context, user_context2 }` into WinFsp's `PFileContext` out-parameter
-    /// (`UmFileContextIsFullContext = 1`): main streams share `*InodeState` in `user_context` for full
-    /// Cache Manager FCB sharing, while ADS streams isolate their stream cache using `*FileNode`.
+    /// Writes `FullContext { user_context, user_context2 }` using process-restart-stable opaque integer IDs:
+    /// - `user_context` holds shared `InodeState.fcb_id` (main streams share Cache Manager FCB across opens!).
+    /// - `user_context2` holds unique `FileNode.id` (survives Plan D cross-process live upgrade intact!).
     inline fn writeFullContext(p_file_ctx: *?*anyopaque, node: *FileNode) void {
         const fc: *abi.FullContext = @ptrCast(@alignCast(p_file_ctx));
-        fc.user_context = if (node.stream_name.len == 0) @intFromPtr(node.inode) else @intFromPtr(node);
-        fc.user_context2 = @intFromPtr(node);
+        fc.user_context = if (node.stream_name.len == 0) node.inode.fcb_id else node.id;
+        fc.user_context2 = node.id;
     }
 
-    inline fn nodeFromCtx(ctx: ?*anyopaque) ?*FileNode {
+    fn nodeFromCtx(self: *Host, ctx: ?*anyopaque) ?*FileNode {
         const p = ctx orelse return null;
         const fc: *const abi.FullContext = @ptrCast(@alignCast(p));
         if (fc.user_context2 == 0) return null;
-        return @ptrFromInt(fc.user_context2);
+        self.handle_lock.lockShared();
+        defer self.handle_lock.unlockShared();
+        return self.handles_by_id.get(fc.user_context2);
     }
 
     fn markNodeDeleted(self: *Host, node: *FileNode) void {
@@ -1084,7 +1332,7 @@ pub const Host = struct {
     }
 
     fn releaseFileNode(self: *Host, ctx: ?*anyopaque) void {
-        const node = nodeFromCtx(ctx) orelse return;
+        const node = self.nodeFromCtx(ctx) orelse return;
         var should_purge_orphan = false;
         var purge_sv: u64 = 0;
         var purge_ino: u64 = 0;
@@ -1093,6 +1341,8 @@ pub const Host = struct {
             self.handle_lock.lockExclusive();
             defer self.handle_lock.unlockExclusive();
             _ = self.handles.remove(node);
+            _ = self.handles_by_id.remove(node.id);
+            self.metrics.setOpenHandleCount(self.handles.count());
             const st = node.inode;
             if (st.open_count > 1) {
                 st.open_count -= 1;
@@ -1185,11 +1435,51 @@ pub const Host = struct {
         return copySDBytes(acl, sd_buf, p_sd_size);
     }
 
-    /// Resolves a Windows path honoring `-case-sensitive` (or cached O(1) case-insensitive when off).
+    fn dirCaseHookLookup(
+        self: *Host,
+        out_alloc: std.mem.Allocator,
+        fs: *btrfs.FS,
+        subvol_id: u64,
+        dir_ino: u64,
+        stamp: btrfs.fs.DirStamp,
+        requested_name: []const u8,
+    ) anyerror!?[]u8 {
+        const ScanCtx = struct {
+            fs: *btrfs.FS,
+            subvol_id: u64,
+            dir_ino: u64,
+            fn scan(ctx: @This(), a: std.mem.Allocator) anyerror![][]u8 {
+                const entries = try ctx.fs.readDirByInoLocked(a, ctx.subvol_id, ctx.dir_ino);
+                defer btrfs.freeDirEntries(a, entries);
+                var names = try a.alloc([]u8, entries.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (0..filled) |i| a.free(names[i]);
+                    a.free(names);
+                }
+                for (entries, 0..) |e, i| {
+                    names[i] = try a.dupe(u8, e.name);
+                    filled += 1;
+                }
+                return names;
+            }
+        };
+        return self.case_cache.lookupOrLoad(
+            out_alloc,
+            subvol_id,
+            dir_ino,
+            stamp,
+            requested_name,
+            ScanCtx{ .fs = fs, .subvol_id = subvol_id, .dir_ino = dir_ino },
+            ScanCtx.scan,
+        );
+    }
+
+    /// Resolves a Windows path honoring `-case-sensitive` (or bounded LRU `DirCaseCache` when off).
     fn resolveCaseInsensitive(self: *Host, allocator: std.mem.Allocator, raw_win_path: []const u8) !btrfs.fs.ResolvedCI {
         const p = try abi.winPathToBtrfs(allocator, raw_win_path);
         defer allocator.free(p);
-        return self.fs.resolvePathWithCase(allocator, p, self.case_sensitive);
+        return self.fs.resolvePathWithCaseHook(allocator, p, self.case_sensitive, !self.case_sensitive, self, dirCaseHookLookup);
     }
 
     fn resolveParentCaseInsensitive(self: *Host, allocator: std.mem.Allocator, raw_win_path: []const u8) ![]u8 {
@@ -1201,12 +1491,773 @@ pub const Host = struct {
         const dir = if (last_slash == 0) "/" else p[0..last_slash];
         const base = p[last_slash + 1 ..];
 
-        var resolved_dir = self.fs.resolvePathWithCase(allocator, dir, self.case_sensitive) catch |err| {
+        var resolved_dir = self.fs.resolvePathWithCaseHook(allocator, dir, self.case_sensitive, !self.case_sensitive, self, dirCaseHookLookup) catch |err| {
             if (err == btrfs.FsError.NotFound) return btrfs.fs.ResolveCIError.ParentPathNotFound;
             return err;
         };
         defer resolved_dir.deinit(allocator);
         return joinPosix(allocator, resolved_dir.path, base);
+    }
+
+    fn syncCaseCacheAdd(self: *Host, target_posix: []const u8) void {
+        if (self.case_sensitive) return;
+        const parent_p = dirNamePosix(target_posix);
+        const base = baseNameOf(target_posix);
+        const id = self.fs.getDirStampByPath(self.allocator, parent_p) catch return;
+        self.case_cache.onEntryAdded(id.subvol_id, id.dir_ino, id.stamp, base);
+    }
+
+    fn syncCaseCacheRemove(self: *Host, target_posix: []const u8) void {
+        if (self.case_sensitive) return;
+        const parent_p = dirNamePosix(target_posix);
+        const base = baseNameOf(target_posix);
+        const id = self.fs.getDirStampByPath(self.allocator, parent_p) catch return;
+        self.case_cache.onEntryRemoved(id.subvol_id, id.dir_ino, id.stamp, base);
+    }
+
+    fn syncCaseCacheRename(self: *Host, old_posix: []const u8, new_posix: []const u8) void {
+        if (self.case_sensitive) return;
+        const old_parent = dirNamePosix(old_posix);
+        const new_parent = dirNamePosix(new_posix);
+        if (std.mem.eql(u8, old_parent, new_parent)) {
+            const id = self.fs.getDirStampByPath(self.allocator, old_parent) catch return;
+            self.case_cache.onEntryRenamedSameDir(id.subvol_id, id.dir_ino, id.stamp, baseNameOf(old_posix), baseNameOf(new_posix));
+        } else {
+            self.syncCaseCacheRemove(old_posix);
+            self.syncCaseCacheAdd(new_posix);
+        }
+    }
+
+    // --- Plan D Zero-Downtime Cross-Process Live Upgrade Implementation ---
+
+    fn hasActiveDispatcher(self: *Host) bool {
+        if (self.fs_ptr == null) return false;
+        if (self.use_custom_dispatcher) {
+            if (self.custom_draining.load(.acquire)) return false;
+            self.custom_gate_lock.lockShared();
+            const is_go = (self.custom_gate_state == .go);
+            self.custom_gate_lock.unlockShared();
+            if (!is_go) return false;
+            for (0..self.custom_thread_count) |i| {
+                if (self.custom_thread_alive[i].load(.acquire)) return true;
+            }
+            return false;
+        }
+        return self.standard_dispatcher_active.load(.acquire);
+    }
+
+    /// Spawns all custom OVERLAPPED worker threads held behind a startup gate so that partial spawn
+    /// failures cleanly abort & join all already-spawned threads before returning (zero UAF!).
+    fn prepareCustomOverlappedThreads(self: *Host, thread_count_in: usize) !void {
+        const count = std.math.clamp(thread_count_in, 2, 16);
+        self.custom_draining.store(false, .release);
+        self.custom_gate_lock.lockExclusive();
+        self.custom_gate_state = .waiting;
+        self.custom_gate_lock.unlockExclusive();
+        self.custom_thread_count = 0;
+
+        var spawned: usize = 0;
+        errdefer {
+            self.custom_gate_lock.lockExclusive();
+            self.custom_gate_state = .abort;
+            self.custom_gate_cond.broadcast();
+            self.custom_gate_lock.unlockExclusive();
+            for (0..spawned) |j| {
+                if (self.custom_threads[j]) |th| {
+                    th.join();
+                    self.custom_threads[j] = null;
+                }
+                self.custom_thread_alive[j].store(false, .release);
+            }
+            self.custom_thread_count = 0;
+        }
+
+        for (0..count) |i| {
+            self.custom_thread_alive[i].store(true, .release);
+            self.custom_threads[i] = try std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, customOverlappedDispatcherLoop, .{ self, i });
+            spawned += 1;
+        }
+        self.custom_thread_count = spawned;
+    }
+
+    pub fn releaseCustomOverlappedGate(self: *Host) void {
+        self.custom_gate_lock.lockExclusive();
+        self.custom_gate_state = .go;
+        self.custom_gate_cond.broadcast();
+        self.custom_gate_lock.unlockExclusive();
+        if (self.writeback and !self.fs.async_writeback_enabled and self.flusher_thread == null and !self.stopping.load(.acquire)) {
+            self.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{self}) catch null;
+        }
+    }
+
+    /// Aborts a staged standby takeover BEFORE the gate was released (e.g., if sending `OK` over the
+    /// takeover pipe failed): joins all paused worker threads, closes duplicated kernel handles without
+    /// calling FspFsctlStop0/Stop, and marks `handed_off` so `deinit` won't disturb the live volume!
+    pub fn abortTakeoverBeforeRelease(self: *Host) void {
+        self.custom_gate_lock.lockExclusive();
+        self.custom_gate_state = .abort;
+        self.custom_gate_cond.broadcast();
+        self.custom_gate_lock.unlockExclusive();
+        for (0..self.custom_thread_count) |i| {
+            if (self.custom_threads[i]) |th| {
+                th.join();
+                self.custom_threads[i] = null;
+            }
+            self.custom_thread_alive[i].store(false, .release);
+        }
+        self.custom_thread_count = 0;
+        // Detach without calling FspFsctlStop0/Stop or MountRemove (closes ONLY our duplicated local handles).
+        self.completeHandoffAndDetach();
+    }
+
+    fn startCustomOverlappedThreads(self: *Host, thread_count_in: usize) !void {
+        try self.prepareCustomOverlappedThreads(thread_count_in);
+        self.releaseCustomOverlappedGate();
+    }
+
+    fn customOverlappedDispatcherLoop(self: *Host, thread_idx: usize) void {
+        defer self.custom_thread_alive[thread_idx].store(false, .release);
+
+        // Wait on startup gate until all sibling threads have spawned (or abort cleanly on spawn/ACK failure).
+        {
+            self.custom_gate_lock.lockExclusive();
+            defer self.custom_gate_lock.unlockExclusive();
+            while (self.custom_gate_state == .waiting) {
+                _ = self.custom_gate_cond.timedWaitMs(&self.custom_gate_lock, 50);
+            }
+            if (self.custom_gate_state == .abort) return;
+        }
+
+        const fp = self.fs_ptr orelse return;
+        const vol_handle_raw = fp.volume_handle orelse return;
+        const vol_handle: HANDLE = @ptrCast(vol_handle_raw);
+        const ioctl_code = self.api.transact_control_code;
+
+        const req_buf = self.allocator.alignedAlloc(u8, .@"16", abi.transact_req_size_max) catch return;
+        defer self.allocator.free(req_buf);
+        const rsp_buf = self.allocator.alignedAlloc(u8, .@"16", abi.transact_rsp_size_max) catch return;
+        defer self.allocator.free(rsp_buf);
+        @memset(req_buf, 0);
+        @memset(rsp_buf, 0);
+
+        const io_event = CreateEventW(null, 1, 0, null) orelse return;
+        defer _ = CloseHandle(io_event);
+
+        const op_enter_ptr = fp.enter_operation orelse return;
+        const op_leave_ptr = fp.leave_operation orelse return;
+        const op_enter: FnFsOp = @ptrCast(@alignCast(op_enter_ptr));
+        const op_leave: FnFsOp = @ptrCast(@alignCast(op_leave_ptr));
+
+        const req_hdr: *abi.FspTransactReqHeader = @ptrCast(@alignCast(req_buf.ptr));
+        const rsp_hdr: *abi.FspTransactRspHeader = @ptrCast(@alignCast(rsp_buf.ptr));
+        var has_pending_rsp = false;
+        var unexpected_exit = false;
+
+        while (true) {
+            if (self.custom_draining.load(.acquire)) {
+                if (has_pending_rsp) {
+                    sendResponseOnly(vol_handle, ioctl_code, rsp_buf.ptr, rsp_hdr.size, io_event);
+                    has_pending_rsp = false;
+                }
+                break;
+            }
+
+            var req_bytes: u32 = 0;
+            var cancelled_by_drain = false;
+            if (!self.transactOnce(
+                vol_handle,
+                ioctl_code,
+                if (has_pending_rsp) rsp_buf.ptr else null,
+                if (has_pending_rsp) rsp_hdr.size else 0,
+                req_buf.ptr,
+                abi.transact_req_size_max,
+                io_event,
+                &req_bytes,
+                &cancelled_by_drain,
+            )) {
+                if (!cancelled_by_drain and !self.custom_draining.load(.acquire)) {
+                    unexpected_exit = true;
+                }
+                break;
+            }
+
+            has_pending_rsp = false;
+            @memset(rsp_buf[0..abi.transact_rsp_header_size], 0);
+            if (req_bytes == 0) continue;
+
+            const kind = req_hdr.kind;
+            rsp_hdr.size = abi.transact_rsp_header_size;
+            rsp_hdr.kind = kind;
+            rsp_hdr.hint = req_hdr.hint;
+
+            if (kind < abi.fsp_fsctl_transact_kind_count and fp.operations[kind] != null) {
+                const enter_st = op_enter(fp, req_buf.ptr, rsp_buf.ptr);
+                rsp_hdr.io_status_status = enter_st;
+                if (@as(i32, @bitCast(enter_st)) >= 0) {
+                    const op_fn: FnFsOp = @ptrCast(@alignCast(fp.operations[kind].?));
+                    rsp_hdr.io_status_status = op_fn(fp, req_buf.ptr, rsp_buf.ptr);
+                    _ = op_leave(fp, req_buf.ptr, rsp_buf.ptr);
+                }
+            } else {
+                rsp_hdr.io_status_status = abi.status_invalid_device_request;
+            }
+
+            const aligned_size: u32 = (@as(u32, rsp_hdr.size) + 7) & ~@as(u32, 7);
+            if (aligned_size > abi.transact_rsp_size_max) {
+                @memset(rsp_buf[0..abi.transact_rsp_header_size], 0);
+                rsp_hdr.size = abi.transact_rsp_header_size;
+                rsp_hdr.kind = kind;
+                rsp_hdr.hint = req_hdr.hint;
+                rsp_hdr.io_status_status = abi.status_invalid_device_request;
+                has_pending_rsp = true;
+            } else if (rsp_hdr.io_status_status == abi.status_pending) {
+                @memset(rsp_buf[0..abi.transact_rsp_header_size], 0);
+                has_pending_rsp = false;
+            } else {
+                if (aligned_size > rsp_hdr.size) {
+                    @memset(rsp_buf[rsp_hdr.size..aligned_size], 0);
+                }
+                rsp_hdr.size = @intCast(aligned_size);
+                has_pending_rsp = true;
+            }
+        }
+
+        if (unexpected_exit and !self.custom_draining.load(.acquire) and !self.handed_off.load(.acquire)) {
+            self.stopping.store(true, .release);
+            _ = SetEvent(self.stopped_event);
+        }
+    }
+
+    fn transactOnce(
+        self: *Host,
+        vol_handle: HANDLE,
+        ioctl_code: u32,
+        rsp_ptr: ?*const anyopaque,
+        rsp_size: u32,
+        req_ptr: *anyopaque,
+        req_cap: u32,
+        io_event: HANDLE,
+        out_req_bytes: *u32,
+        out_cancelled_by_drain: *bool,
+    ) bool {
+        out_req_bytes.* = 0;
+        out_cancelled_by_drain.* = false;
+        _ = ResetEvent(io_event);
+        var ov: WinOverlapped = .{ .h_event = io_event };
+        var transferred: DWORD = 0;
+
+        if (DeviceIoControl(vol_handle, ioctl_code, rsp_ptr, rsp_size, req_ptr, req_cap, &transferred, &ov) != 0) {
+            out_req_bytes.* = transferred;
+            return true;
+        }
+        var err = GetLastError();
+        if (err == ERROR_IO_PENDING) {
+            if (GetOverlappedResult(vol_handle, &ov, &transferred, 1) != 0) {
+                out_req_bytes.* = transferred;
+                return true;
+            }
+            err = GetLastError();
+        }
+        out_cancelled_by_drain.* = self.custom_draining.load(.acquire) and err == ERROR_OPERATION_ABORTED;
+        return false;
+    }
+
+    fn sendResponseOnly(vol_handle: HANDLE, ioctl_code: u32, rsp_ptr: *const anyopaque, rsp_size: u32, io_event: HANDLE) void {
+        _ = ResetEvent(io_event);
+        var ov: WinOverlapped = .{ .h_event = io_event };
+        var transferred: DWORD = 0;
+        if (DeviceIoControl(vol_handle, ioctl_code, rsp_ptr, rsp_size, null, 0, &transferred, &ov) == 0) {
+            if (GetLastError() == ERROR_IO_PENDING) {
+                _ = GetOverlappedResult(vol_handle, &ov, &transferred, 1);
+            }
+        }
+    }
+
+    fn fireDrainWakeupProbes(self: *Host, count: usize) void {
+        if (count == 0) return;
+        const vol_name = self.kernelVolumeNameAlloc(self.allocator) catch return;
+        defer self.allocator.free(vol_name);
+
+        const base_prefix = if (vol_name.len > 0)
+            std.fmt.allocPrint(self.allocator, "\\\\?\\GLOBALROOT{s}", .{vol_name}) catch return
+        else if (self.mount_point_req.len >= 2 and self.mount_point_req[1] == ':')
+            std.fmt.allocPrint(self.allocator, "\\\\?\\{s}", .{self.mount_point_req[0..2]}) catch return
+        else
+            return;
+        defer self.allocator.free(base_prefix);
+
+        const ProbeWorker = struct {
+            wpath: [:0]u16,
+            alloc: std.mem.Allocator,
+            fn run(ctx: @This()) void {
+                defer ctx.alloc.free(ctx.wpath);
+                _ = GetFileAttributesW(ctx.wpath.ptr);
+            }
+        };
+
+        for (0..count) |_| {
+            const seq = self.drain_probe_seq.fetchAdd(1, .monotonic) + 1;
+            const p = std.fmt.allocPrint(self.allocator, "{s}\\__btrfs_win_drain_{d}", .{ base_prefix, seq }) catch continue;
+            defer self.allocator.free(p);
+            const wp = std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, p) catch continue;
+            if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, ProbeWorker.run, .{ProbeWorker{ .wpath = wp, .alloc = self.allocator }})) |th| {
+                th.detach();
+            } else |_| {
+                self.allocator.free(wp);
+            }
+        }
+    }
+
+    fn drainAndJoinCustomThreads(self: *Host, for_unmount: bool) void {
+        if (self.custom_thread_count == 0) return;
+        self.custom_draining.store(true, .release);
+
+        if (for_unmount) {
+            if (self.fs_ptr) |fp| {
+                if (fp.volume_handle) |vh| {
+                    if (self.api.fsctl_stop0) |stop0| {
+                        _ = stop0(@ptrCast(vh));
+                    }
+                }
+            }
+        } else {
+            // Live handoff drain WITHOUT FspFsctlStop0/Stop: wake idle threads blocked inside FSP_IOCTL_TRANSACT
+            // by posting lightweight non-cached lookup probes; each thread replies via sendResponseOnly and exits
+            // cleanly while real client IRPs stay safely queued inside WinFsp's kernel FspIoq!
+            const t0 = btrfs_metrics.monotonicNs();
+            while (true) {
+                var alive: usize = 0;
+                for (0..self.custom_thread_count) |i| {
+                    if (self.custom_thread_alive[i].load(.acquire)) alive += 1;
+                }
+                if (alive == 0) break;
+                self.fireDrainWakeupProbes(alive);
+                const elapsed_ms = btrfs_metrics.elapsedNs(t0) / 1_000_000;
+                Sleep(if (elapsed_ms < 50) 2 else 10);
+            }
+        }
+
+        for (0..self.custom_thread_count) |i| {
+            if (self.custom_threads[i]) |th| {
+                th.join();
+                self.custom_threads[i] = null;
+            }
+        }
+        self.custom_thread_count = 0;
+    }
+
+    fn stopCustomDispatcherForUnmount(self: *Host, fp: *abi.FileSystem) void {
+        self.drainAndJoinCustomThreads(true);
+        if (fp.volume_handle) |vh| {
+            if (self.api.fsctl_stop) |stop_fn| {
+                _ = stop_fn(@ptrCast(vh));
+            }
+        }
+    }
+
+    fn cleanupOwnedCustomFsStruct(self: *Host, fp: *abi.FileSystem) void {
+        if (self.api.mount_remove) |rm_fn| {
+            if (fp.mount_point != null) {
+                var desc: abi.FspMountDesc = .{
+                    .volume_handle = fp.volume_handle,
+                    .volume_name = @ptrCast(&fp.volume_name),
+                    .mount_point = fp.mount_point,
+                    .mount_handle = fp.mount_handle,
+                };
+                _ = rm_fn(&desc);
+            }
+        }
+        if (fp.volume_handle) |vh| {
+            const h: HANDLE = @ptrCast(vh);
+            if (h != INVALID_HANDLE_VALUE) _ = CloseHandle(h);
+        }
+        fp.user_context = null;
+        self.allocator.destroy(fp);
+        if (self.custom_mount_point_buf) |mpb| {
+            self.allocator.free(mpb);
+            self.custom_mount_point_buf = null;
+        }
+    }
+
+    /// Exports a point-in-time snapshot of all open WinFsp handles for Plan D cross-process handoff.
+    pub fn exportOpenHandlesAlloc(self: *Host, allocator: std.mem.Allocator) !struct {
+        handles: []live_upgrade.OpenHandleState,
+        next_handle_id: u64,
+    } {
+        self.handle_lock.lockShared();
+        defer self.handle_lock.unlockShared();
+
+        const list = try allocator.alloc(live_upgrade.OpenHandleState, self.handles.count());
+        var filled: usize = 0;
+        errdefer {
+            for (0..filled) |i| {
+                allocator.free(list[i].path);
+                allocator.free(list[i].name);
+                if (list[i].stream_name) |sn| allocator.free(sn);
+                if (list[i].stream_xattr_key) |sk| allocator.free(sk);
+            }
+            allocator.free(list);
+        }
+
+        var it = self.handles.keyIterator();
+        while (it.next()) |node_ptr| {
+            const node = node_ptr.*;
+            node.lock.lockShared();
+            const p_dup = try allocator.dupe(u8, node.path);
+            node.lock.unlockShared();
+            errdefer allocator.free(p_dup);
+            const n_dup = try allocator.dupe(u8, baseNameOf(p_dup));
+            errdefer allocator.free(n_dup);
+            const sn_dup: ?[]u8 = if (node.stream_name.len > 0) try allocator.dupe(u8, node.stream_name) else null;
+            errdefer if (sn_dup) |s| allocator.free(s);
+            const sk_dup: ?[]u8 = if (node.stream_name.len > 0) try adsXattrKeyAlloc(allocator, node.stream_name) else null;
+            errdefer if (sk_dup) |s| allocator.free(s);
+
+            list[filled] = .{
+                .id = node.id,
+                .fcb_id = node.inode.fcb_id,
+                .path = p_dup,
+                .name = n_dup,
+                .subvol_id = node.subvol_id,
+                .ino = node.ino,
+                .is_dir = node.is_dir,
+                .is_symlink = node.isSymlink(),
+                .is_dir_symlink = node.isDirSymlink(),
+                .is_empty_subvol_stub = node.is_empty_subvol_stub,
+                .stream_name = sn_dup,
+                .stream_xattr_key = sk_dup,
+                .granted_access = node.granted_access,
+                .delete_pending = node.delete_pending.load(.acquire),
+                .is_orphaned = node.isOrphan(),
+                .ref_count = node.inode.open_count,
+            };
+            filled += 1;
+        }
+        return .{
+            .handles = list,
+            .next_handle_id = self.next_handle_id.load(.acquire),
+        };
+    }
+
+    pub fn freeExportedHandles(allocator: std.mem.Allocator, handles: []const live_upgrade.OpenHandleState) void {
+        for (handles) |h| {
+            allocator.free(h.path);
+            allocator.free(h.name);
+            if (h.stream_name) |sn| allocator.free(sn);
+            if (h.stream_xattr_key) |sk| allocator.free(sk);
+        }
+        allocator.free(handles);
+    }
+
+    pub fn importOpenHandles(self: *Host, records: []const live_upgrade.OpenHandleState, next_id_in: u64) !void {
+        self.handle_lock.lockExclusive();
+        defer self.handle_lock.unlockExclusive();
+
+        try self.handles.ensureTotalCapacity(self.allocator, @intCast(records.len));
+        try self.handles_by_id.ensureTotalCapacity(self.allocator, @intCast(records.len));
+        try self.inodes.ensureTotalCapacity(self.allocator, @intCast(records.len));
+
+        var max_id: u64 = next_id_in;
+        for (records) |r| {
+            const key: NodeKey = .{ .subvol_id = r.subvol_id, .ino = r.ino };
+            const gop = self.inodes.getOrPutAssumeCapacity(key);
+            const st: *InodeState = if (gop.found_existing) blk: {
+                const existing = gop.value_ptr.*;
+                existing.open_count += 1;
+                if (r.is_orphaned) existing.is_orphan.store(true, .release);
+                break :blk existing;
+            } else blk: {
+                const fresh = try self.allocator.create(InodeState);
+                fresh.* = .{
+                    .fcb_id = if (r.fcb_id != 0) r.fcb_id else r.id,
+                    .subvol_id = r.subvol_id,
+                    .ino = r.ino,
+                    .open_count = 1,
+                    .is_orphan = .init(r.is_orphaned),
+                    .is_symlink = .init(r.is_symlink),
+                    .is_dir_symlink = .init(r.is_dir_symlink),
+                    .xattr_meta_packed = .init(0),
+                };
+                gop.value_ptr.* = fresh;
+                break :blk fresh;
+            };
+
+            const path_dup = try self.allocator.dupe(u8, r.path);
+            errdefer self.allocator.free(path_dup);
+            const stream_dup: []u8 = if (r.stream_name) |sn|
+                (if (sn.len > 0) try self.allocator.dupe(u8, sn) else &.{})
+            else
+                &.{};
+            errdefer if (stream_dup.len > 0) self.allocator.free(stream_dup);
+
+            const node = try self.allocator.create(FileNode);
+            node.* = .{
+                .id = r.id,
+                .inode = st,
+                .deleted = r.is_orphaned,
+                .delete_pending = .init(r.delete_pending),
+                .path = path_dup,
+                .stream_name = stream_dup,
+                .subvol_id = r.subvol_id,
+                .ino = r.ino,
+                .is_dir = r.is_dir,
+                .is_empty_subvol_stub = r.is_empty_subvol_stub,
+                .is_hidden = .init(isHiddenName(path_dup)),
+                .granted_access = r.granted_access,
+            };
+            self.handles.putAssumeCapacity(node, {});
+            self.handles_by_id.putAssumeCapacity(r.id, node);
+            if (r.id >= max_id) max_id = r.id + 1;
+            if (st.fcb_id >= max_id) max_id = st.fcb_id + 1;
+        }
+        self.next_handle_id.store(max_id, .release);
+        self.metrics.setOpenHandleCount(self.handles.count());
+    }
+
+    /// Duplicates VolumeHandle and MountHandle (preserving low service-context bit 0 on MountHandle!) into `target_pid`.
+    pub fn duplicateKernelHandlesToProcess(self: *Host, target_pid: u32) WinFspError!struct {
+        volume_handle: i64,
+        mount_handle: i64,
+    } {
+        if (!self.use_custom_dispatcher or self.fs_ptr == null) return WinFspError.LiveUpgradeNotActive;
+        const fp = self.fs_ptr.?;
+        const h_target = OpenProcess(PROCESS_DUP_HANDLE, 0, target_pid) orelse return WinFspError.HandleDuplicateFailed;
+        defer _ = CloseHandle(h_target);
+
+        const self_proc = GetCurrentProcess();
+        const vh_raw = fp.volume_handle orelse return WinFspError.HandleDuplicateFailed;
+        var dup_vol: HANDLE = INVALID_HANDLE_VALUE;
+        if (DuplicateHandle(self_proc, @ptrCast(vh_raw), h_target, &dup_vol, 0, 0, DUPLICATE_SAME_ACCESS) == 0) {
+            return WinFspError.HandleDuplicateFailed;
+        }
+
+        var dup_mount_i64: i64 = 0;
+        if (fp.mount_handle) |mh_raw| {
+            const mh_u: usize = @intFromPtr(mh_raw);
+            const tag: usize = mh_u & 1;
+            const clean_u: usize = mh_u & ~@as(usize, 1);
+            if (clean_u != 0 and clean_u != std.math.maxInt(usize)) {
+                var dup_mh: HANDLE = INVALID_HANDLE_VALUE;
+                if (DuplicateHandle(self_proc, @ptrFromInt(clean_u), h_target, &dup_mh, 0, 0, DUPLICATE_SAME_ACCESS) == 0) {
+                    return WinFspError.HandleDuplicateFailed;
+                }
+                dup_mount_i64 = @intCast(@as(isize, @bitCast(@intFromPtr(dup_mh) | tag)));
+            }
+        }
+        return .{
+            .volume_handle = @intCast(@as(isize, @bitCast(@intFromPtr(dup_vol)))),
+            .mount_handle = dup_mount_i64,
+        };
+    }
+
+    /// Drains all custom OVERLAPPED transact threads WITHOUT calling FspFsctlStop0/Stop so client IRPs queue safely.
+    pub fn drainForLiveHandoff(self: *Host) WinFspError!void {
+        if (!self.use_custom_dispatcher) return WinFspError.LiveUpgradeNotActive;
+        if (self.flusher_thread) |th| {
+            self.stopping.store(true, .release);
+            th.join();
+            self.flusher_thread = null;
+        }
+        self.drainAndJoinCustomThreads(false);
+    }
+
+    /// Rolls back a failed handoff: rebinds reopened FS/Device, clears caches, and resumes OVERLAPPED transact threads.
+    pub fn resumeAfterHandoffRollback(self: *Host, reopened_fs: *btrfs.FS, reopened_dev: blockdev.Device) !void {
+        if (!self.use_custom_dispatcher) return WinFspError.LiveUpgradeNotActive;
+        self.fs = reopened_fs;
+        self.dev = reopened_dev;
+        self.stopping.store(false, .release);
+        self.case_cache.clear();
+        {
+            self.handle_lock.lockShared();
+            defer self.handle_lock.unlockShared();
+            var it = self.handles.keyIterator();
+            while (it.next()) |node_ptr| {
+                const node = node_ptr.*;
+                node.lock.lockExclusive();
+                if (node.dir_snap) |*snap| {
+                    snap.deinit(self.allocator);
+                    node.dir_snap = null;
+                }
+                node.lock.unlockExclusive();
+            }
+        }
+        try self.startCustomOverlappedThreads(defaultDispatcherThreadCount());
+        if (self.writeback and !self.fs.async_writeback_enabled) {
+            self.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{self}) catch null;
+        }
+    }
+
+    /// Finalizes a confirmed handoff: closes ONLY this process's local copies of VolumeHandle & MountHandle
+    /// (refcount 2 -> 1, kernel volume stays alive in standby!) WITHOUT calling FspFsctlStop0/Stop/MountRemove.
+    pub fn completeHandoffAndDetach(self: *Host) void {
+        if (self.handed_off.swap(true, .acq_rel)) return;
+        self.stopping.store(true, .release);
+        self.cleanup_started.store(true, .release);
+        self.case_cache.clear();
+
+        if (self.fs_ptr) |fp| {
+            const vh = fp.volume_handle;
+            const mh = fp.mount_handle;
+            fp.volume_handle = null;
+            fp.mount_handle = null;
+            fp.user_context = null;
+
+            if (vh) |v| {
+                const h: HANDLE = @ptrCast(v);
+                if (h != INVALID_HANDLE_VALUE) _ = CloseHandle(h);
+            }
+            if (mh) |m| {
+                const raw_u: usize = @intFromPtr(m) & ~@as(usize, 1);
+                if (raw_u != 0 and raw_u != std.math.maxInt(usize)) {
+                    _ = CloseHandle(@ptrFromInt(raw_u));
+                }
+            }
+            if (self.owns_custom_fs_struct) {
+                self.allocator.destroy(fp);
+            }
+            self.fs_ptr = null;
+        }
+        self.stopped.store(true, .release);
+        _ = SetEvent(self.stopped_event);
+    }
+
+    /// Standby takeover entry point: attaches to an already-mounted WinFsp kernel volume using duplicated
+    /// VolumeHandle + MountHandle and serialized handles, starting OVERLAPPED transact threads immediately!
+    pub fn attachForLiveTakeover(
+        allocator: std.mem.Allocator,
+        fs: *btrfs.FS,
+        dev: blockdev.Device,
+        payload: live_upgrade.LiveUpgradeHandoffPayload,
+        out_import_ms: *f64,
+        out_start_threads_ms: *f64,
+    ) !*Host {
+        out_import_ms.* = 0;
+        out_start_threads_ms.* = 0;
+        if (payload.protocol_version != live_upgrade.current_protocol_version) return WinFspError.LiveUpgradeUnsupported;
+
+        const api = try loadWinFspApi(allocator);
+        if (!api.live_upgrade_supported) return WinFspError.LiveUpgradeUnsupported;
+
+        const sd_bytes = try buildDefaultSD(allocator);
+        errdefer allocator.free(sd_bytes);
+
+        const cfg = payload.config;
+        const tuning = cfg.resolveTuning();
+        const sb = fs.superblock();
+        const read_only = cfg.read_only or dev.readOnly() or fs.isReadOnly();
+        const sync_mode = cfg.sync_mode;
+        const writeback = !read_only and !sync_mode;
+        fs.setWriteback(writeback);
+        if (cfg.compression != btrfs.constants.compress_none) {
+            fs.setDefaultCompress(cfg.compression);
+        }
+
+        const raw_label = if (payload.volume_label.len > 0)
+            payload.volume_label
+        else if (cfg.volume_name.len > 0)
+            cfg.volume_name
+        else if (sb.labelSlice().len > 0)
+            sb.labelSlice()
+        else
+            "Btrfs";
+        const vol_label = try allocator.dupe(u8, raw_label);
+        errdefer allocator.free(vol_label);
+
+        const norm_unc = if (cfg.unc_prefix.len > 0)
+            abi.normalizeUncPrefix(allocator, cfg.unc_prefix) catch try allocator.alloc(u8, 0)
+        else
+            try allocator.alloc(u8, 0);
+        errdefer allocator.free(norm_unc);
+
+        const mp_req = try allocator.dupe(u8, payload.mount_point);
+        errdefer allocator.free(mp_req);
+
+        const ev = CreateEventW(null, 1, 0, null) orelse return WinFspError.EventCreationFailed;
+        errdefer _ = CloseHandle(ev);
+
+        const fs_struct = try allocator.create(abi.FileSystem);
+        errdefer allocator.destroy(fs_struct);
+        fs_struct.* = .{};
+
+        var mp_w: ?[:0]u16 = null;
+        errdefer if (mp_w) |m| allocator.free(m);
+        if (payload.mount_point.len > 0) {
+            mp_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, payload.mount_point) catch return WinFspError.InvalidPath;
+        }
+
+        const host = try allocator.create(Host);
+        errdefer allocator.destroy(host);
+
+        const eff_timeout: u32 = tuning.file_info_timeout_ms orelse
+            (if (!read_only and sync_mode) @as(u32, 1000) else INFINITE);
+
+        host.* = .{
+            .allocator = allocator,
+            .api = api,
+            .fs = fs,
+            .dev = dev,
+            .read_only = read_only,
+            .writeback = writeback,
+            .sync_mode = sync_mode,
+            .discard_on_unmount = cfg.discard and !read_only,
+            .hide_dot_files = cfg.hide_dot_files,
+            .case_sensitive = cfg.case_sensitive,
+            .enable_streams = cfg.enable_streams,
+            .enable_acl = cfg.enable_acl,
+            .flush_interval_ms = if (tuning.flush_interval_ms == 0) 5000 else tuning.flush_interval_ms,
+            .sector_size = sb.sectorsize,
+            .vol_label = vol_label,
+            .unc_prefix = norm_unc,
+            .mount_point_req = mp_req,
+            .default_sd = sd_bytes,
+            .fs_ptr = fs_struct,
+            .iface = makeInterface(cfg.enable_streams),
+            .case_cache_max_dirs = tuning.dir_case_cache_max_dirs,
+            .case_cache_max_entries = tuning.dir_case_cache_max_entries,
+            .effective_file_info_timeout_ms = eff_timeout,
+            .use_custom_dispatcher = true,
+            .owns_custom_fs_struct = true,
+            .custom_mount_point_buf = mp_w,
+            .stopped_event = ev,
+        };
+        host.case_cache = dir_case_cache.DirCaseCache.init(
+            allocator,
+            &host.metrics,
+            tuning.dir_case_cache_max_dirs,
+            tuning.dir_case_cache_max_entries,
+        );
+        errdefer host.case_cache.deinit();
+
+        // Populate 792-byte FSP_FILE_SYSTEM struct matching WinFsp 2.x ABI!
+        fs_struct.user_context = host;
+        fs_struct.volume_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.volume_handle)))));
+        _ = abi.copyUtf16Fixed(&fs_struct.volume_name, payload.volume_name);
+        fs_struct.operations = api.operations;
+        fs_struct.interface = &host.iface;
+        fs_struct.op_guard_strategy = abi.op_guard_strategy_fine;
+        fs_struct.op_guard_lock = null; // SRWLOCK_INIT == 0
+        fs_struct.enter_operation = api.op_enter;
+        fs_struct.leave_operation = api.op_leave;
+        fs_struct.debug_log = if (cfg.debug_log) 0xFFFFFFFF else 0;
+        fs_struct.um_file_context_is_user_context2 = 0;
+        fs_struct.um_file_context_is_full_context = 1; // Matches VolFlagUmFileContextIsFullContext!
+        fs_struct.um_flags = 1; // UmNoReparsePointsDirCheck = 1
+        if (mp_w) |m| fs_struct.mount_point = m.ptr;
+        if (payload.mount_handle != 0) {
+            fs_struct.mount_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.mount_handle)))));
+        }
+
+        const imp_t0 = btrfs_metrics.monotonicNs();
+        try host.importOpenHandles(payload.handles, payload.next_handle_id);
+        out_import_ms.* = btrfs_metrics.nsToMsF64(btrfs_metrics.elapsedNs(imp_t0));
+
+        const thr_t0 = btrfs_metrics.monotonicNs();
+        // Prepare all worker threads paused at the startup gate; caller releases gate ONLY after
+        // sending `OK` over the takeover pipe succeeds (eliminates dual-dispatcher split-brain!).
+        try host.prepareCustomOverlappedThreads(defaultDispatcherThreadCount());
+        out_start_threads_ms.* = btrfs_metrics.nsToMsF64(btrfs_metrics.elapsedNs(thr_t0));
+        return host;
     }
 };
 
@@ -1352,6 +2403,11 @@ fn cbGetSecurityByName(
     p_sec_desc_size: ?*usize,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.get_sec_by_name_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.get_sec_by_name_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     const raw = readWideStringAlloc(h.allocator, file_name_w) catch return abi.status_internal_error;
     defer h.allocator.free(raw);
 
@@ -1397,6 +2453,11 @@ fn cbOpen(
     open_file_info: ?*abi.OpenFileInfo,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.open_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.open_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     const raw = readWideStringAlloc(h.allocator, file_name_w) catch return abi.status_internal_error;
     defer h.allocator.free(raw);
 
@@ -1512,6 +2573,11 @@ fn cbCreateEx(
     open_file_info: ?*abi.OpenFileInfo,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.create_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.create_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
 
     // 1. Pre-validate optional extra buffer (either EA buffer OR ReparsePoint buffer!) BEFORE creating any inode.
@@ -1635,6 +2701,7 @@ fn cbCreateEx(
             granted_access,
         );
         Host.writeFullContext(p_file_ctx, node);
+        h.syncCaseCacheAdd(target_path);
         fillOpenFileInfoFromStat(h.allocator, open_file_info, target_path, created.stat, baseNameOf(target_path), h.sector_size, created.xattr_meta, h.hide_dot_files, is_dir);
         return abi.status_success;
     }
@@ -1661,6 +2728,7 @@ fn cbCreateEx(
         granted_access,
     );
     Host.writeFullContext(p_file_ctx, node);
+    h.syncCaseCacheAdd(target_path);
     fillOpenFileInfoFromStat(h.allocator, open_file_info, target_path, created.stat, baseNameOf(target_path), h.sector_size, created.xattr_meta, h.hide_dot_files, false);
     return abi.status_success;
 }
@@ -1688,7 +2756,7 @@ fn cbOverwriteEx(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.is_dir) return abi.status_file_is_a_directory;
 
     // 1. Validate replacement EA buffer BEFORE touching/truncating the existing file!
@@ -1754,8 +2822,13 @@ fn cbCleanup(
     flags: u32,
 ) callconv(.winapi) void {
     const h = lookupHost(fs_ptr) orelse return;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.cleanup_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.cleanup_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if ((flags & abi.fsp_cleanup_delete) != 0 and !h.read_only) {
-        const node = Host.nodeFromCtx(file_ctx) orelse return;
+        const node = h.nodeFromCtx(file_ctx) orelse return;
         if (node.deleted) return;
 
         // ADS named stream deletion: only removes user.ads.<stream>, never unlinks or orphans parent inode!
@@ -1810,6 +2883,7 @@ fn cbCleanup(
         const keep_orphan = !node.is_dir and (h.openCountForIno(node.subvol_id, node.ino) > 1);
         if (h.fs.unlinkPathKeepOrphanExpected(p, node.subvol_id, node.ino, keep_orphan)) |ur| {
             h.markNodeDeleted(node);
+            h.syncCaseCacheRemove(p);
             if (ur.became_orphan) {
                 h.markOpenInoOrphan(ur.subvol_id, ur.ino);
             }
@@ -1821,7 +2895,10 @@ fn cbCleanup(
 
 fn cbClose(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque) callconv(.winapi) void {
     const h = lookupHost(fs_ptr) orelse return;
+    const t0 = btrfs_metrics.monotonicNs();
     h.releaseFileNode(file_ctx);
+    _ = h.metrics.close_calls.fetchAdd(1, .monotonic);
+    _ = h.metrics.close_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
 }
 
 /// Zero-copy, lock-free-node, zero-path-resolution Read callback (with ADS support when `-streams` is enabled)!
@@ -1835,7 +2912,13 @@ fn cbRead(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.read_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.read_bytes.fetchAdd(p_bytes_transferred.*, .monotonic);
+        _ = h.metrics.read_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.is_dir) return abi.status_file_is_a_directory;
     if (length == 0) return abi.status_success;
 
@@ -1872,8 +2955,17 @@ fn cbWrite(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        const dt = btrfs_metrics.elapsedNs(t0);
+        _ = h.metrics.write_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.write_bytes.fetchAdd(p_bytes_transferred.*, .monotonic);
+        _ = h.metrics.write_ns.fetchAdd(dt, .monotonic);
+        h.metrics.write_latency.recordNs(dt);
+        if (p_bytes_transferred.* > 0) h.metrics.recordWriteSizeBucket(p_bytes_transferred.*);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.is_dir) return abi.status_file_is_a_directory;
 
     if (node.stream_name.len > 0) {
@@ -1943,11 +3035,16 @@ fn cbWrite(
 
 fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.FileInfo) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.flush_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.flush_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (!h.read_only) {
-        h.fs.flush(true) catch |err| return abi.mapErrorToNtStatus(err);
+        btrfs.write.flushWithTrigger(h.fs, true, .winfsp_flush) catch |err| return abi.mapErrorToNtStatus(err);
     }
     if (file_ctx != null and file_info != null) {
-        if (Host.nodeFromCtx(file_ctx)) |node| {
+        if (h.nodeFromCtx(file_ctx)) |node| {
             if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |st| {
                 if (node.stream_name.len > 0) {
                     if (adsXattrKeyAlloc(h.allocator, node.stream_name)) |ads_key| {
@@ -1970,7 +3067,7 @@ fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.File
 /// Zero-allocation, zero-path-resolution GetFileInfo callback!
 fn cbGetFileInfo(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: *abi.FileInfo) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
     if (node.stream_name.len > 0) {
@@ -1996,8 +3093,13 @@ fn cbSetBasicInfo(
     file_info: ?*abi.FileInfo,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.set_basic_info_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.set_basic_info_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     const atime = abi.fileTimeToTimespec(last_access_time);
     const mtime = abi.fileTimeToTimespec(last_write_time);
@@ -2059,8 +3161,13 @@ fn cbSetFileSize(
     file_info: ?*abi.FileInfo,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.set_file_size_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.set_file_size_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.is_dir) return abi.status_file_is_a_directory;
 
     if (node.stream_name.len > 0) {
@@ -2102,8 +3209,13 @@ fn cbSetFileSize(
 
 fn cbCanDelete(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, _: [*:0]const u16) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.can_delete_or_set_delete_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.can_delete_or_set_delete_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     if (node.stream_name.len > 0) return abi.status_success;
 
@@ -2132,8 +3244,13 @@ fn cbSetDelete(
     delete_file: abi.BOOLEAN,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.can_delete_or_set_delete_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.can_delete_or_set_delete_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.is_empty_subvol_stub) return abi.status_media_write_protected;
 
     if (delete_file == 0) {
@@ -2177,8 +3294,13 @@ fn cbRename(
     replace_if_exists: abi.BOOLEAN,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.rename_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.rename_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (node.stream_name.len > 0) return abi.status_not_supported;
 
     // ZIG-WIN-NAME-IDENTITY: Strictly resolve explicit `file_name_w` and verify it maps to `(node.subvol_id, node.ino)`.
@@ -2223,6 +3345,7 @@ fn cbRename(
         h.markOpenInoOrphan(rres.replaced_subvol, rres.replaced_ino);
     }
     h.updateNodesOnRename(old_path, new_path);
+    h.syncCaseCacheRename(old_path, new_path);
     return abi.status_success;
 }
 
@@ -2233,7 +3356,7 @@ fn cbGetSecurity(
     p_sec_desc_size: ?*usize,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return h.copySD(sec_desc, p_sec_desc_size);
+    const node = h.nodeFromCtx(file_ctx) orelse return h.copySD(sec_desc, p_sec_desc_size);
     return h.copySecurityForIno(node.subvol_id, node.ino, node.is_empty_subvol_stub, sec_desc, p_sec_desc_size);
 }
 
@@ -2247,7 +3370,7 @@ fn cbSetSecurity(
     if (h.read_only) return abi.status_media_write_protected;
     if (!h.enable_acl) return abi.status_success; // Opt-in -acl only: never write security.NTACL by default!
 
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     const mod_sd = mod_sd_opt orelse return abi.status_invalid_security_descr;
     if (IsValidSecurityDescriptor(mod_sd) == 0) return abi.status_invalid_security_descr;
 
@@ -2364,7 +3487,12 @@ fn cbReadDirectory(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.read_dir_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.read_dir_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (!node.is_dir) return abi.status_not_a_directory;
 
     const marker = readWideStringAlloc(h.allocator, marker_w) catch return abi.status_internal_error;
@@ -2499,7 +3627,7 @@ fn cbGetReparsePoint(
     p_size_opt: ?*usize,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (!node.isSymlink()) return abi.status_not_a_reparse_point;
 
     const target = h.fs.readLinkByIno(h.allocator, node.subvol_id, node.ino) catch |err| return abi.mapErrorToNtStatus(err);
@@ -2529,7 +3657,7 @@ fn cbSetReparsePoint(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     const buf = buf_opt orelse return abi.status_io_reparse_data_invalid;
 
     const target = abi.decodeSymlinkReparseData(h.allocator, buf[0..size]) catch |err| switch (err) {
@@ -2573,7 +3701,7 @@ fn cbDeleteReparsePoint(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     if (!node.isSymlink()) return abi.status_not_a_reparse_point;
 
     if (buf_opt) |buf| {
@@ -2604,7 +3732,7 @@ fn cbGetStreamInfo(
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (!h.enable_streams) return abi.status_invalid_device_request;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     const buf = buf_opt orelse return abi.status_buffer_too_small;
 
     const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
@@ -2658,7 +3786,7 @@ fn cbGetDirInfoByName(
     dir_info: *abi.DirInfoHeader,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const parent = Host.nodeFromCtx(parent_ctx) orelse return abi.status_invalid_parameter;
+    const parent = h.nodeFromCtx(parent_ctx) orelse return abi.status_invalid_parameter;
     if (!parent.is_dir) return abi.status_not_a_directory;
 
     const name = readWideStringAlloc(h.allocator, file_name_w) catch return abi.status_internal_error;
@@ -2710,7 +3838,7 @@ fn cbControl(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const dst_node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const dst_node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     // ZIG-WIN-FSCTL-ROUTING & ZIG-WIN-CLONE-AUTH:
     // Vanilla WinFsp 2.2 only forwards custom METHOD_BUFFERED DeviceIoControl codes (device type >= 0x8000)
@@ -2840,17 +3968,11 @@ fn resolveAuthorizedSourceHandle(h: *Host, handle_val: u64) SourceHandleError!No
     h.handle_lock.lockShared();
     defer h.handle_lock.unlockShared();
 
-    var it = h.handles.keyIterator();
-    while (it.next()) |node_ptr| {
-        const node = node_ptr.*;
-        if (@intFromPtr(node) == handle_val) {
-            if (node.is_dir) return SourceHandleError.IsDir;
-            if (node.stream_name.len > 0) return SourceHandleError.NamedStream;
-            if ((node.granted_access & read_rights) == 0) return SourceHandleError.AccessDenied;
-            return .{ .subvol_id = node.subvol_id, .ino = node.ino };
-        }
-    }
-    return SourceHandleError.InvalidHandle;
+    const node = h.handles_by_id.get(handle_val) orelse return SourceHandleError.InvalidHandle;
+    if (node.is_dir) return SourceHandleError.IsDir;
+    if (node.stream_name.len > 0) return SourceHandleError.NamedStream;
+    if ((node.granted_access & read_rights) == 0) return SourceHandleError.AccessDenied;
+    return .{ .subvol_id = node.subvol_id, .ino = node.ino };
 }
 
 fn upperBoundDirRows(rows: []const DirRow, marker: []const u8) usize {
@@ -2878,7 +4000,7 @@ fn cbGetEa(
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     const entries = h.fs.listXattrsWithValuesByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| {
         return abi.mapErrorToNtStatus(err);
@@ -2936,7 +4058,7 @@ fn cbSetEa(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-    const node = Host.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+    const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     if (ea_len > 0) {
         const src = ea_buf orelse return abi.status_invalid_parameter;
@@ -3074,6 +4196,12 @@ fn makeTestHost(alloc: std.mem.Allocator, fs: *btrfs.FS, dev: blockdev.Device, r
         .params = Host.buildVolumeParams(fs.superblock(), read_only, sync_mode),
         .stopped_event = ev,
     };
+    h.case_cache = dir_case_cache.DirCaseCache.init(
+        alloc,
+        &h.metrics,
+        dir_case_cache.DirCaseCache.default_max_dirs,
+        dir_case_cache.DirCaseCache.default_max_total_entries,
+    );
     var fsp_fs: abi.FileSystem = .{};
     fsp_fs.user_context = h;
     return .{ .host = h, .fsp_fs = fsp_fs };
@@ -3134,8 +4262,8 @@ test "WinFsp FileNode sharing, Cache Manager V1 INFINITE params, O(1) pagination
         try std.testing.expectEqual(fc1.user_context, fc2.user_context);
         try std.testing.expect(fc1.user_context != 0);
         try std.testing.expect(fc1.user_context2 != fc2.user_context2);
-        const n1 = Host.nodeFromCtx(fc1.asCtx()).?;
-        const n2 = Host.nodeFromCtx(fc2.asCtx()).?;
+        const n1 = th.host.nodeFromCtx(fc1.asCtx()).?;
+        const n2 = th.host.nodeFromCtx(fc2.asCtx()).?;
         try std.testing.expectEqual(n1.inode, n2.inode);
         try std.testing.expectEqual(@as(u32, 2), th.host.openCountForIno(n1.subvol_id, n1.ino));
 
@@ -3787,7 +4915,7 @@ test "Phase 9: WinFsp 2.2 full features (UNC, -subvol, symlinks, SetVolumeLabel,
         try std.testing.expectEqual(abi.status_success, cbCreate(&th.fsp_fs, ads_w, 0, abi.generic_all, 0, null, 0, ads_fc.asOutPtr(), null));
         // ADS stream has isolated UserContext (separate stream cache) while sharing InodeState with c1!
         try std.testing.expect(ads_fc.user_context != c1.user_context);
-        try std.testing.expectEqual(Host.nodeFromCtx(c1.asCtx()).?.inode, Host.nodeFromCtx(ads_fc.asCtx()).?.inode);
+        try std.testing.expectEqual(th.host.nodeFromCtx(c1.asCtx()).?.inode, th.host.nodeFromCtx(ads_fc.asCtx()).?.inode);
 
         var aw: u32 = 0;
         try std.testing.expectEqual(abi.status_success, cbWrite(&th.fsp_fs, ads_fc.asCtx(), "ZoneId=3".ptr, 0, 8, 0, 0, &aw, null));

@@ -8,6 +8,8 @@ pub const FileKey = struct {
 
 /// Maximum contiguous run size before splitting into a new run (matches 8 MiB extent target).
 pub const max_run_bytes: usize = 8 * 1024 * 1024;
+/// Small-file initial buffer allocation (4 KiB, growing dynamically on demand).
+pub const initial_run_capacity: usize = 4096;
 
 pub const DirtyRun = struct {
     offset: u64,
@@ -23,7 +25,8 @@ pub const DirtyRun = struct {
 };
 
 /// Per-file writeback buffer supporting coalesced sequential writes, random in-place overwrites,
-/// sparse writes, truncates (shrink + regrow), metadata updates, and exact read-your-own-writes.
+/// sparse writes, truncates (shrink + regrow), metadata updates, exact read-your-own-writes,
+/// and double-buffered rollback merging.
 pub const DirtyFile = struct {
     subvol_id: u64,
     ino: u64,
@@ -31,6 +34,9 @@ pub const DirtyFile = struct {
     min_disk_size: u64,
     virtual_size: u64,
     size_dirty: bool = false,
+    /// Snapshot of base committed inode metadata (enables hot writeAt without acquiring fs.lock!).
+    base_inode: ondisk.InodeItem = .{},
+    has_base_inode: bool = false,
 
     atime: ?ondisk.Timespec = null,
     mtime: ?ondisk.Timespec = null,
@@ -52,10 +58,110 @@ pub const DirtyFile = struct {
         };
     }
 
+    pub fn initWithInode(subvol_id: u64, ino: u64, base_inode: ondisk.InodeItem, tick_ms: u64) DirtyFile {
+        return .{
+            .subvol_id = subvol_id,
+            .ino = ino,
+            .committed_size = base_inode.size,
+            .min_disk_size = base_inode.size,
+            .virtual_size = base_inode.size,
+            .base_inode = base_inode,
+            .has_base_inode = true,
+            .first_dirty_tick_ms = tick_ms,
+        };
+    }
+
+    /// Initializes a fresh dirty state layered on top of an in-flight flushing batch for the same inode.
+    pub fn initLayeredAfterFlushing(flushing: *const DirtyFile, tick_ms: u64) DirtyFile {
+        var base = flushing.base_inode;
+        base.size = flushing.virtual_size;
+        if (flushing.atime) |at| base.atime = at;
+        if (flushing.mtime) |mt| base.mtime = mt;
+        if (flushing.ctime) |ct| base.ctime = ct;
+        if (flushing.perm) |p| base.mode = (base.mode & 0o170000) | (p & 0o7777);
+        return .{
+            .subvol_id = flushing.subvol_id,
+            .ino = flushing.ino,
+            .committed_size = flushing.virtual_size,
+            .min_disk_size = flushing.virtual_size,
+            .virtual_size = flushing.virtual_size,
+            .base_inode = base,
+            .has_base_inode = flushing.has_base_inode,
+            .first_dirty_tick_ms = tick_ms,
+        };
+    }
+
     pub fn deinit(self: *DirtyFile, allocator: std.mem.Allocator) void {
         for (self.runs.items) |*r| r.deinit(allocator);
         self.runs.deinit(allocator);
         self.buffered_bytes = 0;
+    }
+
+    /// Non-destructively constructs a new combined DirtyFile representing `older` (failed flushing batch)
+    /// overlaid with `self` (newer writes). Neither `self` nor `older` is mutated if allocation fails,
+    /// guaranteeing zero data loss under OOM!
+    pub fn buildMergedOlderUnderSelf(self: *const DirtyFile, allocator: std.mem.Allocator, older: *const DirtyFile) std.mem.Allocator.Error!DirtyFile {
+        var combined: DirtyFile = .{
+            .subvol_id = older.subvol_id,
+            .ino = older.ino,
+            .committed_size = older.committed_size,
+            .min_disk_size = older.min_disk_size,
+            .virtual_size = older.virtual_size,
+            .size_dirty = older.size_dirty,
+            .base_inode = older.base_inode,
+            .has_base_inode = older.has_base_inode,
+            .atime = older.atime,
+            .mtime = older.mtime,
+            .ctime = older.ctime,
+            .perm = older.perm,
+            .first_dirty_tick_ms = @min(older.first_dirty_tick_ms, self.first_dirty_tick_ms),
+        };
+        errdefer combined.deinit(allocator);
+
+        try combined.runs.ensureTotalCapacity(allocator, older.runs.items.len);
+        for (older.runs.items) |r| {
+            var nr: DirtyRun = .{ .offset = r.offset };
+            errdefer nr.deinit(allocator);
+            try nr.data.appendSlice(allocator, r.data.items);
+            combined.runs.appendAssumeCapacity(nr);
+            combined.buffered_bytes += r.data.items.len;
+        }
+
+        const ts = self.mtime orelse self.ctime orelse ondisk.Timespec{};
+        if (self.min_disk_size < combined.virtual_size) {
+            _ = combined.truncate(allocator, self.min_disk_size, ts);
+        }
+        for (self.runs.items) |r| {
+            if (r.data.items.len > 0) {
+                _ = try combined.write(allocator, r.offset, r.data.items, ts);
+            }
+        }
+        if (self.size_dirty or combined.virtual_size != self.virtual_size) {
+            _ = combined.truncate(allocator, self.virtual_size, ts);
+        }
+        combined.size_dirty = combined.size_dirty or self.size_dirty;
+        if (self.atime) |at| combined.atime = at;
+        if (self.mtime) |mt| combined.mtime = mt;
+        if (self.ctime) |ct| combined.ctime = ct;
+        if (self.perm) |p| combined.perm = p;
+        return combined;
+    }
+
+    /// Rollback merge: replays `self` (newer writes) on top of `older` (failed flushing batch),
+    /// replacing `self` with the combined state (`newer` wins on overlapping bytes, truncates, and metadata).
+    /// Non-destructive on OOM: only consumes `older` and replaces `self` after full construction succeeds.
+    /// Returns net delta in buffered_bytes of `self`.
+    pub fn mergeOlderUnderSelf(self: *DirtyFile, allocator: std.mem.Allocator, older: *DirtyFile) std.mem.Allocator.Error!isize {
+        const old_self_bytes = self.buffered_bytes;
+        const combined = try self.buildMergedOlderUnderSelf(allocator, older);
+
+        older.deinit(allocator);
+        older.* = DirtyFile.init(combined.subvol_id, combined.ino, combined.committed_size, combined.first_dirty_tick_ms);
+
+        for (self.runs.items) |*r| r.deinit(allocator);
+        self.runs.deinit(allocator);
+        self.* = combined;
+        return @as(isize, @intCast(self.buffered_bytes)) - @as(isize, @intCast(old_self_bytes));
     }
 
     /// Buffers `data` at `[off, off + data.len)` and returns the net delta in buffered bytes.
@@ -68,7 +174,7 @@ pub const DirtyFile = struct {
         if (self.runs.items.len == 0) {
             var run: DirtyRun = .{ .offset = off };
             errdefer run.deinit(allocator);
-            try run.data.ensureTotalCapacity(allocator, @max(data.len, 65536));
+            try run.data.ensureTotalCapacity(allocator, @max(data.len, initial_run_capacity));
             run.data.appendSliceAssumeCapacity(data);
             try self.runs.append(allocator, run);
             self.buffered_bytes += data.len;
@@ -80,7 +186,7 @@ pub const DirtyFile = struct {
             } else if (off >= last.end()) {
                 var run: DirtyRun = .{ .offset = off };
                 errdefer run.deinit(allocator);
-                try run.data.ensureTotalCapacity(allocator, @max(data.len, 65536));
+                try run.data.ensureTotalCapacity(allocator, @max(data.len, initial_run_capacity));
                 run.data.appendSliceAssumeCapacity(data);
                 try self.runs.append(allocator, run);
                 self.buffered_bytes += data.len;

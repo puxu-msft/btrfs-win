@@ -1031,7 +1031,7 @@ fn cloneRangeTx(
     // Promote destination inline extent if it currently has one.
     var dst_exts = try write.listInodeExtentsTx(t, dst_tree, dst_ino);
     if (dst_exts.items.len == 1 and dst_exts.items[0].extent_type == c.file_extent_inline) {
-        try write.promoteInlineToRegularTx(t, dst_subvol, dst_tree, dst_ino, dst_inode);
+        _ = try write.promoteInlineToRegularTx(t, dst_subvol, dst_tree, dst_ino, dst_inode);
         dst_exts = try write.listInodeExtentsTx(t, dst_tree, dst_ino);
     }
 
