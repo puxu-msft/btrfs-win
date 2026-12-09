@@ -205,8 +205,8 @@ test "parity: double-buffered concurrent writeback (dirty > flushing > disk) and
     const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{
         .writeback = true,
         .async_writeback = true,
-        .dirty_threshold_bytes = 512 * 1024,
-        .dirty_backpressure_bytes = 4 * 1024 * 1024,
+        .dirty_threshold_bytes = 256 * 1024,
+        .dirty_backpressure_bytes = 1024 * 1024,
         .flush_interval_ms = 200,
     });
     defer fs.close();
