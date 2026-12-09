@@ -536,25 +536,25 @@ public static class WinFspAbi
         };
     }
 
+    public static uint MapErrorKindToNtStatus(BtrfsErrorKind kind) => kind switch
+    {
+        BtrfsErrorKind.NotFound => StatusObjectNameNotFound,
+        BtrfsErrorKind.NotDir => StatusNotADirectory,
+        BtrfsErrorKind.IsDir => StatusFileIsADirectory,
+        BtrfsErrorKind.AlreadyExists => StatusObjectNameCollision,
+        BtrfsErrorKind.NotEmpty => StatusDirectoryNotEmpty,
+        BtrfsErrorKind.ReadOnlyFs => StatusMediaWriteProtected,
+        BtrfsErrorKind.NoSpace => StatusDiskFull,
+        BtrfsErrorKind.InvalidPath => StatusObjectNameInvalid,
+        BtrfsErrorKind.Unsupported => StatusNotSupported,
+        _ => StatusInternalError,
+    };
+
     public static uint MapErrorToNtStatus(Exception? ex)
     {
         if (ex is null) return StatusSuccess;
         if (ex is BtrfsException be)
-        {
-            return be.Kind switch
-            {
-                BtrfsErrorKind.NotFound => StatusObjectNameNotFound,
-                BtrfsErrorKind.NotDir => StatusNotADirectory,
-                BtrfsErrorKind.IsDir => StatusFileIsADirectory,
-                BtrfsErrorKind.AlreadyExists => StatusObjectNameCollision,
-                BtrfsErrorKind.NotEmpty => StatusDirectoryNotEmpty,
-                BtrfsErrorKind.ReadOnlyFs => StatusMediaWriteProtected,
-                BtrfsErrorKind.NoSpace => StatusDiskFull,
-                BtrfsErrorKind.InvalidPath => StatusObjectNameInvalid,
-                BtrfsErrorKind.Unsupported => StatusNotSupported,
-                _ => StatusInternalError,
-            };
-        }
+            return MapErrorKindToNtStatus(be.Kind);
         return StatusInternalError;
     }
 }

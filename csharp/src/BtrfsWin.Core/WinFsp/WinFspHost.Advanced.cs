@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -259,7 +260,15 @@ public sealed unsafe partial class WinFspHost
         if (string.IsNullOrEmpty(childName))
             return WinFspAbi.StatusObjectNameNotFound;
 
-        if (!_fs.LookupChildByIno(oh.SubvolId, oh.Ino, childName, _opts.CaseSensitive, out string matchedName, out var childFi, oh.IsEmptySubvolStub))
+        if (!_fs.LookupChildByInoWithCaseCache(
+                oh.SubvolId,
+                oh.Ino,
+                childName,
+                _opts.CaseSensitive,
+                _opts.CaseSensitive ? null : _caseLookupDelegate,
+                out string matchedName,
+                out var childFi,
+                oh.IsEmptySubvolStub))
             return WinFspAbi.StatusObjectNameNotFound;
 
         int hdrSize = sizeof(FspDirInfoHeader);
@@ -280,7 +289,16 @@ public sealed unsafe partial class WinFspHost
         {
             var h = LookupHost(fsPtr);
             if (h is null) return WinFspAbi.StatusInvalidParameter;
-            return h.HandleSetDelete(fileCtx, deleteFile != 0);
+            long t0 = Stopwatch.GetTimestamp();
+            try
+            {
+                return h.HandleSetDelete(fileCtx, deleteFile != 0);
+            }
+            finally
+            {
+                Interlocked.Increment(ref h.Metrics.CanDeleteOrSetDeleteCalls);
+                Interlocked.Add(ref h.Metrics.CanDeleteOrSetDeleteTicks, Stopwatch.GetTimestamp() - t0);
+            }
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
     }
@@ -609,7 +627,9 @@ public sealed unsafe partial class WinFspHost
         if (xattrChanges.Count > 0 && !_fs.ValidateXattrChangesCapacity(xattrChanges))
             return WinFspAbi.StatusEaTooLarge;
 
-        var newFi = _fs.ReplaceEntryWithSymlinkAtomic(oh.Path, posixTarget, xattrChanges);
+        var newFi = _fs.ReplaceEntryWithSymlinkAtomic(oh.Path, posixTarget, xattrChanges, out var parentMut);
+        if (!_opts.CaseSensitive)
+            _caseCache.OnEntryReplacedSameName(parentMut);
         RebindHandleInode(oh, newFi);
         return WinFspAbi.StatusSuccess;
     }
@@ -641,7 +661,9 @@ public sealed unsafe partial class WinFspHost
         GetOrLoadXattrSummary(oh, out uint? existingDos, out _);
         bool wasDir = existingDos.HasValue && (existingDos.Value & WinFspAbi.FileAttributeDirectory) != 0;
 
-        var newFi = _fs.ReplaceSymlinkWithEmptyEntryAtomic(oh.Path, asDir: wasDir);
+        var newFi = _fs.ReplaceSymlinkWithEmptyEntryAtomic(oh.Path, asDir: wasDir, out var parentMut);
+        if (!_opts.CaseSensitive)
+            _caseCache.OnEntryReplacedSameName(parentMut);
         RebindHandleInode(oh, newFi);
         return WinFspAbi.StatusSuccess;
     }

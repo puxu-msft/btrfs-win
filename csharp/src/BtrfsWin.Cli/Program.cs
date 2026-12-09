@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using System.Globalization;
+using System.IO.Pipes;
+using System.Text.Json;
 using BtrfsWin.Core.BlockDev;
 using BtrfsWin.Core.Btrfs;
 using BtrfsWin.Core.Web;
@@ -50,6 +53,7 @@ internal static class Program
                 "vhdx" => CmdVhdx(rest),
                 "defender" => CmdDefender(rest),
                 "mount" => CmdMount(rest),
+                "upgrade" => CmdUpgrade(rest),
                 "ui" or "api" => CmdUi(rest),
                 _ => UsageError(),
             };
@@ -105,7 +109,8 @@ internal static class Program
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
-        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
 
@@ -959,12 +964,30 @@ internal static class Program
         bool enableStreams = false;
         bool enableAcl = false;
         bool debug = false;
+        bool enableLiveUpgrade = true;
         byte compression = BtrfsConstants.CompressNone;
+        string profileName = string.Empty;
         string volName = string.Empty;
         string uncPrefix = string.Empty;
         string subvol = string.Empty;
         string readyFile = string.Empty;
         string stopFile = string.Empty;
+        string metricsFile = string.Empty;
+        string eventLogPath = string.Empty;
+        string controlPipe = string.Empty;
+        string takeoverPipe = string.Empty;
+        int metricsIntervalSec = 5;
+        int flushIntervalMs = 0;
+        int dirtyMb = 0;
+        int backpressureMb = 0;
+        int nodeCacheNodes = 0;
+        int compCacheMb = 0;
+        int stagedMaxOps = 0;
+        int stagedMaxDirtyNodes = 0;
+        int stagedMaxDelayedRefs = 0;
+        uint? fileInfoTimeoutMs = null;
+        int dirCaseCacheMaxDirs = 0;
+        int dirCaseCacheMaxEntries = 0;
         var pos = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
@@ -979,12 +1002,46 @@ internal static class Program
             else if (a is "-streams" or "--streams") enableStreams = true;
             else if (a is "-acl" or "--acl") enableAcl = true;
             else if (a is "-debug" or "--debug") debug = true;
+            else if (a is "-no-live-upgrade" or "--no-live-upgrade") enableLiveUpgrade = false;
             else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp)) compression = BtrfsOptions.ParseCompression(comp);
+            else if (TryFlagVal(args, ref i, "-profile", "--profile", out string prof))
+                profileName = BtrfsOptions.TuningProfileName(BtrfsOptions.ParseTuningProfile(prof));
             else if (TryFlagVal(args, ref i, "-volname", "--volname", out string v)) volName = v;
             else if (TryFlagVal(args, ref i, "-unc", "--unc", out string u)) uncPrefix = u;
             else if (TryFlagVal(args, ref i, "-subvol", "--subvol", out string sv)) subvol = sv;
             else if (TryFlagVal(args, ref i, "-ready-file", "--ready-file", out string rf)) readyFile = rf;
             else if (TryFlagVal(args, ref i, "-stop-file", "--stop-file", out string sf)) stopFile = sf;
+            else if (TryFlagVal(args, ref i, "-metrics-file", "--metrics-file", out string mf)) metricsFile = mf;
+            else if (TryFlagVal(args, ref i, "-event-log", "--event-log", out string el)) eventLogPath = el;
+            else if (TryFlagVal(args, ref i, "-metrics-interval-sec", "--metrics-interval-sec", out string mis))
+                metricsIntervalSec = Math.Max(1, int.Parse(mis, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-flush-interval-ms", "--flush-interval-ms", out string fim))
+                flushIntervalMs = Math.Max(100, int.Parse(fim, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-dirty-mb", "--dirty-mb", out string dmb))
+                dirtyMb = Math.Max(1, int.Parse(dmb, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-backpressure-mb", "--backpressure-mb", out string bmb))
+                backpressureMb = Math.Max(1, int.Parse(bmb, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-node-cache-nodes", "--node-cache-nodes", out string ncn))
+                nodeCacheNodes = Math.Max(64, int.Parse(ncn, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-comp-cache-mb", "--comp-cache-mb", out string ccm))
+                compCacheMb = Math.Max(1, int.Parse(ccm, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-ops", "--staged-max-ops", out string smo))
+                stagedMaxOps = Math.Max(64, int.Parse(smo, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-dirty-nodes", "--staged-max-dirty-nodes", out string smdn))
+                stagedMaxDirtyNodes = Math.Max(16, int.Parse(smdn, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-delayed-refs", "--staged-max-delayed-refs", out string smdr))
+                stagedMaxDelayedRefs = Math.Max(64, int.Parse(smdr, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-file-info-timeout-ms", "--file-info-timeout-ms", out string fit))
+                fileInfoTimeoutMs = WinFspMountOptions.ParseFileInfoTimeoutMs(fit);
+            else if (TryFlagVal(args, ref i, "-case-cache-dirs", "--case-cache-dirs", out string ccd))
+                dirCaseCacheMaxDirs = Math.Max(1, int.Parse(ccd, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-case-cache-entries", "--case-cache-entries", out string cce))
+                dirCaseCacheMaxEntries = Math.Max(1, int.Parse(cce, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-control-pipe", "--control-pipe", out string cp) ||
+                     TryFlagVal(args, ref i, "-upgrade-pipe", "--upgrade-pipe", out cp))
+                controlPipe = cp;
+            else if (TryFlagVal(args, ref i, "-takeover-pipe", "--takeover-pipe", out string tp))
+                takeoverPipe = tp;
             else if (a == "--")
             {
                 for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
@@ -996,53 +1053,334 @@ internal static class Program
                 pos.Add(a);
         }
 
+        if (!string.IsNullOrEmpty(takeoverPipe))
+            return RunTakeoverStandby(takeoverPipe);
+
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-debug] <devices> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
 
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
 
-        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !ro && vhdxLog };
-        using var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part);
-        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions
+        var cfg = new WinFspLiveUpgradeMountConfig
         {
-            SyncMode = syncMode,
-            Compression = compression,
-            DiscardOnFree = !ro && discard,
-        });
-        if (fs.ReadOnlyForced)
-            Console.Error.WriteLine($"warning: forcing read-only mount ({fs.ReadOnlyReason})");
-
-        using var host = WinFspHost.Mount(fs, devs, new WinFspMountOptions
-        {
+            DeviceSpec = src,
+            ScanDir = scanDir,
+            Part = part,
             MountPoint = mountPoint,
             VolumeName = volName,
             UncPrefix = uncPrefix,
             Subvol = subvol,
-            ReadOnly = ro || fs.ReadOnlyForced,
+            ReadOnly = ro,
             SyncMode = syncMode,
+            Discard = discard,
+            VhdxLog = vhdxLog,
             HideDotFiles = hideDotFiles,
             CaseSensitive = caseSensitive,
             EnableStreams = enableStreams,
             EnableAcl = enableAcl,
             DebugLog = debug,
-        });
+            Compression = compression,
+            ReadyFile = readyFile,
+            StopFile = stopFile,
+            MetricsFile = metricsFile,
+            MetricsIntervalSec = metricsIntervalSec,
+            FlushIntervalMs = flushIntervalMs,
+            DirtyMb = dirtyMb,
+            Profile = profileName,
+            BackpressureMb = backpressureMb,
+            NodeCacheNodes = nodeCacheNodes,
+            CompCacheMb = compCacheMb,
+            StagedMaxOps = stagedMaxOps,
+            StagedMaxDirtyNodes = stagedMaxDirtyNodes,
+            StagedMaxDelayedRefs = stagedMaxDelayedRefs,
+            FileInfoTimeoutMs = fileInfoTimeoutMs,
+            DirCaseCacheMaxDirs = dirCaseCacheMaxDirs,
+            DirCaseCacheMaxEntries = dirCaseCacheMaxEntries,
+            EventLog = eventLogPath,
+        };
+
+        var eventLog = BtrfsEventLog.TryCreate(eventLogPath);
+        var (resolvedFileInfoTimeout, maxDirs, maxEntries) = cfg.ResolveWinFspTuning();
+
+        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !ro && vhdxLog };
+        var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part);
+        BtrfsFileSystem? fs = null;
+        WinFspHost? host = null;
+        try
+        {
+            fs = BtrfsFileSystem.Open(devs, cfg.BuildBtrfsOptions(eventLog));
+            if (fs.ReadOnlyForced)
+                Console.Error.WriteLine($"warning: forcing read-only mount ({fs.ReadOnlyReason})");
+
+            host = WinFspHost.Mount(fs, devs, new WinFspMountOptions
+            {
+                MountPoint = mountPoint,
+                VolumeName = volName,
+                UncPrefix = uncPrefix,
+                Subvol = subvol,
+                ReadOnly = ro || fs.ReadOnlyForced,
+                SyncMode = syncMode,
+                HideDotFiles = hideDotFiles,
+                CaseSensitive = caseSensitive,
+                EnableStreams = enableStreams,
+                EnableAcl = enableAcl,
+                DebugLog = debug,
+                FileInfoTimeoutMs = resolvedFileInfoTimeout,
+                DirCaseCacheMaxDirs = maxDirs,
+                DirCaseCacheMaxEntries = maxEntries,
+                EnableLiveUpgrade = enableLiveUpgrade,
+            });
+        }
+        catch
+        {
+            try { host?.Dispose(); } catch { }
+            try { fs?.Dispose(); } catch { }
+            try { devs.Dispose(); } catch { }
+            throw;
+        }
 
         string effectiveMp = string.IsNullOrEmpty(host.MountPoint) ? mountPoint : host.MountPoint;
+        if (enableLiveUpgrade && !host.LiveUpgradeActive && !string.IsNullOrEmpty(host.LiveUpgradeFallbackReason))
+            Console.Error.WriteLine($"warning: live upgrade disabled (fallback to standard WinFsp dispatcher): {host.LiveUpgradeFallbackReason}");
+
+        string effectivePipe = enableLiveUpgrade && host.LiveUpgradeActive
+            ? (string.IsNullOrWhiteSpace(controlPipe) ? WinFspLiveUpgrade.DefaultControlPipeName(effectiveMp) : controlPipe.Trim())
+            : string.Empty;
+
+        cfg.MountPoint = effectiveMp;
+        cfg.ControlPipe = effectivePipe;
+
+        return RunMountedHostLoop(
+            host,
+            devs,
+            fs,
+            cfg,
+            eventLog,
+            requestedRo: ro,
+            writeReadyFile: true,
+            waitPreviousPid: 0,
+            takeoverTimings: null);
+    }
+
+    private static void WriteConfigSummaryFields(Utf8JsonWriter w, BtrfsFileSystem fs, WinFspHost host)
+    {
+        w.WriteString("profile", BtrfsOptions.TuningProfileName(fs.Options.Profile));
+        w.WriteString("compression", BtrfsOptions.CompressionName(fs.Options.Compression));
+        w.WriteString("csum", Checksums.CsumTypeName(fs.Superblock.CsumType));
+        w.WriteNumber("dirty_mb", Math.Round(fs.Options.DirtyFlushThresholdBytes / (1024.0 * 1024.0), 2));
+        w.WriteNumber("backpressure_mb", Math.Round(fs.EffectiveBackpressureBytes / (1024.0 * 1024.0), 2));
+        long flushMs = fs.Options.BackgroundFlushInterval == Timeout.InfiniteTimeSpan
+            ? -1
+            : (long)fs.Options.BackgroundFlushInterval.TotalMilliseconds;
+        w.WriteNumber("flush_interval_ms", flushMs);
+        w.WriteNumber("node_cache_capacity", fs.Options.NodeCacheCapacity);
+        if (host.EffectiveFileInfoTimeoutMs == WinFspAbi.FileInfoTimeoutInfinite)
+            w.WriteString("file_info_timeout_ms", "infinite");
+        else
+            w.WriteNumber("file_info_timeout_ms", host.EffectiveFileInfoTimeoutMs);
+        w.WriteBoolean("live_upgrade_active", host.LiveUpgradeActive);
+    }
+
+    private static int RunTakeoverStandby(string takeoverPipe)
+    {
+        // Pre-warm WinFsp DLL, ABI check, default SD, and interface table BEFORE waiting on pipe
+        // so none of this runs inside the live handoff freeze window.
+        WinFspHost.PrewarmLiveUpgrade();
+
+        WinFspLiveUpgradeHandoffPayload? payload = null;
+        WinFspLiveUpgradeHandoffRequest? standbyOverrides = null;
+        DeviceSet? devs = null;
+        BtrfsFileSystem? fs = null;
+        WinFspHost? host = null;
+        BtrfsEventLog? eventLog = null;
+        WinFspStandbyTakeoverTimings? standbyTimings = null;
+
+        while (host is null)
+        {
+            using var pipe = WinFspLiveUpgrade.CreateControlPipeServer(takeoverPipe);
+            pipe.WaitForConnection();
+
+            while (true)
+            {
+                long recvT0 = Stopwatch.GetTimestamp();
+                byte[]? rawFrame = WinFspLiveUpgrade.ReadFrameBytes(pipe);
+                double recvMs = BtrfsMetrics.ToMilliseconds(Stopwatch.GetTimestamp() - recvT0);
+                if (rawFrame is null)
+                    break;
+
+                int tab = Array.IndexOf(rawFrame, (byte)'\t', 0, Math.Min(rawFrame.Length, 32));
+                string cmd = System.Text.Encoding.ASCII.GetString(rawFrame, 0, tab >= 0 ? tab : rawFrame.Length);
+
+                if (cmd == "PING")
+                {
+                    WinFspLiveUpgrade.WriteFrame(pipe, $"OK\t{Environment.ProcessId}");
+                }
+                else if (cmd == "OVERRIDES")
+                {
+                    string ovJson = tab >= 0
+                        ? System.Text.Encoding.UTF8.GetString(rawFrame, tab + 1, rawFrame.Length - tab - 1)
+                        : string.Empty;
+                    standbyOverrides = WinFspLiveUpgrade.DeserializeHandoffRequest(ovJson);
+                    WinFspLiveUpgrade.WriteFrame(pipe, "OK");
+                }
+                else if (cmd == "QUIT")
+                {
+                    WinFspLiveUpgrade.WriteFrame(pipe, "OK");
+                    return 0;
+                }
+                else if (cmd == "TAKEOVER")
+                {
+                    try
+                    {
+                        long payloadBytes = rawFrame.Length;
+                        long decT0 = Stopwatch.GetTimestamp();
+                        ReadOnlySpan<byte> payloadUtf8 = tab >= 0
+                            ? rawFrame.AsSpan(tab + 1)
+                            : ReadOnlySpan<byte>.Empty;
+                        payload = WinFspLiveUpgrade.DeserializePayloadUtf8(payloadUtf8);
+                        double decodeMs = BtrfsMetrics.ToMilliseconds(Stopwatch.GetTimestamp() - decT0);
+                        // Release raw frame buffer promptly before opening Btrfs engine & importing handles.
+                        rawFrame = null;
+                        if (payload.SimulateTakeoverFailure)
+                            throw new InvalidOperationException("Simulated takeover validation failure (-simulate-fail)");
+
+                        var cfg = standbyOverrides is not null
+                            ? payload.Config.ApplyOverrides(standbyOverrides, payload.MountPoint)
+                            : payload.Config;
+                        payload.Config = cfg;
+                        if (standbyOverrides is not null && !string.IsNullOrEmpty(standbyOverrides.OverrideVolumeName))
+                            payload.VolumeLabel = standbyOverrides.OverrideVolumeName;
+                        eventLog = BtrfsEventLog.TryCreate(cfg.EventLog);
+                        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !cfg.ReadOnly && cfg.VhdxLog };
+
+                        long vhdxT0 = Stopwatch.GetTimestamp();
+                        devs = DeviceSet.Open(cfg.DeviceSpec, readOnly: cfg.ReadOnly, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part);
+                        double vhdxOpenMs = BtrfsMetrics.ToMilliseconds(Stopwatch.GetTimestamp() - vhdxT0);
+
+                        long fsT0 = Stopwatch.GetTimestamp();
+                        fs = BtrfsFileSystem.Open(devs, cfg.BuildBtrfsOptions(eventLog));
+                        double fsOpenMs = BtrfsMetrics.ToMilliseconds(Stopwatch.GetTimestamp() - fsT0);
+
+                        host = WinFspHost.AttachForLiveTakeover(fs, devs, payload, out double importHandlesMs, out double startThreadsMs);
+
+                        standbyTimings = new WinFspStandbyTakeoverTimings
+                        {
+                            StandbyRecvMs = recvMs,
+                            StandbyDecodeMs = decodeMs,
+                            StandbyVhdxOpenMs = vhdxOpenMs,
+                            StandbyFsOpenMs = fsOpenMs,
+                            StandbyImportHandlesMs = importHandlesMs,
+                            StandbyStartThreadsMs = startThreadsMs,
+                            PayloadBytes = payloadBytes,
+                            HandlesTransferred = payload.Handles.Count,
+                        };
+
+                        string okReply = payload.RequestDetailedTiming
+                            ? $"OK\t{Environment.ProcessId}\t{WinFspLiveUpgrade.SerializeStandbyTimings(standbyTimings)}"
+                            : $"OK\t{Environment.ProcessId}";
+                        WinFspLiveUpgrade.WriteFrame(pipe, okReply);
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        try { host?.Dispose(); } catch { }
+                        try { fs?.Dispose(); } catch { }
+                        try { devs?.Dispose(); } catch { }
+                        host = null;
+                        fs = null;
+                        devs = null;
+                        if (payload is not null)
+                            WinFspLiveUpgrade.CloseDuplicatedTakeoverHandles(payload.VolumeHandle, payload.MountHandle);
+                        WinFspLiveUpgrade.WriteFrame(pipe, $"ERR\t{ex.Message.Replace('\r', ' ').Replace('\n', ' ')}");
+                        return 1;
+                    }
+                }
+                else
+                {
+                    WinFspLiveUpgrade.WriteFrame(pipe, "ERR\tunknown takeover command");
+                }
+            }
+        }
+
+        var finalCfg = payload!.Config;
+        int prevPid = payload.OldPid;
+        payload = null;
+        return RunMountedHostLoop(
+            host!,
+            devs!,
+            fs!,
+            finalCfg,
+            eventLog,
+            requestedRo: finalCfg.ReadOnly,
+            writeReadyFile: false,
+            waitPreviousPid: prevPid,
+            takeoverTimings: standbyTimings);
+    }
+
+    private static int RunMountedHostLoop(
+        WinFspHost host,
+        DeviceSet initialDevs,
+        BtrfsFileSystem initialFs,
+        WinFspLiveUpgradeMountConfig cfg,
+        BtrfsEventLog? eventLog,
+        bool requestedRo,
+        bool writeReadyFile,
+        int waitPreviousPid,
+        WinFspStandbyTakeoverTimings? takeoverTimings)
+    {
+        DeviceSet? activeDevs = initialDevs;
+        BtrfsFileSystem? activeFs = initialFs;
+        var engineLock = new Lock();
+
+        string effectiveMp = string.IsNullOrEmpty(host.MountPoint) ? cfg.MountPoint : host.MountPoint;
         bool effectiveRo = host.EffectiveReadOnly;
         string effectiveRoReason = host.EffectiveReadOnlyReason;
-        if (!string.IsNullOrEmpty(readyFile))
+        if (writeReadyFile && !string.IsNullOrEmpty(cfg.ReadyFile))
         {
-            string tmpReady = readyFile + ".tmp";
-            string readyPayload = MountManager.FormatReadyFilePayload(effectiveMp, effectiveRo, ro, effectiveRoReason);
+            string tmpReady = cfg.ReadyFile + ".tmp";
+            string readyPayload = MountManager.FormatReadyFilePayload(effectiveMp, effectiveRo, requestedRo, effectiveRoReason);
             File.WriteAllText(tmpReady, readyPayload + "\n");
-            File.Move(tmpReady, readyFile, overwrite: true);
+            File.Move(tmpReady, cfg.ReadyFile, overwrite: true);
+        }
+
+        if (takeoverTimings is not null)
+        {
+            eventLog?.WriteEvent("takeover_completed", w =>
+            {
+                w.WriteString("mount_point", effectiveMp);
+                w.WriteString("device_spec", cfg.DeviceSpec);
+                w.WriteNumber("old_pid", waitPreviousPid);
+                w.WriteNumber("handles_transferred", takeoverTimings.HandlesTransferred);
+                w.WriteNumber("payload_bytes", takeoverTimings.PayloadBytes);
+                w.WriteNumber("standby_recv_ms", Math.Round(takeoverTimings.StandbyRecvMs, 3));
+                w.WriteNumber("standby_decode_ms", Math.Round(takeoverTimings.StandbyDecodeMs, 3));
+                w.WriteNumber("standby_vhdx_open_ms", Math.Round(takeoverTimings.StandbyVhdxOpenMs, 3));
+                w.WriteNumber("standby_fs_open_ms", Math.Round(takeoverTimings.StandbyFsOpenMs, 3));
+                w.WriteNumber("standby_import_handles_ms", Math.Round(takeoverTimings.StandbyImportHandlesMs, 3));
+                w.WriteNumber("standby_start_threads_ms", Math.Round(takeoverTimings.StandbyStartThreadsMs, 3));
+                WriteConfigSummaryFields(w, initialFs, host);
+            });
+        }
+        else
+        {
+            eventLog?.WriteEvent("mount_started", w =>
+            {
+                w.WriteString("mount_point", effectiveMp);
+                w.WriteString("device_spec", cfg.DeviceSpec);
+                w.WriteBoolean("read_only", effectiveRo);
+                w.WriteNumber("vhdx_open_us", BtrfsMetrics.ToMicroseconds(Volatile.Read(ref initialFs.Metrics.VhdxOpenTicks)));
+                w.WriteNumber("chunk_tree_load_us", BtrfsMetrics.ToMicroseconds(Volatile.Read(ref initialFs.Metrics.ChunkTreeLoadTicks)));
+                w.WriteNumber("root_tree_load_us", BtrfsMetrics.ToMicroseconds(Volatile.Read(ref initialFs.Metrics.RootTreeLoadTicks)));
+                WriteConfigSummaryFields(w, initialFs, host);
+            });
         }
 
         string modeLabel = effectiveRo
             ? (!string.IsNullOrEmpty(effectiveRoReason) ? $"read-only (forced: {effectiveRoReason})" : "read-only")
-            : (syncMode ? "read-write, sync" : "read-write, writeback");
-        Console.WriteLine($"Mounted {src} at {effectiveMp} ({modeLabel}). Press Ctrl+C to unmount.");
+            : (cfg.SyncMode ? "read-write, sync" : "read-write, writeback");
+        string pipeSuffix = !string.IsNullOrEmpty(cfg.ControlPipe) ? $" [upgrade-pipe={cfg.ControlPipe}]" : string.Empty;
+        Console.WriteLine($"Mounted {cfg.DeviceSpec} at {effectiveMp} ({modeLabel}, pid={Environment.ProcessId}){pipeSuffix}. Press Ctrl+C to unmount.");
         Console.Out.Flush();
 
         using var exitSignal = new ManualResetEventSlim(false);
@@ -1062,13 +1400,13 @@ internal static class Program
         });
 
         Task? stopPollTask = null;
-        if (!string.IsNullOrEmpty(stopFile))
+        if (!string.IsNullOrEmpty(cfg.StopFile))
         {
             stopPollTask = Task.Run(() =>
             {
                 while (!cts.IsCancellationRequested)
                 {
-                    if (File.Exists(stopFile))
+                    if (File.Exists(cfg.StopFile))
                     {
                         Console.WriteLine("Stop signal received, unmounting...");
                         exitSignal.Set();
@@ -1079,18 +1417,398 @@ internal static class Program
             });
         }
 
+        Timer? metricsTimer = null;
+        int metricsWriting = 0;
+        int metricsPaused = 0;
+        void WriteMetricsSafe()
+        {
+            if (string.IsNullOrEmpty(cfg.MetricsFile) || Volatile.Read(ref metricsPaused) != 0)
+                return;
+            if (Interlocked.CompareExchange(ref metricsWriting, 1, 0) != 0)
+                return;
+            try
+            {
+                DeviceSet? dSnap;
+                BtrfsFileSystem? fSnap;
+                lock (engineLock)
+                {
+                    if (Volatile.Read(ref metricsPaused) != 0 || activeFs is null || activeDevs is null)
+                        return;
+                    fSnap = activeFs;
+                    dSnap = activeDevs;
+                }
+                BtrfsMetrics.WriteSnapshotToFileAtomic(cfg.MetricsFile, fSnap, dSnap, host.Metrics, host.BuildMetricsConfigSnapshot());
+            }
+            catch { }
+            finally { Volatile.Write(ref metricsWriting, 0); }
+        }
+
+        if (!string.IsNullOrEmpty(cfg.MetricsFile))
+        {
+            WriteMetricsSafe();
+            TimeSpan interval = TimeSpan.FromSeconds(Math.Max(1, cfg.MetricsIntervalSec));
+            metricsTimer = new Timer(_ => WriteMetricsSafe(), null, interval, interval);
+        }
+
+        Task? controlPipeTask = null;
+        if (!string.IsNullOrEmpty(cfg.ControlPipe))
+        {
+            controlPipeTask = Task.Run(() =>
+            {
+                // If we just took over from a previous process, wait briefly for it to exit and release its pipe name.
+                if (waitPreviousPid > 0)
+                {
+                    try
+                    {
+                        using var prev = Process.GetProcessById(waitPreviousPid);
+                        prev.WaitForExit(5000);
+                    }
+                    catch { }
+                }
+
+                while (!cts.IsCancellationRequested && !host.WasHandedOff)
+                {
+                    NamedPipeServerStream? srv = null;
+                    try
+                    {
+                        srv = WinFspLiveUpgrade.CreateControlPipeServer(cfg.ControlPipe);
+                        var waitConn = srv.WaitForConnectionAsync(cts.Token);
+                        waitConn.GetAwaiter().GetResult();
+
+                        string? msg = WinFspLiveUpgrade.ReadFrame(srv);
+                        if (msg is null)
+                            continue;
+
+                        int tab = msg.IndexOf('\t');
+                        string cmd = tab >= 0 ? msg[..tab] : msg;
+                        string arg = tab >= 0 ? msg[(tab + 1)..] : string.Empty;
+
+                        if (cmd == "STATUS")
+                        {
+                            var st = new WinFspLiveUpgradeStatusResponse
+                            {
+                                Pid = Environment.ProcessId,
+                                MountPoint = effectiveMp,
+                                ControlPipe = cfg.ControlPipe,
+                                LiveUpgradeActive = host.LiveUpgradeActive,
+                                FallbackReason = host.LiveUpgradeFallbackReason,
+                                OpenHandles = host.OpenHandleCount,
+                                WinFspServiceVersion = host.WinFspServiceVersion,
+                                DeviceSpec = cfg.DeviceSpec,
+                                LastTakeover = takeoverTimings,
+                            };
+                            WinFspLiveUpgrade.WriteFrame(srv, "OK\t" + WinFspLiveUpgrade.SerializeStatus(st));
+                        }
+                        else if (cmd == "HANDOFF")
+                        {
+                            var req = WinFspLiveUpgrade.DeserializeHandoffRequest(arg);
+                            var resp = ExecuteLiveHandoff(req);
+                            WinFspLiveUpgrade.WriteFrame(srv, WinFspLiveUpgrade.SerializeHandoffResponse(resp));
+                            if (resp.Succeeded)
+                            {
+                                exitSignal.Set();
+                                return;
+                            }
+                        }
+                        else
+                        {
+                            WinFspLiveUpgrade.WriteFrame(srv, "ERR\tunknown control command");
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch
+                    {
+                        if (!cts.IsCancellationRequested)
+                            Thread.Sleep(50);
+                    }
+                    finally
+                    {
+                        try { srv?.Dispose(); } catch { }
+                    }
+                }
+            });
+        }
+
+        WinFspLiveUpgradeHandoffResponse ExecuteLiveHandoff(WinFspLiveUpgradeHandoffRequest req)
+        {
+            var swTotal = Stopwatch.StartNew();
+            if (!host.LiveUpgradeActive)
+            {
+                return new WinFspLiveUpgradeHandoffResponse
+                {
+                    Succeeded = false,
+                    OldPid = Environment.ProcessId,
+                    Error = $"live upgrade not active ({host.LiveUpgradeFallbackReason})",
+                };
+            }
+
+            long dupVol = 0, dupMount = 0;
+            try
+            {
+                (dupVol, dupMount) = host.DuplicateKernelHandlesToProcess(req.TargetPid);
+            }
+            catch (Exception ex)
+            {
+                return new WinFspLiveUpgradeHandoffResponse
+                {
+                    Succeeded = false,
+                    OldPid = Environment.ProcessId,
+                    Error = ex.Message,
+                };
+            }
+
+            // Pause periodic metrics snapshots while flushing & releasing VHDX.
+            Volatile.Write(ref metricsPaused, 1);
+            while (Volatile.Read(ref metricsWriting) != 0)
+                Thread.Sleep(1);
+
+            var swDrain = Stopwatch.StartNew();
+            host.DrainForLiveHandoff();
+            swDrain.Stop();
+
+            var swFlush = Stopwatch.StartNew();
+            lock (engineLock)
+            {
+                if (!effectiveRo && activeFs is not null)
+                    activeFs.Flush();
+                activeFs?.Dispose();
+                activeFs = null;
+                activeDevs?.Dispose();
+                activeDevs = null;
+            }
+            swFlush.Stop();
+
+            var swTakeover = Stopwatch.StartNew();
+            var swExport = Stopwatch.StartNew();
+            var (handles, nextHandleId) = host.ExportOpenHandles();
+            swExport.Stop();
+
+            var nextCfg = cfg.ApplyOverrides(req, effectiveMp);
+            var payload = new WinFspLiveUpgradeHandoffPayload
+            {
+                ProtocolVersion = WinFspLiveUpgrade.CurrentProtocolVersion,
+                OldPid = Environment.ProcessId,
+                VolumeHandle = dupVol,
+                MountHandle = dupMount,
+                VolumeName = host.KernelVolumeName,
+                MountPoint = effectiveMp,
+                VolumeLabel = !string.IsNullOrEmpty(req.OverrideVolumeName) ? req.OverrideVolumeName : host.CurrentVolumeLabel,
+                NextHandleId = nextHandleId,
+                Handles = handles,
+                Config = nextCfg,
+                SimulateTakeoverFailure = req.SimulateFailure,
+                RequestDetailedTiming = true,
+            };
+
+            var swSerialize = Stopwatch.StartNew();
+            byte[] payloadUtf8 = WinFspLiveUpgrade.SerializePayloadUtf8(payload);
+            swSerialize.Stop();
+            long payloadBytes = payloadUtf8.Length + 9; // "TAKEOVER\t" prefix
+
+            double pipeSendMs = 0;
+            string? takeoverReply = null;
+            string? takeoverError = null;
+            try
+            {
+                using var sPipe = WinFspLiveUpgrade.ConnectControlPipeClient(req.TakeoverPipe, 15000);
+                var swPipeSend = Stopwatch.StartNew();
+                WinFspLiveUpgrade.WriteTakeoverRawFrame(sPipe, payloadUtf8);
+                swPipeSend.Stop();
+                pipeSendMs = swPipeSend.Elapsed.TotalMilliseconds;
+                takeoverReply = WinFspLiveUpgrade.ReadFrame(sPipe);
+            }
+            catch (Exception ex)
+            {
+                takeoverError = ex.Message;
+            }
+            swTakeover.Stop();
+
+            if (takeoverReply is not null && takeoverReply.StartsWith("OK\t", StringComparison.Ordinal))
+            {
+                string rest = takeoverReply[3..];
+                int secondTab = rest.IndexOf('\t');
+                string pidPart = secondTab >= 0 ? rest[..secondTab] : rest;
+                int newPid = int.TryParse(pidPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int p) ? p : (int)req.TargetPid;
+
+                WinFspStandbyTakeoverTimings? stTimings = null;
+                if (secondTab >= 0 && secondTab + 1 < rest.Length)
+                {
+                    try { stTimings = WinFspLiveUpgrade.DeserializeStandbyTimings(rest[(secondTab + 1)..]); }
+                    catch { }
+                }
+
+                var swDetach = Stopwatch.StartNew();
+                host.CompleteHandoffAndDetach();
+                swDetach.Stop();
+                swTotal.Stop();
+
+                var okResp = new WinFspLiveUpgradeHandoffResponse
+                {
+                    Succeeded = true,
+                    RolledBack = false,
+                    OldPid = Environment.ProcessId,
+                    NewPid = newPid,
+                    HandlesTransferred = handles.Count,
+                    PayloadBytes = stTimings?.PayloadBytes > 0 ? stTimings.PayloadBytes : payloadBytes,
+                    HasDetailedTimings = true,
+                    DrainMs = swDrain.Elapsed.TotalMilliseconds,
+                    FlushCloseMs = swFlush.Elapsed.TotalMilliseconds,
+                    ExportHandlesMs = swExport.Elapsed.TotalMilliseconds,
+                    SerializeMs = swSerialize.Elapsed.TotalMilliseconds,
+                    PipeSendMs = pipeSendMs,
+                    StandbyRecvMs = stTimings?.StandbyRecvMs ?? 0,
+                    StandbyDecodeMs = stTimings?.StandbyDecodeMs ?? 0,
+                    StandbyVhdxOpenMs = stTimings?.StandbyVhdxOpenMs ?? 0,
+                    StandbyFsOpenMs = stTimings?.StandbyFsOpenMs ?? 0,
+                    StandbyImportHandlesMs = stTimings?.StandbyImportHandlesMs ?? 0,
+                    StandbyStartThreadsMs = stTimings?.StandbyStartThreadsMs ?? 0,
+                    TakeoverMs = swTakeover.Elapsed.TotalMilliseconds,
+                    DetachMs = swDetach.Elapsed.TotalMilliseconds,
+                    TotalMs = swTotal.Elapsed.TotalMilliseconds,
+                };
+
+                eventLog?.WriteEvent("live_upgrade_handoff", w =>
+                {
+                    w.WriteString("mount_point", effectiveMp);
+                    w.WriteNumber("old_pid", okResp.OldPid);
+                    w.WriteNumber("new_pid", okResp.NewPid);
+                    w.WriteNumber("handles_transferred", okResp.HandlesTransferred);
+                    w.WriteNumber("payload_bytes", okResp.PayloadBytes);
+                    w.WriteNumber("drain_ms", Math.Round(okResp.DrainMs, 3));
+                    w.WriteNumber("flush_close_ms", Math.Round(okResp.FlushCloseMs, 3));
+                    w.WriteNumber("export_handles_ms", Math.Round(okResp.ExportHandlesMs, 3));
+                    w.WriteNumber("serialize_ms", Math.Round(okResp.SerializeMs, 3));
+                    w.WriteNumber("pipe_send_ms", Math.Round(okResp.PipeSendMs, 3));
+                    w.WriteNumber("standby_recv_ms", Math.Round(okResp.StandbyRecvMs, 3));
+                    w.WriteNumber("standby_decode_ms", Math.Round(okResp.StandbyDecodeMs, 3));
+                    w.WriteNumber("standby_vhdx_open_ms", Math.Round(okResp.StandbyVhdxOpenMs, 3));
+                    w.WriteNumber("standby_fs_open_ms", Math.Round(okResp.StandbyFsOpenMs, 3));
+                    w.WriteNumber("standby_import_handles_ms", Math.Round(okResp.StandbyImportHandlesMs, 3));
+                    w.WriteNumber("standby_start_threads_ms", Math.Round(okResp.StandbyStartThreadsMs, 3));
+                    w.WriteNumber("takeover_ms", Math.Round(okResp.TakeoverMs, 3));
+                    w.WriteNumber("detach_ms", Math.Round(okResp.DetachMs, 3));
+                    w.WriteNumber("total_ms", Math.Round(okResp.TotalMs, 3));
+                });
+
+                return okResp;
+            }
+
+            // Rollback! Reopen VHDX and resume our own OVERLAPPED dispatcher on the still-live VolumeHandle.
+            string reason = takeoverError ?? (takeoverReply ?? "standby process closed without reply");
+            try
+            {
+                var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !cfg.ReadOnly && cfg.VhdxLog };
+                var reopenedDevs = DeviceSet.Open(cfg.DeviceSpec, readOnly: cfg.ReadOnly, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part);
+                var reopenedFs = BtrfsFileSystem.Open(reopenedDevs, cfg.BuildBtrfsOptions(eventLog));
+                lock (engineLock)
+                {
+                    activeDevs = reopenedDevs;
+                    activeFs = reopenedFs;
+                }
+                host.ResumeAfterHandoffRollback(reopenedFs);
+                Volatile.Write(ref metricsPaused, 0);
+            }
+            catch (Exception rbEx)
+            {
+                reason += $" | rollback reopen failed: {rbEx.Message}";
+            }
+
+            swTotal.Stop();
+            var rbResp = new WinFspLiveUpgradeHandoffResponse
+            {
+                Succeeded = false,
+                RolledBack = true,
+                OldPid = Environment.ProcessId,
+                NewPid = (int)req.TargetPid,
+                HandlesTransferred = handles.Count,
+                PayloadBytes = payloadBytes,
+                HasDetailedTimings = true,
+                DrainMs = swDrain.Elapsed.TotalMilliseconds,
+                FlushCloseMs = swFlush.Elapsed.TotalMilliseconds,
+                ExportHandlesMs = swExport.Elapsed.TotalMilliseconds,
+                SerializeMs = swSerialize.Elapsed.TotalMilliseconds,
+                PipeSendMs = pipeSendMs,
+                TakeoverMs = swTakeover.Elapsed.TotalMilliseconds,
+                TotalMs = swTotal.Elapsed.TotalMilliseconds,
+                Error = reason,
+            };
+
+            eventLog?.WriteEvent("live_upgrade_rollback", w =>
+            {
+                w.WriteString("mount_point", effectiveMp);
+                w.WriteNumber("old_pid", rbResp.OldPid);
+                w.WriteNumber("target_pid", rbResp.NewPid);
+                w.WriteNumber("handles_transferred", rbResp.HandlesTransferred);
+                w.WriteNumber("payload_bytes", rbResp.PayloadBytes);
+                w.WriteNumber("drain_ms", Math.Round(rbResp.DrainMs, 3));
+                w.WriteNumber("flush_close_ms", Math.Round(rbResp.FlushCloseMs, 3));
+                w.WriteNumber("export_handles_ms", Math.Round(rbResp.ExportHandlesMs, 3));
+                w.WriteNumber("serialize_ms", Math.Round(rbResp.SerializeMs, 3));
+                w.WriteNumber("pipe_send_ms", Math.Round(rbResp.PipeSendMs, 3));
+                w.WriteNumber("takeover_ms", Math.Round(rbResp.TakeoverMs, 3));
+                w.WriteNumber("total_ms", Math.Round(rbResp.TotalMs, 3));
+                w.WriteString("error", rbResp.Error);
+            });
+
+            return rbResp;
+        }
+
         Exception? unmountError = null;
         try
         {
             exitSignal.Wait();
-            unmountError = host.StopAndFlush();
+            if (!host.WasHandedOff)
+                unmountError = host.StopAndFlush();
         }
         finally
         {
             cts.Cancel();
             Console.CancelKeyPress -= cancelHandler;
+            if (metricsTimer is not null)
+            {
+                try { metricsTimer.Dispose(); } catch { }
+                if (!host.WasHandedOff)
+                    WriteMetricsSafe();
+            }
             try { waitTask.Wait(TimeSpan.FromSeconds(5)); } catch { }
             try { stopPollTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+            try { controlPipeTask?.Wait(TimeSpan.FromSeconds(2)); } catch { }
+
+            if (!host.WasHandedOff && eventLog is not null)
+            {
+                BtrfsFileSystem? finalFs;
+                lock (engineLock)
+                    finalFs = activeFs;
+                if (finalFs is not null)
+                {
+                    double uptimeSec = (Stopwatch.GetTimestamp() - finalFs.Metrics.StartTimestamp) / (double)Stopwatch.Frequency;
+                    eventLog.WriteEvent("unmount_completed", w =>
+                    {
+                        w.WriteString("mount_point", effectiveMp);
+                        w.WriteNumber("uptime_sec", Math.Round(uptimeSec, 3));
+                        w.WriteNumber("commits_total", Volatile.Read(ref finalFs.Metrics.CommitsTotal));
+                        w.WriteNumber("batch_bytes_total", Volatile.Read(ref finalFs.Metrics.BatchBytesTotal));
+                        w.WriteNumber("open_handles_peak", Volatile.Read(ref host.Metrics.OpenHandlesPeak));
+                        if (unmountError is not null)
+                            w.WriteString("error", unmountError.Message);
+                    });
+                }
+            }
+
+            host.Dispose();
+            if (!host.WasHandedOff)
+            {
+                lock (engineLock)
+                {
+                    try { activeFs?.Dispose(); } catch { }
+                    try { activeDevs?.Dispose(); } catch { }
+                    activeFs = null;
+                    activeDevs = null;
+                }
+            }
         }
 
         if (unmountError is not null)
@@ -1099,6 +1817,262 @@ internal static class Program
             return 1;
         }
         return 0;
+    }
+
+    private static int CmdUpgrade(string[] args)
+    {
+        string pipeName = string.Empty;
+        string mountPoint = string.Empty;
+        string exePath = string.Empty;
+        string? overrideVolName = null;
+        byte? overrideCompression = null;
+        string? overrideProfile = null;
+        string? overrideMetricsFile = null;
+        int? overrideMetricsInterval = null;
+        string? overrideEventLog = null;
+        int? overrideFlushIntervalMs = null;
+        int? overrideDirtyMb = null;
+        int? overrideBackpressureMb = null;
+        int? overrideNodeCacheNodes = null;
+        int? overrideCompCacheMb = null;
+        int? overrideStagedMaxOps = null;
+        int? overrideStagedMaxDirtyNodes = null;
+        int? overrideStagedMaxDelayedRefs = null;
+        uint? overrideFileInfoTimeoutMs = null;
+        int? overrideDirCaseCacheMaxDirs = null;
+        int? overrideDirCaseCacheMaxEntries = null;
+        bool statusOnly = false;
+        bool simulateFail = false;
+        int timeoutSec = 15;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a is "-status" or "--status") statusOnly = true;
+            else if (a is "-simulate-fail" or "--simulate-fail") simulateFail = true;
+            else if (TryFlagVal(args, ref i, "-pipe", "--pipe", out string p) ||
+                     TryFlagVal(args, ref i, "-control-pipe", "--control-pipe", out p))
+                pipeName = p;
+            else if (TryFlagVal(args, ref i, "-mount", "--mount", out string mp))
+                mountPoint = mp;
+            else if (TryFlagVal(args, ref i, "-exe", "--exe", out string ex))
+                exePath = ex;
+            else if (TryFlagVal(args, ref i, "-volname", "--volname", out string vn))
+                overrideVolName = vn;
+            else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp))
+                overrideCompression = BtrfsOptions.ParseCompression(comp);
+            else if (TryFlagVal(args, ref i, "-profile", "--profile", out string prof))
+                overrideProfile = BtrfsOptions.TuningProfileName(BtrfsOptions.ParseTuningProfile(prof));
+            else if (TryFlagVal(args, ref i, "-metrics-file", "--metrics-file", out string mf))
+                overrideMetricsFile = mf;
+            else if (TryFlagVal(args, ref i, "-event-log", "--event-log", out string el))
+                overrideEventLog = el;
+            else if (TryFlagVal(args, ref i, "-metrics-interval-sec", "--metrics-interval-sec", out string mis))
+                overrideMetricsInterval = Math.Max(1, int.Parse(mis, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-flush-interval-ms", "--flush-interval-ms", out string fim))
+                overrideFlushIntervalMs = Math.Max(100, int.Parse(fim, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-dirty-mb", "--dirty-mb", out string dmb))
+                overrideDirtyMb = Math.Max(1, int.Parse(dmb, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-backpressure-mb", "--backpressure-mb", out string bmb))
+                overrideBackpressureMb = Math.Max(1, int.Parse(bmb, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-node-cache-nodes", "--node-cache-nodes", out string ncn))
+                overrideNodeCacheNodes = Math.Max(64, int.Parse(ncn, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-comp-cache-mb", "--comp-cache-mb", out string ccm))
+                overrideCompCacheMb = Math.Max(1, int.Parse(ccm, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-ops", "--staged-max-ops", out string smo))
+                overrideStagedMaxOps = Math.Max(64, int.Parse(smo, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-dirty-nodes", "--staged-max-dirty-nodes", out string smdn))
+                overrideStagedMaxDirtyNodes = Math.Max(16, int.Parse(smdn, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-staged-max-delayed-refs", "--staged-max-delayed-refs", out string smdr))
+                overrideStagedMaxDelayedRefs = Math.Max(64, int.Parse(smdr, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-file-info-timeout-ms", "--file-info-timeout-ms", out string fit))
+                overrideFileInfoTimeoutMs = WinFspMountOptions.ParseFileInfoTimeoutMs(fit);
+            else if (TryFlagVal(args, ref i, "-case-cache-dirs", "--case-cache-dirs", out string ccd))
+                overrideDirCaseCacheMaxDirs = Math.Max(1, int.Parse(ccd, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-case-cache-entries", "--case-cache-entries", out string cce))
+                overrideDirCaseCacheMaxEntries = Math.Max(1, int.Parse(cce, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-timeout-sec", "--timeout-sec", out string ts))
+                timeoutSec = Math.Max(3, int.Parse(ts, CultureInfo.InvariantCulture));
+            else if (a.StartsWith('-'))
+                throw new ArgumentException($"unknown upgrade flag: {a}");
+            else if (string.IsNullOrEmpty(mountPoint))
+                mountPoint = a;
+            else
+                throw new ArgumentException($"unexpected positional argument: {a}");
+        }
+
+        if (string.IsNullOrWhiteSpace(pipeName))
+        {
+            if (string.IsNullOrWhiteSpace(mountPoint))
+                throw new ArgumentException("usage: upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]");
+            pipeName = WinFspLiveUpgrade.DefaultControlPipeName(mountPoint);
+        }
+
+        int timeoutMs = timeoutSec * 1000;
+
+        // 1. Query active mount status via control pipe
+        WinFspLiveUpgradeStatusResponse status;
+        using (var stPipe = WinFspLiveUpgrade.ConnectControlPipeClient(pipeName, timeoutMs))
+        {
+            WinFspLiveUpgrade.WriteFrame(stPipe, "STATUS");
+            string? stReply = WinFspLiveUpgrade.ReadFrame(stPipe);
+            if (stReply is null || !stReply.StartsWith("OK\t", StringComparison.Ordinal))
+                throw new IOException($"upgrade: STATUS failed on pipe '{pipeName}': {stReply ?? "eof"}");
+            status = WinFspLiveUpgrade.DeserializeStatus(stReply[3..]);
+        }
+
+        if (statusOnly)
+        {
+            Console.WriteLine(
+                $"mount={status.MountPoint} pid={status.Pid} pipe={status.ControlPipe} live_upgrade={status.LiveUpgradeActive} " +
+                $"open_handles={status.OpenHandles} winfsp=0x{status.WinFspServiceVersion:x8} devices={status.DeviceSpec}" +
+                (string.IsNullOrEmpty(status.FallbackReason) ? string.Empty : $" fallback=\"{status.FallbackReason}\""));
+            return 0;
+        }
+
+        if (!status.LiveUpgradeActive)
+            throw new InvalidOperationException($"upgrade: live upgrade is not active on {status.MountPoint} (pid={status.Pid}): {status.FallbackReason}");
+
+        string targetExe = string.IsNullOrWhiteSpace(exePath)
+            ? (Environment.ProcessPath ?? throw new InvalidOperationException("upgrade: cannot determine current executable path; pass -exe <path>"))
+            : Path.GetFullPath(exePath);
+        if (!File.Exists(targetExe))
+            throw new FileNotFoundException($"upgrade: target executable not found: {targetExe}", targetExe);
+
+        // 2. Spawn fully detached standby process (bInheritHandles=false so caller stdout/stderr pipes never hang!)
+        string takeoverPipe = $"btrfs-win-takeover-{Guid.NewGuid():N}";
+        uint spawnedPid = WinFspLiveUpgrade.SpawnDetachedStandby(targetExe, $"mount --takeover-pipe {takeoverPipe}");
+
+        var req = new WinFspLiveUpgradeHandoffRequest
+        {
+            TakeoverPipe = takeoverPipe,
+            SimulateFailure = simulateFail,
+            OverrideVolumeName = overrideVolName,
+            OverrideCompression = overrideCompression,
+            OverrideProfile = overrideProfile,
+            OverrideMetricsFile = overrideMetricsFile,
+            OverrideMetricsIntervalSec = overrideMetricsInterval,
+            OverrideEventLog = overrideEventLog,
+            OverrideFlushIntervalMs = overrideFlushIntervalMs,
+            OverrideDirtyMb = overrideDirtyMb,
+            OverrideBackpressureMb = overrideBackpressureMb,
+            OverrideNodeCacheNodes = overrideNodeCacheNodes,
+            OverrideCompCacheMb = overrideCompCacheMb,
+            OverrideStagedMaxOps = overrideStagedMaxOps,
+            OverrideStagedMaxDirtyNodes = overrideStagedMaxDirtyNodes,
+            OverrideStagedMaxDelayedRefs = overrideStagedMaxDelayedRefs,
+            OverrideFileInfoTimeoutMs = overrideFileInfoTimeoutMs,
+            OverrideDirCaseCacheMaxDirs = overrideDirCaseCacheMaxDirs,
+            OverrideDirCaseCacheMaxEntries = overrideDirCaseCacheMaxEntries,
+        };
+
+        uint standbyPid;
+        try
+        {
+            using var pingPipe = WinFspLiveUpgrade.ConnectControlPipeClient(takeoverPipe, timeoutMs);
+            WinFspLiveUpgrade.WriteFrame(pingPipe, "PING");
+            string? pingResp = WinFspLiveUpgrade.ReadFrame(pingPipe);
+            if (pingResp is null || !pingResp.StartsWith("OK\t", StringComparison.Ordinal))
+                throw new IOException($"upgrade: standby handshake failed: {pingResp ?? "eof"}");
+            standbyPid = uint.Parse(pingResp[3..], CultureInfo.InvariantCulture);
+
+            // Best-effort pre-delivery of overrides directly to the new standby so upgrading from an older active
+            // mount process still preserves newer profile/tuning/event-log flags.
+            req.TargetPid = standbyPid;
+            WinFspLiveUpgrade.WriteFrame(pingPipe, "OVERRIDES\t" + WinFspLiveUpgrade.SerializeHandoffRequest(req));
+            _ = WinFspLiveUpgrade.ReadFrame(pingPipe);
+        }
+        catch
+        {
+            try
+            {
+                using var p = Process.GetProcessById(checked((int)spawnedPid));
+                if (!p.HasExited) p.Kill(entireProcessTree: true);
+            }
+            catch { }
+            throw;
+        }
+
+        // 3. Instruct active mount process to drain, flush+close VHDX, hand off VolumeHandle+MountHandle, and detach
+
+        WinFspLiveUpgradeHandoffResponse handoffResp;
+        using (var ctrlPipe = WinFspLiveUpgrade.ConnectControlPipeClient(pipeName, timeoutMs))
+        {
+            WinFspLiveUpgrade.WriteFrame(ctrlPipe, "HANDOFF\t" + WinFspLiveUpgrade.SerializeHandoffRequest(req));
+            string? rawResp = WinFspLiveUpgrade.ReadFrame(ctrlPipe)
+                ?? throw new IOException("upgrade: old mount process closed control pipe without handoff response");
+            handoffResp = WinFspLiveUpgrade.DeserializeHandoffResponse(rawResp);
+        }
+
+        if (handoffResp.Succeeded)
+        {
+            // Confirm old process exits cleanly while new process serves the live mount.
+            bool oldExited = false;
+            try
+            {
+                using var oldProc = Process.GetProcessById(handoffResp.OldPid);
+                oldExited = oldProc.WaitForExit(5000);
+            }
+            catch
+            {
+                oldExited = true;
+            }
+
+            // If upgrading from an older binary that did not populate standby sub-stage timings,
+            // query the newly active control pipe once to retrieve standby's exact LastTakeover timings.
+            if (!handoffResp.HasDetailedTimings)
+            {
+                try
+                {
+                    using var newStPipe = WinFspLiveUpgrade.ConnectControlPipeClient(pipeName, 5000);
+                    WinFspLiveUpgrade.WriteFrame(newStPipe, "STATUS");
+                    string? stReply = WinFspLiveUpgrade.ReadFrame(newStPipe);
+                    if (stReply is not null && stReply.StartsWith("OK\t", StringComparison.Ordinal))
+                    {
+                        var newSt = WinFspLiveUpgrade.DeserializeStatus(stReply[3..]);
+                        if (newSt.LastTakeover is { } lt)
+                        {
+                            handoffResp.StandbyRecvMs = lt.StandbyRecvMs;
+                            handoffResp.StandbyDecodeMs = lt.StandbyDecodeMs;
+                            handoffResp.StandbyVhdxOpenMs = lt.StandbyVhdxOpenMs;
+                            handoffResp.StandbyFsOpenMs = lt.StandbyFsOpenMs;
+                            handoffResp.StandbyImportHandlesMs = lt.StandbyImportHandlesMs;
+                            handoffResp.StandbyStartThreadsMs = lt.StandbyStartThreadsMs;
+                            handoffResp.PayloadBytes = lt.PayloadBytes;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            Console.WriteLine(
+                $"upgrade: OK mount={status.MountPoint} pid={handoffResp.OldPid}->{handoffResp.NewPid} old_exited={oldExited} " +
+                $"handles_transferred={handoffResp.HandlesTransferred} payload_bytes={handoffResp.PayloadBytes} " +
+                $"drain_ms={handoffResp.DrainMs:F2} flush_close_ms={handoffResp.FlushCloseMs:F2} " +
+                $"export_handles_ms={handoffResp.ExportHandlesMs:F2} serialize_ms={handoffResp.SerializeMs:F2} pipe_send_ms={handoffResp.PipeSendMs:F2} " +
+                $"standby_recv_ms={handoffResp.StandbyRecvMs:F2} standby_decode_ms={handoffResp.StandbyDecodeMs:F2} " +
+                $"standby_vhdx_open_ms={handoffResp.StandbyVhdxOpenMs:F2} standby_fs_open_ms={handoffResp.StandbyFsOpenMs:F2} " +
+                $"standby_import_handles_ms={handoffResp.StandbyImportHandlesMs:F2} standby_start_threads_ms={handoffResp.StandbyStartThreadsMs:F2} " +
+                $"takeover_ms={handoffResp.TakeoverMs:F2} detach_ms={handoffResp.DetachMs:F2} total_ms={handoffResp.TotalMs:F2} exe=\"{targetExe}\"");
+            return 0;
+        }
+
+        // Ensure failed standby does not linger.
+        try
+        {
+            using var sp = Process.GetProcessById(checked((int)spawnedPid));
+            if (!sp.HasExited) sp.WaitForExit(3000);
+            if (!sp.HasExited) sp.Kill(entireProcessTree: true);
+        }
+        catch { }
+
+        Console.Error.WriteLine(
+            $"upgrade: {(handoffResp.RolledBack ? "ROLLED_BACK" : "FAILED")} mount={status.MountPoint} pid={handoffResp.OldPid} " +
+            $"handles_transferred={handoffResp.HandlesTransferred} payload_bytes={handoffResp.PayloadBytes} " +
+            $"drain_ms={handoffResp.DrainMs:F2} flush_close_ms={handoffResp.FlushCloseMs:F2} " +
+            $"export_handles_ms={handoffResp.ExportHandlesMs:F2} serialize_ms={handoffResp.SerializeMs:F2} pipe_send_ms={handoffResp.PipeSendMs:F2} " +
+            $"takeover_ms={handoffResp.TakeoverMs:F2} total_ms={handoffResp.TotalMs:F2} reason=\"{handoffResp.Error}\"");
+        return 1;
     }
 
     private static int CmdMkfs(string[] args)
