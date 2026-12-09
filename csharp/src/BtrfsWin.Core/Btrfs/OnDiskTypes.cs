@@ -897,6 +897,38 @@ public sealed class DirItem
         return list;
     }
 
+    /// <summary>
+    /// Zero-allocation lookup of a directory entry by exact UTF-8 byte sequence directly over the leaf item span.
+    /// Avoids allocating List&lt;DirItem&gt;, DirItem objects, and UTF-8 string decodes for non-matching hash collisions.
+    /// </summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool TryFindLocationByUtf8Name(ReadOnlySpan<byte> b, ReadOnlySpan<byte> utf8Name, out DiskKey location, out byte type)
+    {
+        int pos = 0;
+        int len = b.Length;
+        while (pos < len)
+        {
+            if (pos + BtrfsConstants.DirItemHdrSize > len)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: truncated dir item at {pos}/{len}");
+            ushort dataLen = BinaryPrimitives.ReadUInt16LittleEndian(b.Slice(pos + 25, 2));
+            ushort nameLen = BinaryPrimitives.ReadUInt16LittleEndian(b.Slice(pos + 27, 2));
+            int nameStart = pos + BtrfsConstants.DirItemHdrSize;
+            int end = nameStart + nameLen + dataLen;
+            if (end > len)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: dir item name/data exceeds item size ({end} > {len})");
+            if (nameLen == utf8Name.Length && b.Slice(nameStart, nameLen).SequenceEqual(utf8Name))
+            {
+                location = DiskKey.Parse(b.Slice(pos, 17));
+                type = b[pos + 29];
+                return true;
+            }
+            pos = end;
+        }
+        location = default;
+        type = 0;
+        return false;
+    }
+
     public static byte[] MarshalAll(IReadOnlyList<DirItem> items)
     {
         int total = 0;

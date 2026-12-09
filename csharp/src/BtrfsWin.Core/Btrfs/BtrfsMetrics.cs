@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using BtrfsWin.Core.BlockDev;
 
@@ -18,14 +19,44 @@ public enum WritebackTrigger
 
 /// <summary>
 /// Zero-allocation atomic metrics for BtrfsFileSystem writeback, commit sub-stages, compression, and cache.
-/// Hot paths use only Interlocked operations and Stopwatch.GetTimestamp().
+/// Hot paths use only Interlocked operations and Stopwatch.GetTimestamp(), with 64-byte cache-line padding
+/// separating concurrent lock-wait, data-I/O, compression/csum, and commit sub-stage groups.
 /// </summary>
+[StructLayout(LayoutKind.Sequential)]
 public sealed class BtrfsMetrics
 {
     private static readonly double TicksToUs = 1_000_000.0 / Stopwatch.Frequency;
     public readonly long StartTimestamp = Stopwatch.GetTimestamp();
 
-    // Writeback triggers & lock waits
+    private long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
+
+    // Hot concurrent writeback lock-wait counters (isolated 64B cache line)
+    public long WbLockWaitTicks;
+    public long MetaLockWaitTicks;
+    public long FlushingWaitTicks;
+    private long _padW3, _padW4, _padW5, _padW6, _padW7;
+
+    // Hot concurrent data write counters (isolated 64B cache line)
+    public long DataWriteTicks;
+    public long DataWriteCalls;
+    public long DataWriteBytes;
+    private long _padD3, _padD4, _padD5, _padD6, _padD7;
+
+    // Hot concurrent compression & csum counters (isolated 64B cache line)
+    public long CompressTicks;
+    public long CompressAttempts;
+    public long CompressHits;
+    public long CompressMisses;
+    public long CompressHeuristicSkips;
+    public long CompressInBytes;
+    public long CompressOutBytes;
+    private long _padC7;
+
+    public long CsumTicks;
+    public long CsumBytes;
+    private long _padH2, _padH3, _padH4, _padH5, _padH6, _padH7;
+
+    // Writeback triggers & commit batch totals
     public long TriggerThreshold;
     public long TriggerBackpressure;
     public long TriggerTimer;
@@ -37,8 +68,6 @@ public sealed class BtrfsMetrics
     public long CommitsTotal;
     public long BatchBytesTotal;
     public long BatchFilesTotal;
-    public long WbLockWaitTicks;
-    public long FlushingWaitTicks;
 
     // Commit sub-stage timings (raw Stopwatch ticks) & counters
     public long ListExtentsTicks;
@@ -46,21 +75,8 @@ public sealed class BtrfsMetrics
     public long ListExtentsItemsScanned;
     public long AppendFastPathHits;
 
-    public long CompressTicks;
-    public long CompressAttempts;
-    public long CompressHits;
-    public long CompressMisses;
-    public long CompressHeuristicSkips;
-    public long CompressInBytes;
-    public long CompressOutBytes;
-
-    public long CsumTicks;
-    public long CsumBytes;
-
-    public long DataWriteTicks;
-    public long DataWriteCalls;
-    public long DataWriteBytes;
-
+    public long CommitPrepTicks;
+    public long CommitMetaHoldTicks;
     public long BtreeConvergeTicks;
     public long BtreeDirtyNodesTotal;
     public long BtreeDelayedRefsTotal;
@@ -248,6 +264,7 @@ public sealed class BtrfsMetrics
             w.WriteNumber("dirty_bytes_current", fs.CurrentDirtyBytes);
             w.WriteNumber("flushing_bytes_current", fs.CurrentFlushingBytes);
             w.WriteNumber("wb_lock_wait_us", ToMicroseconds(Volatile.Read(ref m.WbLockWaitTicks)));
+            w.WriteNumber("meta_lock_wait_us", ToMicroseconds(Volatile.Read(ref m.MetaLockWaitTicks)));
             w.WriteNumber("flushing_wait_us", ToMicroseconds(Volatile.Read(ref m.FlushingWaitTicks)));
             w.WriteStartObject("triggers");
             w.WriteNumber("threshold", Volatile.Read(ref m.TriggerThreshold));
@@ -278,6 +295,8 @@ public sealed class BtrfsMetrics
             w.WriteNumber("data_write_us", ToMicroseconds(Volatile.Read(ref m.DataWriteTicks)));
             w.WriteNumber("data_write_calls", Volatile.Read(ref m.DataWriteCalls));
             w.WriteNumber("data_write_bytes", Volatile.Read(ref m.DataWriteBytes));
+            w.WriteNumber("commit_prep_us", ToMicroseconds(Volatile.Read(ref m.CommitPrepTicks)));
+            w.WriteNumber("commit_meta_hold_us", ToMicroseconds(Volatile.Read(ref m.CommitMetaHoldTicks)));
             w.WriteNumber("btree_converge_us", ToMicroseconds(Volatile.Read(ref m.BtreeConvergeTicks)));
             w.WriteNumber("btree_dirty_nodes_total", Volatile.Read(ref m.BtreeDirtyNodesTotal));
             w.WriteNumber("btree_delayed_refs_total", Volatile.Read(ref m.BtreeDelayedRefsTotal));
@@ -396,54 +415,67 @@ public sealed record BtrfsMetricsConfigSnapshot(
     bool EnableStreams = true);
 
 /// <summary>
-/// Zero-allocation atomic metrics for the WinFsp host callback layer.
+/// Zero-allocation atomic metrics for the WinFsp host callback layer,
+/// with 64-byte cache-line padding isolating hot concurrent read, write, metadata, handle, and case-cache groups.
 /// </summary>
+[StructLayout(LayoutKind.Sequential)]
 public sealed class WinFspMetrics
 {
+    private long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
+
+    // Hot concurrent Write callback counters (isolated 64B cache line)
     public long WriteCalls;
     public long WriteBytes;
     public long WriteTicks;
+    public long WriteBucketLe4K;
+    public long WriteBucketLe64K;
+    public long WriteBucketLe256K;
+    public long WriteBucketLe1M;
+    public long WriteBucketGt1M;
+
     public LatencyHistogram WriteLatency { get; } = new();
+    private long _padW0, _padW1, _padW2, _padW3, _padW4, _padW5, _padW6, _padW7;
+
+    // Hot concurrent Read callback counters (isolated 64B cache line)
     public long ReadCalls;
     public long ReadBytes;
     public long ReadTicks;
-    public long FlushCalls;
-    public long FlushTicks;
-    public long CreateCalls;
-    public long CreateTicks;
-    public long SetFileSizeCalls;
-    public long SetFileSizeTicks;
+    private long _padR3, _padR4, _padR5, _padR6, _padR7;
 
+    // Hot concurrent Open/Close/GetSecByName/Create counters (isolated 64B cache line)
     public long OpenCalls;
     public long OpenTicks;
     public long CloseCalls;
     public long CloseTicks;
+    public long GetSecByNameCalls;
+    public long GetSecByNameTicks;
+    public long CreateCalls;
+    public long CreateTicks;
+
+    // Hot concurrent CaseCache & handle counters (isolated 64B cache line)
+    public long CaseCacheHits;
+    public long CaseCacheMisses;
+    public long CaseCacheDirScans;
+    public long CaseCacheEntries;
+    public long OpenHandlesCurrent;
+    public long OpenHandlesPeak;
+    private long _padC6, _padC7;
+
+    // Lower-frequency metadata callback counters
+    public long FlushCalls;
+    public long FlushTicks;
+    public long SetFileSizeCalls;
+    public long SetFileSizeTicks;
     public long CleanupCalls;
     public long CleanupTicks;
     public long ReadDirCalls;
     public long ReadDirTicks;
-    public long GetSecByNameCalls;
-    public long GetSecByNameTicks;
     public long SetBasicInfoCalls;
     public long SetBasicInfoTicks;
     public long RenameCalls;
     public long RenameTicks;
     public long CanDeleteOrSetDeleteCalls;
     public long CanDeleteOrSetDeleteTicks;
-
-    public long OpenHandlesCurrent;
-    public long OpenHandlesPeak;
-
-    public long CaseCacheHits;
-    public long CaseCacheMisses;
-    public long CaseCacheDirScans;
-    public long CaseCacheEntries;
-
-    public long WriteBucketLe4K;
-    public long WriteBucketLe64K;
-    public long WriteBucketLe256K;
-    public long WriteBucketLe1M;
-    public long WriteBucketGt1M;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RecordWriteSizeBucket(long bytes)

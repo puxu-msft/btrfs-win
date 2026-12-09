@@ -278,6 +278,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
     private long _fileEndOff;
     private bool _fileWriteGuidRotated;
     private bool _dataWriteGuidRotated;
+    private int _writeGuidsReady;
     private bool _logActive;
     private ulong _logNextSeq = 1;
     private uint _logWriteOffset;
@@ -384,7 +385,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             FileMode.Open,
             readOnly ? FileAccess.Read : FileAccess.ReadWrite,
             shareMode,
-            FileOptions.RandomAccess);
+            FileOptions.RandomAccess | FileOptions.Asynchronous);
 
         VhdxBlockDevice? parentDev = null;
         try
@@ -858,10 +859,13 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         if (offset < 0 || offset + buffer.Length > _virtualSize)
             throw new ArgumentOutOfRangeException(nameof(offset), $"vhdx: read off={offset} len={buffer.Length} size={_virtualSize}");
 
-        long lockT0 = Stopwatch.GetTimestamp();
-        _rwLock.EnterReadLock();
-        long lockWait = Stopwatch.GetTimestamp() - lockT0;
-        if (lockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, lockWait);
+        if (!_rwLock.TryEnterReadLock(0))
+        {
+            long lockT0 = Stopwatch.GetTimestamp();
+            _rwLock.EnterReadLock();
+            long lockWait = Stopwatch.GetTimestamp() - lockT0;
+            if (lockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, lockWait);
+        }
         try
         {
             Interlocked.Increment(ref Metrics.ReadCalls);
@@ -984,6 +988,55 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         if (offset < 0 || offset + buffer.Length > _virtualSize)
             throw new ArgumentOutOfRangeException(nameof(offset), $"vhdx: write off={offset} len={buffer.Length} size={_virtualSize}");
 
+        int done = 0;
+
+        // Concurrent ReadLock fast path: once FileWriteGuid & DataWriteGuid are rotated and persisted,
+        // already-allocated BatStateFullyPresent payload blocks have immutable physical offsets while
+        // Sync/Discard/Compact/Dispose take the exclusive WriteLock, and Windows RandomAccess.Write uses
+        // stateless OVERLAPPED offsets natively supporting multi-threaded concurrent I/O.
+        if (Volatile.Read(ref _writeGuidsReady) != 0)
+        {
+            if (!_rwLock.TryEnterReadLock(0))
+            {
+                long rLockT0 = Stopwatch.GetTimestamp();
+                _rwLock.EnterReadLock();
+                long rLockWait = Stopwatch.GetTimestamp() - rLockT0;
+                if (rLockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, rLockWait);
+            }
+            try
+            {
+                var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
+                while (done < buffer.Length)
+                {
+                    ulong curOff = (ulong)(offset + done);
+                    ulong blkIdx = curOff / _blockSize;
+                    ulong inBlk = curOff % _blockSize;
+                    int n = (int)Math.Min((ulong)(buffer.Length - done), _blockSize - inBlk);
+
+                    ulong batIdx = PayloadBatIndex(blkIdx);
+                    ulong entry = _batEntries[batIdx];
+                    if ((entry & 0x7UL) != BatStateFullyPresent)
+                        break;
+
+                    long physBlkOff = (long)((entry >> 20) << 20);
+                    RandomAccess.Write(handle, buffer.Slice(done, n), physBlkOff + (long)inBlk);
+                    done += n;
+                }
+            }
+            finally
+            {
+                _rwLock.ExitReadLock();
+            }
+
+            if (done == buffer.Length)
+            {
+                Interlocked.Increment(ref Metrics.WriteCalls);
+                Interlocked.Add(ref Metrics.WriteBytes, buffer.Length);
+                return done;
+            }
+        }
+
+        // Slow path: first-write GUID rotation or unallocated / differencing block allocation requires WriteLock.
         long lockT0 = Stopwatch.GetTimestamp();
         _rwLock.EnterWriteLock();
         long lockWait = Stopwatch.GetTimestamp() - lockT0;
@@ -995,7 +1048,6 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
             EnsureWriteGuidsRotatedLocked(handle, rotateDataGuid: true);
 
-            int done = 0;
             while (done < buffer.Length)
             {
                 ulong curOff = (ulong)(offset + done);

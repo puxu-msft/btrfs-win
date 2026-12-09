@@ -592,7 +592,17 @@ internal sealed class SpaceAllocator
         }
     }
 
-    public void ReleasePinnedForReaders(ulong minActiveReaderGen)
+    /// <summary>
+    /// Clears only the Dirty flags on all block groups once in-memory BGT/FST convergence finishes,
+    /// keeping all Pinned extents strictly protected until post-superblock disk barriers complete.
+    /// </summary>
+    public void ClearDirtyFlags()
+    {
+        foreach (var bg in Groups)
+            bg.Dirty = false;
+    }
+
+    public void ReleasePinnedForReaders(ulong minActiveReaderGen, ulong maxFreedAtGen = ulong.MaxValue)
     {
         foreach (var bg in Groups)
         {
@@ -603,7 +613,7 @@ internal sealed class SpaceAllocator
             ulong earliestFreed = ulong.MaxValue;
             foreach (var pe in bg.PinnedByGen)
             {
-                if (pe.FreedAtGen < minActiveReaderGen)
+                if (pe.FreedAtGen <= maxFreedAtGen && pe.FreedAtGen < minActiveReaderGen)
                 {
                     anyReleased = true;
                     if (pe.Interval.Start < earliestFreed)

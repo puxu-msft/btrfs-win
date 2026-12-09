@@ -172,4 +172,61 @@ public sealed class TreeNode
         RawBlock = raw;
         return raw;
     }
+
+    /// <summary>
+    /// Thread-safe, non-mutating serialization for off-lock disk commit:
+    /// produces both the raw on-disk block bytes and a fresh frozen <see cref="TreeNode"/> ready for
+    /// <see cref="ShardedLruCache{TKey,TValue}"/> without mutating <c>this</c> (which may still be read
+    /// concurrently via in-flight snapshot nodes).
+    /// </summary>
+    public TreeNode MarshalToFrozenCopy(int nodeSize, ushort csumType, out byte[] raw)
+    {
+        raw = new byte[nodeSize];
+        Span<byte> s = raw;
+        var hdr = Header.Clone();
+        var frozen = new TreeNode { Header = hdr, RawBlock = raw };
+
+        if (hdr.Level == 0)
+        {
+            int count = Items.Count;
+            hdr.NrItems = (uint)count;
+            int headersEnd = BtrfsConstants.HeaderSize + count * BtrfsConstants.ItemSize;
+            int dataCursor = nodeSize;
+            var frozenItems = new List<LeafItem>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var item = Items[i];
+                int len = item.Length;
+                dataCursor -= len;
+                if (dataCursor < headersEnd)
+                    throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: leaf 0x{hdr.Bytenr:x} overflow at item {i} (nodesize={nodeSize})");
+                if (len > 0)
+                    item.Span.CopyTo(s.Slice(dataCursor, len));
+                var ih = new ItemHeader(item.Key, (uint)(dataCursor - BtrfsConstants.HeaderSize), (uint)len);
+                ih.WriteTo(s.Slice(BtrfsConstants.HeaderSize + i * BtrfsConstants.ItemSize, BtrfsConstants.ItemSize));
+                frozenItems.Add(new LeafItem(item.Key, len > 0 ? new ReadOnlyMemory<byte>(raw, dataCursor, len) : ReadOnlyMemory<byte>.Empty));
+            }
+            frozen.Items = frozenItems;
+        }
+        else
+        {
+            int count = KeyPtrs.Count;
+            hdr.NrItems = (uint)count;
+            if (BtrfsConstants.HeaderSize + count * BtrfsConstants.KeyPtrSize > nodeSize)
+                throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: internal node 0x{hdr.Bytenr:x} overflow ({count} ptrs)");
+            var frozenPtrs = new List<KeyPtr>(count);
+            for (int i = 0; i < count; i++)
+            {
+                var kp = KeyPtrs[i];
+                kp.WriteTo(s.Slice(BtrfsConstants.HeaderSize + i * BtrfsConstants.KeyPtrSize, BtrfsConstants.KeyPtrSize));
+                frozenPtrs.Add(kp);
+            }
+            frozen.KeyPtrs = frozenPtrs;
+        }
+
+        hdr.WriteTo(s[..BtrfsConstants.HeaderSize]);
+        Checksums.ComputeCsum(csumType, s[0x20..], s[0x00..0x20]);
+        s[0x00..0x20].CopyTo(hdr.Csum);
+        return frozen;
+    }
 }

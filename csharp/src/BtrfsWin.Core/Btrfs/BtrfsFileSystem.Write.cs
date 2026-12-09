@@ -28,8 +28,9 @@ public sealed partial class BtrfsFileSystem
 
     /// <summary>
     /// Runs a pure FS-tree metadata mutation (CreateFile/Mkdir/Remove/Rename/Symlink/Link/Xattr/Chmod/SetTimes).
-    /// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction with
-    /// per-operation savepoints so a failing op never discards previously confirmed operations in the batch.
+    /// In SyncMode commits immediately; in Writeback mode coalesces into a staged COW transaction under the
+    /// short-held <c>_metaLock</c> (completely unblocked by concurrent off-lock compression, tree I/O, and
+    /// pre_sb_sync/post_sb_sync barriers!).
     /// </summary>
     private void RunMetadataTx(Action<BtrfsTransaction> body)
     {
@@ -42,13 +43,22 @@ public sealed partial class BtrfsFileSystem
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
 
-        lock (_commitLock)
+        bool needStagedFlush = false;
+        if (!_metaLock.TryEnter())
+        {
+            long mlT0 = Stopwatch.GetTimestamp();
+            _metaLock.Enter();
+            long mlWait = Stopwatch.GetTimestamp() - mlT0;
+            if (mlWait > 0) Interlocked.Add(ref Metrics.MetaLockWaitTicks, mlWait);
+        }
+        try
         {
             ThrowIfStickyWriteError();
+            var baseSnap = _baseForNextTx;
             if (_stagedTx is null)
             {
-                var alloc = GetOrCreateAllocatorLocked(_committedSnap);
-                _stagedTx = new BtrfsTransaction(this, _committedSnap, alloc);
+                var alloc = GetOrCreateAllocatorLocked(baseSnap);
+                _stagedTx = new BtrfsTransaction(this, baseSnap, alloc);
                 _stagedNodeMap = StagedNodeMap.Empty;
                 _stagedOps = 0;
             }
@@ -74,7 +84,7 @@ public sealed partial class BtrfsFileSystem
                 _stagedTx.DirtyNodes);
             _stagedNodeMap = nextNodeMap;
 
-            var stagedSubvols = new Dictionary<ulong, RootItem>(_committedSnap.Subvols);
+            var stagedSubvols = new Dictionary<ulong, RootItem>(baseSnap.Subvols);
             foreach (var (owner, ct) in _stagedTx.Trees)
             {
                 if (!ct.Dirty || !stagedSubvols.TryGetValue(owner, out var baseRi))
@@ -112,28 +122,28 @@ public sealed partial class BtrfsFileSystem
 
             var stagedSnap = new FsSnapshot
             {
-                Sb = _committedSnap.Sb,
+                Sb = baseSnap.Sb,
                 ChunksMap = _stagedTx.ActiveChunks,
-                ChunkTreeUuid = _committedSnap.ChunkTreeUuid,
-                ExtentRoot = _committedSnap.ExtentRoot,
-                DevRoot = _committedSnap.DevRoot,
-                CsumRoot = _committedSnap.CsumRoot,
-                FreeSpaceRoot = _committedSnap.FreeSpaceRoot,
-                HasFreeSpace = _committedSnap.HasFreeSpace,
-                BlockGroupRoot = _committedSnap.BlockGroupRoot,
-                HasBlockGroup = _committedSnap.HasBlockGroup,
-                UuidRoot = _committedSnap.UuidRoot,
-                HasUuidTree = _committedSnap.HasUuidTree,
-                QuotaRoot = _committedSnap.QuotaRoot,
-                HasQuotaTree = _committedSnap.HasQuotaTree,
-                HasSimpleQuota = _committedSnap.HasSimpleQuota,
-                RaidStripeRoot = _committedSnap.RaidStripeRoot,
-                HasRaidStripeTree = _committedSnap.HasRaidStripeTree,
-                ExtraRoots = _committedSnap.ExtraRoots,
-                DevItems = _committedSnap.DevItems,
+                ChunkTreeUuid = baseSnap.ChunkTreeUuid,
+                ExtentRoot = baseSnap.ExtentRoot,
+                DevRoot = baseSnap.DevRoot,
+                CsumRoot = baseSnap.CsumRoot,
+                FreeSpaceRoot = baseSnap.FreeSpaceRoot,
+                HasFreeSpace = baseSnap.HasFreeSpace,
+                BlockGroupRoot = baseSnap.BlockGroupRoot,
+                HasBlockGroup = baseSnap.HasBlockGroup,
+                UuidRoot = baseSnap.UuidRoot,
+                HasUuidTree = baseSnap.HasUuidTree,
+                QuotaRoot = baseSnap.QuotaRoot,
+                HasQuotaTree = baseSnap.HasQuotaTree,
+                HasSimpleQuota = baseSnap.HasSimpleQuota,
+                RaidStripeRoot = baseSnap.RaidStripeRoot,
+                HasRaidStripeTree = baseSnap.HasRaidStripeTree,
+                ExtraRoots = baseSnap.ExtraRoots,
+                DevItems = baseSnap.DevItems,
                 Subvols = stagedSubvols,
-                SubvolLinks = _committedSnap.SubvolLinks,
-                DefaultSubvol = _committedSnap.DefaultSubvol,
+                SubvolLinks = baseSnap.SubvolLinks,
+                DefaultSubvol = baseSnap.DefaultSubvol,
                 StagedNodes = nextNodeMap,
             };
 
@@ -146,16 +156,28 @@ public sealed partial class BtrfsFileSystem
                 _stagedTx.DirtyNodes.Count >= Options.StagedMetaMaxDirtyNodes ||
                 _stagedTx.DelayedRefs.Count >= Options.StagedMetaMaxDelayedRefs)
             {
-                Metrics.RecordTrigger(WritebackTrigger.StagedMeta);
-                CommitStagedAndDirtyAlreadyLocked(syncToDisk: true, WritebackTrigger.StagedMeta);
+                needStagedFlush = true;
             }
         }
+        finally
+        {
+            _metaLock.Exit();
+        }
+
+        // Preserve strict lock order (_commitLock -> _metaLock -> _wbLock) by releasing _metaLock first.
+        if (needStagedFlush)
+            FlushInternal(WritebackTrigger.StagedMeta);
     }
+
+    // Test-only fault-injection hook for verifying PrepareDirtyBatchOutsideLock exception rollback safety.
+    internal Action? InjectPrepareBatchFaultForTest { get; set; }
 
     private void CommitStagedAndDirtyAlreadyLocked(bool syncToDisk, WritebackTrigger trigger = WritebackTrigger.ExplicitFlush)
     {
         ThrowIfStickyWriteError();
 
+        // Phase 1 (COMPLETELY OUTSIDE _metaLock):
+        // Detach dirty batch into _flushingFiles and pre-compute compression + sector CSUMs in parallel across cores.
         List<DirtyFileState>? batch = null;
         long batchBytes = 0;
         long wbT0 = Stopwatch.GetTimestamp();
@@ -174,39 +196,134 @@ public sealed partial class BtrfsFileSystem
             }
         }
 
-        if (batch is null && _stagedTx is null)
+        if (batch is null && Volatile.Read(ref _hasStagedTx) == 0)
         {
-            ulong minReaderGen = MinActiveReaderGeneration();
-            _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
-            FlushEligibleDiscardsLocked(minReaderGen);
-            if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
+            bool needSync;
+            lock (_metaLock)
             {
-                Devices.SyncAll();
-                Volatile.Write(ref _needsDiskSync, 0);
+                if (_stagedTx is null)
+                {
+                    ulong minReaderGen = MinActiveReaderGeneration();
+                    _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
+                    FlushEligibleDiscardsLocked(minReaderGen);
+                    needSync = syncToDisk && Volatile.Read(ref _needsDiskSync) != 0;
+                }
+                else
+                {
+                    needSync = false;
+                }
             }
-            return;
+            if (Volatile.Read(ref _hasStagedTx) == 0)
+            {
+                if (needSync)
+                {
+                    Devices.SyncAll();
+                    Volatile.Write(ref _needsDiskSync, 0);
+                }
+                return;
+            }
         }
 
+        PreparedBatch? preparedBatch = null;
         bool committed = false;
+        bool phase1Published = false;
         BtrfsTransaction? tx = null;
+        BtrfsTransaction.PreparedCommitPlan? plan = null;
         TxSavepoint? preBatchSp = null;
-        bool hadStaged = _stagedTx is not null;
+        bool hadStaged = false;
+        FsSnapshot? prevStagedSnap = null;
+        StagedNodeMap? prevStagedNodeMap = null;
+        int prevStagedOps = 0;
+
         try
         {
-            tx = _stagedTx ?? new BtrfsTransaction(this, _committedSnap, GetOrCreateAllocatorLocked(_committedSnap));
-            if (hadStaged)
-                preBatchSp = tx.CreateSavepoint();
             if (batch is not null)
-                ApplyDirtyBatchTx(tx, batch);
-            var nextSnap = tx.Commit(syncToDisk: true);
+            {
+                long prepT0 = Stopwatch.GetTimestamp();
+                preparedBatch = PrepareDirtyBatchOutsideLock(batch);
+                long prepDt = Stopwatch.GetTimestamp() - prepT0;
+                if (prepDt > 0) Interlocked.Add(ref Metrics.CommitPrepTicks, prepDt);
+            }
 
-            _stagedTx = null;
-            _stagedNodeMap = null;
-            _stagedOps = 0;
-            Volatile.Write(ref _hasStagedTx, 0);
-            _committedSnap = nextSnap;
-            Volatile.Write(ref _snapshot, nextSnap);
-            Volatile.Write(ref _needsDiskSync, 0);
+            // Phase 2 (SHORT _metaLock): apply pre-prepared dirty batch, converge B-trees in memory,
+            // publish _inFlightNodes + provisional nextSnap, and release _metaLock BEFORE tree/sync/SB disk I/O!
+            long metaHoldT0 = Stopwatch.GetTimestamp();
+            lock (_metaLock)
+            {
+                ThrowIfStickyWriteError();
+                hadStaged = _stagedTx is not null;
+                if (batch is null && !hadStaged)
+                {
+                    ulong minReaderGen = MinActiveReaderGeneration();
+                    _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
+                    FlushEligibleDiscardsLocked(minReaderGen);
+                    committed = true;
+                }
+                else
+                {
+                    if (hadStaged)
+                    {
+                        prevStagedSnap = Volatile.Read(ref _snapshot);
+                        prevStagedNodeMap = _stagedNodeMap;
+                        prevStagedOps = _stagedOps;
+                    }
+                    tx = _stagedTx ?? new BtrfsTransaction(this, _baseForNextTx, GetOrCreateAllocatorLocked(_baseForNextTx));
+                    if (hadStaged)
+                        preBatchSp = tx.CreateSavepoint();
+                    if (batch is not null)
+                        ApplyDirtyBatchTx(tx, batch, preparedBatch);
+
+                    plan = tx.CommitPhase1PrepareInMemory();
+
+                    // Atomically swap snapshot + _inFlightNodes + clear _flushingFiles inside _wbLock so concurrent
+                    // ReadAtByIno/StatByIno never observe a gap between _flushingFiles and plan.NextSnap.
+                    lock (_wbLock)
+                    {
+                        Volatile.Write(ref _inFlightNodes, new InFlightNodeState(tx.Gen, plan.InFlightNodes));
+                        _stagedTx = null;
+                        _stagedNodeMap = null;
+                        _stagedOps = 0;
+                        Volatile.Write(ref _hasStagedTx, 0);
+                        _baseForNextTx = plan.NextSnap;
+                        Volatile.Write(ref _snapshot, plan.NextSnap);
+                        if (batch is not null)
+                        {
+                            _flushingFiles = null;
+                            Volatile.Write(ref _flushingBytes, 0);
+                            if (_dirtyFiles.Count == 0)
+                                Volatile.Write(ref _hasDirtyData, 0);
+                        }
+                    }
+                    phase1Published = true;
+                }
+            }
+            long metaHoldDt = Stopwatch.GetTimestamp() - metaHoldT0;
+            if (metaHoldDt > 0) Interlocked.Add(ref Metrics.CommitMetaHoldTicks, metaHoldDt);
+
+            if (committed || tx is null || plan is null)
+            {
+                if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
+                {
+                    Devices.SyncAll();
+                    Volatile.Write(ref _needsDiskSync, 0);
+                }
+                return;
+            }
+
+            // Phase 3 (COMPLETELY OUTSIDE _metaLock):
+            // Parallel non-mutating tree serialization, tree writes + NodeCache warming,
+            // pre_sb_sync (1-2.5s on HDD!), superblock writes, and post_sb_sync.
+            // Concurrent RunMetadataTx operations run completely unblocked in parallel!
+            tx.CommitPhase2PersistToDisk(plan, onTreeNodesCached: () => Volatile.Write(ref _inFlightNodes, null));
+
+            // Phase 4 (MICROSECOND _metaLock): confirm committed snapshot & release pinned space for this generation.
+            lock (_metaLock)
+            {
+                tx.CommitPhase3FinalizeInMemory();
+                _committedSnap = plan.NextSnap;
+                Volatile.Write(ref _needsDiskSync, 0);
+            }
+
             Interlocked.Increment(ref Metrics.CommitsTotal);
             if (batch is not null)
             {
@@ -235,34 +352,84 @@ public sealed partial class BtrfsFileSystem
         catch (Exception ex)
         {
             bool indeterminate = tx is not null && tx.SuperblockPublishStarted;
-            if (indeterminate)
+            bool restoreBatchToDirty = !indeterminate;
+
+            lock (_metaLock)
             {
-                // WB-SB-PARTIAL: superblock publish already started; freeze RW to prevent allocating over high-gen blocks!
-                Volatile.Write(ref _commitIndeterminate, 1);
-                RecordStickyWriteError(ex);
-                _stagedTx = null;
-                _stagedNodeMap = null;
-                _stagedOps = 0;
-                Volatile.Write(ref _hasStagedTx, 0);
-                _persistentAllocator = null;
-                ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
-            }
-            else
-            {
-                // Pre-publish failure: preserve already-confirmed staged metadata AND dirty file buffers intact!
-                RecordStickyWriteError(ex);
-                if (hadStaged && tx is not null && preBatchSp is not null)
+                if (indeterminate)
                 {
-                    tx.RestoreSavepoint(preBatchSp);
-                }
-                else
-                {
+                    // WB-SB-PARTIAL: superblock publish already started; freeze RW to prevent allocating over high-gen blocks,
+                    // and keep _inFlightNodes intact so active/subsequent read-only readers never hit dangling tree pointers!
+                    Volatile.Write(ref _commitIndeterminate, 1);
+                    RecordStickyWriteError(ex);
                     _stagedTx = null;
                     _stagedNodeMap = null;
                     _stagedOps = 0;
                     Volatile.Write(ref _hasStagedTx, 0);
-                    Volatile.Write(ref _snapshot, _committedSnap);
                     _persistentAllocator = null;
+                    ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+                }
+                else if (phase1Published)
+                {
+                    // Phase 2 already published plan.NextSnap to readers:
+                    // - If subsequent staged metadata built on plan.NextSnap, freeze RW AND retain _inFlightNodes so the active
+                    //   snapshot remains 100% readable without dangling tree pointers.
+                    // - Otherwise roll back cleanly to pre-batch staged snapshot (if any) or _committedSnap, clearing any
+                    //   compressed extents cached from the uncommitted generation, and drop _inFlightNodes once safe.
+                    RecordStickyWriteError(ex);
+                    if (_stagedTx is not null)
+                    {
+                        Volatile.Write(ref _commitIndeterminate, 1);
+                        _stagedTx = null;
+                        _stagedNodeMap = null;
+                        _stagedOps = 0;
+                        Volatile.Write(ref _hasStagedTx, 0);
+                        _persistentAllocator = null;
+                        ForceReadOnly($"disk commit failed while subsequent staged metadata depended on it: {ex.Message}");
+                        restoreBatchToDirty = false;
+                    }
+                    else
+                    {
+                        _compressedExtentCache.Clear();
+                        if (hadStaged && tx is not null && preBatchSp is not null && prevStagedSnap is not null)
+                        {
+                            tx.RestoreSavepoint(preBatchSp);
+                            _stagedTx = tx;
+                            _stagedNodeMap = prevStagedNodeMap;
+                            _stagedOps = prevStagedOps;
+                            Volatile.Write(ref _hasStagedTx, 1);
+                            _baseForNextTx = _committedSnap;
+                            Volatile.Write(ref _snapshot, prevStagedSnap);
+                        }
+                        else
+                        {
+                            _baseForNextTx = _committedSnap;
+                            Volatile.Write(ref _snapshot, _committedSnap);
+                            _persistentAllocator = null;
+                        }
+                        if (tx is not null && MinActiveReaderGeneration() > tx.Gen)
+                            Volatile.Write(ref _inFlightNodes, null);
+                    }
+                }
+                else
+                {
+                    // Pre-publish failure (including PrepareDirtyBatchOutsideLock faults):
+                    // preserve already-confirmed staged metadata AND dirty file buffers intact!
+                    RecordStickyWriteError(ex);
+                    if (hadStaged && tx is not null && preBatchSp is not null)
+                    {
+                        tx.RestoreSavepoint(preBatchSp);
+                    }
+                    else if (!hadStaged)
+                    {
+                        _stagedTx = null;
+                        _stagedNodeMap = null;
+                        _stagedOps = 0;
+                        Volatile.Write(ref _hasStagedTx, 0);
+                        _baseForNextTx = _committedSnap;
+                        Volatile.Write(ref _snapshot, _committedSnap);
+                        _persistentAllocator = null;
+                    }
                 }
             }
 
@@ -270,19 +437,27 @@ public sealed partial class BtrfsFileSystem
             {
                 lock (_wbLock)
                 {
-                    foreach (var df in batch)
+                    if (restoreBatchToDirty)
                     {
-                        if (!_dirtyFiles.TryGetValue(df.Key, out var newer))
+                        foreach (var df in batch)
                         {
-                            _dirtyFiles[df.Key] = df;
-                            Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + df.DirtyBytes);
+                            if (!_dirtyFiles.TryGetValue(df.Key, out var newer))
+                            {
+                                _dirtyFiles[df.Key] = df;
+                                Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + df.DirtyBytes);
+                            }
+                            else
+                            {
+                                long mergeDelta = newer.MergeOlderUnder(df);
+                                Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + mergeDelta);
+                                df.Dispose();
+                            }
                         }
-                        else
-                        {
-                            long mergeDelta = newer.MergeOlderUnder(df);
-                            Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + mergeDelta);
+                    }
+                    else
+                    {
+                        foreach (var df in batch)
                             df.Dispose();
-                        }
                     }
                     _flushingFiles = null;
                     Volatile.Write(ref _flushingBytes, 0);
@@ -294,15 +469,9 @@ public sealed partial class BtrfsFileSystem
         }
         finally
         {
+            preparedBatch?.Dispose();
             if (committed && batch is not null)
             {
-                lock (_wbLock)
-                {
-                    _flushingFiles = null;
-                    Volatile.Write(ref _flushingBytes, 0);
-                    if (_dirtyFiles.Count == 0)
-                        Volatile.Write(ref _hasDirtyData, 0);
-                }
                 foreach (var df in batch)
                     df.Dispose();
             }
@@ -311,53 +480,76 @@ public sealed partial class BtrfsFileSystem
 
     private void RunTxAlreadyLocked(Action<BtrfsTransaction> body, bool syncToDisk)
     {
-        ThrowIfStickyWriteError();
-        if (_stagedTx is not null)
-            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
+        // Drain any racing staged metadata until _stagedTx is empty under _metaLock, then execute the exclusive
+        // transaction and publish nextSnap ONLY AFTER all disk barriers succeed (preventing uncommitted cache pollution
+        // and preventing concurrent RunMetadataTx from racing ahead of exclusive RunTx).
+        while (true)
+        {
+            ThrowIfStickyWriteError();
+            bool needDrain;
+            BtrfsTransaction.CommitTimingStats? stats = null;
 
-        var baseSnap = _committedSnap;
-        var alloc = GetOrCreateAllocatorLocked(baseSnap);
-        var tx = new BtrfsTransaction(this, baseSnap, alloc);
-        try
-        {
-            body(tx);
-            var nextSnap = tx.Commit(syncToDisk: true);
-            _committedSnap = nextSnap;
-            Volatile.Write(ref _snapshot, nextSnap);
-            Volatile.Write(ref _needsDiskSync, 0);
-            if (Options.EventLog is { } evLog)
+            lock (_metaLock)
             {
-                var st = tx.LastCommitStats;
-                evLog.LogSlowCommitIfExceeded(
-                    WritebackTrigger.ExplicitFlush,
-                    0,
-                    0,
-                    st.Iterations,
-                    BtrfsMetrics.ToMilliseconds(st.TotalTicks),
-                    BtrfsMetrics.ToMilliseconds(st.ConvergeTicks),
-                    BtrfsMetrics.ToMilliseconds(st.TreeWriteTicks),
-                    BtrfsMetrics.ToMilliseconds(st.PreSbSyncTicks),
-                    BtrfsMetrics.ToMilliseconds(st.SbWriteTicks),
-                    BtrfsMetrics.ToMilliseconds(st.PostSbSyncTicks),
-                    st.DirtyNodes,
-                    st.DelayedRefs);
+                ThrowIfStickyWriteError();
+                needDrain = _stagedTx is not null;
+                if (!needDrain)
+                {
+                    var baseSnap = _committedSnap;
+                    var alloc = GetOrCreateAllocatorLocked(baseSnap);
+                    var tx = new BtrfsTransaction(this, baseSnap, alloc);
+                    try
+                    {
+                        body(tx);
+                        var nextSnap = tx.Commit(syncToDisk: true);
+                        _committedSnap = nextSnap;
+                        _baseForNextTx = nextSnap;
+                        Volatile.Write(ref _snapshot, nextSnap);
+                        Volatile.Write(ref _needsDiskSync, 0);
+                        stats = tx.LastCommitStats;
+                    }
+                    catch (Exception ex)
+                    {
+                        if (tx.SuperblockPublishStarted)
+                        {
+                            Volatile.Write(ref _commitIndeterminate, 1);
+                            RecordStickyWriteError(ex);
+                            _persistentAllocator = null;
+                            ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+                        }
+                        else
+                        {
+                            // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
+                            _persistentAllocator = null;
+                        }
+                        throw;
+                    }
+                }
             }
-        }
-        catch (Exception ex)
-        {
-            if (tx.SuperblockPublishStarted)
+
+            if (!needDrain)
             {
-                Volatile.Write(ref _commitIndeterminate, 1);
-                RecordStickyWriteError(ex);
-                _persistentAllocator = null;
-                ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+                if (stats.HasValue && Options.EventLog is { } evLog)
+                {
+                    var st = stats.Value;
+                    evLog.LogSlowCommitIfExceeded(
+                        WritebackTrigger.ExplicitFlush,
+                        0,
+                        0,
+                        st.Iterations,
+                        BtrfsMetrics.ToMilliseconds(st.TotalTicks),
+                        BtrfsMetrics.ToMilliseconds(st.ConvergeTicks),
+                        BtrfsMetrics.ToMilliseconds(st.TreeWriteTicks),
+                        BtrfsMetrics.ToMilliseconds(st.PreSbSyncTicks),
+                        BtrfsMetrics.ToMilliseconds(st.SbWriteTicks),
+                        BtrfsMetrics.ToMilliseconds(st.PostSbSyncTicks),
+                        st.DirtyNodes,
+                        st.DelayedRefs);
+                }
+                return;
             }
-            else
-            {
-                // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
-                _persistentAllocator = null;
-            }
-            throw;
+
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
         }
     }
 
@@ -491,12 +683,27 @@ public sealed partial class BtrfsFileSystem
     /// Fast inode-direct WriteAt: in Writeback mode (default) buffers directly from caller Span into pooled
     /// coalesced DirtyFileState segments (zero disk I/O until Flush/threshold/timer); in SyncMode commits immediately.
     /// </summary>
-    public int WriteAtByIno(ulong subvolId, ulong ino, ReadOnlySpan<byte> data, long offset)
+    public int WriteAtByIno(ulong subvolId, ulong ino, ReadOnlySpan<byte> data, long offset) =>
+        WriteAtByInoCore(subvolId, ino, string.Empty, data, offset, wantUpdatedFi: false, out _);
+
+    /// <summary>
+    /// Inode-direct WriteAt that also returns the updated <see cref="BtrfsFileInfo"/> in the same <c>_wbLock</c>
+    /// acquisition, eliminating the redundant post-write B-tree <c>StatByIno</c> in WinFsp <c>CbWrite</c>.
+    /// </summary>
+    internal int WriteAtByInoWithStat(ulong subvolId, ulong ino, string name, ReadOnlySpan<byte> data, long offset, out BtrfsFileInfo updatedFi) =>
+        WriteAtByInoCore(subvolId, ino, name, data, offset, wantUpdatedFi: true, out updatedFi);
+
+    private int WriteAtByInoCore(ulong subvolId, ulong ino, string name, ReadOnlySpan<byte> data, long offset, bool wantUpdatedFi, out BtrfsFileInfo updatedFi)
     {
+        updatedFi = default;
         if (offset < 0)
             throw new ArgumentOutOfRangeException(nameof(offset), $"btrfs: negative write offset {offset}");
         if (data.Length == 0)
+        {
+            if (wantUpdatedFi)
+                updatedFi = StatByIno(subvolId, ino, name);
             return 0;
+        }
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
 
@@ -514,6 +721,8 @@ public sealed partial class BtrfsFileSystem
                 var now = Timespec.FromDateTime(DateTime.UtcNow);
                 WriteInodeDataTx(tx, subvolId, fsTree, ino, copy, (ulong)offset, now);
             }, forceSync: true);
+            if (wantUpdatedFi)
+                updatedFi = StatByIno(subvolId, ino, name);
             return copy.Length;
         }
 
@@ -543,6 +752,7 @@ public sealed partial class BtrfsFileSystem
 
         var key = new InodeKey(subvolId, ino);
         bool needFlush;
+        bool hasFastStat = false;
         long wbT0 = Stopwatch.GetTimestamp();
         lock (_wbLock)
         {
@@ -550,15 +760,18 @@ public sealed partial class BtrfsFileSystem
             if (wbWait > 0) Interlocked.Add(ref Metrics.WbLockWaitTicks, wbWait);
 
             var snap = Volatile.Read(ref _snapshot);
+            DirtyFileState? flushingState = null;
+            _flushingFiles?.TryGetValue(key, out flushingState);
             if (!_dirtyFiles.TryGetValue(key, out var state))
             {
-                DirtyFileState? flushingState = null;
-                _flushingFiles?.TryGetValue(key, out flushingState);
                 if (flushingState is not null)
                 {
-                    // Same-inode double-buffering: inherit the logical size from the immutable in-flight flushing snapshot.
+                    // Same-inode double-buffering: inherit the logical size & cached base inode info from immutable flushing snapshot.
                     EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, flushingState.LogicalSize);
-                    state = new DirtyFileState(key, flushingState.LogicalSize);
+                    state = new DirtyFileState(key, flushingState.LogicalSize)
+                    {
+                        CachedBaseFi = flushingState.CachedBaseFi,
+                    };
                     _dirtyFiles[key] = state;
                 }
                 else
@@ -571,7 +784,10 @@ public sealed partial class BtrfsFileSystem
                     if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
                         throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
                     EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, committedInode.Size);
-                    state = new DirtyFileState(key, committedInode.Size);
+                    state = new DirtyFileState(key, committedInode.Size)
+                    {
+                        CachedBaseFi = FileInfoFromInode(subvolId, ino, string.Empty, committedInode),
+                    };
                     _dirtyFiles[key] = state;
                 }
             }
@@ -585,6 +801,19 @@ public sealed partial class BtrfsFileSystem
             Volatile.Write(ref _totalDirtyBytes, newTotal);
             Volatile.Write(ref _hasDirtyData, 1);
             needFlush = newTotal >= Options.DirtyFlushThresholdBytes;
+
+            if (wantUpdatedFi && state.CachedBaseFi is { } baseFi)
+            {
+                updatedFi = baseFi with
+                {
+                    Name = name,
+                    Size = state.LogicalSize,
+                    ATime = state.PendingATime ?? flushingState?.PendingATime ?? baseFi.ATime,
+                    MTime = state.PendingMTime ?? flushingState?.PendingMTime ?? baseFi.MTime,
+                    CTime = state.PendingCTime ?? flushingState?.PendingCTime ?? baseFi.CTime,
+                };
+                hasFastStat = true;
+            }
         }
 
         if (needFlush)
@@ -595,7 +824,22 @@ public sealed partial class BtrfsFileSystem
                 FlushInternal(WritebackTrigger.Threshold);
         }
 
+        if (wantUpdatedFi && !hasFastStat)
+            updatedFi = StatByIno(subvolId, ino, name);
+
         return data.Length;
+    }
+
+    internal void InvalidateDirtyCachedBaseFi(ulong subvolId, ulong ino)
+    {
+        if (Volatile.Read(ref _hasDirtyData) == 0)
+            return;
+        var key = new InodeKey(subvolId, ino);
+        lock (_wbLock)
+        {
+            if (_dirtyFiles.TryGetValue(key, out var state))
+                state.CachedBaseFi = null;
+        }
     }
 
     private void EnforceSimpleQuotaForBufferedWriteLocked(FsSnapshot snap, ulong subvolId, ulong writeEnd, ulong currentLogicalSize)
@@ -986,17 +1230,351 @@ public sealed partial class BtrfsFileSystem
             inode.Sequence++;
             fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
         });
+        InvalidateDirtyCachedBaseFi(subvolId, ino);
+    }
+
+    // --- Off-Lock Batch Pre-Computation (Compression + Sector CSUMs) ---
+
+    private sealed class PreparedSegmentWindow : IDisposable
+    {
+        public int GroupStart;
+        public int GroupEnd;
+        public ulong WinStart;
+        public ulong WinEnd;
+        public byte CompAlgo;
+        public bool WithCsum;
+        public bool AllChunksUncompressed;
+        public byte[]? PrecomputedUncompCsums;
+        public PreparedCompChunk[]? CompChunks;
+        public byte[]? PooledWinBuf;
+        public int WinBufOffset;
+        public int WinLen;
+
+        public void Dispose()
+        {
+            if (CompChunks is { } chunks)
+            {
+                CompChunks = null;
+                for (int i = 0; i < chunks.Length; i++)
+                {
+                    if (chunks[i].CompBuf is { } cb)
+                    {
+                        chunks[i].CompBuf = null;
+                        ArrayPool<byte>.Shared.Return(cb);
+                    }
+                }
+            }
+            if (PooledWinBuf is { } wb)
+            {
+                PooledWinBuf = null;
+                ArrayPool<byte>.Shared.Return(wb);
+            }
+        }
+    }
+
+    private sealed class PreparedFileData(ulong expectedFlags) : IDisposable
+    {
+        public readonly ulong ExpectedFlags = expectedFlags;
+        public readonly Dictionary<int, PreparedSegmentWindow> Windows = [];
+
+        public void Dispose()
+        {
+            foreach (var w in Windows.Values)
+                w.Dispose();
+            Windows.Clear();
+        }
+    }
+
+    private sealed class PreparedBatch : IDisposable
+    {
+        public readonly Dictionary<InodeKey, PreparedFileData> Files = [];
+
+        public void Dispose()
+        {
+            foreach (var f in Files.Values)
+                f.Dispose();
+            Files.Clear();
+        }
+    }
+
+    /// <summary>
+    /// Runs completely outside <c>_metaLock</c> (under <c>_commitLock</c>) to pre-compress contiguous aligned
+    /// dirty windows and compute sector checksums in parallel across cores before entering the short metadata lock.
+    /// </summary>
+    private PreparedBatch? PrepareDirtyBatchOutsideLock(List<DirtyFileState> batch)
+    {
+        var snap = CurrentSnapshot();
+        ulong sectorSize = snap.Sb.SectorSize;
+        int sectorSizeInt = (int)sectorSize;
+        ushort csumType = snap.Sb.CsumType;
+        int csumSz = Checksums.CsumSize(csumType);
+        ulong maxInline = MaxInlineSizeFor(snap);
+        ulong maxExtBytes = Math.Max(sectorSize, Options.MaxDataExtentBytes);
+        byte defaultComp = Options.Compression;
+
+        PreparedBatch? result = null;
+        try
+        {
+            InjectPrepareBatchFaultForTest?.Invoke();
+            foreach (var df in batch)
+        {
+            if (df.Segments.Count == 0 || df.LogicalSize <= maxInline)
+                continue;
+
+            ulong inodeFlags;
+            try
+            {
+                ReadInodeHeaderFields(snap, df.Key.SubvolId, df.Key.Ino, out _, out uint mode, out inodeFlags);
+                if ((mode & BtrfsConstants.ModeTypeMask) == BtrfsConstants.ModeDir)
+                    continue;
+            }
+            catch
+            {
+                continue;
+            }
+
+            bool isNoCow = (inodeFlags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
+                           (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
+            if (isNoCow)
+                continue;
+
+            bool withCsum = (inodeFlags & BtrfsConstants.InodeNoDataSum) == 0;
+            byte compAlgo = (inodeFlags & (BtrfsConstants.InodeNoCompress | BtrfsConstants.InodeNoDataCow)) != 0
+                ? BtrfsConstants.CompressNone
+                : defaultComp;
+            if (compAlgo == BtrfsConstants.CompressNone && !withCsum)
+                continue;
+
+            PreparedFileData? filePrep = null;
+            int segIdx = 0;
+            while (segIdx < df.Segments.Count)
+            {
+                int groupStart = segIdx;
+                ulong winStart = (df.Segments[segIdx].Offset / sectorSize) * sectorSize;
+                ulong winEnd = SpaceAllocator.AlignUp(df.Segments[segIdx].End, sectorSize);
+                segIdx++;
+                while (segIdx < df.Segments.Count)
+                {
+                    ulong nextStart = (df.Segments[segIdx].Offset / sectorSize) * sectorSize;
+                    ulong nextEnd = SpaceAllocator.AlignUp(df.Segments[segIdx].End, sectorSize);
+                    if (nextStart <= winEnd && (nextEnd - winStart) <= maxExtBytes)
+                    {
+                        if (nextEnd > winEnd) winEnd = nextEnd;
+                        segIdx++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                if (!AreContiguousAlignedSegments(df.Segments, groupStart, segIdx, winStart, winEnd, (uint)sectorSizeInt))
+                    continue;
+
+                int winLenInt = checked((int)(winEnd - winStart));
+                if (winLenInt < sectorSizeInt)
+                    continue;
+
+                if (compAlgo == BtrfsConstants.CompressNone)
+                {
+                    // Uncompressed aligned window: precompute sector CSUMs off-lock.
+                    int numSectors = winLenInt / sectorSizeInt;
+                    byte[] csums = new byte[numSectors * csumSz];
+                    long cT0 = Stopwatch.GetTimestamp();
+                    if (segIdx - groupStart == 1)
+                    {
+                        var seg = df.Segments[groupStart];
+                        Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, 0);
+                    }
+                    else
+                    {
+                        int secCursor = 0;
+                        for (int k = groupStart; k < segIdx; k++)
+                        {
+                            var seg = df.Segments[k];
+                            Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, secCursor * csumSz);
+                            secCursor += seg.Length / sectorSizeInt;
+                        }
+                    }
+                    Interlocked.Add(ref Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
+                    Interlocked.Add(ref Metrics.CsumBytes, winLenInt);
+
+                    filePrep ??= new PreparedFileData(inodeFlags);
+                    filePrep.Windows[groupStart] = new PreparedSegmentWindow
+                    {
+                        GroupStart = groupStart,
+                        GroupEnd = segIdx,
+                        WinStart = winStart,
+                        WinEnd = winEnd,
+                        CompAlgo = compAlgo,
+                        WithCsum = withCsum,
+                        PrecomputedUncompCsums = csums,
+                        WinLen = winLenInt,
+                    };
+                }
+                else
+                {
+                    // Compressed aligned window: avoid renting 8 MiB ArrayPool buffers whenever all segments
+                    // are 128 KiB chunk-aligned (100% of sequential 1 MiB segments)!
+                    byte[]? pooledBuf = null;
+                    PreparedCompChunk[] chunks;
+                    int segCount = segIdx - groupStart;
+                    bool directSegs = segCount > 1 && AreSegmentsChunkAligned(df.Segments, groupStart, segIdx, Compression.MaxCompressedExtentBytes);
+
+                    if (segCount == 1)
+                    {
+                        chunks = PrepareCompressedChunksParallel(
+                            df.Segments[groupStart].Buffer,
+                            0,
+                            winLenInt,
+                            winStart,
+                            sectorSizeInt,
+                            csumType,
+                            withCsum,
+                            compAlgo,
+                            Metrics);
+                    }
+                    else if (directSegs)
+                    {
+                        chunks = PrepareCompressedChunksFromSegmentsParallel(
+                            df.Segments,
+                            groupStart,
+                            segIdx,
+                            winLenInt,
+                            winStart,
+                            sectorSizeInt,
+                            csumType,
+                            withCsum,
+                            compAlgo,
+                            Metrics);
+                    }
+                    else
+                    {
+                        pooledBuf = ArrayPool<byte>.Shared.Rent(winLenInt);
+                        int dstOff = 0;
+                        for (int k = groupStart; k < segIdx; k++)
+                        {
+                            var seg = df.Segments[k];
+                            Buffer.BlockCopy(seg.Buffer, 0, pooledBuf, dstOff, seg.Length);
+                            dstOff += seg.Length;
+                        }
+                        chunks = PrepareCompressedChunksParallel(
+                            pooledBuf,
+                            0,
+                            winLenInt,
+                            winStart,
+                            sectorSizeInt,
+                            csumType,
+                            withCsum,
+                            compAlgo,
+                            Metrics);
+                    }
+
+                    bool anyCompressed = false;
+                    bool anyUncompressed = false;
+                    for (int i = 0; i < chunks.Length; i++)
+                    {
+                        if (chunks[i].IsCompressed) anyCompressed = true;
+                        else anyUncompressed = true;
+                    }
+
+                    byte[]? preUncompCsums = null;
+                    bool allUncomp = !anyCompressed;
+                    if (allUncomp)
+                    {
+                        // 100% incompressible (e.g., high-entropy data skipped by micro-probe):
+                        // drop temporary 8 MiB buffer (if any) and precompute sector CSUMs directly across 1 MiB segments off-lock!
+                        if (pooledBuf is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(pooledBuf);
+                            pooledBuf = null;
+                        }
+                        if (withCsum)
+                        {
+                            int numSectors = winLenInt / sectorSizeInt;
+                            preUncompCsums = new byte[numSectors * csumSz];
+                            long cT0 = Stopwatch.GetTimestamp();
+                            int secCursor = 0;
+                            for (int k = groupStart; k < segIdx; k++)
+                            {
+                                var seg = df.Segments[k];
+                                Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, preUncompCsums, secCursor * csumSz);
+                                secCursor += seg.Length / sectorSizeInt;
+                            }
+                            Interlocked.Add(ref Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
+                            Interlocked.Add(ref Metrics.CsumBytes, winLenInt);
+                        }
+                    }
+                    else if (!anyUncompressed)
+                    {
+                        if (pooledBuf is not null)
+                        {
+                            ArrayPool<byte>.Shared.Return(pooledBuf);
+                            pooledBuf = null;
+                        }
+                    }
+                    else if (directSegs)
+                    {
+                        // Rare mixed window (both compressed & uncompressed chunks across multiple segments):
+                        // coalesce once so EmitPreparedCompressedChunksTx has a single contiguous fallback source.
+                        pooledBuf = ArrayPool<byte>.Shared.Rent(winLenInt);
+                        int dstOff = 0;
+                        for (int k = groupStart; k < segIdx; k++)
+                        {
+                            var seg = df.Segments[k];
+                            Buffer.BlockCopy(seg.Buffer, 0, pooledBuf, dstOff, seg.Length);
+                            dstOff += seg.Length;
+                        }
+                    }
+
+                    filePrep ??= new PreparedFileData(inodeFlags);
+                    filePrep.Windows[groupStart] = new PreparedSegmentWindow
+                    {
+                        GroupStart = groupStart,
+                        GroupEnd = segIdx,
+                        WinStart = winStart,
+                        WinEnd = winEnd,
+                        CompAlgo = compAlgo,
+                        WithCsum = withCsum,
+                        AllChunksUncompressed = allUncomp,
+                        PrecomputedUncompCsums = preUncompCsums,
+                        CompChunks = allUncomp ? null : chunks,
+                        PooledWinBuf = pooledBuf,
+                        WinBufOffset = 0,
+                        WinLen = winLenInt,
+                    };
+                }
+            }
+
+            if (filePrep is not null)
+            {
+                result ??= new PreparedBatch();
+                result.Files[df.Key] = filePrep;
+            }
+        }
+
+        return result;
+        }
+        catch
+        {
+            result?.Dispose();
+            throw;
+        }
     }
 
     // --- Batch Writeback Commit Engine ---
 
-    private void ApplyDirtyBatchTx(BtrfsTransaction tx, List<DirtyFileState> batch)
+    private void ApplyDirtyBatchTx(BtrfsTransaction tx, List<DirtyFileState> batch, PreparedBatch? preparedBatch = null)
     {
         foreach (var df in batch)
-            ApplyDirtyFileTx(tx, df);
+        {
+            PreparedFileData? prep = null;
+            preparedBatch?.Files.TryGetValue(df.Key, out prep);
+            ApplyDirtyFileTx(tx, df, prep);
+        }
     }
 
-    private void ApplyDirtyFileTx(BtrfsTransaction tx, DirtyFileState df)
+    private void ApplyDirtyFileTx(BtrfsTransaction tx, DirtyFileState df, PreparedFileData? preparedFile = null)
     {
         ulong subvolId = df.Key.SubvolId;
         ulong ino = df.Key.Ino;
@@ -1020,6 +1598,8 @@ public sealed partial class BtrfsFileSystem
         if (df.Segments.Count > 0)
         {
             var inode = GetInodeTx(fsTree, ino);
+            if (preparedFile is not null && preparedFile.ExpectedFlags != inode.Flags)
+                preparedFile = null;
             ulong oldSize = inode.Size;
             ulong curNBytes = inode.NBytes;
             ulong maxExistingExtentEnd = GetMaxExtentEndTx(fsTree, ino, out bool hasAnyExtent);
@@ -1107,7 +1687,17 @@ public sealed partial class BtrfsFileSystem
                     overlappingExts = ListOverlappingExtentsTx(fsTree, ino, winStart, winEnd);
                 }
 
-                long groupDelta = ApplySegmentGroupTx(tx, subvolId, fsTree, ino, inode, overlappingExts, df.Segments, groupStart, segIdx, winStart, winEnd, withCsum);
+                PreparedSegmentWindow? prepWin = null;
+                if (preparedFile is not null &&
+                    preparedFile.Windows.TryGetValue(groupStart, out var candidateWin) &&
+                    candidateWin.GroupEnd == segIdx &&
+                    candidateWin.WinStart == winStart &&
+                    candidateWin.WinEnd == winEnd)
+                {
+                    prepWin = candidateWin;
+                }
+
+                long groupDelta = ApplySegmentGroupTx(tx, subvolId, fsTree, ino, inode, overlappingExts, df.Segments, groupStart, segIdx, winStart, winEnd, withCsum, prepWin);
                 curNBytes = ApplyNBytesDelta(curNBytes, groupDelta);
                 if (winEnd > maxExistingExtentEnd)
                     maxExistingExtentEnd = winEnd;
@@ -1163,7 +1753,8 @@ public sealed partial class BtrfsFileSystem
         int groupEnd,
         ulong winStart,
         ulong winEnd,
-        bool withCsum)
+        bool withCsum,
+        PreparedSegmentWindow? prepWin = null)
     {
         ulong winLen = winEnd - winStart;
         ulong maxExt = Math.Max(tx.BaseSnap.Sb.SectorSize, Options.MaxDataExtentBytes);
@@ -1178,14 +1769,17 @@ public sealed partial class BtrfsFileSystem
             long trimDelta = overlappingExts is { Count: > 0 }
                 ? TrimOverlappingExtentsTx(tx, subvolId, ct, ino, overlappingExts, winStart, winEnd)
                 : 0;
+            byte[]? preCsums = prepWin is { CompAlgo: BtrfsConstants.CompressNone } && prepWin.WithCsum == withCsum
+                ? prepWin.PrecomputedUncompCsums
+                : null;
             if (groupEnd - groupStart == 1)
             {
                 var seg = segments[groupStart];
-                EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone);
+                EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, preCsums);
             }
             else
             {
-                ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum);
+                ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, preCsums);
                 var fe = new FileExtent
                 {
                     FileOffset = winStart,
@@ -1201,6 +1795,53 @@ public sealed partial class BtrfsFileSystem
                 ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, winStart), fe.Marshal());
             }
             return trimDelta + (long)winLen;
+        }
+
+        // Pre-compressed aligned fast path (compression + CSUMs already completed off-lock in Phase 1!).
+        if (prepWin is not null &&
+            !isNoCow &&
+            contiguousAligned &&
+            prepWin.CompAlgo == compAlgo &&
+            prepWin.WithCsum == withCsum)
+        {
+            if (prepWin.AllChunksUncompressed)
+            {
+                long trimDelta = overlappingExts is { Count: > 0 }
+                    ? TrimOverlappingExtentsTx(tx, subvolId, ct, ino, overlappingExts, winStart, winEnd)
+                    : 0;
+                if (groupEnd - groupStart == 1)
+                {
+                    var seg = segments[groupStart];
+                    EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, prepWin.PrecomputedUncompCsums);
+                }
+                else
+                {
+                    ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, prepWin.PrecomputedUncompCsums);
+                    var fe = new FileExtent
+                    {
+                        FileOffset = winStart,
+                        Generation = tx.Gen,
+                        RamBytes = winLen,
+                        Compression = BtrfsConstants.CompressNone,
+                        Type = BtrfsConstants.FileExtentReg,
+                        DiskBytenr = addr,
+                        DiskNumBytes = winLen,
+                        Offset = 0,
+                        NumBytes = winLen,
+                    };
+                    ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, winStart), fe.Marshal());
+                }
+                return trimDelta + (long)winLen;
+            }
+            if (prepWin.CompChunks is { } preChunks)
+            {
+                long trimDelta = overlappingExts is { Count: > 0 }
+                    ? TrimOverlappingExtentsTx(tx, subvolId, ct, ino, overlappingExts, winStart, winEnd)
+                    : 0;
+                byte[] uncompSrc = prepWin.PooledWinBuf ?? segments[groupStart].Buffer;
+                EmitPreparedCompressedChunksTx(tx, subvolId, ct, ino, uncompSrc, preChunks, withCsum, maxExt, compAlgo);
+                return trimDelta + (long)winLen;
+            }
         }
 
         // General / compressed / unaligned / multi-segment coalesced path using ArrayPool<byte>.Shared.
@@ -1429,58 +2070,153 @@ public sealed partial class BtrfsFileSystem
         public int UncompLen;
     }
 
-    /// <summary>
-    /// Emits regular extents for a sector-aligned managed array window:
-    /// - When uncompressed: parallel Blake2b/SHA256 sector csums + single maxExt WriteLogical.
-    /// - When compressed: runs fast entropy micro-probe + multi-core parallel compression &amp; csum calculation;
-    ///   merges consecutive incompressible 128 KiB chunks back into single large uncompressed extents (up to maxExt = 8 MiB);
-    ///   coalesces adjacent compressed extents into batched WriteLogical calls.
-    /// </summary>
-    private static void EmitRegularExtentsFromArrayTx(
-        BtrfsTransaction tx,
-        ulong subvolId,
-        CowTree ct,
-        ulong ino,
+    private static bool AreSegmentsChunkAligned(List<DirtySegment> segments, int groupStart, int groupEnd, int step)
+    {
+        for (int i = groupStart; i < groupEnd - 1; i++)
+        {
+            if (segments[i].Length % step != 0)
+                return false;
+        }
+        return true;
+    }
+
+    private static PreparedCompChunk[] PrepareCompressedChunksFromSegmentsParallel(
+        List<DirtySegment> segments,
+        int groupStart,
+        int groupEnd,
+        int winLenInt,
+        ulong winStart,
+        int sectorSize,
+        ushort csumType,
+        bool withCsum,
+        byte compressionAlgo,
+        BtrfsMetrics metrics)
+    {
+        int step = Compression.MaxCompressedExtentBytes;
+        int numChunks = (winLenInt + step - 1) / step;
+        int csumSz = withCsum ? Checksums.CsumSize(csumType) : 0;
+        var chunks = new PreparedCompChunk[numChunks];
+
+        // Build lightweight prefix-sum table of segment cumulative lengths (typically <= 8 entries).
+        int segCount = groupEnd - groupStart;
+        var segStarts = new int[segCount];
+        int running = 0;
+        for (int s = 0; s < segCount; s++)
+        {
+            segStarts[s] = running;
+            running += segments[groupStart + s].Length;
+        }
+
+        void PrepareOne(int i)
+        {
+            int relOff = i * step;
+            int chunkLen = Math.Min(step, winLenInt - relOff);
+            ref var c = ref chunks[i];
+            c.BufOff = relOff;
+            c.FileOff = winStart + (ulong)relOff;
+            c.UncompLen = chunkLen;
+
+            if (chunkLen <= sectorSize)
+                return;
+
+            // Locate owning segment (every segment except possibly the last is a multiple of `step`).
+            int segIdx = segCount - 1;
+            for (int s = 0; s < segCount - 1; s++)
+            {
+                if (relOff < segStarts[s + 1])
+                {
+                    segIdx = s;
+                    break;
+                }
+            }
+            var seg = segments[groupStart + segIdx];
+            int localOff = relOff - segStarts[segIdx];
+            ReadOnlySpan<byte> src = seg.Buffer.AsSpan(localOff, chunkLen);
+
+            if (!Compression.IsLikelyCompressible(src))
+            {
+                c.HeuristicSkipped = true;
+                return;
+            }
+
+            byte[] compBuf = ArrayPool<byte>.Shared.Rent(chunkLen);
+            if (Compression.TryCompressExtent(compressionAlgo, src, sectorSize, compBuf.AsSpan(0, chunkLen), out int compDiskLen))
+            {
+                c.IsCompressed = true;
+                c.CompBuf = compBuf;
+                c.CompDiskLen = compDiskLen;
+                if (withCsum)
+                {
+                    var csums = new byte[(compDiskLen / sectorSize) * csumSz];
+                    Checksums.ComputeSectorCsums(csumType, compBuf.AsSpan(0, compDiskLen), sectorSize, csums);
+                    c.Csums = csums;
+                }
+            }
+            else
+            {
+                ArrayPool<byte>.Shared.Return(compBuf);
+                c.CompressFailed = true;
+            }
+        }
+
+        long prepT0 = Stopwatch.GetTimestamp();
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
+        if (numChunks == 1 || maxDop <= 1)
+        {
+            for (int i = 0; i < numChunks; i++)
+                PrepareOne(i);
+        }
+        else
+        {
+            Parallel.For(0, numChunks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, PrepareOne);
+        }
+        long prepTicks = Stopwatch.GetTimestamp() - prepT0;
+
+        long attempts = 0, hits = 0, misses = 0, skips = 0, inBytes = 0, outBytes = 0, compCsumBytes = 0;
+        for (int i = 0; i < numChunks; i++)
+        {
+            ref var c = ref chunks[i];
+            if (c.HeuristicSkipped) skips++;
+            else if (c.IsCompressed)
+            {
+                attempts++;
+                hits++;
+                inBytes += c.UncompLen;
+                outBytes += c.CompDiskLen;
+                if (withCsum) compCsumBytes += c.CompDiskLen;
+            }
+            else if (c.CompressFailed)
+            {
+                attempts++;
+                misses++;
+                inBytes += c.UncompLen;
+            }
+        }
+        if (prepTicks > 0) Interlocked.Add(ref metrics.CompressTicks, prepTicks);
+        if (attempts > 0) Interlocked.Add(ref metrics.CompressAttempts, attempts);
+        if (hits > 0) Interlocked.Add(ref metrics.CompressHits, hits);
+        if (misses > 0) Interlocked.Add(ref metrics.CompressMisses, misses);
+        if (skips > 0) Interlocked.Add(ref metrics.CompressHeuristicSkips, skips);
+        if (inBytes > 0) Interlocked.Add(ref metrics.CompressInBytes, inBytes);
+        if (outBytes > 0) Interlocked.Add(ref metrics.CompressOutBytes, outBytes);
+        if (compCsumBytes > 0) Interlocked.Add(ref metrics.CsumBytes, compCsumBytes);
+
+        return chunks;
+    }
+
+    private static PreparedCompChunk[] PrepareCompressedChunksParallel(
         byte[] buf,
         int bufOffset,
         int winLenInt,
         ulong winStart,
+        int sectorSize,
+        ushort csumType,
         bool withCsum,
-        ulong maxExt,
-        byte compressionAlgo = BtrfsConstants.CompressNone)
+        byte compressionAlgo,
+        BtrfsMetrics metrics)
     {
-        if (winLenInt <= 0)
-            return;
-
-        if (compressionAlgo == BtrfsConstants.CompressNone)
-        {
-            int maxExtInt = checked((int)Math.Min(maxExt, (ulong)int.MaxValue));
-            for (int pos = 0; pos < winLenInt; pos += maxExtInt)
-            {
-                int chunkLen = Math.Min(maxExtInt, winLenInt - pos);
-                ulong fileOff = winStart + (ulong)pos;
-                ulong addr = tx.AllocDataExtentFromArray(buf, bufOffset + pos, chunkLen, subvolId, ino, fileOff, withCsum);
-                var fe = new FileExtent
-                {
-                    FileOffset = fileOff,
-                    Generation = tx.Gen,
-                    RamBytes = (ulong)chunkLen,
-                    Compression = BtrfsConstants.CompressNone,
-                    Type = BtrfsConstants.FileExtentReg,
-                    DiskBytenr = addr,
-                    DiskNumBytes = (ulong)chunkLen,
-                    Offset = 0,
-                    NumBytes = (ulong)chunkLen,
-                };
-                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, fileOff), fe.Marshal());
-            }
-            return;
-        }
-
         int step = Compression.MaxCompressedExtentBytes;
         int numChunks = (winLenInt + step - 1) / step;
-        int sectorSize = (int)tx.BaseSnap.Sb.SectorSize;
-        ushort csumType = tx.BaseSnap.Sb.CsumType;
         int csumSz = withCsum ? Checksums.CsumSize(csumType) : 0;
         var chunks = new PreparedCompChunk[numChunks];
 
@@ -1523,161 +2259,231 @@ public sealed partial class BtrfsFileSystem
             }
         }
 
+        long prepT0 = Stopwatch.GetTimestamp();
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
+        if (numChunks == 1 || maxDop <= 1)
+        {
+            for (int i = 0; i < numChunks; i++)
+                PrepareOne(i);
+        }
+        else
+        {
+            Parallel.For(0, numChunks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, PrepareOne);
+        }
+        long prepTicks = Stopwatch.GetTimestamp() - prepT0;
+
+        long attempts = 0, hits = 0, misses = 0, skips = 0, inBytes = 0, outBytes = 0, compCsumBytes = 0;
+        for (int i = 0; i < numChunks; i++)
+        {
+            ref var c = ref chunks[i];
+            if (c.HeuristicSkipped)
+            {
+                skips++;
+            }
+            else if (c.IsCompressed)
+            {
+                attempts++;
+                hits++;
+                inBytes += c.UncompLen;
+                outBytes += c.CompDiskLen;
+                if (withCsum) compCsumBytes += c.CompDiskLen;
+            }
+            else if (c.CompressFailed)
+            {
+                attempts++;
+                misses++;
+                inBytes += c.UncompLen;
+            }
+        }
+        if (prepTicks > 0) Interlocked.Add(ref metrics.CompressTicks, prepTicks);
+        if (attempts > 0) Interlocked.Add(ref metrics.CompressAttempts, attempts);
+        if (hits > 0) Interlocked.Add(ref metrics.CompressHits, hits);
+        if (misses > 0) Interlocked.Add(ref metrics.CompressMisses, misses);
+        if (skips > 0) Interlocked.Add(ref metrics.CompressHeuristicSkips, skips);
+        if (inBytes > 0) Interlocked.Add(ref metrics.CompressInBytes, inBytes);
+        if (outBytes > 0) Interlocked.Add(ref metrics.CompressOutBytes, outBytes);
+        if (compCsumBytes > 0) Interlocked.Add(ref metrics.CsumBytes, compCsumBytes);
+
+        return chunks;
+    }
+
+    private static void EmitPreparedCompressedChunksTx(
+        BtrfsTransaction tx,
+        ulong subvolId,
+        CowTree ct,
+        ulong ino,
+        byte[] buf,
+        PreparedCompChunk[] chunks,
+        bool withCsum,
+        ulong maxExt,
+        byte compressionAlgo)
+    {
+        int numChunks = chunks.Length;
+        int maxExtInt = checked((int)Math.Min(maxExt, (ulong)int.MaxValue));
+        int idx = 0;
+        while (idx < numChunks)
+        {
+            if (!chunks[idx].IsCompressed)
+            {
+                // Coalesce consecutive incompressible chunks back into a single large uncompressed extent (up to maxExt = 8 MiB)!
+                int runStartBufOff = chunks[idx].BufOff;
+                ulong runFileOff = chunks[idx].FileOff;
+                int runLen = chunks[idx].UncompLen;
+                int nextIdx = idx + 1;
+                while (nextIdx < numChunks && !chunks[nextIdx].IsCompressed && runLen + chunks[nextIdx].UncompLen <= maxExtInt)
+                {
+                    runLen += chunks[nextIdx].UncompLen;
+                    nextIdx++;
+                }
+
+                ulong addr = tx.AllocDataExtentFromArray(buf, runStartBufOff, runLen, subvolId, ino, runFileOff, withCsum);
+                var fe = new FileExtent
+                {
+                    FileOffset = runFileOff,
+                    Generation = tx.Gen,
+                    RamBytes = (ulong)runLen,
+                    Compression = BtrfsConstants.CompressNone,
+                    Type = BtrfsConstants.FileExtentReg,
+                    DiskBytenr = addr,
+                    DiskNumBytes = (ulong)runLen,
+                    Offset = 0,
+                    NumBytes = (ulong)runLen,
+                };
+                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, runFileOff), fe.Marshal());
+                idx = nextIdx;
+                continue;
+            }
+
+            // Contiguous run of compressed chunks: register extents first, then coalesce adjacent physical writes!
+            int compEnd = idx + 1;
+            while (compEnd < numChunks && chunks[compEnd].IsCompressed)
+                compEnd++;
+
+            for (int k = idx; k < compEnd; k++)
+            {
+                ref var c = ref chunks[k];
+                ulong addr = tx.RegisterPreparedCompressedExtent((ulong)c.CompDiskLen, compressionAlgo, c.Csums, subvolId, ino, c.FileOff);
+                c.LogicalAddr = addr;
+                var fe = new FileExtent
+                {
+                    FileOffset = c.FileOff,
+                    Generation = tx.Gen,
+                    RamBytes = (ulong)c.UncompLen,
+                    Compression = compressionAlgo,
+                    Type = BtrfsConstants.FileExtentReg,
+                    DiskBytenr = addr,
+                    DiskNumBytes = (ulong)c.CompDiskLen,
+                    Offset = 0,
+                    NumBytes = (ulong)c.UncompLen,
+                };
+                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, c.FileOff), fe.Marshal());
+            }
+
+            const int maxCoalescedCompWrite = 4 * 1024 * 1024;
+            int p = idx;
+            while (p < compEnd)
+            {
+                ulong runLogical = chunks[p].LogicalAddr;
+                var runChunk = tx.ActiveChunks.FindChunk(runLogical, (ulong)chunks[p].CompDiskLen);
+                ulong runChunkEnd = runChunk.Logical + runChunk.Length;
+                ulong runLogicalEnd = runLogical + (ulong)chunks[p].CompDiskLen;
+                int runWriteBytes = chunks[p].CompDiskLen;
+                int q = p + 1;
+                while (q < compEnd &&
+                       chunks[q].LogicalAddr == runLogicalEnd &&
+                       runLogicalEnd + (ulong)chunks[q].CompDiskLen <= runChunkEnd &&
+                       runWriteBytes + chunks[q].CompDiskLen <= maxCoalescedCompWrite)
+                {
+                    runLogicalEnd += (ulong)chunks[q].CompDiskLen;
+                    runWriteBytes += chunks[q].CompDiskLen;
+                    q++;
+                }
+
+                if (q - p == 1)
+                {
+                    tx.WriteDataLogicalWithMetrics(runLogical, chunks[p].CompBuf!.AsSpan(0, chunks[p].CompDiskLen));
+                }
+                else
+                {
+                    byte[] batchBuf = ArrayPool<byte>.Shared.Rent(runWriteBytes);
+                    try
+                    {
+                        int dst = 0;
+                        for (int k = p; k < q; k++)
+                        {
+                            Buffer.BlockCopy(chunks[k].CompBuf!, 0, batchBuf, dst, chunks[k].CompDiskLen);
+                            dst += chunks[k].CompDiskLen;
+                        }
+                        tx.WriteDataLogicalWithMetrics(runLogical, batchBuf.AsSpan(0, runWriteBytes));
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(batchBuf);
+                    }
+                }
+                p = q;
+            }
+
+            idx = compEnd;
+        }
+    }
+
+    /// <summary>
+    /// Emits regular extents for a sector-aligned managed array window:
+    /// - When uncompressed: parallel Blake2b/SHA256 sector csums (or precomputed csums) + single maxExt WriteLogical.
+    /// - When compressed: runs fast entropy micro-probe + multi-core parallel compression &amp; csum calculation;
+    ///   merges consecutive incompressible 128 KiB chunks back into single large uncompressed extents (up to maxExt = 8 MiB);
+    ///   coalesces adjacent compressed extents into batched WriteLogical calls.
+    /// </summary>
+    private static void EmitRegularExtentsFromArrayTx(
+        BtrfsTransaction tx,
+        ulong subvolId,
+        CowTree ct,
+        ulong ino,
+        byte[] buf,
+        int bufOffset,
+        int winLenInt,
+        ulong winStart,
+        bool withCsum,
+        ulong maxExt,
+        byte compressionAlgo = BtrfsConstants.CompressNone,
+        byte[]? precomputedUncompCsums = null)
+    {
+        if (winLenInt <= 0)
+            return;
+
+        if (compressionAlgo == BtrfsConstants.CompressNone)
+        {
+            int maxExtInt = checked((int)Math.Min(maxExt, (ulong)int.MaxValue));
+            for (int pos = 0; pos < winLenInt; pos += maxExtInt)
+            {
+                int chunkLen = Math.Min(maxExtInt, winLenInt - pos);
+                ulong fileOff = winStart + (ulong)pos;
+                byte[]? chunkCsums = (pos == 0 && chunkLen == winLenInt) ? precomputedUncompCsums : null;
+                ulong addr = tx.AllocDataExtentFromArray(buf, bufOffset + pos, chunkLen, subvolId, ino, fileOff, withCsum, chunkCsums);
+                var fe = new FileExtent
+                {
+                    FileOffset = fileOff,
+                    Generation = tx.Gen,
+                    RamBytes = (ulong)chunkLen,
+                    Compression = BtrfsConstants.CompressNone,
+                    Type = BtrfsConstants.FileExtentReg,
+                    DiskBytenr = addr,
+                    DiskNumBytes = (ulong)chunkLen,
+                    Offset = 0,
+                    NumBytes = (ulong)chunkLen,
+                };
+                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, fileOff), fe.Marshal());
+            }
+            return;
+        }
+
+        int sectorSize = (int)tx.BaseSnap.Sb.SectorSize;
+        ushort csumType = tx.BaseSnap.Sb.CsumType;
+        var chunks = PrepareCompressedChunksParallel(buf, bufOffset, winLenInt, winStart, sectorSize, csumType, withCsum, compressionAlgo, tx.Fs.Metrics);
         try
         {
-            long prepT0 = Stopwatch.GetTimestamp();
-            int maxDop = Math.Min(Environment.ProcessorCount, 8);
-            if (numChunks == 1 || maxDop <= 1)
-            {
-                for (int i = 0; i < numChunks; i++)
-                    PrepareOne(i);
-            }
-            else
-            {
-                Parallel.For(0, numChunks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, PrepareOne);
-            }
-            long prepTicks = Stopwatch.GetTimestamp() - prepT0;
-
-            long attempts = 0, hits = 0, misses = 0, skips = 0, inBytes = 0, outBytes = 0, compCsumBytes = 0;
-            for (int i = 0; i < numChunks; i++)
-            {
-                ref var c = ref chunks[i];
-                if (c.HeuristicSkipped)
-                {
-                    skips++;
-                }
-                else if (c.IsCompressed)
-                {
-                    attempts++;
-                    hits++;
-                    inBytes += c.UncompLen;
-                    outBytes += c.CompDiskLen;
-                    if (withCsum) compCsumBytes += c.CompDiskLen;
-                }
-                else if (c.CompressFailed)
-                {
-                    attempts++;
-                    misses++;
-                    inBytes += c.UncompLen;
-                }
-            }
-            var metrics = tx.Fs.Metrics;
-            if (prepTicks > 0) Interlocked.Add(ref metrics.CompressTicks, prepTicks);
-            if (attempts > 0) Interlocked.Add(ref metrics.CompressAttempts, attempts);
-            if (hits > 0) Interlocked.Add(ref metrics.CompressHits, hits);
-            if (misses > 0) Interlocked.Add(ref metrics.CompressMisses, misses);
-            if (skips > 0) Interlocked.Add(ref metrics.CompressHeuristicSkips, skips);
-            if (inBytes > 0) Interlocked.Add(ref metrics.CompressInBytes, inBytes);
-            if (outBytes > 0) Interlocked.Add(ref metrics.CompressOutBytes, outBytes);
-            if (compCsumBytes > 0) Interlocked.Add(ref metrics.CsumBytes, compCsumBytes);
-
-            int maxExtInt = checked((int)Math.Min(maxExt, (ulong)int.MaxValue));
-            int idx = 0;
-            while (idx < numChunks)
-            {
-                if (!chunks[idx].IsCompressed)
-                {
-                    // Coalesce consecutive incompressible chunks back into a single large uncompressed extent (up to maxExt = 8 MiB)!
-                    int runStartBufOff = chunks[idx].BufOff;
-                    ulong runFileOff = chunks[idx].FileOff;
-                    int runLen = chunks[idx].UncompLen;
-                    int nextIdx = idx + 1;
-                    while (nextIdx < numChunks && !chunks[nextIdx].IsCompressed && runLen + chunks[nextIdx].UncompLen <= maxExtInt)
-                    {
-                        runLen += chunks[nextIdx].UncompLen;
-                        nextIdx++;
-                    }
-
-                    ulong addr = tx.AllocDataExtentFromArray(buf, runStartBufOff, runLen, subvolId, ino, runFileOff, withCsum);
-                    var fe = new FileExtent
-                    {
-                        FileOffset = runFileOff,
-                        Generation = tx.Gen,
-                        RamBytes = (ulong)runLen,
-                        Compression = BtrfsConstants.CompressNone,
-                        Type = BtrfsConstants.FileExtentReg,
-                        DiskBytenr = addr,
-                        DiskNumBytes = (ulong)runLen,
-                        Offset = 0,
-                        NumBytes = (ulong)runLen,
-                    };
-                    ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, runFileOff), fe.Marshal());
-                    idx = nextIdx;
-                    continue;
-                }
-
-                // Contiguous run of compressed chunks: register extents first, then coalesce adjacent physical writes!
-                int compEnd = idx + 1;
-                while (compEnd < numChunks && chunks[compEnd].IsCompressed)
-                    compEnd++;
-
-                for (int k = idx; k < compEnd; k++)
-                {
-                    ref var c = ref chunks[k];
-                    ulong addr = tx.RegisterPreparedCompressedExtent((ulong)c.CompDiskLen, compressionAlgo, c.Csums, subvolId, ino, c.FileOff);
-                    c.LogicalAddr = addr;
-                    var fe = new FileExtent
-                    {
-                        FileOffset = c.FileOff,
-                        Generation = tx.Gen,
-                        RamBytes = (ulong)c.UncompLen,
-                        Compression = compressionAlgo,
-                        Type = BtrfsConstants.FileExtentReg,
-                        DiskBytenr = addr,
-                        DiskNumBytes = (ulong)c.CompDiskLen,
-                        Offset = 0,
-                        NumBytes = (ulong)c.UncompLen,
-                    };
-                    ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, c.FileOff), fe.Marshal());
-                }
-
-                const int maxCoalescedCompWrite = 4 * 1024 * 1024;
-                int p = idx;
-                while (p < compEnd)
-                {
-                    ulong runLogical = chunks[p].LogicalAddr;
-                    var runChunk = tx.ActiveChunks.FindChunk(runLogical, (ulong)chunks[p].CompDiskLen);
-                    ulong runChunkEnd = runChunk.Logical + runChunk.Length;
-                    ulong runLogicalEnd = runLogical + (ulong)chunks[p].CompDiskLen;
-                    int runWriteBytes = chunks[p].CompDiskLen;
-                    int q = p + 1;
-                    while (q < compEnd &&
-                           chunks[q].LogicalAddr == runLogicalEnd &&
-                           runLogicalEnd + (ulong)chunks[q].CompDiskLen <= runChunkEnd &&
-                           runWriteBytes + chunks[q].CompDiskLen <= maxCoalescedCompWrite)
-                    {
-                        runLogicalEnd += (ulong)chunks[q].CompDiskLen;
-                        runWriteBytes += chunks[q].CompDiskLen;
-                        q++;
-                    }
-
-                    if (q - p == 1)
-                    {
-                        tx.WriteDataLogicalWithMetrics(runLogical, chunks[p].CompBuf!.AsSpan(0, chunks[p].CompDiskLen));
-                    }
-                    else
-                    {
-                        byte[] batchBuf = ArrayPool<byte>.Shared.Rent(runWriteBytes);
-                        try
-                        {
-                            int dst = 0;
-                            for (int k = p; k < q; k++)
-                            {
-                                Buffer.BlockCopy(chunks[k].CompBuf!, 0, batchBuf, dst, chunks[k].CompDiskLen);
-                                dst += chunks[k].CompDiskLen;
-                            }
-                            tx.WriteDataLogicalWithMetrics(runLogical, batchBuf.AsSpan(0, runWriteBytes));
-                        }
-                        finally
-                        {
-                            ArrayPool<byte>.Shared.Return(batchBuf);
-                        }
-                    }
-                    p = q;
-                }
-
-                idx = compEnd;
-            }
+            EmitPreparedCompressedChunksTx(tx, subvolId, ct, ino, buf, chunks, withCsum, maxExt, compressionAlgo);
         }
         finally
         {

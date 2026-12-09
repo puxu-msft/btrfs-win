@@ -422,6 +422,7 @@ public sealed partial class BtrfsFileSystem
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         SpaceAllocator alloc;
         lock (_commitLock)
+        lock (_metaLock)
         {
             alloc = GetOrCreateAllocatorLocked(snap);
             foreach (var bg in alloc.Groups)

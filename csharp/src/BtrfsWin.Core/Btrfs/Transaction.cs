@@ -632,8 +632,8 @@ internal sealed class BtrfsTransaction
     }
 
     /// <summary>
-    /// Allocates a new uncommitted COW data extent from a managed byte array (already sector-aligned),
-    /// computing sector checksums in parallel on multi-core CPUs and issuing a single coalesced WriteLogical.
+    /// Allocates a new uncommitted COW data extent from a sector-aligned managed byte array using optional
+    /// precomputed sector checksums (computed off-lock during writeback commit preparation).
     /// </summary>
     public ulong AllocDataExtentFromArray(
         byte[] buffer,
@@ -642,7 +642,8 @@ internal sealed class BtrfsTransaction
         ulong owner,
         ulong ino,
         ulong origOffset,
-        bool withCsum)
+        bool withCsum,
+        byte[]? precomputedCsums = null)
     {
         uint sectorSize = BaseSnap.Sb.SectorSize;
         ulong alignedLen = SpaceAllocator.AlignUp((ulong)length, sectorSize);
@@ -651,7 +652,12 @@ internal sealed class BtrfsTransaction
 
         ulong addr = AllocDataRange(alignedLen);
         if (withCsum)
-            QueueCsumsParallel(addr, buffer, offset, length, (int)sectorSize);
+        {
+            if (precomputedCsums is not null)
+                CsumWrites.Add(new CsumWrite(addr, precomputedCsums));
+            else
+                QueueCsumsParallel(addr, buffer, offset, length, (int)sectorSize);
+        }
 
         WriteDataLogicalWithMetrics(addr, buffer.AsSpan(offset, length));
         QueueRstWriteIfNeeded(addr, alignedLen);
@@ -748,14 +754,15 @@ internal sealed class BtrfsTransaction
         ulong owner,
         ulong ino,
         ulong origOffset,
-        bool withCsum)
+        bool withCsum,
+        byte[]? precomputedCsums = null)
     {
         uint sectorSize = BaseSnap.Sb.SectorSize;
         int totalInt = checked((int)totalLength);
         if (endIdx - startIdx == 1)
         {
             var only = segments[startIdx];
-            return AllocDataExtentFromArray(only.Buffer, 0, only.Length, owner, ino, origOffset, withCsum);
+            return AllocDataExtentFromArray(only.Buffer, 0, only.Length, owner, ino, origOffset, withCsum, precomputedCsums);
         }
 
         ulong addr = AllocDataRange(totalLength);
@@ -771,7 +778,12 @@ internal sealed class BtrfsTransaction
             }
 
             if (withCsum)
-                QueueCsumsParallel(addr, coalesced, 0, totalInt, (int)sectorSize);
+            {
+                if (precomputedCsums is not null)
+                    CsumWrites.Add(new CsumWrite(addr, precomputedCsums));
+                else
+                    QueueCsumsParallel(addr, coalesced, 0, totalInt, (int)sectorSize);
+            }
 
             WriteDataLogicalWithMetrics(addr, coalesced.AsSpan(0, totalInt));
         }
@@ -1423,7 +1435,32 @@ internal sealed class BtrfsTransaction
     /// Commits the COW transaction and publishes a new immutable FsSnapshot with ZERO ROOT_TREE rescan.
     /// When <paramref name="syncToDisk"/> is true, executes both pre-superblock and post-superblock Dev.Sync barriers.
     /// </summary>
+    internal sealed class PreparedCommitPlan
+    {
+        public required long CommitT0 { get; init; }
+        public required long ConvergeDt { get; init; }
+        public required long TotalDelayedRefs { get; init; }
+        public required (ulong Bytenr, TreeNode Node)[] SortedNodes { get; init; }
+        public required StagedNodeMap InFlightNodes { get; init; }
+        public required Superblock NewSb { get; init; }
+        public required Dictionary<ulong, DevItem> DevItemsSnapshot { get; init; }
+        public required FsSnapshot NextSnap { get; init; }
+    }
+
     public FsSnapshot Commit(bool syncToDisk)
+    {
+        var plan = CommitPhase1PrepareInMemory();
+        CommitPhase2PersistToDisk(plan, onTreeNodesCached: null);
+        CommitPhase3FinalizeInMemory();
+        return plan.NextSnap;
+    }
+
+    /// <summary>
+    /// Phase 1 (short in-memory _metaLock): drains csums/delayed-refs, converges all metadata B-trees,
+    /// snapshots dirty tree blocks for concurrent lock-free reading, builds the immutable next FsSnapshot,
+    /// and clears BG dirty flags while preserving all Pinned extents until Phase 3.
+    /// </summary>
+    internal PreparedCommitPlan CommitPhase1PrepareInMemory()
     {
         long commitT0 = Stopwatch.GetTimestamp();
         long convergeT0 = commitT0;
@@ -1645,89 +1682,19 @@ internal sealed class BtrfsTransaction
             Alloc.Groups.Count,
             iterTrace);
 
-        // 3. Serialize, freeze, write all dirty tree blocks in sorted coalesced runs across all replicas, and warm the LRU node cache.
-        long treeWriteT0 = Stopwatch.GetTimestamp();
-        int nodeSizeInt = (int)BaseSnap.Sb.NodeSize;
-        ushort csumType = BaseSnap.Sb.CsumType;
-        if (DirtyNodes.Count > 0)
+        // Snapshot sorted dirty tree nodes & immutable lookup table BEFORE releasing _metaLock.
+        var sortedNodes = DirtyNodes.Count > 0 ? new (ulong Bytenr, TreeNode Node)[DirtyNodes.Count] : [];
+        if (sortedNodes.Length > 0)
         {
-            var sortedNodes = new (ulong Bytenr, TreeNode Node)[DirtyNodes.Count];
             int idx = 0;
             foreach (var kv in DirtyNodes)
                 sortedNodes[idx++] = (kv.Key, kv.Value);
             if (sortedNodes.Length > 1)
                 Array.Sort(sortedNodes, static (a, b) => a.Bytenr.CompareTo(b.Bytenr));
-
-            var rawNodes = new byte[sortedNodes.Length][];
-            if (sortedNodes.Length >= 8 && Environment.ProcessorCount > 1)
-            {
-                Parallel.For(0, sortedNodes.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 8) }, i =>
-                {
-                    rawNodes[i] = sortedNodes[i].Node.MarshalAndFreeze(nodeSizeInt, csumType);
-                });
-            }
-            else
-            {
-                for (int i = 0; i < sortedNodes.Length; i++)
-                    rawNodes[i] = sortedNodes[i].Node.MarshalAndFreeze(nodeSizeInt, csumType);
-            }
-
-            // Coalesce contiguous tree blocks within the SAME chunk (up to 1 MiB per run) into single sequential WriteLogical calls.
-            const int maxCoalesceBytes = 1024 * 1024;
-            int maxNodesPerRun = Math.Max(1, maxCoalesceBytes / nodeSizeInt);
-            int iNode = 0;
-            while (iNode < sortedNodes.Length)
-            {
-                ulong runStart = sortedNodes[iNode].Bytenr;
-                var runChunk = ActiveChunks.FindChunk(runStart, (ulong)nodeSizeInt);
-                ulong runChunkEnd = runChunk.Logical + runChunk.Length;
-                int runCount = 1;
-                while (iNode + runCount < sortedNodes.Length &&
-                       runCount < maxNodesPerRun &&
-                       sortedNodes[iNode + runCount].Bytenr == runStart + (ulong)runCount * (ulong)nodeSizeInt &&
-                       runStart + (ulong)(runCount + 1) * (ulong)nodeSizeInt <= runChunkEnd)
-                {
-                    runCount++;
-                }
-
-                if (runCount == 1)
-                {
-                    ActiveChunks.WriteLogical(Fs.Devices, runStart, rawNodes[iNode]);
-                }
-                else
-                {
-                    int runBytes = runCount * nodeSizeInt;
-                    byte[] coalesced = ArrayPool<byte>.Shared.Rent(runBytes);
-                    try
-                    {
-                        for (int k = 0; k < runCount; k++)
-                            Buffer.BlockCopy(rawNodes[iNode + k], 0, coalesced, k * nodeSizeInt, nodeSizeInt);
-                        ActiveChunks.WriteLogical(Fs.Devices, runStart, coalesced.AsSpan(0, runBytes));
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(coalesced);
-                    }
-                }
-
-                for (int k = 0; k < runCount; k++)
-                    Fs.NodeCache.Put(sortedNodes[iNode + k].Bytenr, sortedNodes[iNode + k].Node, 1);
-                iNode += runCount;
-            }
         }
-        long treeWriteDt = Stopwatch.GetTimestamp() - treeWriteT0;
-        Interlocked.Add(ref Fs.Metrics.TreeWriteTicks, treeWriteDt);
+        var inFlightNodes = StagedNodeMap.FromDirtyNodes(DirtyNodes);
 
-        // 4. Mandatory COW pre-superblock durability barrier across ALL member devices.
-        // Never publish superblock roots before all referenced data extents and tree blocks are durable.
-        long preSbT0 = Stopwatch.GetTimestamp();
-        Fs.Devices.SyncAll();
-        long preSbDt = Stopwatch.GetTimestamp() - preSbT0;
-        Interlocked.Add(ref Fs.Metrics.PreSbSyncTicks, preSbDt);
-        Fs.Metrics.PreSbSyncLatency.RecordTicks(preSbDt);
-
-        // 5. Prepare and write updated superblock mirrors for EVERY member device (each with its own DevItem!).
-        long sbWriteT0 = Stopwatch.GetTimestamp();
+        // Prepare updated superblock state & immutable next FsSnapshot while still holding _metaLock.
         var newSb = BaseSnap.Sb.Clone();
         newSb.Generation = Gen;
         newSb.BytesUsed = Alloc.TotalUsedBytes();
@@ -1759,40 +1726,15 @@ internal sealed class BtrfsTransaction
 
         UpdateSuperRoots(newSb);
 
-        SuperblockPublishStarted = true;
-        foreach (var member in Fs.Devices.Members)
-        {
-            var devSb = newSb.Clone();
-            if (_devItems.TryGetValue(member.DevId, out var di))
-                devSb.DevItem = di.Clone();
-            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
-            {
-                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
-                    continue;
-                byte[] rawSb = devSb.Marshal((ulong)sbOff);
-                member.Device.WriteAt(rawSb, sbOff);
-            }
-        }
-        long sbWriteDt = Stopwatch.GetTimestamp() - sbWriteT0;
-        Interlocked.Add(ref Fs.Metrics.SbWriteTicks, sbWriteDt);
+        var devItemsSnapshot = new Dictionary<ulong, DevItem>(_devItems.Count);
+        foreach (var (id, di) in _devItems)
+            devItemsSnapshot[id] = di.Clone();
 
-        // 6. Mandatory post-superblock durability barrier across ALL member devices before releasing pinned ranges or discarding!
-        long postSbT0 = Stopwatch.GetTimestamp();
-        Fs.Devices.SyncAll();
-        long postSbDt = Stopwatch.GetTimestamp() - postSbT0;
-        Interlocked.Add(ref Fs.Metrics.PostSbSyncTicks, postSbDt);
+        var snapSb = newSb.Clone();
+        snapSb.Bytenr = BtrfsConstants.SuperblockOffset0;
+        if (devItemsSnapshot.TryGetValue(snapSb.DevItem.DevId, out var primaryDi))
+            snapSb.DevItem = primaryDi.Clone();
 
-        // 6b. Enqueue freed data ranges for safe post-commit discard ONLY once no older reader holds a snapshot lease.
-        if (Fs.Options.DiscardOnFree && FreedDataForDiscard.Count > 0)
-        {
-            Fs.EnqueueDeferredDiscards(Gen, ActiveChunks, FreedDataForDiscard);
-            FreedDataForDiscard.Clear();
-        }
-
-        // 7. Build next immutable FsSnapshot incrementally (ZERO ROOT_TREE rescan!).
-        newSb.Bytenr = BtrfsConstants.SuperblockOffset0;
-        if (_devItems.TryGetValue(newSb.DevItem.DevId, out var primaryDi))
-            newSb.DevItem = primaryDi.Clone();
         var nextSubvols = BaseSnap.Subvols;
         bool clonedSubvols = false;
         var nextExtraRoots = BaseSnap.ExtraRoots;
@@ -1866,30 +1808,9 @@ internal sealed class BtrfsTransaction
                 nextSubvolLinks[k] = id;
         }
 
-        var nextDevItems = new Dictionary<ulong, DevItem>(_devItems.Count);
-        foreach (var (id, di) in _devItems)
-            nextDevItems[id] = di.Clone();
-
-        ulong minReaderGen = Fs.MinActiveReaderGeneration();
-        Alloc.OnCommitSucceeded(minReaderGen);
-        Fs.FlushEligibleDiscardsLocked(minReaderGen);
-
-        long totalCommitDt = Stopwatch.GetTimestamp() - commitT0;
-        Fs.Metrics.CommitTotalLatency.RecordTicks(totalCommitDt);
-        LastCommitStats = new CommitTimingStats(
-            LastCommitIterations,
-            DirtyNodes.Count,
-            totalDelayedRefs,
-            totalCommitDt,
-            convergeDt,
-            treeWriteDt,
-            preSbDt,
-            sbWriteDt,
-            postSbDt);
-
-        return new FsSnapshot
+        var nextSnap = new FsSnapshot
         {
-            Sb = newSb,
+            Sb = snapSb,
             ChunksMap = ActiveChunks,
             ChunkTreeUuid = BaseSnap.ChunkTreeUuid,
             ExtentRoot = nextExtent,
@@ -1903,15 +1824,173 @@ internal sealed class BtrfsTransaction
             HasUuidTree = nextHasUuid,
             QuotaRoot = nextQuota,
             HasQuotaTree = nextHasQuota,
-            HasSimpleQuota = nextHasQuota && (newSb.IncompatFlags & BtrfsConstants.IncompatSimpleQuota) != 0,
+            HasSimpleQuota = nextHasQuota && (snapSb.IncompatFlags & BtrfsConstants.IncompatSimpleQuota) != 0,
             RaidStripeRoot = nextRst,
             HasRaidStripeTree = nextHasRst,
             ExtraRoots = nextExtraRoots,
-            DevItems = nextDevItems,
+            DevItems = devItemsSnapshot,
             Subvols = nextSubvols,
             SubvolLinks = nextSubvolLinks,
             DefaultSubvol = UpdatedDefaultSubvol ?? BaseSnap.DefaultSubvol,
         };
+
+        // Clear BG Dirty flags now that this generation's BGT/FST updates are converged,
+        // while keeping ALL Pinned extents locked until Phase 3 (post-superblock durability barrier)!
+        Alloc.ClearDirtyFlags();
+
+        return new PreparedCommitPlan
+        {
+            CommitT0 = commitT0,
+            ConvergeDt = convergeDt,
+            TotalDelayedRefs = totalDelayedRefs,
+            SortedNodes = sortedNodes,
+            InFlightNodes = inFlightNodes,
+            NewSb = newSb,
+            DevItemsSnapshot = devItemsSnapshot,
+            NextSnap = nextSnap,
+        };
+    }
+
+    /// <summary>
+    /// Phase 2 (runs COMPLETELY OUTSIDE _metaLock under _commitLock):
+    /// parallel non-mutating tree serialization, coalesced tree writes + NodeCache warming,
+    /// mandatory pre-superblock SyncAll, superblock mirror writes, and mandatory post-superblock SyncAll.
+    /// Concurrent RunMetadataTx operations can stage Gen+1 in memory while pre_sb_sync/post_sb_sync run!
+    /// </summary>
+    internal void CommitPhase2PersistToDisk(PreparedCommitPlan plan, Action? onTreeNodesCached)
+    {
+        // 3. Serialize (non-mutating), write all dirty tree blocks in sorted coalesced runs, and warm NodeCache.
+        long treeWriteT0 = Stopwatch.GetTimestamp();
+        int nodeSizeInt = (int)BaseSnap.Sb.NodeSize;
+        ushort csumType = BaseSnap.Sb.CsumType;
+        var sortedNodes = plan.SortedNodes;
+        if (sortedNodes.Length > 0)
+        {
+            var rawNodes = new byte[sortedNodes.Length][];
+            var frozenNodes = new TreeNode[sortedNodes.Length];
+            if (sortedNodes.Length >= 8 && Environment.ProcessorCount > 1)
+            {
+                Parallel.For(0, sortedNodes.Length, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(Environment.ProcessorCount, 16) }, i =>
+                {
+                    frozenNodes[i] = sortedNodes[i].Node.MarshalToFrozenCopy(nodeSizeInt, csumType, out rawNodes[i]);
+                });
+            }
+            else
+            {
+                for (int i = 0; i < sortedNodes.Length; i++)
+                    frozenNodes[i] = sortedNodes[i].Node.MarshalToFrozenCopy(nodeSizeInt, csumType, out rawNodes[i]);
+            }
+
+            // Coalesce contiguous tree blocks within the SAME chunk (up to 1 MiB per run) into single sequential WriteLogical calls.
+            const int maxCoalesceBytes = 1024 * 1024;
+            int maxNodesPerRun = Math.Max(1, maxCoalesceBytes / nodeSizeInt);
+            int iNode = 0;
+            while (iNode < sortedNodes.Length)
+            {
+                ulong runStart = sortedNodes[iNode].Bytenr;
+                var runChunk = ActiveChunks.FindChunk(runStart, (ulong)nodeSizeInt);
+                ulong runChunkEnd = runChunk.Logical + runChunk.Length;
+                int runCount = 1;
+                while (iNode + runCount < sortedNodes.Length &&
+                       runCount < maxNodesPerRun &&
+                       sortedNodes[iNode + runCount].Bytenr == runStart + (ulong)runCount * (ulong)nodeSizeInt &&
+                       runStart + (ulong)(runCount + 1) * (ulong)nodeSizeInt <= runChunkEnd)
+                {
+                    runCount++;
+                }
+
+                if (runCount == 1)
+                {
+                    ActiveChunks.WriteLogical(Fs.Devices, runStart, rawNodes[iNode]);
+                }
+                else
+                {
+                    int runBytes = runCount * nodeSizeInt;
+                    byte[] coalesced = ArrayPool<byte>.Shared.Rent(runBytes);
+                    try
+                    {
+                        for (int k = 0; k < runCount; k++)
+                            Buffer.BlockCopy(rawNodes[iNode + k], 0, coalesced, k * nodeSizeInt, nodeSizeInt);
+                        ActiveChunks.WriteLogical(Fs.Devices, runStart, coalesced.AsSpan(0, runBytes));
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(coalesced);
+                    }
+                }
+
+                for (int k = 0; k < runCount; k++)
+                    Fs.NodeCache.Put(sortedNodes[iNode + k].Bytenr, frozenNodes[iNode + k], 1);
+                iNode += runCount;
+            }
+        }
+        // All tree blocks are now written to the OS page cache and populated into NodeCache; safe to drop _inFlightNodes.
+        onTreeNodesCached?.Invoke();
+        long treeWriteDt = Stopwatch.GetTimestamp() - treeWriteT0;
+        Interlocked.Add(ref Fs.Metrics.TreeWriteTicks, treeWriteDt);
+
+        // 4. Mandatory COW pre-superblock durability barrier across ALL member devices.
+        // Never publish superblock roots before all referenced data extents and tree blocks are durable.
+        long preSbT0 = Stopwatch.GetTimestamp();
+        Fs.Devices.SyncAll();
+        long preSbDt = Stopwatch.GetTimestamp() - preSbT0;
+        Interlocked.Add(ref Fs.Metrics.PreSbSyncTicks, preSbDt);
+        Fs.Metrics.PreSbSyncLatency.RecordTicks(preSbDt);
+
+        // 5. Write updated superblock mirrors for EVERY member device (each with its own DevItem!).
+        long sbWriteT0 = Stopwatch.GetTimestamp();
+        SuperblockPublishStarted = true;
+        foreach (var member in Fs.Devices.Members)
+        {
+            var devSb = plan.NewSb.Clone();
+            if (plan.DevItemsSnapshot.TryGetValue(member.DevId, out var di))
+                devSb.DevItem = di.Clone();
+            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+            {
+                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                    continue;
+                byte[] rawSb = devSb.Marshal((ulong)sbOff);
+                member.Device.WriteAt(rawSb, sbOff);
+            }
+        }
+        long sbWriteDt = Stopwatch.GetTimestamp() - sbWriteT0;
+        Interlocked.Add(ref Fs.Metrics.SbWriteTicks, sbWriteDt);
+
+        // 6. Mandatory post-superblock durability barrier across ALL member devices before releasing pinned ranges or discarding!
+        long postSbT0 = Stopwatch.GetTimestamp();
+        Fs.Devices.SyncAll();
+        long postSbDt = Stopwatch.GetTimestamp() - postSbT0;
+        Interlocked.Add(ref Fs.Metrics.PostSbSyncTicks, postSbDt);
+
+        long totalCommitDt = Stopwatch.GetTimestamp() - plan.CommitT0;
+        Fs.Metrics.CommitTotalLatency.RecordTicks(totalCommitDt);
+        LastCommitStats = new CommitTimingStats(
+            LastCommitIterations,
+            sortedNodes.Length,
+            plan.TotalDelayedRefs,
+            totalCommitDt,
+            plan.ConvergeDt,
+            treeWriteDt,
+            preSbDt,
+            sbWriteDt,
+            postSbDt);
+    }
+
+    /// <summary>
+    /// Phase 3 (microsecond _metaLock): enqueues post-commit discards and releases pinned extents
+    /// belonging to this generation (or earlier) once no active reader holds an older snapshot lease.
+    /// </summary>
+    internal void CommitPhase3FinalizeInMemory()
+    {
+        if (Fs.Options.DiscardOnFree && FreedDataForDiscard.Count > 0)
+        {
+            Fs.EnqueueDeferredDiscards(Gen, ActiveChunks, FreedDataForDiscard);
+            FreedDataForDiscard.Clear();
+        }
+
+        ulong minReaderGen = Fs.MinActiveReaderGeneration();
+        Alloc.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Gen);
+        Fs.FlushEligibleDiscardsLocked(minReaderGen);
     }
 
     private void UpdateSuperRoots(Superblock sb)

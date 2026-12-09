@@ -368,57 +368,75 @@ public sealed partial class BtrfsFileSystem
         if (lblBytes.Length >= 256)
             throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs: volume label exceeds 255 UTF-8 bytes");
 
-        Flush();
+        ThrowIfStickyWriteError();
         lock (_commitLock)
         {
-            var snap = _committedSnap;
-            var newSb = snap.Sb.Clone();
-            Array.Clear(newSb.Label);
-            Buffer.BlockCopy(lblBytes, 0, newSb.Label, 0, lblBytes.Length);
-
-            foreach (var member in Devices.Members)
+            // Drain any concurrent staged metadata or dirty writeback before updating superblock label under _metaLock
+            // so a racing RunMetadataTx cannot overwrite the updated label on the next commit.
+            while (true)
             {
-                var devSb = newSb.Clone();
-                if (snap.DevItems.TryGetValue(member.DevId, out var di))
-                    devSb.DevItem = di.Clone();
-                foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+                ThrowIfStickyWriteError();
+                bool needDrain;
+                lock (_metaLock)
                 {
-                    if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
-                        continue;
-                    byte[] rawSb = devSb.Marshal((ulong)sbOff);
-                    member.Device.WriteAt(rawSb, sbOff);
-                }
-            }
-            Devices.SyncAll();
+                    ThrowIfStickyWriteError();
+                    needDrain = _stagedTx is not null || Volatile.Read(ref _hasDirtyData) != 0;
+                    if (!needDrain)
+                    {
+                        var snap = _committedSnap;
+                        var newSb = snap.Sb.Clone();
+                        Array.Clear(newSb.Label);
+                        Buffer.BlockCopy(lblBytes, 0, newSb.Label, 0, lblBytes.Length);
 
-            newSb.Bytenr = BtrfsConstants.SuperblockOffset0;
-            var nextSnap = new FsSnapshot
-            {
-                Sb = newSb,
-                ChunksMap = snap.ChunksMap,
-                ChunkTreeUuid = snap.ChunkTreeUuid,
-                ExtentRoot = snap.ExtentRoot,
-                DevRoot = snap.DevRoot,
-                CsumRoot = snap.CsumRoot,
-                FreeSpaceRoot = snap.FreeSpaceRoot,
-                HasFreeSpace = snap.HasFreeSpace,
-                BlockGroupRoot = snap.BlockGroupRoot,
-                HasBlockGroup = snap.HasBlockGroup,
-                UuidRoot = snap.UuidRoot,
-                HasUuidTree = snap.HasUuidTree,
-                QuotaRoot = snap.QuotaRoot,
-                HasQuotaTree = snap.HasQuotaTree,
-                HasSimpleQuota = snap.HasSimpleQuota,
-                RaidStripeRoot = snap.RaidStripeRoot,
-                HasRaidStripeTree = snap.HasRaidStripeTree,
-                ExtraRoots = snap.ExtraRoots,
-                DevItems = snap.DevItems,
-                Subvols = snap.Subvols,
-                SubvolLinks = snap.SubvolLinks,
-                DefaultSubvol = snap.DefaultSubvol,
-            };
-            _committedSnap = nextSnap;
-            Volatile.Write(ref _snapshot, nextSnap);
+                        foreach (var member in Devices.Members)
+                        {
+                            var devSb = newSb.Clone();
+                            if (snap.DevItems.TryGetValue(member.DevId, out var di))
+                                devSb.DevItem = di.Clone();
+                            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+                            {
+                                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                                    continue;
+                                byte[] rawSb = devSb.Marshal((ulong)sbOff);
+                                member.Device.WriteAt(rawSb, sbOff);
+                            }
+                        }
+                        Devices.SyncAll();
+
+                        newSb.Bytenr = BtrfsConstants.SuperblockOffset0;
+                        var nextSnap = new FsSnapshot
+                        {
+                            Sb = newSb,
+                            ChunksMap = snap.ChunksMap,
+                            ChunkTreeUuid = snap.ChunkTreeUuid,
+                            ExtentRoot = snap.ExtentRoot,
+                            DevRoot = snap.DevRoot,
+                            CsumRoot = snap.CsumRoot,
+                            FreeSpaceRoot = snap.FreeSpaceRoot,
+                            HasFreeSpace = snap.HasFreeSpace,
+                            BlockGroupRoot = snap.BlockGroupRoot,
+                            HasBlockGroup = snap.HasBlockGroup,
+                            UuidRoot = snap.UuidRoot,
+                            HasUuidTree = snap.HasUuidTree,
+                            QuotaRoot = snap.QuotaRoot,
+                            HasQuotaTree = snap.HasQuotaTree,
+                            HasSimpleQuota = snap.HasSimpleQuota,
+                            RaidStripeRoot = snap.RaidStripeRoot,
+                            HasRaidStripeTree = snap.HasRaidStripeTree,
+                            ExtraRoots = snap.ExtraRoots,
+                            DevItems = snap.DevItems,
+                            Subvols = snap.Subvols,
+                            SubvolLinks = snap.SubvolLinks,
+                            DefaultSubvol = snap.DefaultSubvol,
+                        };
+                        _committedSnap = nextSnap;
+                        _baseForNextTx = nextSnap;
+                        Volatile.Write(ref _snapshot, nextSnap);
+                        return;
+                    }
+                }
+                CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
+            }
         }
     }
 
@@ -634,6 +652,7 @@ public sealed partial class BtrfsFileSystem
             inode.Sequence++;
             fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
         });
+        InvalidateDirtyCachedBaseFi(subvolId, ino);
     }
 
     /// <summary>

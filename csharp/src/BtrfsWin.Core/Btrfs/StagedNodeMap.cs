@@ -132,4 +132,34 @@ internal sealed class StagedNodeMap
 
         return new StagedNodeMap(nextShards);
     }
+
+    /// <summary>
+    /// Builds an immutable 64-shard read-only lookup map directly from a finalized transaction's dirty nodes
+    /// (zero TreeNode cloning when callers guarantee the dirty nodes will no longer be mutated).
+    /// </summary>
+    public static StagedNodeMap FromDirtyNodes(Dictionary<ulong, TreeNode> dirtyNodes)
+    {
+        if (dirtyNodes.Count == 0)
+            return Empty;
+
+        var buckets = new List<Entry>?[ShardCount];
+        foreach (var (bytenr, node) in dirtyNodes)
+        {
+            int sIdx = ShardIndex(bytenr);
+            var list = buckets[sIdx] ??= new List<Entry>(4);
+            list.Add(new Entry(bytenr, node));
+        }
+
+        var shards = new Entry[]?[ShardCount];
+        for (int i = 0; i < ShardCount; i++)
+        {
+            var list = buckets[i];
+            if (list is null || list.Count == 0)
+                continue;
+            if (list.Count > 1)
+                list.Sort(static (a, b) => a.Key.CompareTo(b.Key));
+            shards[i] = list.ToArray();
+        }
+        return new StagedNodeMap(shards);
+    }
 }

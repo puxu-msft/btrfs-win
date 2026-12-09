@@ -401,7 +401,7 @@ public static class Checksums
 
         int csumSz = CsumSize(csumType);
         int minParallelSectors = (csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256) ? 64 : 512;
-        int maxDop = Math.Min(Environment.ProcessorCount, 8);
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
         if (maxDop <= 1 || numSectors < minParallelSectors)
         {
             ComputeSectorCsums(csumType, data.AsSpan(dataOffset, numSectors * sectorSize), sectorSize, dest.AsSpan(destOffset, numSectors * csumSz));

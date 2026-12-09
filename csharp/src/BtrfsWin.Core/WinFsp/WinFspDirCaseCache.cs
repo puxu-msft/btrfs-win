@@ -1,18 +1,22 @@
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using BtrfsWin.Core.Btrfs;
 
 namespace BtrfsWin.Core.WinFsp;
 
 /// <summary>
-/// Bounded LRU directory case-folding index cache for WinFsp case-insensitive path resolution.
-/// Eliminates O(M^2) full-directory scans during bulk small-file creation and lookup while guaranteeing
-/// strict consistency via incremental mutation sync and per-directory <see cref="DirStamp"/> validation.
+/// High-concurrency 32-shard bounded CLOCK directory case-folding index cache for WinFsp case-insensitive path resolution.
+/// Uses .NET Dictionary.GetAlternateLookup&lt;ReadOnlySpan&lt;char&gt;&gt;() + per-shard ReaderWriterLockSlim to deliver
+/// zero-allocation, lock-contention-free multi-core lookups while guaranteeing strict consistency via incremental
+/// mutation sync and per-directory <see cref="DirStamp"/> validation.
 /// </summary>
 [SkipLocalsInit]
 internal sealed class WinFspDirCaseCache
 {
     public const int DefaultMaxDirs = 1024;
     public const int DefaultMaxTotalEntries = 262_144;
+    private const int ShardCount = 32;
+    private const int ShardMask = ShardCount - 1;
 
     private struct CaseBucket
     {
@@ -26,13 +30,13 @@ internal sealed class WinFspDirCaseCache
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly string Match(string requested)
+        public readonly string Match(ReadOnlySpan<char> requested)
         {
-            if (Collisions is null || string.Equals(Primary, requested, StringComparison.Ordinal))
+            if (Collisions is null || Primary.AsSpan().SequenceEqual(requested))
                 return Primary;
             for (int i = 0; i < Collisions.Count; i++)
             {
-                if (string.Equals(Collisions[i], requested, StringComparison.Ordinal))
+                if (Collisions[i].AsSpan().SequenceEqual(requested))
                     return Collisions[i];
             }
             return Primary;
@@ -44,39 +48,59 @@ internal sealed class WinFspDirCaseCache
         public readonly (ulong SubvolId, ulong DirIno) Key;
         public DirStamp Stamp;
         public readonly Dictionary<string, CaseBucket> Map;
+        public readonly Dictionary<string, CaseBucket>.AlternateLookup<ReadOnlySpan<char>> SpanLookup;
         public int EntryCount;
-        public DirCacheEntry? Prev;
-        public DirCacheEntry? Next;
+        public int Referenced;
+        public long TouchOrder;
 
-        public DirCacheEntry((ulong SubvolId, ulong DirIno) key, DirStamp stamp, Dictionary<string, CaseBucket> map, int entryCount)
+        public DirCacheEntry((ulong SubvolId, ulong DirIno) key, DirStamp stamp, Dictionary<string, CaseBucket> map, int entryCount, long touchOrder)
         {
             Key = key;
             Stamp = stamp;
             Map = map;
+            SpanLookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
             EntryCount = entryCount;
+            Referenced = 1;
+            TouchOrder = touchOrder;
         }
     }
 
-    private readonly Lock _lock = new();
-    private readonly Dictionary<(ulong SubvolId, ulong DirIno), DirCacheEntry> _dirs = [];
+    [StructLayout(LayoutKind.Sequential)]
+    private sealed class Shard
+    {
+        private long _padA0, _padA1, _padA2, _padA3, _padA4, _padA5, _padA6, _padA7;
+        public readonly ReaderWriterLockSlim RwLock = new(LockRecursionPolicy.NoRecursion);
+        public readonly Dictionary<(ulong SubvolId, ulong DirIno), DirCacheEntry> Dirs = [];
+        private long _padB0, _padB1, _padB2, _padB3, _padB4, _padB5, _padB6, _padB7;
+    }
+
+    private readonly Shard[] _shards;
+    private readonly Lock _evictLock = new();
     private readonly WinFspMetrics _metrics;
     private readonly int _maxDirs;
     private readonly int _maxTotalEntries;
-    private DirCacheEntry? _head;
-    private DirCacheEntry? _tail;
+    private long _totalDirs;
     private long _totalEntries;
+    private long _touchSeq;
 
     public WinFspDirCaseCache(WinFspMetrics metrics, int maxDirs = DefaultMaxDirs, int maxTotalEntries = DefaultMaxTotalEntries)
     {
         _metrics = metrics;
         _maxDirs = Math.Max(1, maxDirs);
         _maxTotalEntries = Math.Max(1, maxTotalEntries);
+        _shards = new Shard[ShardCount];
+        for (int i = 0; i < ShardCount; i++)
+            _shards[i] = new Shard();
     }
 
-    public int CachedDirCount
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ShardIndex(ulong subvolId, ulong dirIno)
     {
-        get { lock (_lock) return _dirs.Count; }
+        ulong h = (dirIno ^ (subvolId * 0x9E3779B97F4A7C15UL)) * 11400714819323198485UL;
+        return (int)(h >> (64 - 5)) & ShardMask;
     }
+
+    public int CachedDirCount => (int)Volatile.Read(ref _totalDirs);
 
     public long TotalEntryCount => Volatile.Read(ref _totalEntries);
 
@@ -86,35 +110,94 @@ internal sealed class WinFspDirCaseCache
         DirStamp currentStamp,
         string requestedName,
         Func<List<string>> scanDirNames,
+        out string? matchedName) =>
+        LookupOrLoad(subvolId, dirIno, currentStamp, requestedName.AsSpan(), scanDirNames, static fn => fn(), out matchedName);
+
+    public bool LookupOrLoadSnap(
+        ulong subvolId,
+        ulong dirIno,
+        DirStamp currentStamp,
+        ReadOnlySpan<char> requestedName,
+        BtrfsFileSystem fs,
+        FsSnapshot snap,
+        out string? matchedName) =>
+        LookupOrLoad(
+            subvolId,
+            dirIno,
+            currentStamp,
+            requestedName,
+            (fs, snap, subvolId, dirIno),
+            static s => s.fs.ReadDirNamesByInoSnap(s.snap, s.subvolId, s.dirIno),
+            out matchedName);
+
+    public bool LookupOrLoad<TState>(
+        ulong subvolId,
+        ulong dirIno,
+        DirStamp currentStamp,
+        ReadOnlySpan<char> requestedName,
+        TState scanState,
+        Func<TState, List<string>> scanDirNames,
         out string? matchedName)
     {
         var key = (subvolId, dirIno);
+        var shard = _shards[ShardIndex(subvolId, dirIno)];
 
-        lock (_lock)
+        // Fast path: concurrent per-shard read lock + zero-allocation AlternateLookup<ReadOnlySpan<char>>!
+        bool staleDetected = false;
+        shard.RwLock.EnterReadLock();
+        try
         {
-            if (_dirs.TryGetValue(key, out var existing))
+            if (shard.Dirs.TryGetValue(key, out var existing))
             {
                 if (existing.Stamp == currentStamp)
                 {
-                    MoveToHeadLocked(existing);
-                    matchedName = existing.Map.TryGetValue(requestedName, out var bucket)
+                    if (Volatile.Read(ref existing.Referenced) == 0)
+                        Volatile.Write(ref existing.Referenced, 1);
+                    matchedName = existing.SpanLookup.TryGetValue(requestedName, out var bucket)
                         ? bucket.Match(requestedName)
                         : null;
                     Interlocked.Increment(ref _metrics.CaseCacheHits);
                     return true;
                 }
+                staleDetected = true;
+            }
+        }
+        finally
+        {
+            shard.RwLock.ExitReadLock();
+        }
 
-                // Stamp changed externally (e.g., direct BtrfsFileSystem/subvol mutation): evict stale entry.
-                RemoveEntryLocked(existing);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+        if (staleDetected)
+        {
+            shard.RwLock.EnterWriteLock();
+            try
+            {
+                if (shard.Dirs.TryGetValue(key, out var existing))
+                {
+                    if (existing.Stamp == currentStamp)
+                    {
+                        if (Volatile.Read(ref existing.Referenced) == 0)
+                            Volatile.Write(ref existing.Referenced, 1);
+                        matchedName = existing.SpanLookup.TryGetValue(requestedName, out var bucket)
+                            ? bucket.Match(requestedName)
+                            : null;
+                        Interlocked.Increment(ref _metrics.CaseCacheHits);
+                        return true;
+                    }
+                    RemoveEntryFromShardLocked(shard, existing);
+                }
+            }
+            finally
+            {
+                shard.RwLock.ExitWriteLock();
             }
         }
 
         Interlocked.Increment(ref _metrics.CaseCacheMisses);
         Interlocked.Increment(ref _metrics.CaseCacheDirScans);
 
-        // Perform the B-tree directory scan and map construction completely outside _lock.
-        List<string> names = scanDirNames();
+        // Perform the B-tree directory scan and map construction completely outside any cache lock.
+        List<string> names = scanDirNames(scanState);
         var map = new Dictionary<string, CaseBucket>(Math.Max(names.Count, 8), StringComparer.OrdinalIgnoreCase);
         int entryCount = 0;
         for (int i = 0; i < names.Count; i++)
@@ -123,20 +206,23 @@ internal sealed class WinFspDirCaseCache
                 entryCount++;
         }
 
-        matchedName = map.TryGetValue(requestedName, out var builtBucket)
+        var spanLookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
+        matchedName = spanLookup.TryGetValue(requestedName, out var builtBucket)
             ? builtBucket.Match(requestedName)
             : null;
 
         if (entryCount > _maxTotalEntries)
             return true;
 
-        lock (_lock)
+        bool needEvict;
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (_dirs.TryGetValue(key, out var raceEntry))
+            if (shard.Dirs.TryGetValue(key, out var raceEntry))
             {
                 if (raceEntry.Stamp == currentStamp)
                 {
-                    MoveToHeadLocked(raceEntry);
+                    Volatile.Write(ref raceEntry.Referenced, 1);
                     return true;
                 }
                 if (raceEntry.Stamp.InodeGen == currentStamp.InodeGen && raceEntry.Stamp.Sequence > currentStamp.Sequence)
@@ -144,16 +230,24 @@ internal sealed class WinFspDirCaseCache
                     // Another thread already published a strictly newer stamp; keep the newer entry.
                     return true;
                 }
-                RemoveEntryLocked(raceEntry);
+                RemoveEntryFromShardLocked(shard, raceEntry);
             }
 
-            var newEntry = new DirCacheEntry(key, currentStamp, map, entryCount);
-            _dirs[key] = newEntry;
-            AddToHeadLocked(newEntry);
-            _totalEntries += entryCount;
-            EvictIfOverBudgetLocked(protect: newEntry);
-            Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+            long order = Interlocked.Increment(ref _touchSeq);
+            var newEntry = new DirCacheEntry(key, currentStamp, map, entryCount, order);
+            shard.Dirs[key] = newEntry;
+            long dirsNow = Interlocked.Increment(ref _totalDirs);
+            long entriesNow = Interlocked.Add(ref _totalEntries, entryCount);
+            Volatile.Write(ref _metrics.CaseCacheEntries, Math.Max(0, entriesNow));
+            needEvict = dirsNow > _maxDirs || entriesNow > _maxTotalEntries;
         }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
+        }
+
+        if (needEvict)
+            EvictIfOverBudget(protectKey: key);
 
         return true;
     }
@@ -163,32 +257,44 @@ internal sealed class WinFspDirCaseCache
         if (string.IsNullOrEmpty(exactName))
             return;
         var key = (mut.SubvolId, mut.DirIno);
-        lock (_lock)
+        var shard = _shards[ShardIndex(mut.SubvolId, mut.DirIno)];
+        bool needEvict = false;
+
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (!_dirs.TryGetValue(key, out var entry))
+            if (!shard.Dirs.TryGetValue(key, out var entry))
                 return;
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
-                RemoveEntryLocked(entry);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+                RemoveEntryFromShardLocked(shard, entry);
                 return;
             }
 
             if (AddNameToMap(entry.Map, exactName))
             {
                 entry.EntryCount++;
-                _totalEntries++;
+                long entriesNow = Interlocked.Increment(ref _totalEntries);
+                Volatile.Write(ref _metrics.CaseCacheEntries, Math.Max(0, entriesNow));
+                needEvict = entriesNow > _maxTotalEntries;
             }
             entry.Stamp = mut.NewStamp;
-            MoveToHeadLocked(entry);
+            Volatile.Write(ref entry.Referenced, 1);
+            entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
 
             if (entry.EntryCount > _maxTotalEntries)
-                RemoveEntryLocked(entry);
-            else
-                EvictIfOverBudgetLocked(protect: entry);
-
-            Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+            {
+                RemoveEntryFromShardLocked(shard, entry);
+                needEvict = false;
+            }
         }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
+        }
+
+        if (needEvict)
+            EvictIfOverBudget(protectKey: key);
     }
 
     public void OnEntryRemoved(DirMutationStamp mut, string exactName)
@@ -196,102 +302,221 @@ internal sealed class WinFspDirCaseCache
         if (string.IsNullOrEmpty(exactName))
             return;
         var key = (mut.SubvolId, mut.DirIno);
-        lock (_lock)
+        var shard = _shards[ShardIndex(mut.SubvolId, mut.DirIno)];
+
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (!_dirs.TryGetValue(key, out var entry))
+            if (!shard.Dirs.TryGetValue(key, out var entry))
                 return;
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
-                RemoveEntryLocked(entry);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+                RemoveEntryFromShardLocked(shard, entry);
                 return;
             }
 
             if (RemoveNameFromMap(entry.Map, exactName))
             {
                 entry.EntryCount--;
-                _totalEntries--;
+                long entriesNow = Interlocked.Decrement(ref _totalEntries);
+                Volatile.Write(ref _metrics.CaseCacheEntries, Math.Max(0, entriesNow));
             }
             entry.Stamp = mut.NewStamp;
-            MoveToHeadLocked(entry);
-            Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+            Volatile.Write(ref entry.Referenced, 1);
+            entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
+        }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
         }
     }
 
     public void OnEntryRenamedSameDir(DirMutationStamp mut, string oldExactName, string newExactName)
     {
         var key = (mut.SubvolId, mut.DirIno);
-        lock (_lock)
+        var shard = _shards[ShardIndex(mut.SubvolId, mut.DirIno)];
+        bool needEvict = false;
+
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (!_dirs.TryGetValue(key, out var entry))
+            if (!shard.Dirs.TryGetValue(key, out var entry))
                 return;
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
-                RemoveEntryLocked(entry);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+                RemoveEntryFromShardLocked(shard, entry);
                 return;
             }
 
+            long delta = 0;
             if (!string.IsNullOrEmpty(oldExactName) && RemoveNameFromMap(entry.Map, oldExactName))
             {
                 entry.EntryCount--;
-                _totalEntries--;
+                delta--;
             }
             if (!string.IsNullOrEmpty(newExactName) && AddNameToMap(entry.Map, newExactName))
             {
                 entry.EntryCount++;
-                _totalEntries++;
+                delta++;
+            }
+            if (delta != 0)
+            {
+                long entriesNow = Interlocked.Add(ref _totalEntries, delta);
+                Volatile.Write(ref _metrics.CaseCacheEntries, Math.Max(0, entriesNow));
+                needEvict = entriesNow > _maxTotalEntries;
             }
             entry.Stamp = mut.NewStamp;
-            MoveToHeadLocked(entry);
+            Volatile.Write(ref entry.Referenced, 1);
+            entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
+
             if (entry.EntryCount > _maxTotalEntries)
-                RemoveEntryLocked(entry);
-            else
-                EvictIfOverBudgetLocked(protect: entry);
-            Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+            {
+                RemoveEntryFromShardLocked(shard, entry);
+                needEvict = false;
+            }
         }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
+        }
+
+        if (needEvict)
+            EvictIfOverBudget(protectKey: key);
     }
 
     public void OnEntryReplacedSameName(DirMutationStamp mut)
     {
         var key = (mut.SubvolId, mut.DirIno);
-        lock (_lock)
+        var shard = _shards[ShardIndex(mut.SubvolId, mut.DirIno)];
+
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (!_dirs.TryGetValue(key, out var entry))
+            if (!shard.Dirs.TryGetValue(key, out var entry))
                 return;
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
-                RemoveEntryLocked(entry);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
+                RemoveEntryFromShardLocked(shard, entry);
                 return;
             }
 
             entry.Stamp = mut.NewStamp;
-            MoveToHeadLocked(entry);
+            Volatile.Write(ref entry.Referenced, 1);
+            entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
+        }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
         }
     }
 
     public void InvalidateDir(ulong subvolId, ulong dirIno)
     {
-        lock (_lock)
+        var key = (subvolId, dirIno);
+        var shard = _shards[ShardIndex(subvolId, dirIno)];
+        shard.RwLock.EnterWriteLock();
+        try
         {
-            if (_dirs.TryGetValue((subvolId, dirIno), out var entry))
-            {
-                RemoveEntryLocked(entry);
-                Volatile.Write(ref _metrics.CaseCacheEntries, _totalEntries);
-            }
+            if (shard.Dirs.TryGetValue(key, out var entry))
+                RemoveEntryFromShardLocked(shard, entry);
+        }
+        finally
+        {
+            shard.RwLock.ExitWriteLock();
         }
     }
 
     public void Clear()
     {
-        lock (_lock)
+        for (int i = 0; i < ShardCount; i++)
         {
-            _dirs.Clear();
-            _head = null;
-            _tail = null;
-            _totalEntries = 0;
-            Volatile.Write(ref _metrics.CaseCacheEntries, 0);
+            var shard = _shards[i];
+            shard.RwLock.EnterWriteLock();
+            try
+            {
+                shard.Dirs.Clear();
+            }
+            finally
+            {
+                shard.RwLock.ExitWriteLock();
+            }
+        }
+        Volatile.Write(ref _totalDirs, 0);
+        Volatile.Write(ref _totalEntries, 0);
+        Volatile.Write(ref _metrics.CaseCacheEntries, 0);
+    }
+
+    private void RemoveEntryFromShardLocked(Shard shard, DirCacheEntry entry)
+    {
+        if (shard.Dirs.Remove(entry.Key))
+        {
+            Interlocked.Decrement(ref _totalDirs);
+            long entriesNow = Interlocked.Add(ref _totalEntries, -entry.EntryCount);
+            Volatile.Write(ref _metrics.CaseCacheEntries, Math.Max(0, entriesNow));
+        }
+    }
+
+    private void EvictIfOverBudget((ulong SubvolId, ulong DirIno) protectKey)
+    {
+        lock (_evictLock)
+        {
+            while (Volatile.Read(ref _totalDirs) > _maxDirs || Volatile.Read(ref _totalEntries) > _maxTotalEntries)
+            {
+                int victimShardIdx = -1;
+                (ulong SubvolId, ulong DirIno) victimKey = default;
+                long oldestOrder = long.MaxValue;
+                bool foundUnreferenced = false;
+
+                for (int i = 0; i < ShardCount; i++)
+                {
+                    var shard = _shards[i];
+                    shard.RwLock.EnterReadLock();
+                    try
+                    {
+                        foreach (var (k, e) in shard.Dirs)
+                        {
+                            if (k == protectKey)
+                                continue;
+                            bool unref = Volatile.Read(ref e.Referenced) == 0;
+                            if (unref)
+                            {
+                                if (!foundUnreferenced || e.TouchOrder < oldestOrder)
+                                {
+                                    foundUnreferenced = true;
+                                    oldestOrder = e.TouchOrder;
+                                    victimShardIdx = i;
+                                    victimKey = k;
+                                }
+                            }
+                            else if (!foundUnreferenced && e.TouchOrder < oldestOrder)
+                            {
+                                oldestOrder = e.TouchOrder;
+                                victimShardIdx = i;
+                                victimKey = k;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        shard.RwLock.ExitReadLock();
+                    }
+                }
+
+                if (victimShardIdx < 0)
+                    break;
+
+                var victimShard = _shards[victimShardIdx];
+                victimShard.RwLock.EnterWriteLock();
+                try
+                {
+                    if (victimShard.Dirs.TryGetValue(victimKey, out var victim))
+                        RemoveEntryFromShardLocked(victimShard, victim);
+                }
+                finally
+                {
+                    victimShard.RwLock.ExitWriteLock();
+                }
+            }
         }
     }
 
@@ -364,67 +589,5 @@ internal sealed class WinFspDirCaseCache
         }
 
         return false;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void AddToHeadLocked(DirCacheEntry entry)
-    {
-        entry.Prev = null;
-        entry.Next = _head;
-        if (_head is not null)
-            _head.Prev = entry;
-        else
-            _tail = entry;
-        _head = entry;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void MoveToHeadLocked(DirCacheEntry entry)
-    {
-        if (ReferenceEquals(_head, entry))
-            return;
-        UnlinkLocked(entry);
-        AddToHeadLocked(entry);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void UnlinkLocked(DirCacheEntry entry)
-    {
-        if (entry.Prev is not null)
-            entry.Prev.Next = entry.Next;
-        else
-            _head = entry.Next;
-
-        if (entry.Next is not null)
-            entry.Next.Prev = entry.Prev;
-        else
-            _tail = entry.Prev;
-
-        entry.Prev = null;
-        entry.Next = null;
-    }
-
-    private void RemoveEntryLocked(DirCacheEntry entry)
-    {
-        _dirs.Remove(entry.Key);
-        UnlinkLocked(entry);
-        _totalEntries -= entry.EntryCount;
-        if (_totalEntries < 0)
-            _totalEntries = 0;
-    }
-
-    private void EvictIfOverBudgetLocked(DirCacheEntry? protect)
-    {
-        while ((_dirs.Count > _maxDirs || _totalEntries > _maxTotalEntries) && _tail is not null)
-        {
-            var victim = _tail;
-            if (ReferenceEquals(victim, protect))
-            {
-                victim = victim.Prev;
-                if (victim is null)
-                    break;
-            }
-            RemoveEntryLocked(victim);
-        }
     }
 }

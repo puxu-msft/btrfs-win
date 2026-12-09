@@ -206,7 +206,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         _defaultSd = OperatingSystem.IsWindows() ? WinFspApi.BuildDefaultSecurityDescriptor() : [];
         _handles = new ConcurrentDictionary<nint, OpenHandle>();
         _caseCache = new WinFspDirCaseCache(Metrics, caseCacheMaxDirs, caseCacheMaxEntries);
-        _caseLookupDelegate = _caseCache.LookupOrLoad;
+        _caseLookupDelegate = _caseCache.LookupOrLoadSnap;
     }
 
     private WinFspHost(
@@ -233,7 +233,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             ? new ConcurrentDictionary<nint, OpenHandle>(DefaultDispatcherThreadCount(), initialHandleCapacity)
             : new ConcurrentDictionary<nint, OpenHandle>();
         _caseCache = new WinFspDirCaseCache(Metrics, opts.DirCaseCacheMaxDirs, opts.DirCaseCacheMaxEntries);
-        _caseLookupDelegate = _caseCache.LookupOrLoad;
+        _caseLookupDelegate = _caseCache.LookupOrLoadSnap;
     }
 
     internal static FspFileSystemInterface* GetOrCreateInterface()
@@ -1123,9 +1123,12 @@ public sealed unsafe partial class WinFspHost : IDisposable
             long t0 = Stopwatch.GetTimestamp();
             try
             {
-                string name = ReadWideString(fileName);
-                if (name.StartsWith(@"\__btrfs_win_drain_", StringComparison.Ordinal))
+                if (fileName != null &&
+                    MemoryMarshal.CreateReadOnlySpanFromNullTerminated(fileName).StartsWith(@"\__btrfs_win_drain_".AsSpan(), StringComparison.Ordinal))
+                {
                     return WinFspAbi.StatusObjectNameNotFound;
+                }
+                string name = ReadWideString(fileName);
                 return h.HandleGetSecurityByName(fsPtr, fileName, name, pFileAttrs, secDesc, pSecDescSize);
             }
             finally
@@ -1582,14 +1585,20 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 }
 
                 // Zero-copy ReadOnlySpan<byte> straight from WinFsp native buffer into writeback/COW engine!
-                int n = h._fs.WriteAtByIno(oh.SubvolId, oh.Ino, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
-                *pBytesTransferred = (uint)n;
-                transferred = n;
-
+                // When fileInfo != null, return updated BtrfsFileInfo under the same _wbLock to avoid a redundant StatByIno B-tree walk.
+                int n;
                 if (fileInfo != null)
                 {
-                    var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                    n = h._fs.WriteAtByInoWithStat(oh.SubvolId, oh.Ino, oh.Name, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff), out var fi);
+                    *pBytesTransferred = (uint)n;
+                    transferred = n;
                     h.FillFileInfoForHandle(oh, fi, ref *fileInfo);
+                }
+                else
+                {
+                    n = h._fs.WriteAtByIno(oh.SubvolId, oh.Ino, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
+                    *pBytesTransferred = (uint)n;
+                    transferred = n;
                 }
                 return WinFspAbi.StatusSuccess;
             }

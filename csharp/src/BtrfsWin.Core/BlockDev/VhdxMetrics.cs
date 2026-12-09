@@ -1,12 +1,15 @@
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace BtrfsWin.Core.BlockDev;
 
 /// <summary>
-/// Zero-allocation, lock-free fixed-bucket latency histogram using Interlocked counters + CAS max tracking.
+/// Zero-allocation, lock-free fixed-bucket latency histogram using Interlocked counters + CAS max tracking,
+/// with 64-byte cache-line isolation between hot buckets and the mostly-read MaxTicks watermark.
 /// Buckets: &lt;=1ms, &lt;=10ms, &lt;=50ms, &lt;=250ms, &lt;=1s, &gt;1s, plus MaxTicks.
 /// </summary>
+[StructLayout(LayoutKind.Sequential)]
 public sealed class LatencyHistogram
 {
     private static readonly long Ticks1Ms = Math.Max(1L, Stopwatch.Frequency / 1000L);
@@ -16,13 +19,24 @@ public sealed class LatencyHistogram
     private static readonly long Ticks1S = Math.Max(1L, Stopwatch.Frequency);
     private static readonly double TicksToUs = 1_000_000.0 / Stopwatch.Frequency;
 
+    // Cache line 0: leading padding isolates from object header / preceding heap object.
+    private long _padA0, _padA1, _padA2, _padA3, _padA4, _padA5, _padA6, _padA7;
+
+    // Cache line 1: hottest fast-path bucket (<= 1ms) isolated from slow buckets & MaxTicks.
     public long Le1Ms;
+    private long _padB1, _padB2, _padB3, _padB4, _padB5, _padB6, _padB7;
+
+    // Cache line 2: medium/tail buckets.
     public long Le10Ms;
     public long Le50Ms;
     public long Le250Ms;
     public long Le1S;
     public long Gt1S;
+    private long _padC5, _padC6, _padC7;
+
+    // Cache line 3: mostly-read MaxTicks watermark isolated from bucket increments.
     public long MaxTicks;
+    private long _padD1, _padD2, _padD3, _padD4, _padD5, _padD6, _padD7;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void RecordTicks(long ticks)
@@ -78,14 +92,29 @@ public readonly record struct LatencyHistogramSnapshot(
 }
 
 /// <summary>
-/// Zero-allocation atomic metrics for VhdxBlockDevice I/O, block allocation, BAT flushing, sync barriers, and locking.
+/// Zero-allocation atomic metrics for VhdxBlockDevice I/O, block allocation, BAT flushing, sync barriers, and locking,
+/// with 64-byte cache-line padding separating concurrent read, write, lock-wait, and sync hot groups.
 /// </summary>
+[StructLayout(LayoutKind.Sequential)]
 public sealed class VhdxMetrics
 {
+    private long _pad0, _pad1, _pad2, _pad3, _pad4, _pad5, _pad6, _pad7;
+
+    // Hot concurrent write counters (isolated cache line)
     public long WriteCalls;
     public long WriteBytes;
+    private long _padW2, _padW3, _padW4, _padW5, _padW6, _padW7;
+
+    // Hot concurrent read counters (isolated cache line)
     public long ReadCalls;
     public long ReadBytes;
+    private long _padR2, _padR3, _padR4, _padR5, _padR6, _padR7;
+
+    // Lock wait ticks (isolated cache line)
+    public long RwLockWaitTicks;
+    private long _padL1, _padL2, _padL3, _padL4, _padL5, _padL6, _padL7;
+
+    // Cold allocation / BAT / sync counters
     public long BlocksAllocated;
     public long SetLengthTicks;
     public long AllocFlushTicks;
@@ -94,6 +123,6 @@ public sealed class VhdxMetrics
     public long BatBatchFlushes;
     public long SyncCalls;
     public long SyncTicks;
-    public long RwLockWaitTicks;
+
     public LatencyHistogram SyncLatency { get; } = new();
 }

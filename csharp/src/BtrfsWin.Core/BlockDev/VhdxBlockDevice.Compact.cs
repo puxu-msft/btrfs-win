@@ -53,6 +53,37 @@ public sealed unsafe partial class VhdxBlockDevice
         uint* lpBytesReturned,
         void* lpOverlapped);
 
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetOverlappedResult(
+        nint hFile,
+        NativeOverlapped* lpOverlapped,
+        uint* lpNumberOfBytesTransferred,
+        [MarshalAs(UnmanagedType.Bool)] bool bWait);
+
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    private static bool DeviceIoControlSync(SafeFileHandle handle, nint rawHandle, uint ioControlCode, void* inBuf, uint inLen)
+    {
+        uint bytesReturned = 0;
+        if (!handle.IsAsync)
+            return DeviceIoControl(rawHandle, ioControlCode, inBuf, inLen, null, 0, &bytesReturned, null);
+
+        using var ev = new ManualResetEvent(false);
+        // Set bit 0 on EventHandle per Win32 GetQueuedCompletionStatus spec to suppress posting this
+        // stack-allocated NativeOverlapped* to the .NET ThreadPool IOCP bound to FileOptions.Asynchronous handles,
+        // while GetOverlappedResult still waits normally on the underlying event object.
+        nint rawEvent = ev.SafeWaitHandle.DangerousGetHandle();
+        var ov = new NativeOverlapped { EventHandle = (nint)((nuint)rawEvent | 1u) };
+        if (DeviceIoControl(rawHandle, ioControlCode, inBuf, inLen, null, 0, &bytesReturned, &ov))
+            return true;
+
+        const int errorIoPending = 997;
+        if (Marshal.GetLastPInvokeError() != errorIoPending)
+            return false;
+
+        return GetOverlappedResult(rawHandle, &ov, &bytesReturned, bWait: true);
+    }
+
     private static bool IsHandleSparse(nint rawHandle) =>
         GetFileInformationByHandle(rawHandle, out var info) &&
         (info.FileAttributes & FileAttributeSparseFile) != 0;
@@ -64,7 +95,7 @@ public sealed unsafe partial class VhdxBlockDevice
     /// </summary>
     private bool TryPunchSparseHole(SafeFileHandle handle, long fileOffset, long length)
     {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || length <= 0)
+        if (!OperatingSystem.IsWindows() || length <= 0)
             return false;
 
         bool addedRef = false;
@@ -79,13 +110,12 @@ public sealed unsafe partial class VhdxBlockDevice
             if (Volatile.Read(ref _sparseSupported) == 0)
                 return false;
 
-            uint bytesReturned = 0;
             var info = new FileZeroDataInformation
             {
                 FileOffset = fileOffset,
                 BeyondFinalZero = fileOffset + length,
             };
-            return DeviceIoControl(rawHandle, FsctlSetZeroData, &info, (uint)sizeof(FileZeroDataInformation), null, 0, &bytesReturned, null);
+            return DeviceIoControlSync(handle, rawHandle, FsctlSetZeroData, &info, (uint)sizeof(FileZeroDataInformation));
         }
         finally
         {
@@ -148,6 +178,8 @@ public sealed unsafe partial class VhdxBlockDevice
         // vhdx-replay-guid: persist rotated FileWriteGuid/DataWriteGuid headers BEFORE modifying payload/metadata!
         WriteBothHeaders(handle, _header);
         RandomAccess.FlushToDisk(handle);
+        if (_fileWriteGuidRotated && _dataWriteGuidRotated)
+            Volatile.Write(ref _writeGuidsReady, 1);
     }
 
     // --- Parent Locator Parsing & Resolution ([MS-VHDX] §2.2.4.2.6) ---
@@ -513,7 +545,7 @@ public sealed unsafe partial class VhdxBlockDevice
         List<(long Start, long End)> occupied,
         long newEnd)
     {
-        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+        if (!OperatingSystem.IsWindows())
             return (false, false, false);
 
         bool addedRef = false;
@@ -525,9 +557,8 @@ public sealed unsafe partial class VhdxBlockDevice
                 return (false, false, false);
 
             byte setSparse = 0; // FILE_SET_SPARSE_BUFFER { BOOLEAN SetSparse = FALSE }
-            uint bytesReturned = 0;
 
-            if (DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null) && !IsHandleSparse(rawHandle))
+            if (DeviceIoControlSync(handle, rawHandle, FsctlSetSparse, &setSparse, 1) && !IsHandleSparse(rawHandle))
                 return (true, true, false);
 
             // Materialize zeros across any unallocated interior gaps below newEnd and retry clearing FILE_ATTRIBUTE_SPARSE_FILE.
@@ -546,7 +577,7 @@ public sealed unsafe partial class VhdxBlockDevice
                 WriteZeros(handle, zeroBuf, cursor, newEnd - cursor);
 
             RandomAccess.FlushToDisk(handle);
-            bool cleared = DeviceIoControl(rawHandle, FsctlSetSparse, &setSparse, 1, null, 0, &bytesReturned, null) && !IsHandleSparse(rawHandle);
+            bool cleared = DeviceIoControlSync(handle, rawHandle, FsctlSetSparse, &setSparse, 1) && !IsHandleSparse(rawHandle);
             return (true, cleared, !cleared);
         }
         finally

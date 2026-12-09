@@ -43,33 +43,46 @@ public static class Compression
         int uniqueBytes = 0;
         int matchHits = 0;
         ref byte baseRef = ref MemoryMarshal.GetReference(src);
+        ref byte seenRef = ref MemoryMarshal.GetReference(seen);
+        ref uint htRef = ref MemoryMarshal.GetReference(hashTable);
 
         for (int s = 0; s < numSamples; s++)
         {
             ref byte p = ref Unsafe.Add(ref baseRef, s * stride);
-            for (int i = 0; i < sampleLen; i++)
-            {
-                byte b = Unsafe.Add(ref p, i);
-                if (seen[b] == 0)
-                {
-                    seen[b] = 1;
-                    uniqueBytes++;
-                }
-            }
-            for (int i = 0; i <= sampleLen - 4; i += 4)
+            // Branchless 4-byte unrolled alphabet tracking + 4-byte repetition probe in a single pass!
+            for (int i = 0; i < sampleLen; i += 4)
             {
                 uint v = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref p, i));
+                byte b0 = (byte)v;
+                byte b1 = (byte)(v >> 8);
+                byte b2 = (byte)(v >> 16);
+                byte b3 = (byte)(v >> 24);
+
+                ref byte s0 = ref Unsafe.Add(ref seenRef, b0);
+                uniqueBytes += s0 ^ 1;
+                s0 = 1;
+                ref byte s1 = ref Unsafe.Add(ref seenRef, b1);
+                uniqueBytes += s1 ^ 1;
+                s1 = 1;
+                ref byte s2 = ref Unsafe.Add(ref seenRef, b2);
+                uniqueBytes += s2 ^ 1;
+                s2 = 1;
+                ref byte s3 = ref Unsafe.Add(ref seenRef, b3);
+                uniqueBytes += s3 ^ 1;
+                s3 = 1;
+
                 if (v == 0)
                 {
                     matchHits++;
                 }
                 else
                 {
-                    int h = (int)(((v * 2654435761u) >> 24) & 0xFF);
-                    if (hashTable[h] == v)
+                    int h = (int)((v * 2654435761u) >> 24);
+                    ref uint slot = ref Unsafe.Add(ref htRef, h);
+                    if (slot == v)
                         matchHits++;
                     else
-                        hashTable[h] = v;
+                        slot = v;
                 }
             }
         }
