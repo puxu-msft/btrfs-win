@@ -29,6 +29,20 @@ type BalanceReport struct {
 // snapshots, reflinks, compressed extents, EXTENT_TREE, CSUM_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE,
 // and RAID_STRIPE_TREE) and its empty chunk/DEV_EXTENTs are then removed in a follow-up commit.
 func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
+	if fs.readOnly {
+		return BalanceReport{}, ErrReadOnlyFS
+	}
+	// Hold commitMu across Balance (strict commitMu -> fs.mu order) and drain any pending
+	// writeback + deferred post_sb_sync before inspecting or removing block groups.
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
+	if err := fs.getStickyWriteError(); err != nil {
+		return BalanceReport{}, err
+	}
+	if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
+		return BalanceReport{}, err
+	}
+
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
@@ -36,9 +50,16 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 		return BalanceReport{}, ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return BalanceReport{}, err
 		}
+	}
+	if fs.needsDiskSync.Load() {
+		if err := fs.devices.SyncAll(); err != nil {
+			fs.recordStickyWriteError(err)
+			return BalanceReport{}, err
+		}
+		fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
 	}
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
@@ -785,6 +806,13 @@ func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) 
 // removeEmptyBlockGroupLocked deletes an empty, unpinned block group and its backing chunk,
 // DEV_EXTENTs, FREE_SPACE_TREE entries, BLOCK_GROUP_ITEM, and DEV_ITEM.BytesUsed in one commit.
 func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
+	if fs.needsDiskSync.Load() {
+		if err := fs.devices.SyncAll(); err != nil {
+			fs.recordStickyWriteError(err)
+			return err
+		}
+		fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+	}
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return err
@@ -793,8 +821,8 @@ func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
 	if bg == nil {
 		return nil
 	}
-	if bg.item.Used != 0 || len(bg.allocated) != 0 || len(bg.pinned) != 0 {
-		return fmt.Errorf("btrfs: cannot remove non-empty block group 0x%x (used=%d)", bgStart, bg.item.Used)
+	if bg.item.Used != 0 || len(bg.allocated) != 0 || len(bg.pinned) != 0 || len(bg.pinnedInFlight) != 0 || len(bg.pinnedAwaiting) != 0 {
+		return fmt.Errorf("btrfs: cannot remove non-empty or pinned block group 0x%x (used=%d)", bgStart, bg.item.Used)
 	}
 	chunk, err := fs.chunks.FindChunk(bgStart, bg.item.Length)
 	if err != nil {

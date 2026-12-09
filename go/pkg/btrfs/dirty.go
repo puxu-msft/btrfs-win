@@ -1,6 +1,78 @@
 package btrfs
 
-import "sort"
+import (
+	"sort"
+	"sync"
+)
+
+// Tiered writeback buffer pools covering 4 KiB up to maxDataExtent (8 MiB).
+// Small files (< 64 KiB) start at 4 KiB without wasting RAM, while sequential multi-MiB streams
+// reuse already-faulted physical pages across commits without heap churn or Go zero-fill stalls.
+var dirtySegTierSizes = [...]int{
+	4 * 1024,        // tier 0: 4 KiB
+	16 * 1024,       // tier 1: 16 KiB
+	64 * 1024,       // tier 2: 64 KiB
+	256 * 1024,      // tier 3: 256 KiB
+	1 * 1024 * 1024, // tier 4: 1 MiB
+	2 * 1024 * 1024, // tier 5: 2 MiB
+	4 * 1024 * 1024, // tier 6: 4 MiB
+	8 * 1024 * 1024, // tier 7: 8 MiB (maxDataExtent)
+}
+
+var dirtySegPools [len(dirtySegTierSizes)]sync.Pool
+
+func init() {
+	for i, sz := range dirtySegTierSizes {
+		size := sz
+		dirtySegPools[i] = sync.Pool{
+			New: func() any {
+				b := make([]byte, size)
+				return &b
+			},
+		}
+	}
+}
+
+func dirtySegTierFor(need int) int {
+	for i, sz := range dirtySegTierSizes {
+		if need <= sz {
+			return i
+		}
+	}
+	return -1
+}
+
+func dirtySegTierExact(capacity int) int {
+	for i, sz := range dirtySegTierSizes {
+		if capacity == sz {
+			return i
+		}
+	}
+	return -1
+}
+
+func getDirtyBuf(length, minCap int) (*[]byte, []byte) {
+	wantCap := max(length, minCap)
+	idx := dirtySegTierFor(wantCap)
+	if idx < 0 {
+		// Never pool oversized buffers (> 8 MiB).
+		return nil, make([]byte, length, wantCap)
+	}
+	p := dirtySegPools[idx].Get().(*[]byte)
+	return p, (*p)[:length]
+}
+
+func putDirtyBuf(p *[]byte) {
+	if p == nil {
+		return
+	}
+	idx := dirtySegTierExact(cap(*p))
+	if idx < 0 {
+		return
+	}
+	*p = (*p)[:cap(*p)]
+	dirtySegPools[idx].Put(p)
+}
 
 type inodeKey struct {
 	subvolID uint64
@@ -8,12 +80,21 @@ type inodeKey struct {
 }
 
 type dirtySeg struct {
-	off  uint64
-	data []byte
+	off     uint64
+	data    []byte
+	poolPtr *[]byte // non-nil iff data is backed by a dirtySegPools buffer owned exclusively by this dirtySeg
 }
 
 func (s dirtySeg) end() uint64 {
 	return s.off + uint64(len(s.data))
+}
+
+func (s *dirtySeg) release() {
+	if s.poolPtr != nil {
+		putDirtyBuf(s.poolPtr)
+		s.poolPtr = nil
+	}
+	s.data = nil
 }
 
 // dirtyFile coalesces sequential and random writes for a single inode in memory
@@ -42,6 +123,24 @@ func newDirtyFile(in InodeItem) *dirtyFile {
 		truncatedTo: in.Size,
 		baseInode:   in,
 		hasBase:     true,
+	}
+}
+
+// release returns all exclusively owned pooled segment buffers back to dirtySegPools.
+// Must ONLY be called after df is completely detached from dirtyFiles, flushingFiles, and pendingDataIO.
+func (df *dirtyFile) release() {
+	if df == nil {
+		return
+	}
+	for i := range df.segs {
+		df.segs[i].release()
+	}
+	df.segs = nil
+}
+
+func releaseDirtyBatch(batch map[inodeKey]*dirtyFile) {
+	for _, df := range batch {
+		df.release()
 	}
 }
 
@@ -93,35 +192,42 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 				if uint64(newCap) > maxDataExtent {
 					newCap = int(maxDataExtent)
 				}
-				grown := make([]byte, len(last.data), newCap)
+				newPtr, grown := getDirtyBuf(len(last.data), newCap)
 				copy(grown, last.data)
+				oldPtr := last.poolPtr
 				last.data = grown
+				last.poolPtr = newPtr
+				putDirtyBuf(oldPtr)
 			}
 			last.data = append(last.data, data...)
 			df.dirtyBytes += uint64(len(data))
 			return int64(df.dirtyBytes) - int64(oldDirty)
 		}
 		if newStart >= lastEnd {
-			cpCap := len(data)
-			if cpCap < initialSmallSegCap {
-				cpCap = initialSmallSegCap
+			minCap := len(data)
+			if newStart == lastEnd && uint64(len(last.data)) == maxDataExtent {
+				// Sequential streaming > 8 MiB: grab an 8 MiB pooled buffer directly for subsequent segments
+				// to eliminate all intermediate growth copies.
+				minCap = int(maxDataExtent)
+			} else if minCap < initialSmallSegCap {
+				minCap = initialSmallSegCap
 			}
-			cp := make([]byte, len(data), cpCap)
+			p, cp := getDirtyBuf(len(data), minCap)
 			copy(cp, data)
-			df.segs = append(df.segs, dirtySeg{off: newStart, data: cp})
+			df.segs = append(df.segs, dirtySeg{off: newStart, data: cp, poolPtr: p})
 			df.dirtyBytes += uint64(len(data))
 			return int64(df.dirtyBytes) - int64(oldDirty)
 		}
 	}
 
 	if n == 0 {
-		cpCap := len(data)
-		if cpCap < initialSmallSegCap {
-			cpCap = initialSmallSegCap
+		minCap := len(data)
+		if minCap < initialSmallSegCap {
+			minCap = initialSmallSegCap
 		}
-		cp := make([]byte, len(data), cpCap)
+		p, cp := getDirtyBuf(len(data), minCap)
 		copy(cp, data)
-		df.segs = append(df.segs, dirtySeg{off: newStart, data: cp})
+		df.segs = append(df.segs, dirtySeg{off: newStart, data: cp, poolPtr: p})
 		df.dirtyBytes += uint64(len(data))
 		return int64(df.dirtyBytes) - int64(oldDirty)
 	}
@@ -169,39 +275,57 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 		removedBytes += uint64(len(df.segs[i].data))
 	}
 
-	// Assemble merged span [mergedStart, mergedEnd).
+	// Assemble merged span [mergedStart, mergedEnd) and return replaced pooled buffers.
 	mergedLen := mergedEnd - mergedStart
-	merged := make([]byte, mergedLen)
-	for i := lo; i < hi; i++ {
-		seg := df.segs[i]
-		copy(merged[seg.off-mergedStart:], seg.data)
-	}
-	copy(merged[newStart-mergedStart:], data)
-
-	// Split back into <= maxDataExtent chunks if large random writes bridged multiple segments.
 	var replacement []dirtySeg
-	for pos := uint64(0); pos < mergedLen; pos += maxDataExtent {
-		chunkLen := min(maxDataExtent, mergedLen-pos)
-		var chunk []byte
-		if pos == 0 && chunkLen == mergedLen {
-			chunk = merged
-		} else {
-			chunk = make([]byte, chunkLen)
-			copy(chunk, merged[pos:pos+chunkLen])
+	if mergedLen <= maxDataExtent {
+		mp, merged := getDirtyBuf(int(mergedLen), int(mergedLen))
+		for i := lo; i < hi; i++ {
+			seg := df.segs[i]
+			copy(merged[seg.off-mergedStart:], seg.data)
 		}
-		replacement = append(replacement, dirtySeg{
-			off:  mergedStart + pos,
-			data: chunk,
-		})
+		copy(merged[newStart-mergedStart:], data)
+		for i := lo; i < hi; i++ {
+			df.segs[i].release()
+		}
+		replacement = []dirtySeg{{
+			off:     mergedStart,
+			data:    merged,
+			poolPtr: mp,
+		}}
+	} else {
+		merged := make([]byte, mergedLen)
+		for i := lo; i < hi; i++ {
+			seg := df.segs[i]
+			copy(merged[seg.off-mergedStart:], seg.data)
+		}
+		copy(merged[newStart-mergedStart:], data)
+		for i := lo; i < hi; i++ {
+			df.segs[i].release()
+		}
+		for pos := uint64(0); pos < mergedLen; pos += maxDataExtent {
+			chunkLen := min(maxDataExtent, mergedLen-pos)
+			cpPtr, chunk := getDirtyBuf(int(chunkLen), int(chunkLen))
+			copy(chunk, merged[pos:pos+chunkLen])
+			replacement = append(replacement, dirtySeg{
+				off:     mergedStart + pos,
+				data:    chunk,
+				poolPtr: cpPtr,
+			})
+		}
 	}
 
 	// Splice replacement into df.segs[lo:hi].
 	tailCount := n - hi
 	newN := lo + len(replacement) + tailCount
 	if newN <= cap(df.segs) {
+		oldLen := len(df.segs)
 		df.segs = df.segs[:newN]
 		copy(df.segs[lo+len(replacement):], df.segs[hi:n])
 		copy(df.segs[lo:], replacement)
+		if newN < oldLen {
+			clear(df.segs[newN:oldLen])
+		}
 	} else {
 		grown := make([]dirtySeg, newN)
 		copy(grown[:lo], df.segs[:lo])
@@ -218,11 +342,14 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 func (df *dirtyFile) truncate(newSize uint64, now Timespec) int64 {
 	oldDirty := df.dirtyBytes
 	if newSize < df.size {
-		// Drop or trim segments extending past newSize.
+		// Drop or trim segments extending past newSize, returning dropped pooled buffers immediately.
+		oldLen := len(df.segs)
 		kept := df.segs[:0]
 		var newDirty uint64
-		for _, seg := range df.segs {
+		for i := range df.segs {
+			seg := df.segs[i]
 			if seg.off >= newSize {
+				seg.release()
 				continue
 			}
 			if seg.end() > newSize {
@@ -231,6 +358,7 @@ func (df *dirtyFile) truncate(newSize uint64, now Timespec) int64 {
 			newDirty += uint64(len(seg.data))
 			kept = append(kept, seg)
 		}
+		clear(df.segs[len(kept):oldLen])
 		df.segs = kept
 		df.dirtyBytes = newDirty
 		if !df.hasTruncate || newSize < df.truncatedTo {
@@ -304,6 +432,7 @@ func (df *dirtyFile) mergeOlderUnder(older *dirtyFile) int64 {
 	}
 
 	savedNewer := append([]dirtySeg(nil), df.segs...)
+	clear(df.segs)
 	df.segs = df.segs[:0]
 	df.dirtyBytes = 0
 
@@ -342,6 +471,11 @@ func (df *dirtyFile) mergeOlderUnder(older *dirtyFile) int64 {
 	for _, seg := range savedNewer {
 		df.write(seg.off, seg.data, dummyNow)
 	}
+	// Release replaced savedNewer and consumed older pooled buffers now that all bytes are copied.
+	for i := range savedNewer {
+		savedNewer[i].release()
+	}
+	older.release()
 
 	df.size = curLogicalSize
 	df.hasATime = savedHasATime

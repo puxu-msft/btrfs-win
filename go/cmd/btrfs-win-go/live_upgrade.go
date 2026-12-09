@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -48,6 +49,7 @@ func configSummaryFields(fs *btrfs.FS, host *winfsp.Host) map[string]any {
 	}
 	return map[string]any{
 		"profile":              btrfs.TuningProfileName(opts.Profile),
+		"post_sb_sync":         btrfs.PostSbSyncModeName(opts.PostSbSync),
 		"compression":          btrfs.CompressionName(opts.Compression),
 		"csum":                 btrfs.CsumTypeName(sb.CsumType),
 		"dirty_mb":             round2f(float64(opts.DirtyFlushThresholdBytes) / (1024 * 1024)),
@@ -108,6 +110,7 @@ func cmdMount(args []string) error {
 	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	profileStr := fl.String("profile", "", "Layer 2 tuning profile: default|hdd|ssd|low-mem")
+	postSbSyncStr := fl.String("post-sb-sync", "always", "post-superblock sync policy: always|on-flush")
 	volName := fl.String("volname", "", "override Windows volume label")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	debugLog := fl.Bool("debug", false, "enable WinFsp debug log")
@@ -144,7 +147,7 @@ func cmdMount(args []string) error {
 
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-scan-dir DIR] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
 	}
 
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
@@ -152,6 +155,10 @@ func cmdMount(args []string) error {
 		return err
 	}
 	prof, err := btrfs.ParseTuningProfile(*profileStr)
+	if err != nil {
+		return err
+	}
+	postSbSyncMode, err := btrfs.ParsePostSbSyncMode(*postSbSyncStr)
 	if err != nil {
 		return err
 	}
@@ -204,6 +211,7 @@ func cmdMount(args []string) error {
 		FlushIntervalMs:        *flushIntervalMs,
 		DirtyMB:                *dirtyMB,
 		Profile:                btrfs.TuningProfileName(prof),
+		PostSbSync:             btrfs.PostSbSyncModeName(postSbSyncMode),
 		BackpressureMB:         *backpressureMB,
 		NodeCacheNodes:         *nodeCacheNodes,
 		CompCacheMB:            *compCacheMB,
@@ -322,8 +330,18 @@ func runTakeoverStandby(takeoverPipe string) error {
 					ovBytes = rawFrame[tab+1:]
 				}
 				if ov, uerr := winfsp.UnmarshalHandoffRequest(ovBytes); uerr == nil {
+					confirmedPostSbSync := btrfs.PostSbSyncModeName(btrfs.PostSbSyncAlways)
+					if ov.OverridePostSbSync != nil && strings.TrimSpace(*ov.OverridePostSbSync) != "" {
+						parsedMode, perr := btrfs.ParsePostSbSyncMode(*ov.OverridePostSbSync)
+						if perr != nil {
+							_ = winfsp.WriteControlFrame(pipe, "ERR\t"+strings.ReplaceAll(perr.Error(), "\n", " "))
+							continue
+						}
+						confirmedPostSbSync = btrfs.PostSbSyncModeName(parsedMode)
+						ov.OverridePostSbSync = &confirmedPostSbSync
+					}
 					standbyOverrides = ov
-					_ = winfsp.WriteControlFrame(pipe, "OK")
+					_ = winfsp.WriteControlFrame(pipe, "OK\tpost_sb_sync="+confirmedPostSbSync)
 				} else {
 					_ = winfsp.WriteControlFrame(pipe, "ERR\t"+strings.ReplaceAll(uerr.Error(), "\n", " "))
 				}
@@ -969,6 +987,7 @@ func runMountedHostLoop(
 						OpenHandles:          host.OpenHandleCount(),
 						WinFspServiceVersion: host.WinFspServiceVersion(),
 						DeviceSpec:           cfg.DeviceSpec,
+						PostSbSync:           btrfs.PostSbSyncModeName(cfg.EffectivePostSbSync()),
 						LastTakeover:         takeoverTimings,
 					}
 					if b, merr := winfsp.MarshalStatusResponse(st); merr == nil {
@@ -1053,6 +1072,7 @@ func cmdUpgrade(args []string) error {
 	volName := fl.String("volname", "", "override volume label")
 	compressStr := fl.String("compress", "", "override compression: none|zlib|zstd|lzo")
 	profileStr := fl.String("profile", "", "override Layer 2 tuning profile: default|hdd|ssd|low-mem")
+	postSbSyncStr := fl.String("post-sb-sync", "", "override post-superblock sync policy: on-flush|always")
 	metricsFile := fl.String("metrics-file", "", "override metrics.json output path")
 	metricsInterval := fl.Int("metrics-interval-sec", 0, "override metrics interval in seconds")
 	eventLogPath := fl.String("event-log", "", "override JSONL event log path")
@@ -1091,7 +1111,7 @@ func cmdUpgrade(args []string) error {
 	}
 	if effPipe == "" {
 		if mp == "" {
-			return fmt.Errorf("usage: upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
+			return fmt.Errorf("usage: upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
 		}
 		effPipe = winfsp.DefaultControlPipeName(mp)
 	}
@@ -1158,6 +1178,14 @@ func cmdUpgrade(args []string) error {
 		}
 		s := btrfs.TuningProfileName(p)
 		req.OverrideProfile = &s
+	}
+	if explicit["post-sb-sync"] {
+		m, err := btrfs.ParsePostSbSyncMode(*postSbSyncStr)
+		if err != nil {
+			return err
+		}
+		s := btrfs.PostSbSyncModeName(m)
+		req.OverridePostSbSync = &s
 	}
 	if explicit["metrics-file"] {
 		v := *metricsFile
@@ -1268,9 +1296,16 @@ func cmdUpgrade(args []string) error {
 	}
 	req.TargetPid = uint32(standbyPid64)
 
-	if ovBytes, merr := winfsp.MarshalHandoffRequest(req); merr == nil {
-		_ = winfsp.WriteControlFrame(pingPipe, "OVERRIDES\t"+string(ovBytes))
-		_, _, _ = winfsp.ReadControlFrame(pingPipe)
+	expectedPostSbSync := resolveExpectedUpgradePostSbSync(req, status)
+	if req.OverridePostSbSync == nil && expectedPostSbSync != "" {
+		v := expectedPostSbSync
+		req.OverridePostSbSync = &v
+	}
+
+	if err := sendAndValidateStandbyOverrides(pingPipe, req, expectedPostSbSync); err != nil {
+		_ = pingPipe.Close()
+		killProcessByPID(int(spawnedPid))
+		return err
 	}
 	_ = pingPipe.Close()
 
@@ -1383,6 +1418,69 @@ func cmdUpgrade(args []string) error {
 		resp.DrainMs, resp.FlushCloseMs, resp.ExportHandlesMs, resp.SerializeMs, resp.PipeSendMs,
 		resp.TakeoverMs, resp.TotalMs, resp.Error,
 	)
+}
+
+// resolveExpectedUpgradePostSbSync determines the effective post_sb_sync policy that the target
+// standby MUST confirm during OVERRIDES handshake (covering both explicit -post-sb-sync and
+// inherited policy from the active mount, defaulting to "always").
+func resolveExpectedUpgradePostSbSync(req *winfsp.LiveUpgradeHandoffRequest, status *winfsp.LiveUpgradeStatusResponse) string {
+	if req != nil && req.OverridePostSbSync != nil && strings.TrimSpace(*req.OverridePostSbSync) != "" {
+		if m, err := btrfs.ParsePostSbSyncMode(*req.OverridePostSbSync); err == nil {
+			return btrfs.PostSbSyncModeName(m)
+		}
+		return strings.ToLower(strings.TrimSpace(*req.OverridePostSbSync))
+	}
+	if status != nil && strings.TrimSpace(status.PostSbSync) != "" {
+		if m, err := btrfs.ParsePostSbSyncMode(status.PostSbSync); err == nil {
+			return btrfs.PostSbSyncModeName(m)
+		}
+		return strings.ToLower(strings.TrimSpace(status.PostSbSync))
+	}
+	return btrfs.PostSbSyncModeName(btrfs.PostSbSyncAlways)
+}
+
+// validateStandbyOverridesAck checks that the standby process accepted OVERRIDES and replied
+// with exact wire format "OK\tpost_sb_sync=<expected>" (byte-for-byte aligned across C#/Go/Zig),
+// preventing silent downgrade to an older standby or mismatched post_sb_sync policy.
+func validateStandbyOverridesAck(ack string, expectedPostSbSync string) error {
+	if ack == "" {
+		return fmt.Errorf("upgrade: standby returned empty OVERRIDES response")
+	}
+	if strings.HasPrefix(ack, "ERR\t") {
+		return fmt.Errorf("upgrade: standby rejected OVERRIDES: %s", ack[4:])
+	}
+	if expectedPostSbSync != "always" && expectedPostSbSync != "on-flush" {
+		return fmt.Errorf("upgrade: invalid expected post_sb_sync policy %q", expectedPostSbSync)
+	}
+	wantAck := "OK\tpost_sb_sync=" + expectedPostSbSync
+	if ack != wantAck {
+		return fmt.Errorf("upgrade: standby OVERRIDES ACK %q did not match required %q (target binary may be outdated or policy mismatched)", ack, wantAck)
+	}
+	return nil
+}
+
+// sendAndValidateStandbyOverrides always sends the resolved effective post_sb_sync policy
+// ("always" or "on-flush", whether explicit or inherited from active STATUS) in OVERRIDES and
+// strictly verifies standby replies exact "OK\tpost_sb_sync=<expected>" before HANDOFF.
+func sendAndValidateStandbyOverrides(rw io.ReadWriter, req *winfsp.LiveUpgradeHandoffRequest, expectedPostSbSync string) error {
+	if expectedPostSbSync != "always" && expectedPostSbSync != "on-flush" {
+		return fmt.Errorf("upgrade: invalid expected post_sb_sync policy %q", expectedPostSbSync)
+	}
+	sendReq := *req
+	v := expectedPostSbSync
+	sendReq.OverridePostSbSync = &v
+	ovBytes, err := winfsp.MarshalHandoffRequest(&sendReq)
+	if err != nil {
+		return fmt.Errorf("upgrade: marshal OVERRIDES: %w", err)
+	}
+	if err := winfsp.WriteControlFrame(rw, "OVERRIDES\t"+string(ovBytes)); err != nil {
+		return fmt.Errorf("upgrade: send OVERRIDES failed: %w", err)
+	}
+	ack, ok, err := winfsp.ReadControlFrame(rw)
+	if err != nil || !ok {
+		return fmt.Errorf("upgrade: read OVERRIDES ACK failed (ok=%v): %w", ok, err)
+	}
+	return validateStandbyOverridesAck(ack, expectedPostSbSync)
 }
 
 // writeControlResponseDetached detaches the pipe connection from any parent cancellation context

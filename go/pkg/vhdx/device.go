@@ -182,10 +182,16 @@ type Device struct {
 	// Sparse punch state (Windows FSCTL_SET_SPARSE / FSCTL_SET_ZERO_DATA).
 	sparseTried bool
 	sparseOK    bool
+
+	// Optional test hook recording differencing write/sync/BAT ordering (nil in production).
+	diffOrderHook func(step string)
 }
 
 // VhdxMetrics returns the zero-allocation atomic metrics struct for this VHDX device.
 func (d *Device) VhdxMetrics() *blockdev.VhdxMetrics { return &d.metrics }
+
+// WriteLogEnabled reports whether [MS-VHDX] metadata write-log journaling is active on this device.
+func (d *Device) WriteLogEnabled() bool { return d.enableWriteLog }
 
 // PendingBatCount returns the number of newly allocated dynamic blocks awaiting batched BAT publication.
 func (d *Device) PendingBatCount() int {
@@ -314,6 +320,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		enableWriteLog:   !readOnly && opts.EnableWriteLog,
 		actualFileSize:   fileSize,
 	}
+	d.metrics.EffectiveWriteLog.Store(d.enableWriteLog)
 	copy(d.fileWriteGUID[:], bestHdr[16:32])
 	copy(d.dataWriteGUID[:], bestHdr[32:48])
 	copy(d.logGUID[:], bestHdr[48:64])

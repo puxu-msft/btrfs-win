@@ -23,6 +23,7 @@ var (
 	ErrExist        = errors.New("btrfs: already exists")
 	ErrNotEmpty     = errors.New("btrfs: directory not empty")
 	ErrReadOnlyFS   = errors.New("btrfs: filesystem is read-only")
+	ErrClosed       = errors.New("btrfs: filesystem is closed")
 	ErrInvalidPath  = errors.New("btrfs: invalid path")
 	ErrNoSpace      = errors.New("btrfs: no space left on device")
 	ErrUnsupported  = errors.New("btrfs: unsupported feature")
@@ -225,13 +226,19 @@ type FS struct {
 	hasDirtyAtomic  atomic.Bool
 
 	// Persistent transaction / staged metadata state (guarded by mu.Lock).
-	alloc           *spaceAllocator
-	activeTx        *tx
-	dirtyMetaOps    int
-	syncMode        bool
-	dirtyByteLimit  uint64
-	dirtyMetaLimit  int
-	lastDirtyTime   time.Time
+	alloc               *spaceAllocator
+	activeTx            *tx
+	dirtyMetaOps        int
+	syncMode            atomic.Bool
+	dirtyByteLimit      uint64
+	dirtyMetaLimit      int
+	lastDirtyTime       time.Time
+	needsDiskSync       atomic.Bool      // true when latest written superblock skipped post_sb_sync (on-flush mode)
+	lastWrittenSbGen    uint64           // highest generation whose superblock mirrors finished writing to devices
+	lastSyncedSbGen     uint64           // highest generation whose superblock mirrors are durably synced on disk
+	lastUnsyncedGen     uint64           // highest generation awaiting a post-superblock SyncAll()
+	savedPinnedAwaiting []pinnedGenEntry // preserved pinnedAwaiting entries across allocator rebuilds
+	deferredDiscards    []deferredDiscardBatch
 
 	stickyErrMu     sync.Mutex
 	wbErr           error // sticky writeback/async flush failure returned by Sync/Close/writes
@@ -250,6 +257,11 @@ type subvolLinkKey struct {
 	parentSubvol uint64
 	dirID        uint64
 	name         string
+}
+
+type deferredDiscardBatch struct {
+	freeGen   uint64
+	intervals []interval
 }
 
 // OpenOptions customizes filesystem open behavior.
@@ -360,16 +372,18 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		subvols:          make(map[uint64]RootItem),
 		defaultCompress:  opts.Compression,
 		discardOnCommit:  !ds.AnyReadOnly() && !readOnlyForced && opts.DiscardOnFree,
-		suppressSelfHeal: opts.SuppressSelfHeal,
+		// Always suppress read-time self-healing during startup tree loading until the
+		// writable open SyncAll() crash barrier and stale-mirror healing have completed.
+		suppressSelfHeal: true,
 		nodeCache:        newShardedNodeCache(opts.NodeCacheCapacity),
 		compCache:        newShardedCompCache(int(opts.CompressedExtentCache)),
 		dirLower:         make(map[inodeKey]map[string]string),
 		xattrCache:       make(map[inodeKey][]XattrPair),
 		dirtyFiles:       make(map[inodeKey]*dirtyFile),
-		syncMode:         opts.SyncMode,
 		dirtyByteLimit:   uint64(opts.DirtyFlushThresholdBytes),
 		dirtyMetaLimit:   opts.StagedMetaMaxOps,
 	}
+	fs.syncMode.Store(opts.SyncMode)
 	fs.stagedNodeMap.Store(EmptyStagedNodeMap)
 
 	// Bootstrap system chunks from superblock, then read full CHUNK_TREE in a single pass.
@@ -416,17 +430,86 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		opts.EventLog.LogForcedReadOnly(fs.readOnlyReason)
 	}
 
+	fs.lastWrittenSbGen = sb.Generation
+	fs.lastSyncedSbGen = sb.Generation
+
 	if !fs.readOnly {
+		// Crash-safety startup barrier:
+		// 1. Flush all writable member devices so any page-cache writes (data/tree/SB G from a
+		//    prior process crashed under -post-sb-sync on-flush) become durable BEFORE any writes,
+		//    self-healing, mirror healing, or block reuse.
+		if err := ds.SyncAll(); err != nil {
+			return nil, fmt.Errorf("btrfs: writable open startup SyncAll barrier: %w", err)
+		}
+		// 2. Detect and repair any lagging or corrupt superblock mirrors (without touching an
+		//    already-valid mirror at sb.Generation) and issue a second SyncAll barrier so all
+		//    mirrors form a redundant durable baseline before any block reuse.
+		healed, err := fs.healStaleSuperblockMirrorsOnWritableOpenLocked()
+		if err != nil {
+			return nil, err
+		}
+		if healed {
+			if err := ds.SyncAll(); err != nil {
+				return nil, fmt.Errorf("btrfs: writable open healed-mirror SyncAll barrier: %w", err)
+			}
+		}
+		fs.suppressSelfHeal = opts.SuppressSelfHeal
 		fs.bgStop = make(chan struct{})
 		fs.bgDone = make(chan struct{})
 		fs.bgFlushTrigger = make(chan WritebackTrigger, 1)
 		go fs.bgFlusher()
+	} else {
+		fs.suppressSelfHeal = opts.SuppressSelfHeal
 	}
 	return fs, nil
 }
 
+// healStaleSuperblockMirrorsOnWritableOpenLocked repairs any lagging or corrupt superblock mirror
+// on writable member devices to fs.sb.Generation without modifying mirrors already valid at
+// fs.sb.Generation (preserving the authoritative mirror untouched until replicas catch up).
+func (fs *FS) healStaleSuperblockMirrorsOnWritableOpenLocked() (bool, error) {
+	healedAny := false
+	buf := make([]byte, SuperblockSize)
+	for _, m := range fs.devices.Members() {
+		devSB := *fs.sb
+		devSB.DevItem = m.DevItem
+		devSize := m.Dev.Size()
+		for _, sbOff := range SuperblockOffsets {
+			if sbOff+SuperblockSize > devSize {
+				continue
+			}
+			needsHeal := false
+			if _, err := m.Dev.ReadAt(buf, sbOff); err != nil {
+				needsHeal = true
+			} else if existing, perr := ParseSuperblock(buf, uint64(sbOff)); perr != nil || existing.Generation != fs.sb.Generation {
+				needsHeal = true
+			}
+			if !needsHeal {
+				continue
+			}
+			raw, err := devSB.Marshal(uint64(sbOff))
+			if err != nil {
+				return healedAny, fmt.Errorf("btrfs: marshal superblock mirror at 0x%x during writable open heal: %w", sbOff, err)
+			}
+			if _, err := m.Dev.WriteAt(raw, sbOff); err != nil {
+				return healedAny, fmt.Errorf("btrfs: heal stale superblock mirror devid=%d at 0x%x: %w", m.DevItem.DevID, sbOff, err)
+			}
+			healedAny = true
+		}
+	}
+	return healedAny, nil
+}
+
 // Options returns the effective FSOptions for this filesystem instance.
-func (fs *FS) Options() FSOptions { return fs.opts }
+func (fs *FS) Options() FSOptions {
+	fs.mu.RLock()
+	o := fs.opts
+	o.Compression = fs.defaultCompress
+	o.DiscardOnFree = fs.discardOnCommit
+	fs.mu.RUnlock()
+	o.SyncMode = fs.syncMode.Load()
+	return o
+}
 
 // Metrics returns the zero-allocation atomic metrics struct for this filesystem.
 func (fs *FS) Metrics() *Metrics { return fs.metrics }
@@ -440,6 +523,23 @@ func (fs *FS) CurrentDirtyBytes() int64 { return fs.dirtyAtomic.Load() }
 // CurrentFlushingBytes returns the current in-flight flushing writeback bytes.
 func (fs *FS) CurrentFlushingBytes() int64 { return fs.flushingAtomic.Load() }
 
+// SbSyncStats returns (lastWrittenSbGen, lastSyncedSbGen, pendingPinBytes) for metrics observability.
+func (fs *FS) SbSyncStats() (lastWrittenGen, lastSyncedGen, pendingPinBytes uint64) {
+	fs.mu.RLock()
+	lastWrittenGen = fs.lastWrittenSbGen
+	lastSyncedGen = fs.lastSyncedSbGen
+	if fs.alloc != nil {
+		pendingPinBytes = fs.alloc.totalPinnedAwaitingBytes()
+	}
+	for _, e := range fs.savedPinnedAwaiting {
+		if e.iv.end > e.iv.start {
+			pendingPinBytes += e.iv.end - e.iv.start
+		}
+	}
+	fs.mu.RUnlock()
+	return lastWrittenGen, lastSyncedGen, pendingPinBytes
+}
+
 // NodeCacheStats returns (hits, misses, evictions) from the sharded B-tree node LRU cache.
 func (fs *FS) NodeCacheStats() (hits, misses, evictions int64) {
 	if fs.nodeCache == nil {
@@ -449,7 +549,7 @@ func (fs *FS) NodeCacheStats() (hits, misses, evictions int64) {
 }
 
 func (fs *FS) effectiveAsyncWriteback() bool {
-	if fs.readOnly || fs.syncMode {
+	if fs.readOnly || fs.syncMode.Load() {
 		return false
 	}
 	if fs.opts.AsyncWriteback != nil {
@@ -538,7 +638,7 @@ func (fs *FS) bgFlusher() {
 		case <-fs.bgStop:
 			return
 		case <-tickCh:
-			if fs.closedAtomic.Load() || fs.readOnly || fs.hasStickyErr.Load() || fs.syncMode {
+			if fs.closedAtomic.Load() || fs.readOnly || fs.hasStickyErr.Load() || fs.syncMode.Load() {
 				continue
 			}
 			if !fs.hasDirtyFast() {
@@ -584,7 +684,6 @@ func (fs *FS) SetCompression(algo uint8) error {
 	case CompressNone, CompressZlib, CompressLZO, CompressZstd:
 		fs.mu.Lock()
 		fs.defaultCompress = algo
-		fs.opts.Compression = algo
 		fs.mu.Unlock()
 		return nil
 	default:
@@ -602,10 +701,7 @@ func (fs *FS) Compression() uint8 {
 // SetSyncMode switches between writeback group-commit mode (false, default) and
 // strict synchronous per-operation commit mode (true).
 func (fs *FS) SetSyncMode(syncMode bool) error {
-	fs.mu.Lock()
-	fs.syncMode = syncMode
-	fs.opts.SyncMode = syncMode
-	fs.mu.Unlock()
+	fs.syncMode.Store(syncMode)
 	if syncMode {
 		return fs.FlushInternal(TriggerExplicitFlush)
 	}
@@ -615,6 +711,20 @@ func (fs *FS) SetSyncMode(syncMode bool) error {
 // Sync atomically commits all buffered writeback data and dirty metadata to disk.
 func (fs *FS) Sync() error {
 	return fs.FlushInternal(TriggerExplicitFlush)
+}
+
+// shouldSyncPostSb decides whether a commit for trigger must run a post-superblock SyncAll barrier.
+// Mandatory pre-superblock SyncAll always runs regardless of this setting.
+func (fs *FS) shouldSyncPostSb(trigger WritebackTrigger) bool {
+	if fs.syncMode.Load() || fs.opts.PostSbSync == PostSbSyncAlways {
+		return true
+	}
+	switch trigger {
+	case TriggerThreshold, TriggerBackpressure, TriggerTimer, TriggerStagedMeta:
+		return false
+	default:
+		return true
+	}
 }
 
 // FlushInternal atomically commits all buffered dirty files and staged metadata under commitMu.
@@ -637,7 +747,97 @@ func (fs *FS) FlushInternal(trigger WritebackTrigger) error {
 	if err := fs.getStickyWriteError(); err != nil {
 		return err
 	}
-	return fs.commitStagedAndDirtyUnderCommitMu(trigger)
+	syncToDisk := fs.shouldSyncPostSb(trigger)
+	return fs.commitStagedAndDirtyUnderCommitMu(trigger, syncToDisk)
+}
+
+// syncPendingSuperblockUnderCommitMu flushes any previously deferred post_sb_sync barrier
+// when no new dirty data/metadata exists, releasing pinnedAwaitingSync and eligible discards.
+// Caller must hold fs.commitMu.
+func (fs *FS) syncPendingSuperblockUnderCommitMu() error {
+	if !fs.needsDiskSync.Load() {
+		return nil
+	}
+	fs.mu.RLock()
+	targetGen := fs.lastWrittenSbGen
+	fs.mu.RUnlock()
+
+	postT0 := time.Now()
+	if err := fs.devices.SyncAll(); err != nil {
+		fs.recordStickyWriteError(err)
+		return fmt.Errorf("btrfs: sync pending superblock: %w", err)
+	}
+	postNs := time.Since(postT0).Nanoseconds()
+	if fs.metrics != nil {
+		fs.metrics.PostSbSyncNs.Add(postNs)
+	}
+
+	fs.mu.Lock()
+	fs.onSuperblocksSyncedUpToLocked(targetGen)
+	fs.mu.Unlock()
+	return nil
+}
+
+// onSuperblocksSyncedUpToLocked releases all pinnedAwaitingSync and deferredDiscards with freeGen <= maxGen.
+// Caller must hold fs.mu.Lock().
+func (fs *FS) onSuperblocksSyncedUpToLocked(maxGen uint64) {
+	if maxGen > fs.lastSyncedSbGen {
+		fs.lastSyncedSbGen = maxGen
+	}
+	if fs.alloc != nil {
+		fs.alloc.releaseSyncedPinsUpTo(maxGen)
+	}
+	if len(fs.savedPinnedAwaiting) > 0 {
+		kept := fs.savedPinnedAwaiting[:0]
+		for _, e := range fs.savedPinnedAwaiting {
+			if e.freeGen > maxGen {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			fs.savedPinnedAwaiting = nil
+		} else {
+			fs.savedPinnedAwaiting = kept
+		}
+	}
+	fs.flushDeferredDiscardsUpToLocked(maxGen)
+	if fs.lastUnsyncedGen <= maxGen {
+		fs.needsDiskSync.Store(false)
+	}
+}
+
+func (fs *FS) flushDeferredDiscardsUpToLocked(maxGen uint64) {
+	if len(fs.deferredDiscards) == 0 {
+		return
+	}
+	var ready []interval
+	kept := fs.deferredDiscards[:0]
+	for _, b := range fs.deferredDiscards {
+		if b.freeGen <= maxGen {
+			ready = append(ready, b.intervals...)
+		} else {
+			kept = append(kept, b)
+		}
+	}
+	if len(kept) == 0 {
+		fs.deferredDiscards = nil
+	} else {
+		fs.deferredDiscards = kept
+	}
+	if fs.discardOnCommit && len(ready) > 0 {
+		fs.discardLogicalIntervalsLocked(ready)
+	}
+}
+
+// invalidateAllocatorPreservingPinsLocked saves any unsynced pinnedAwaiting entries from fs.alloc
+// before discarding fs.alloc so pre-publish rollbacks never drop crash-consistency pin protection.
+func (fs *FS) invalidateAllocatorPreservingPinsLocked() {
+	if fs.alloc != nil {
+		if saved := fs.alloc.extractPinnedAwaitingSync(); len(saved) > 0 {
+			fs.savedPinnedAwaiting = append(fs.savedPinnedAwaiting, saved...)
+		}
+		fs.alloc = nil
+	}
 }
 
 func (fs *FS) hasDirtyLocked() bool {
@@ -657,6 +857,10 @@ func (fs *FS) ensureAllocatorLocked() (*spaceAllocator, error) {
 	a, err := newSpaceAllocator(fs)
 	if err != nil {
 		return nil, err
+	}
+	if len(fs.savedPinnedAwaiting) > 0 {
+		a.restorePinnedAwaitingSync(fs.savedPinnedAwaiting)
+		fs.savedPinnedAwaiting = nil
 	}
 	fs.alloc = a
 	return a, nil
@@ -860,6 +1064,10 @@ func (fs *FS) Close() error {
 	var commitErr error
 	fs.closeOnce.Do(func() {
 		fs.closedAtomic.Store(true)
+		// Synchronize against any concurrent writer currently inside wbMu before flushing
+		// so no new write can slip into dirtyFiles after FlushInternal(TriggerUnmount) starts.
+		fs.wbMu.Lock()
+		fs.wbMu.Unlock()
 		if fs.bgStop != nil {
 			close(fs.bgStop)
 			<-fs.bgDone
@@ -875,13 +1083,15 @@ func (fs *FS) Close() error {
 			commitErr = sticky
 		}
 		fs.wbMu.Lock()
-		clear(fs.dirtyFiles)
+		remDirty := fs.dirtyFiles
+		fs.dirtyFiles = nil
 		fs.flushingFiles = nil
 		fs.totalDirtyBytes = 0
 		fs.dirtyAtomic.Store(0)
 		fs.flushingAtomic.Store(0)
 		fs.hasDirtyAtomic.Store(false)
 		fs.wbMu.Unlock()
+		releaseDirtyBatch(remDirty)
 		if fs.nodeCache != nil {
 			fs.nodeCache.Clear()
 		}

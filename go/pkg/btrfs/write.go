@@ -83,13 +83,18 @@ func (fs *FS) rollbackFailedCommitLocked() {
 func (fs *FS) rollbackFailedCommitBatchLocked(failedBatch map[inodeKey]*dirtyFile) {
 	fs.activeTx = nil
 	fs.dirtyMetaOps = 0
-	fs.alloc = nil
+	// Preserve any previously committed unsynced pinnedAwaitingSync intervals across allocator rebuild
+	// so blocks referenced by an unsynced superblock are NEVER reallocated after a pre-publish rollback!
+	fs.invalidateAllocatorPreservingPinsLocked()
 	fs.nodeCache.Clear()
 	fs.compCache.Clear()
 	fs.dirLowerClear()
 	fs.xattrCacheClear()
 	fs.wbMu.Lock()
 	if len(failedBatch) > 0 {
+		if fs.dirtyFiles == nil {
+			fs.dirtyFiles = make(map[inodeKey]*dirtyFile, len(failedBatch))
+		}
 		for k, older := range failedBatch {
 			if newer, exists := fs.dirtyFiles[k]; !exists {
 				fs.dirtyFiles[k] = older
@@ -385,9 +390,10 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 //   Phase 1 (OUTSIDE fs.mu): swap dirtyFiles -> flushingFiles & pre-compress/pre-csum in parallel.
 //   Phase 2 (SHORT fs.mu):   apply batch, converge B-trees, parallel-marshal nodes, publish provisional
 //                            roots + inFlightNodes, promote pinned extents, and release fs.mu.
-//   Phase 3 (OUTSIDE fs.mu): write coalesced data extents, tree blocks, pre-SB SyncAll, SB mirrors, post-SB SyncAll.
-//   Phase 4 (SHORT fs.mu):   warm nodeCache, clear inFlightNodes/flushingFiles/pinnedInFlight, record metrics.
-func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error {
+//   Phase 3 (OUTSIDE fs.mu): write coalesced data extents, tree blocks, mandatory pre-SB SyncAll,
+//                            SB mirrors, and optional post-SB SyncAll (when syncToDisk is true).
+//   Phase 4 (SHORT fs.mu):   warm nodeCache, clear inFlightNodes/flushingFiles, update pinned/discard state.
+func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger, syncToDisk bool) error {
 	if fs.hasStickyErr.Load() {
 		return fs.getStickyWriteError()
 	}
@@ -435,7 +441,11 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 		return nil
 	}
 	if len(batch) == 0 && fs.activeTx == nil {
+		needSync := syncToDisk && fs.needsDiskSync.Load()
 		fs.mu.Unlock()
+		if needSync {
+			return fs.syncPendingSuperblockUnderCommitMu()
+		}
 		return nil
 	}
 
@@ -484,7 +494,12 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 		fs.flushingAtomic.Store(0)
 		fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
 		fs.wbMu.Unlock()
+		needSync := syncToDisk && fs.needsDiskSync.Load()
 		fs.mu.Unlock()
+		releaseDirtyBatch(batch)
+		if needSync {
+			return fs.syncPendingSuperblockUnderCommitMu()
+		}
 		return nil
 	}
 
@@ -492,13 +507,13 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 	fs.inFlightNodes = t.dirtyNodes
 	fs.inFlightCommitActive.Store(true)
 	t.publishProvisionalStateLocked(plan)
-	t.alloc.promotePinnedToInFlight()
+	t.alloc.promotePinnedToInFlight(t.gen)
 	fs.activeTx = nil
 	fs.dirtyMetaOps = 0
 	fs.mu.Unlock()
 
-	// Phase 3 (COMPLETELY OUTSIDE fs.mu): data writes, tree writes, pre-SB SyncAll, SB writes, post-SB SyncAll.
-	if err := t.commitPhase2PersistToDisk(plan); err != nil {
+	// Phase 3 (COMPLETELY OUTSIDE fs.mu): data writes, tree writes, pre-SB SyncAll, SB writes, optional post-SB SyncAll.
+	if err := t.commitPhase2PersistToDisk(plan, syncToDisk); err != nil {
 		fs.mu.Lock()
 		fs.inFlightCommitActive.Store(false)
 		if t.sbPublishAmbiguous || fs.activeTx != nil {
@@ -516,9 +531,9 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 		return err
 	}
 
-	// Phase 4 (MICROSECOND fs.mu.Lock()): warm nodeCache, clear inFlightNodes & flushingFiles, unpin freed extents.
+	// Phase 4 (MICROSECOND fs.mu.Lock()): warm nodeCache, clear inFlightNodes & flushingFiles, update pinned/discard state.
 	fs.mu.Lock()
-	t.commitPhase3FinalizeInMemory(plan, false)
+	t.commitPhase3FinalizeInMemory(plan, false, syncToDisk)
 	fs.inFlightNodes = nil
 	fs.inFlightCommitActive.Store(false)
 	fs.wbMu.Lock()
@@ -527,6 +542,10 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
 	fs.wbMu.Unlock()
 	fs.mu.Unlock()
+
+	// Safe to return pooled dirtySeg buffers now: pendingDataIO was cleared in Phase 3 and
+	// flushingFiles is nil under wbMu, so zero readers or I/O paths can reference batch.
+	releaseDirtyBatch(batch)
 
 	fs.metrics.CommitsTotal.Add(1)
 	if len(batch) > 0 {
@@ -554,19 +573,26 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger) error 
 }
 
 // commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
-// Caller must hold fs.mu.Lock().
+// Caller must hold fs.mu.Lock() and MUST NOT hold fs.commitMu.
 func (fs *FS) commitLocked() error {
 	return fs.commitLockedWithTrigger(TriggerExplicitFlush)
 }
 
+// commitLockedWithTrigger enforces unified commit ownership via commitMu (strict commitMu -> fs.mu order)
+// so NO locked commit can ever overtake an older batch already swapped out by commitStagedAndDirtyUnderCommitMu.
+// Caller must hold fs.mu.Lock() and MUST NOT hold fs.commitMu.
 func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
-	// Serialize against any decoupled Phase-3 commit currently in flight under commitMu (preserving commitMu -> mu order).
-	for fs.inFlightCommitActive.Load() {
-		fs.mu.Unlock()
-		fs.commitMu.Lock()
-		fs.commitMu.Unlock()
-		fs.mu.Lock()
-	}
+	fs.mu.Unlock()
+	fs.commitMu.Lock()
+	fs.mu.Lock()
+	err := fs.commitUnderCommitAndMuLocked(trigger)
+	fs.commitMu.Unlock()
+	return err
+}
+
+// commitUnderCommitAndMuLocked executes a synchronous commit while the caller ALREADY holds BOTH
+// fs.commitMu and fs.mu.Lock() (in strict commitMu -> fs.mu order).
+func (fs *FS) commitUnderCommitAndMuLocked(trigger WritebackTrigger) error {
 	if fs.commitBroken {
 		return fs.commitBrokenErr
 	}
@@ -597,7 +623,19 @@ func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
 	}
 	fs.wbMu.Unlock()
 
+	syncToDisk := fs.shouldSyncPostSb(trigger)
 	if len(batch) == 0 && fs.activeTx == nil {
+		if syncToDisk && fs.needsDiskSync.Load() {
+			postT0 := time.Now()
+			if err := fs.devices.SyncAll(); err != nil {
+				fs.recordStickyWriteError(err)
+				return fmt.Errorf("btrfs: sync pending superblock: %w", err)
+			}
+			if fs.metrics != nil {
+				fs.metrics.PostSbSyncNs.Add(time.Since(postT0).Nanoseconds())
+			}
+			fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+		}
 		return nil
 	}
 
@@ -630,7 +668,7 @@ func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
 	}
 
 	fs.dirtyMetaOps = 0
-	if err := t.commit(); err != nil {
+	if err := t.commitWithSync(syncToDisk); err != nil {
 		if t.sbPublishAmbiguous {
 			fs.latchCommitBrokenLocked(err)
 			return fs.commitBrokenErr
@@ -646,6 +684,7 @@ func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
 	fs.flushingAtomic.Store(0)
 	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
 	fs.wbMu.Unlock()
+	releaseDirtyBatch(batch)
 
 	fs.metrics.CommitsTotal.Add(1)
 	if len(batch) > 0 {
@@ -741,7 +780,7 @@ func (fs *FS) flushDirtyFileLockedWithPrep(t *tx, k inodeKey, df *dirtyFile, pre
 
 func (fs *FS) maybeAutoCommitLocked() error {
 	fs.lastDirtyTime = time.Now()
-	if fs.syncMode {
+	if fs.syncMode.Load() {
 		return fs.commitLockedWithTrigger(TriggerExplicitFlush)
 	}
 	if fs.dirtyMetaOps >= fs.opts.StagedMetaMaxOps ||
@@ -769,12 +808,15 @@ func (fs *FS) maybeAutoCommitLocked() error {
 
 func (fs *FS) dropDirtyFileLocked(subvolID, ino uint64) {
 	k := inodeKey{subvolID: subvolID, ino: ino}
+	var releaseNow *dirtyFile
 	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[k]; ok {
 		if fs.activeTx != nil && fs.activeTx.opUndo != nil {
 			if _, saved := fs.activeTx.opUndo.droppedDirtyFiles[k]; !saved {
 				fs.activeTx.opUndo.droppedDirtyFiles[k] = df
 			}
+		} else {
+			releaseNow = df
 		}
 		if fs.totalDirtyBytes >= df.dirtyBytes {
 			fs.totalDirtyBytes -= df.dirtyBytes
@@ -786,18 +828,23 @@ func (fs *FS) dropDirtyFileLocked(subvolID, ino uint64) {
 		fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0 || len(fs.flushingFiles) > 0)
 	}
 	fs.wbMu.Unlock()
+	releaseNow.release()
 }
 
-func (fs *FS) getOrCreateDirtyFileLocked(subvolID, ino uint64, in InodeItem) *dirtyFile {
+func (fs *FS) getOrCreateDirtyFileLocked(subvolID, ino uint64, in InodeItem) (*dirtyFile, error) {
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
+	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+		fs.wbMu.Unlock()
+		return nil, ErrClosed
+	}
 	df, ok := fs.dirtyFiles[k]
 	if !ok {
 		df = newDirtyFile(in)
 		fs.dirtyFiles[k] = df
 	}
 	fs.wbMu.Unlock()
-	return df
+	return df, nil
 }
 
 func (fs *FS) addDirtyBytesLocked(delta int64) {
@@ -971,6 +1018,9 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 	}
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closedAtomic.Load() {
+		return ErrClosed
+	}
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
@@ -1029,6 +1079,10 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 			t.commitOp()
 		}
 		fs.wbMu.Lock()
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			return ErrClosed
+		}
 		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
 		if !ok {
 			df = newDirtyFile(baseInode)
@@ -1058,6 +1112,10 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 	}
 	if len(data) > 0 {
 		fs.wbMu.Lock()
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			return ErrClosed
+		}
 		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
 		if !ok {
 			df = newDirtyFile(baseInode)
@@ -1120,12 +1178,15 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 	if err := fs.getStickyWriteError(); err != nil {
 		return 0, FileInfo{}, err
 	}
+	if fs.closedAtomic.Load() {
+		return 0, FileInfo{}, ErrClosed
+	}
 	if fs.readOnly {
 		return 0, FileInfo{}, ErrReadOnlyFS
 	}
 
 	// Double-buffered async/writeback hot path (no fs.mu.Lock() needed when inode is known!).
-	if !fs.syncMode && !fs.simpleQuotaEnabled {
+	if !fs.syncMode.Load() && !fs.simpleQuotaEnabled {
 		asyncWb := fs.effectiveAsyncWriteback()
 		bpBytes := fs.opts.EffectiveBackpressureBytes()
 		if asyncWb &&
@@ -1139,8 +1200,11 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 				fs.metrics.FlushingWaitNs.Add(wait)
 			}
 			err := fs.getStickyWriteError()
+			if err == nil && fs.closedAtomic.Load() {
+				err = ErrClosed
+			}
 			if err == nil && fs.dirtyAtomic.Load() >= bpBytes {
-				err = fs.commitStagedAndDirtyUnderCommitMu(TriggerBackpressure)
+				err = fs.commitStagedAndDirtyUnderCommitMu(TriggerBackpressure, fs.shouldSyncPostSb(TriggerBackpressure))
 			}
 			fs.commitMu.Unlock()
 			if err != nil {
@@ -1153,6 +1217,10 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 		fs.wbMu.Lock()
 		if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
 			fs.metrics.WbLockWaitNs.Add(wait)
+		}
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			return 0, FileInfo{}, ErrClosed
 		}
 		df := fs.dirtyFiles[k]
 		if df == nil && fs.flushingFiles != nil {
@@ -1186,6 +1254,10 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 		// Cold inode miss: hold fs.mu.RLock across wbMu installation (strict fs.mu -> wbMu lock order)
 		// so no concurrent commitLocked() can run between reading committed inode.Size and creating dirtyFiles[k].
 		fs.mu.RLock()
+		if fs.closedAtomic.Load() {
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, ErrClosed
+		}
 		if fs.commitBroken {
 			err := fs.commitBrokenErr
 			fs.mu.RUnlock()
@@ -1221,6 +1293,11 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 		if wait := time.Since(wbT1).Nanoseconds(); wait > 0 {
 			fs.metrics.WbLockWaitNs.Add(wait)
 		}
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			fs.mu.RUnlock()
+			return 0, FileInfo{}, ErrClosed
+		}
 		df = fs.dirtyFiles[k]
 		if df == nil {
 			if fs.flushingFiles != nil {
@@ -1254,6 +1331,9 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 	// SyncMode or SimpleQuota path: full serialization under fs.mu.Lock().
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closedAtomic.Load() {
+		return 0, FileInfo{}, ErrClosed
+	}
 	if fs.commitBroken {
 		return 0, FileInfo{}, fs.commitBrokenErr
 	}
@@ -1302,6 +1382,10 @@ func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem,
 	now := TimespecFromTime(time.Now().UTC())
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
+	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+		fs.wbMu.Unlock()
+		return InodeItem{}, ErrClosed
+	}
 	df, ok := fs.dirtyFiles[k]
 	if !ok {
 		df = newDirtyFile(curInode)
@@ -1344,12 +1428,19 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 	if err := fs.getStickyWriteError(); err != nil {
 		return err
 	}
+	if fs.closedAtomic.Load() {
+		return ErrClosed
+	}
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
-	if !fs.syncMode {
+	if !fs.syncMode.Load() {
 		k := inodeKey{subvolID: subvolID, ino: ino}
 		fs.wbMu.Lock()
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			return ErrClosed
+		}
 		df := fs.dirtyFiles[k]
 		if df == nil && fs.flushingFiles != nil {
 			if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
@@ -1373,6 +1464,10 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 		// Cold inode miss: hold fs.mu.RLock across wbMu installation (strict fs.mu -> wbMu lock order)
 		// to prevent concurrent commit/append races between reading inode.Size and installing dirtyFiles[k].
 		fs.mu.RLock()
+		if fs.closedAtomic.Load() {
+			fs.mu.RUnlock()
+			return ErrClosed
+		}
 		if fs.commitBroken {
 			err := fs.commitBrokenErr
 			fs.mu.RUnlock()
@@ -1400,6 +1495,11 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 		}
 
 		fs.wbMu.Lock()
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			fs.mu.RUnlock()
+			return ErrClosed
+		}
 		df = fs.dirtyFiles[k]
 		if df == nil {
 			base := in
@@ -1426,6 +1526,9 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closedAtomic.Load() {
+		return ErrClosed
+	}
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
@@ -1454,6 +1557,10 @@ func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeIt
 	now := TimespecFromTime(time.Now().UTC())
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
+	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+		fs.wbMu.Unlock()
+		return ErrClosed
+	}
 	df, ok := fs.dirtyFiles[k]
 	if !ok {
 		df = newDirtyFile(curInode)

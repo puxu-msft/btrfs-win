@@ -13,14 +13,22 @@ type interval struct {
 	end   uint64 // exclusive
 }
 
+type pinnedGenEntry struct {
+	freeGen uint64
+	iv      interval
+}
+
 type bgState struct {
-	item           BlockGroupItem
-	allocated      []interval // sorted, non-overlapping extents currently allocated in EXTENT_TREE
-	pinned         []interval // freed during current tx (excluded from allocation until next tx, NOT in allocated)
-	pinnedInFlight []interval // freed by previous tx whose Phase 3 disk barriers are still in flight
-	hintCursor     uint64     // next-fit search cursor for O(1) amortized sequential allocation
-	dirty          bool       // whether used or free-space-tree needs updating
-	noAlloc        bool       // temporarily excluded from new allocations (e.g. during balance evacuation)
+	item               BlockGroupItem
+	allocated          []interval       // sorted, non-overlapping extents currently allocated in EXTENT_TREE
+	pinned             []interval       // freed during current tx (excluded from allocation until next tx, NOT in allocated)
+	pinnedInFlight     []interval       // freed by previous tx whose Phase 3 disk barriers are still in flight
+	pinnedInFlightGen  uint64           // generation of pinnedInFlight spans
+	pinnedAwaiting     []pinnedGenEntry // freed by committed txs whose superblock has not yet been post_sb_sync'd
+	pinnedAwaitingFlat []interval       // sorted non-overlapping union of pinnedAwaiting for O(log K) allocation checks
+	hintCursor         uint64           // next-fit search cursor for O(1) amortized sequential allocation
+	dirty              bool             // whether used or free-space-tree needs updating
+	noAlloc            bool             // temporarily excluded from new allocations (e.g. during balance evacuation)
 }
 
 // spaceAllocator tracks block groups, allocated spans, and pinned-freed spans within a transaction.
@@ -477,6 +485,9 @@ func (a *spaceAllocator) tryFindFreeGap(bg *bgState, start, limit, length, align
 	pinFlightIdx := sort.Search(len(bg.pinnedInFlight), func(i int) bool {
 		return bg.pinnedInFlight[i].end > cursor
 	})
+	pinAwaitIdx := sort.Search(len(bg.pinnedAwaitingFlat), func(i int) bool {
+		return bg.pinnedAwaitingFlat[i].end > cursor
+	})
 	for cursor+length <= limit {
 		for allocIdx < len(bg.allocated) && bg.allocated[allocIdx].end <= cursor {
 			allocIdx++
@@ -497,6 +508,13 @@ func (a *spaceAllocator) tryFindFreeGap(bg *bgState, start, limit, length, align
 		}
 		if pinFlightIdx < len(bg.pinnedInFlight) && bg.pinnedInFlight[pinFlightIdx].start < cursor+length {
 			cursor = alignUp(bg.pinnedInFlight[pinFlightIdx].end, align)
+			continue
+		}
+		for pinAwaitIdx < len(bg.pinnedAwaitingFlat) && bg.pinnedAwaitingFlat[pinAwaitIdx].end <= cursor {
+			pinAwaitIdx++
+		}
+		if pinAwaitIdx < len(bg.pinnedAwaitingFlat) && bg.pinnedAwaitingFlat[pinAwaitIdx].start < cursor+length {
+			cursor = alignUp(bg.pinnedAwaitingFlat[pinAwaitIdx].end, align)
 			continue
 		}
 		if a.overlapsSuperblock(cursor, length) {
@@ -573,17 +591,170 @@ func (a *spaceAllocator) freeRange(addr, length uint64, pin bool) error {
 	return nil
 }
 
-// promotePinnedToInFlight moves current tx pinned spans into pinnedInFlight and resets per-BG dirty
-// flags when Phase 2 publishes provisional roots and releases fs.mu before Phase 3 disk barriers finish.
-func (a *spaceAllocator) promotePinnedToInFlight() {
+func rebuildPinnedAwaitingFlat(bg *bgState) {
+	if len(bg.pinnedAwaiting) == 0 {
+		bg.pinnedAwaitingFlat = nil
+		return
+	}
+	flat := make([]interval, 0, len(bg.pinnedAwaiting))
+	for _, e := range bg.pinnedAwaiting {
+		flat = insertInterval(flat, e.iv)
+	}
+	bg.pinnedAwaitingFlat = flat
+}
+
+// promotePinnedToInFlight moves current tx pinned spans into pinnedInFlight (tagged with gen)
+// and resets per-BG dirty flags when Phase 2 publishes provisional roots before Phase 3 barriers finish.
+func (a *spaceAllocator) promotePinnedToInFlight(gen uint64) {
 	for _, bg := range a.groups {
 		if len(bg.pinned) > 0 {
 			for _, iv := range bg.pinned {
 				bg.pinnedInFlight = insertInterval(bg.pinnedInFlight, iv)
 			}
 			bg.pinned = nil
+			bg.pinnedInFlightGen = gen
 		}
 		bg.dirty = false
+	}
+}
+
+// deferInFlightPinnedToAwaitingSync is called when gen's pre_sb_sync succeeded (making all superblocks
+// < gen durable) while post_sb_sync was deferred for gen. It releases pinnedAwaiting entries with
+// freeGen < gen and moves gen's pinnedInFlight spans into pinnedAwaiting tagged with freeGen = gen.
+func (a *spaceAllocator) deferInFlightPinnedToAwaitingSync(gen uint64) {
+	for _, bg := range a.groups {
+		changed := false
+		if len(bg.pinnedAwaiting) > 0 {
+			kept := bg.pinnedAwaiting[:0]
+			for _, e := range bg.pinnedAwaiting {
+				if e.freeGen >= gen {
+					kept = append(kept, e)
+				} else {
+					changed = true
+				}
+			}
+			if len(kept) == 0 {
+				bg.pinnedAwaiting = nil
+			} else {
+				bg.pinnedAwaiting = kept
+			}
+		}
+		if len(bg.pinnedInFlight) > 0 {
+			tagGen := bg.pinnedInFlightGen
+			if tagGen == 0 {
+				tagGen = gen
+			}
+			for _, iv := range bg.pinnedInFlight {
+				bg.pinnedAwaiting = append(bg.pinnedAwaiting, pinnedGenEntry{freeGen: tagGen, iv: iv})
+			}
+			bg.pinnedInFlight = nil
+			bg.pinnedInFlightGen = 0
+			changed = true
+		}
+		if changed {
+			rebuildPinnedAwaitingFlat(bg)
+		}
+	}
+}
+
+// releaseSyncedPinsUpTo releases pinnedInFlight (if <= maxSyncedGen) and all pinnedAwaiting entries
+// with freeGen <= maxSyncedGen once a device SyncAll() guarantees superblocks <= maxSyncedGen are durable.
+// Leaves any active next-gen bg.pinned untouched.
+func (a *spaceAllocator) releaseSyncedPinsUpTo(maxSyncedGen uint64) {
+	for _, bg := range a.groups {
+		if len(bg.pinnedInFlight) > 0 && bg.pinnedInFlightGen <= maxSyncedGen {
+			bg.pinnedInFlight = nil
+			bg.pinnedInFlightGen = 0
+		}
+		if len(bg.pinnedAwaiting) > 0 {
+			kept := bg.pinnedAwaiting[:0]
+			changed := false
+			for _, e := range bg.pinnedAwaiting {
+				if e.freeGen > maxSyncedGen {
+					kept = append(kept, e)
+				} else {
+					changed = true
+				}
+			}
+			if changed {
+				if len(kept) == 0 {
+					bg.pinnedAwaiting = nil
+					bg.pinnedAwaitingFlat = nil
+				} else {
+					bg.pinnedAwaiting = kept
+					rebuildPinnedAwaitingFlat(bg)
+				}
+			}
+		}
+	}
+}
+
+// unpinSyncedUpTo releases bg.pinned, bg.pinnedInFlight, bg.dirty, and all pinnedAwaiting <= maxSyncedGen
+// (used after a full synchronous post_sb_sync commit holding fs.mu).
+func (a *spaceAllocator) unpinSyncedUpTo(maxSyncedGen uint64) {
+	for _, bg := range a.groups {
+		bg.pinned = nil
+		bg.dirty = false
+	}
+	a.releaseSyncedPinsUpTo(maxSyncedGen)
+}
+
+// hasPinnedAwaitingSync reports whether any block group holds spans pinned awaiting post_sb_sync.
+func (a *spaceAllocator) hasPinnedAwaitingSync() bool {
+	if a == nil {
+		return false
+	}
+	for _, bg := range a.groups {
+		if len(bg.pinnedAwaiting) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// totalPinnedAwaitingBytes returns the total logical bytes currently pinned awaiting post_sb_sync.
+func (a *spaceAllocator) totalPinnedAwaitingBytes() uint64 {
+	if a == nil {
+		return 0
+	}
+	var sum uint64
+	for _, bg := range a.groups {
+		for _, iv := range bg.pinnedAwaitingFlat {
+			sum += iv.end - iv.start
+		}
+	}
+	return sum
+}
+
+// extractPinnedAwaitingSync snapshots all pinnedAwaiting entries across all BGs so they can be
+// preserved if the spaceAllocator is discarded and rebuilt after a pre-publish rollback.
+func (a *spaceAllocator) extractPinnedAwaitingSync() []pinnedGenEntry {
+	if a == nil {
+		return nil
+	}
+	var out []pinnedGenEntry
+	for _, bg := range a.groups {
+		out = append(out, bg.pinnedAwaiting...)
+	}
+	return out
+}
+
+// restorePinnedAwaitingSync re-applies preserved pinnedAwaiting entries to a freshly built allocator.
+func (a *spaceAllocator) restorePinnedAwaitingSync(entries []pinnedGenEntry) {
+	if a == nil || len(entries) == 0 {
+		return
+	}
+	touched := make(map[*bgState]struct{})
+	for _, e := range entries {
+		bg := a.findBG(e.iv.start)
+		if bg == nil {
+			continue
+		}
+		bg.pinnedAwaiting = append(bg.pinnedAwaiting, e)
+		touched[bg] = struct{}{}
+	}
+	for bg := range touched {
+		rebuildPinnedAwaitingFlat(bg)
 	}
 }
 
@@ -591,6 +762,7 @@ func (a *spaceAllocator) promotePinnedToInFlight() {
 func (a *spaceAllocator) clearInFlightPinned() {
 	for _, bg := range a.groups {
 		bg.pinnedInFlight = nil
+		bg.pinnedInFlightGen = 0
 	}
 }
 
@@ -599,6 +771,9 @@ func (a *spaceAllocator) unpinAll() {
 	for _, bg := range a.groups {
 		bg.pinned = nil
 		bg.pinnedInFlight = nil
+		bg.pinnedInFlightGen = 0
+		bg.pinnedAwaiting = nil
+		bg.pinnedAwaitingFlat = nil
 		bg.dirty = false
 	}
 }

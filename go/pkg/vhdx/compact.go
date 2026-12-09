@@ -29,15 +29,36 @@ func isAllZeroBytes(b []byte) bool {
 	return true
 }
 
-// Compact physically shrinks a dynamic or differencing VHDX container by reclaiming all-zero/unmapped
-// blocks, relocating trailing allocated blocks into lower free MiB slots, updating the BAT, and truncating.
-// Fixed VHDX containers (LeaveBlocksAllocated=1) are left unchanged.
+// CompactOptions configures VHDX Compact behavior.
+// Zero-value CompactOptions{} enables write-log BAT protection by default for crash safety;
+// set DisableWriteLog: true to explicitly disable log-journaled BAT updates during compaction.
+type CompactOptions struct {
+	DisableWriteLog bool
+}
+
+// Compact physically shrinks a dynamic or differencing VHDX container using default crash-safe
+// write-log BAT protection. Fixed VHDX containers (LeaveBlocksAllocated=1) are left unchanged.
 func Compact(path string) (CompactReport, error) {
-	d, err := OpenDeviceWithOptions(path, false, OpenOptions{})
+	return CompactWithOptions(path, CompactOptions{})
+}
+
+// CompactWithOptions physically shrinks a dynamic or differencing VHDX container with explicit options.
+func CompactWithOptions(path string, opts CompactOptions) (CompactReport, error) {
+	return compactInternal(path, opts, nil, nil)
+}
+
+func compactInternal(
+	path string,
+	opts CompactOptions,
+	orderHook func(step string),
+	afterRelocHook func(d *Device, batIdx uint64, oldEntry uint64) error,
+) (CompactReport, error) {
+	d, err := OpenDeviceWithOptions(path, false, OpenOptions{EnableWriteLog: !opts.DisableWriteLog})
 	if err != nil {
 		return CompactReport{}, err
 	}
 	defer d.Close()
+	d.diffOrderHook = orderHook
 
 	st, err := d.file.Stat()
 	if err != nil {
@@ -81,10 +102,25 @@ func Compact(path string) (CompactReport, error) {
 			return rep, fmt.Errorf("vhdx compact: read payload block %d: %w", blkIdx, err)
 		}
 		if isAllZeroBytes(buf) {
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("compact_reclaim_bat_write")
+			}
 			if err := d.writeBATEntryLocked(batIdx, batStateZero); err != nil {
 				return rep, err
 			}
 			rep.BlocksReclaimed++
+		}
+	}
+	// Crash-safety barrier: in -no-vhdx-log mode, writeBATEntryLocked updates BAT in page cache
+	// without flushing. MUST Sync() reclaimed BAT entries BEFORE Phase 4 relocation overwrites
+	// the freed physical slots, so a crash mid-relocation never leaves an old on-disk BAT entry
+	// pointing at overwritten slot bytes!
+	if rep.BlocksReclaimed > 0 && !d.enableWriteLog {
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("compact_reclaim_bat_sync")
+		}
+		if err := d.file.Sync(); err != nil {
+			return rep, fmt.Errorf("vhdx compact: sync reclaimed BAT entries before relocation: %w", err)
 		}
 	}
 
@@ -178,18 +214,36 @@ func Compact(path string) (CompactReport, error) {
 		if _, err := d.file.ReadAt(copyBuf, c.physOff); err != nil {
 			return rep, fmt.Errorf("vhdx compact: read block at 0x%x: %w", c.physOff, err)
 		}
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("compact_reloc_write")
+		}
 		if _, err := d.file.WriteAt(copyBuf, dstOff); err != nil {
 			return rep, fmt.Errorf("vhdx compact: write relocated block at 0x%x: %w", dstOff, err)
+		}
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("compact_reloc_payload_sync")
 		}
 		if err := d.file.Sync(); err != nil {
 			return rep, fmt.Errorf("vhdx compact: sync relocated block: %w", err)
 		}
+		oldEntry := d.batEntries[c.batIdx]
 		newEntry := (uint64(dstMiB) << 20) | c.state
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("compact_reloc_bat_write")
+		}
 		if err := d.writeBATEntryLocked(c.batIdx, newEntry); err != nil {
 			return rep, err
 		}
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("compact_reloc_bat_sync")
+		}
 		if err := d.file.Sync(); err != nil {
 			return rep, fmt.Errorf("vhdx compact: sync BAT after relocation: %w", err)
+		}
+		if afterRelocHook != nil {
+			if herr := afterRelocHook(d, c.batIdx, oldEntry); herr != nil {
+				return rep, herr
+			}
 		}
 
 		for k := int64(0); k < needMiB; k++ {

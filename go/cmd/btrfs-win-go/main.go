@@ -135,11 +135,11 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
 	fmt.Fprintln(os.Stderr, "  verity enable <devices> <path> | verity measure <devices> <path>")
 	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
-	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>")
+	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
-	fmt.Fprintln(os.Stderr, "  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
 
@@ -1305,14 +1305,18 @@ func cmdVHDX(args []string) error {
 
 	case "compact":
 		fl := flag.NewFlagSet("vhdx compact", flag.ContinueOnError)
+		noVhdxLog := fl.Bool("no-vhdx-log", false, "disable VHDX metadata write-log BAT protection during compact")
+		vhdxLog := fl.Bool("vhdx-log", true, "enable VHDX metadata write-log BAT protection during compact (default true)")
 		if err := fl.Parse(rest); err != nil {
 			return err
 		}
 		pos := fl.Args()
 		if len(pos) != 1 {
-			return fmt.Errorf("usage: vhdx compact <file.vhdx>")
+			return fmt.Errorf("usage: vhdx compact [-no-vhdx-log] <file.vhdx>")
 		}
-		rep, err := vhdx.Compact(pos[0])
+		rep, err := vhdx.CompactWithOptions(pos[0], vhdx.CompactOptions{
+			DisableWriteLog: *noVhdxLog || !*vhdxLog,
+		})
 		if err != nil {
 			return err
 		}

@@ -80,6 +80,7 @@ type LiveUpgradeMountConfig struct {
 	FlushIntervalMs        int     `json:"flushIntervalMs"`
 	DirtyMB                int     `json:"dirtyMb"`
 	Profile                string  `json:"profile"`
+	PostSbSync             string  `json:"postSbSync,omitempty"`
 	BackpressureMB         int     `json:"backpressureMb"`
 	NodeCacheNodes         int     `json:"nodeCacheNodes"`
 	CompCacheMB            int     `json:"compCacheMb"`
@@ -101,10 +102,23 @@ func (c LiveUpgradeMountConfig) EffectiveProfile() btrfs.TuningProfile {
 	return p
 }
 
+// EffectivePostSbSync parses cfg.PostSbSync, falling back to PostSbSyncAlways when unset.
+func (c LiveUpgradeMountConfig) EffectivePostSbSync() btrfs.PostSbSyncMode {
+	if strings.TrimSpace(c.PostSbSync) == "" {
+		return btrfs.PostSbSyncAlways
+	}
+	m, err := btrfs.ParsePostSbSyncMode(c.PostSbSync)
+	if err != nil {
+		return btrfs.PostSbSyncAlways
+	}
+	return m
+}
+
 // BuildFSOptions resolves Layer 2 FSOptions following explicit override > profile > default.
 func (c LiveUpgradeMountConfig) BuildFSOptions(evLog *btrfs.EventLog) btrfs.FSOptions {
 	return btrfs.ResolveFSOptions(btrfs.ResolveOptionsInput{
 		Profile:              c.EffectiveProfile(),
+		PostSbSync:           c.EffectivePostSbSync(),
 		ReadOnly:             c.ReadOnly,
 		SyncMode:             c.SyncMode,
 		Compression:          c.Compression,
@@ -171,6 +185,9 @@ func (c LiveUpgradeMountConfig) ApplyOverrides(req *LiveUpgradeHandoffRequest, e
 	}
 	if req.OverrideProfile != nil {
 		out.Profile = *req.OverrideProfile
+	}
+	if req.OverridePostSbSync != nil {
+		out.PostSbSync = *req.OverridePostSbSync
 	}
 	if req.OverrideBackpressureMB != nil {
 		out.BackpressureMB = *req.OverrideBackpressureMB
@@ -244,6 +261,7 @@ type LiveUpgradeStatusResponse struct {
 	OpenHandles          int                     `json:"openHandles"`
 	WinFspServiceVersion uint32                  `json:"winFspServiceVersion"`
 	DeviceSpec           string                  `json:"deviceSpec"`
+	PostSbSync           string                  `json:"postSbSync,omitempty"`
 	LastTakeover         *StandbyTakeoverTimings `json:"lastTakeover,omitempty"`
 }
 
@@ -259,6 +277,7 @@ type LiveUpgradeHandoffRequest struct {
 	OverrideFlushIntervalMs        *int    `json:"overrideFlushIntervalMs,omitempty"`
 	OverrideDirtyMB                *int    `json:"overrideDirtyMb,omitempty"`
 	OverrideProfile                *string `json:"overrideProfile,omitempty"`
+	OverridePostSbSync             *string `json:"overridePostSbSync,omitempty"`
 	OverrideBackpressureMB         *int    `json:"overrideBackpressureMb,omitempty"`
 	OverrideNodeCacheNodes         *int    `json:"overrideNodeCacheNodes,omitempty"`
 	OverrideCompCacheMB            *int    `json:"overrideCompCacheMb,omitempty"`

@@ -123,6 +123,7 @@ type VhdxMetrics struct {
 	SyncCalls           atomic.Int64
 	SyncNs              atomic.Int64
 	RwLockWaitNs        atomic.Int64
+	EffectiveWriteLog   atomic.Bool
 	SyncLatency         LatencyHistogram
 }
 

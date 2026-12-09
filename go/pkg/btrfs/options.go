@@ -18,6 +18,39 @@ const (
 	ProfileLowMem
 )
 
+// PostSbSyncMode controls whether intermediate background/threshold commits execute a post-superblock
+// disk barrier immediately ("always") or defer it until the next pre-SB barrier or explicit Flush ("on-flush").
+// Pre-superblock durability barrier (pre_sb_sync) and pinnedAwaitingSync crash consistency are ALWAYS enforced.
+type PostSbSyncMode int
+
+const (
+	PostSbSyncAlways  PostSbSyncMode = iota // default: execute post_sb_sync on every transaction commit
+	PostSbSyncOnFlush                       // opt-in throughput mode: defer post_sb_sync on intermediate commits; always sync on Flush/Unmount/Handoff/SyncMode
+)
+
+// ParsePostSbSyncMode parses a -post-sb-sync flag value ("on-flush" or "always", case-insensitive).
+// Rejects unknown or empty values.
+func ParsePostSbSyncMode(s string) (PostSbSyncMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "on-flush":
+		return PostSbSyncOnFlush, nil
+	case "always":
+		return PostSbSyncAlways, nil
+	default:
+		return PostSbSyncAlways, fmt.Errorf("%w: unsupported post-sb-sync mode %q (expected on-flush|always)", ErrInvalidPath, s)
+	}
+}
+
+// PostSbSyncModeName returns the canonical string name ("always" or "on-flush").
+func PostSbSyncModeName(m PostSbSyncMode) string {
+	switch m {
+	case PostSbSyncOnFlush:
+		return "on-flush"
+	default:
+		return "always"
+	}
+}
+
 // FileInfoTimeoutInfinite represents an infinite WinFsp FileInfoTimeout (0xFFFFFFFF).
 const FileInfoTimeoutInfinite uint32 = 0xFFFFFFFF
 
@@ -137,6 +170,7 @@ func GetTuningPreset(p TuningProfile) TuningPreset {
 // FSOptions configures a Btrfs filesystem instance (Layer 2 + Layer 3).
 type FSOptions struct {
 	Profile                  TuningProfile
+	PostSbSync               PostSbSyncMode
 	SyncMode                 bool
 	DirtyFlushThresholdBytes int64
 	DirtyBackpressureBytes   int64
@@ -159,6 +193,7 @@ func DefaultFSOptions() FSOptions {
 	p := GetTuningPreset(ProfileDefault)
 	return FSOptions{
 		Profile:                  ProfileDefault,
+		PostSbSync:               PostSbSyncAlways,
 		DirtyFlushThresholdBytes: p.DirtyFlushThresholdBytes,
 		DirtyBackpressureBytes:   p.DirtyBackpressureBytes,
 		BackgroundFlushInterval:  p.BackgroundFlushInterval,
@@ -176,6 +211,7 @@ func DefaultFSOptions() FSOptions {
 // Zero values indicate "not explicitly specified", allowing the profile preset to take effect.
 type ResolveOptionsInput struct {
 	Profile              TuningProfile
+	PostSbSync           PostSbSyncMode
 	ReadOnly             bool
 	SyncMode             bool
 	Compression          uint8
@@ -247,6 +283,7 @@ func ResolveFSOptions(in ResolveOptionsInput) FSOptions {
 
 	return FSOptions{
 		Profile:                  preset.Profile,
+		PostSbSync:               in.PostSbSync,
 		SyncMode:                 in.SyncMode,
 		Compression:              in.Compression,
 		DiscardOnFree:            !in.ReadOnly && in.Discard,

@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -355,22 +356,25 @@ func TestDoubleBufferMergeOlderUnderAndConcurrentWriteRead(t *testing.T) {
 	}
 	const blocks = 64
 	const blkSz = 32 * 1024
+	var stopRead atomic.Bool
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		buf := make([]byte, blkSz)
-		for i := 0; i < 40; i++ {
+		for !stopRead.Load() {
 			_, _ = fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, 0)
-			time.Sleep(time.Millisecond)
 		}
 	}()
 	for i := 0; i < blocks; i++ {
 		b := bytes.Repeat([]byte{byte(i + 1)}, blkSz)
 		if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "concurrent.bin", b, int64(i)*blkSz); err != nil {
+			stopRead.Store(true)
+			wg.Wait()
 			t.Fatalf("write block %d: %v", i, err)
 		}
 	}
+	stopRead.Store(true)
 	wg.Wait()
 	if err := fs.Sync(); err != nil {
 		t.Fatal(err)

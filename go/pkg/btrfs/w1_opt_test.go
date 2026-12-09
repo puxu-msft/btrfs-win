@@ -1,0 +1,1156 @@
+package btrfs
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/puxu/btrfs-win/go/pkg/blockdev"
+)
+
+type benchSyncCounterDev struct {
+	blockdev.Device
+	syncCalls atomic.Int64
+}
+
+func (c *benchSyncCounterDev) Sync() error {
+	c.syncCalls.Add(1)
+	return c.Device.Sync()
+}
+
+func TestPostSbSyncModeParsingAndMetricsConfig(t *testing.T) {
+	// Verify global default is "always" across DefaultFSOptions and every TuningProfile.
+	if def := DefaultFSOptions(); def.PostSbSync != PostSbSyncAlways {
+		t.Fatalf("DefaultFSOptions().PostSbSync = %v, want always", def.PostSbSync)
+	}
+	for _, prof := range []TuningProfile{ProfileDefault, ProfileHdd, ProfileSsd, ProfileLowMem} {
+		if opts := ResolveFSOptions(ResolveOptionsInput{Profile: prof}); opts.PostSbSync != PostSbSyncAlways {
+			t.Fatalf("profile %s defaulted PostSbSync to %v, want always", TuningProfileName(prof), opts.PostSbSync)
+		}
+	}
+
+	for _, tc := range []struct {
+		in   string
+		want PostSbSyncMode
+	}{
+		{"on-flush", PostSbSyncOnFlush},
+		{"ON-FLUSH", PostSbSyncOnFlush},
+		{" always ", PostSbSyncAlways},
+		{"ALWAYS", PostSbSyncAlways},
+	} {
+		got, err := ParsePostSbSyncMode(tc.in)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParsePostSbSyncMode(%q) = (%v, %v), want (%v, nil)", tc.in, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "never", "on_flush", "true", "invalid"} {
+		if _, err := ParsePostSbSyncMode(bad); err == nil {
+			t.Fatalf("ParsePostSbSyncMode(%q) expected error, got nil", bad)
+		}
+	}
+
+	// Verify metrics.json exposes config.post_sb_sync accurately for both modes.
+	for _, mode := range []PostSbSyncMode{PostSbSyncOnFlush, PostSbSyncAlways} {
+		opts := ResolveFSOptions(ResolveOptionsInput{
+			Profile:         ProfileSsd,
+			PostSbSync:      mode,
+			FlushIntervalMs: -1,
+		})
+		fs, _ := makeCrashSimTestFS(t, 64*1024*1024, opts)
+		raw, err := SerializeMetricsSnapshotJSON(fs, fs.DeviceSet(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		cfg := doc["config"].(map[string]any)
+		wantName := PostSbSyncModeName(mode)
+		if cfg["post_sb_sync"] != wantName {
+			t.Fatalf("metrics config.post_sb_sync = %v, want %q", cfg["post_sb_sync"], wantName)
+		}
+	}
+}
+
+func TestPostSbSyncOnFlushVsAlwaysSyncCounts(t *testing.T) {
+	run := func(mode PostSbSyncMode) (afterIntermediateSyncs int64, needsAfterIntermediate bool, totalSyncsAfterFlush int64) {
+		opts := ResolveFSOptions(ResolveOptionsInput{
+			Profile:         ProfileDefault,
+			PostSbSync:      mode,
+			DirtyMB:         1, // 1 MiB threshold
+			FlushIntervalMs: -1,
+		})
+		fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+		fi, err := fs.CreateFileReturnInfo("/seq.bin", 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		cdev.ResetCounters()
+
+		// Write 2 x 1 MiB -> triggers 2 intermediate TriggerThreshold commits.
+		blk := bytes.Repeat([]byte{0x33}, 1024*1024)
+		for i := 0; i < 2; i++ {
+			if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "seq.bin", blk, int64(i)*1024*1024); err != nil {
+				t.Fatal(err)
+			}
+		}
+		afterIntermediateSyncs = cdev.syncCalls.Load()
+		needsAfterIntermediate = fs.needsDiskSync.Load()
+
+		// Verify real power-loss durability at the intermediate boundary!
+		midLossFS := verifyCrashImage(t, cdev.SimulatePowerLoss(), "mid-power-loss-"+PostSbSyncModeName(mode))
+		midData, rerr := midLossFS.ReadFile("/seq.bin")
+		_ = midLossFS.Close()
+		if rerr != nil {
+			t.Fatalf("mode=%s mid power-loss read failed: %v", PostSbSyncModeName(mode), rerr)
+		}
+		if mode == PostSbSyncAlways {
+			if len(midData) != 2*1024*1024 {
+				t.Fatalf("mode=always: expected full 2 MiB durable before explicit Sync, got %d bytes", len(midData))
+			}
+		} else {
+			// Under on-flush, commit 2's pre_sb_sync made commit 1 (1 MiB) durable while commit 2's SB is un-synced.
+			if len(midData) != 1024*1024 {
+				t.Fatalf("mode=on-flush: expected 1 MiB durable before final Sync, got %d bytes", len(midData))
+			}
+		}
+
+		// Explicit Flush with ZERO new dirty data must sync pending superblock in on-flush mode,
+		// and be a no-op in always mode.
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if fs.needsDiskSync.Load() {
+			t.Fatalf("mode=%s: needsDiskSync still true after explicit Sync()", PostSbSyncModeName(mode))
+		}
+		totalSyncsAfterFlush = cdev.syncCalls.Load()
+
+		// After explicit Sync(), power loss MUST retain all 2 MiB cleanly in BOTH modes!
+		finalLossFS := verifyCrashImage(t, cdev.SimulatePowerLoss(), "final-power-loss-"+PostSbSyncModeName(mode))
+		finalData, ferr := finalLossFS.ReadFile("/seq.bin")
+		_ = finalLossFS.Close()
+		if ferr != nil || len(finalData) != 2*1024*1024 {
+			t.Fatalf("mode=%s final power-loss expected 2 MiB intact, got len=%d err=%v", PostSbSyncModeName(mode), len(finalData), ferr)
+		}
+		return
+	}
+
+	onFlushMid, onFlushNeeds, onFlushTotal := run(PostSbSyncOnFlush)
+	alwaysMid, alwaysNeeds, alwaysTotal := run(PostSbSyncAlways)
+
+	// on-flush: 2 threshold commits = 2 pre_sb_syncs (0 post_sb_syncs) + 1 final Flush sync = 3 total!
+	if onFlushMid != 2 || !onFlushNeeds || onFlushTotal != 3 {
+		t.Fatalf("on-flush unexpected syncs: mid=%d needs=%v total=%d (want 2, true, 3)", onFlushMid, onFlushNeeds, onFlushTotal)
+	}
+	// always: 2 threshold commits = 4 syncs (2 pre + 2 post), needsDiskSync=false, final empty Sync = 0 extra = 4 total!
+	if alwaysMid != 4 || alwaysNeeds || alwaysTotal != 4 {
+		t.Fatalf("always unexpected syncs: mid=%d needs=%v total=%d (want 4, false, 4)", alwaysMid, alwaysNeeds, alwaysTotal)
+	}
+}
+
+func TestDeferredPostSbSyncPinnedAwaitingNoReuseAndRelease(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileDefault,
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	// 1. Write & durably sync initial 1 MiB file, record its physical data extent [oldStart, oldEnd).
+	fi, err := fs.CreateFileReturnInfo("/overwrite.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf1 := bytes.Repeat([]byte{0x11}, 1024*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "overwrite.bin", buf1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	exts1, err := fs.FileExtents("/overwrite.bin")
+	if err != nil || len(exts1) != 1 {
+		t.Fatalf("expected 1 initial extent, got %d (err=%v)", len(exts1), err)
+	}
+	oldStart := exts1[0].DiskBytenr
+	oldEnd := oldStart + exts1[0].DiskNumBytes
+
+	// 2. Overwrite entire 1 MiB via threshold commit (syncToDisk=false):
+	//    old extent MUST enter pinnedAwaitingSync and NOT be reused before next SyncAll().
+	cdev.syncCalls.Store(0)
+	buf2 := bytes.Repeat([]byte{0x22}, 1024*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "overwrite.bin", buf2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !fs.needsDiskSync.Load() {
+		t.Fatal("expected needsDiskSync=true after intermediate threshold commit")
+	}
+	if cdev.syncCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 pre_sb_sync on intermediate commit, got %d", cdev.syncCalls.Load())
+	}
+
+	fs.mu.Lock()
+	pinnedAfterG := fs.alloc.totalPinnedAwaitingBytes()
+	// Reset hintCursor to start of BG to try forcing allocator to reuse oldStart if it weren't pinned!
+	if bg := fs.alloc.findBG(oldStart); bg != nil {
+		bg.hintCursor = bg.item.Start
+	}
+	fs.mu.Unlock()
+	if pinnedAfterG < 1024*1024 {
+		t.Fatalf("expected >= 1 MiB in pinnedAwaitingSync after deferred overwrite, got %d", pinnedAfterG)
+	}
+
+	// 3. Allocate a new 1 MiB file in the next intermediate commit (G+1):
+	//    Its new extent MUST NOT overlap [oldStart, oldEnd) because G's superblock wasn't synced when G+1 allocated!
+	fiNew, err := fs.CreateFileReturnInfo("/probe.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf3 := bytes.Repeat([]byte{0x33}, 1024*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fiNew.SubvolID, fiNew.Ino, "probe.bin", buf3, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inspect /probe.bin's committed extent WITHOUT calling fs.FileExtents() (which calls Sync()).
+	var extsNew []FileExtent
+	fs.mu.RLock()
+	rootBytenr, ok := fs.liveSubvolRootLocked(fiNew.SubvolID)
+	if !ok {
+		fs.mu.RUnlock()
+		t.Fatal("missing subvol root")
+	}
+	scanErr := fs.ScanRange(rootBytenr,
+		DiskKey{ObjectID: fiNew.Ino, Type: ExtentDataKey, Offset: 0},
+		DiskKey{ObjectID: fiNew.Ino, Type: ExtentDataKey, Offset: ^uint64(0)},
+		func(item LeafItem) error {
+			fe, perr := ParseFileExtent(item.Key.Offset, item.Data)
+			if perr != nil {
+				return perr
+			}
+			extsNew = append(extsNew, fe)
+			return nil
+		})
+	pinnedAfterG1 := fs.alloc.totalPinnedAwaitingBytes()
+	fs.mu.RUnlock()
+	if scanErr != nil || len(extsNew) != 1 {
+		t.Fatalf("expected 1 probe extent, got %d (err=%v)", len(extsNew), scanErr)
+	}
+	newStart := extsNew[0].DiskBytenr
+	newEnd := newStart + extsNew[0].DiskNumBytes
+	if newStart < oldEnd && newEnd > oldStart {
+		t.Fatalf("CRASH-CONSISTENCY VIOLATION: allocated [0x%x, 0x%x) overlapped unsynced pinned [0x%x, 0x%x)!",
+			newStart, newEnd, oldStart, oldEnd)
+	}
+
+	// G+1's pre_sb_sync already made G's superblock durable, so G's 1 MiB data extent MUST now be released,
+	// while G+1 itself still has needsDiskSync=true (waiting for explicit Sync or next commit)!
+	if pinnedAfterG1 >= 1024*1024 {
+		t.Fatalf("expected G's 1 MiB data pin released by G+1's pre_sb_sync, still pinned=%d", pinnedAfterG1)
+	}
+	if !fs.needsDiskSync.Load() {
+		t.Fatal("expected needsDiskSync=true after G+1 intermediate commit")
+	}
+
+	// Real power-loss check right before G+1's explicit Sync: G's overwrite (buf2) MUST be durable and Check -data 0 errors!
+	fsLossG1 := verifyCrashImage(t, cdev.SimulatePowerLoss(), "power-loss-after-G1-pre-sync")
+	gotG1, err := fsLossG1.ReadFile("/overwrite.bin")
+	_ = fsLossG1.Close()
+	if err != nil || !bytes.Equal(gotG1, buf2) {
+		t.Fatalf("power loss after G+1 pre_sb_sync did not preserve G's buf2: err=%v", err)
+	}
+
+	// 4. Explicit Sync() with zero dirty data must flush G+1's superblock and drop pinnedAwaiting to 0.
+	syncsBefore := cdev.syncCalls.Load()
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if cdev.syncCalls.Load() != syncsBefore+1 {
+		t.Fatalf("expected explicit Sync() to run 1 pending post_sb_sync, got delta=%d", cdev.syncCalls.Load()-syncsBefore)
+	}
+	if fs.needsDiskSync.Load() {
+		t.Fatal("expected needsDiskSync=false after explicit Sync()")
+	}
+	fs.mu.Lock()
+	pinnedFinal := fs.alloc.totalPinnedAwaitingBytes()
+	fs.mu.Unlock()
+	if pinnedFinal != 0 {
+		t.Fatalf("expected 0 pinnedAwaitingBytes after explicit Sync(), got %d", pinnedFinal)
+	}
+
+	rep, err := fs.Check(CheckOptions{CheckData: true})
+	if err != nil || rep.Errors > 0 {
+		t.Fatalf("Check failed: err=%v errs=%d", err, rep.Errors)
+	}
+}
+
+func TestDeferredPostSbSyncGatesOnlineDiscard(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileDefault,
+		PostSbSync:      PostSbSyncOnFlush,
+		Discard:         true,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	fi, err := fs.CreateFileReturnInfo("/trim.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pat1 := bytes.Repeat([]byte{0x55}, 1024*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "trim.bin", pat1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	cdev.ResetCounters()
+
+	// Overwrite via intermediate threshold commit (post_sb_sync skipped): MUST NOT discard freed extent yet!
+	pat2 := bytes.Repeat([]byte{0x66}, 1024*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "trim.bin", pat2, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := cdev.discardCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 Discard calls before post_sb_sync, got %d", got)
+	}
+	// Real power loss before Sync(): crashSimDevice zeroes discarded blocks, so pat1 MUST still be 100% intact!
+	fsLoss1 := verifyCrashImage(t, cdev.SimulatePowerLoss(), "online-discard-before-post-sb-sync")
+	gotLoss1, err := fsLoss1.ReadFile("/trim.bin")
+	_ = fsLoss1.Close()
+	if err != nil || !bytes.Equal(gotLoss1, pat1) {
+		t.Fatalf("power loss before post_sb_sync corrupted pat1 (premature TRIM?): err=%v", err)
+	}
+
+	// Explicit Sync() persists superblock and MUST now flush the deferred zeroing discard cleanly!
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cdev.discardCalls.Load(); got == 0 {
+		t.Fatal("expected deferred Discard to fire after explicit Sync()")
+	}
+	fsLoss2 := verifyCrashImage(t, cdev.SimulatePowerLoss(), "online-discard-after-post-sb-sync")
+	gotLoss2, err := fsLoss2.ReadFile("/trim.bin")
+	_ = fsLoss2.Close()
+	if err != nil || !bytes.Equal(gotLoss2, pat2) {
+		t.Fatalf("power loss after post_sb_sync + zeroing discard corrupted pat2: err=%v", err)
+	}
+}
+
+func TestDirtySegPoolConcurrentReadWriteCommitRollbackNoRace(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         4,
+		BackpressureMB:  16,
+		FlushIntervalMs: 15,
+	})
+	fs, _ := makeCrashSimTestFS(t, 128*1024*1024, opts)
+
+	// 1. Multi-segment streaming > 16 MiB (exercises 4K->64K->256K->1M->2M->4M->8M + direct 8M seg-2 reuse)
+	//    with concurrent readers verifying zero use-after-return / pool corruption!
+	fiBig, err := fs.CreateFileReturnInfo("/stream20m.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalBig = 20 * 1024 * 1024
+	const step = 64 * 1024
+	const numSteps = totalBig / step
+
+	var stopRead atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for r := 0; r < 2; r++ {
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 128*1024)
+			for !stopRead.Load() {
+				_, _ = fs.ReadAtByIno(fiBig.SubvolID, fiBig.Ino, buf, 0)
+				_, _ = fs.StatByIno(fiBig.SubvolID, fiBig.Ino, "stream20m.bin")
+			}
+		}()
+	}
+
+	for i := 0; i < numSteps; i++ {
+		pat := bytes.Repeat([]byte{byte((i*7 + 3) & 0xFF)}, step)
+		if _, _, err := fs.WriteAtByInoReturnInfo(fiBig.SubvolID, fiBig.Ino, "stream20m.bin", pat, int64(i)*step); err != nil {
+			stopRead.Store(true)
+			wg.Wait()
+			t.Fatalf("stream write step %d: %v", i, err)
+		}
+	}
+	// Random overwrite + truncate + regrow on another pooled file concurrently
+	fiRand, err := fs.CreateFileReturnInfo("/randpool.bin", 0o644)
+	if err != nil {
+		stopRead.Store(true)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	for i := 0; i < 64; i++ {
+		off := int64(((i * 13) % 32) * 4096)
+		p := bytes.Repeat([]byte{byte(i)}, 12*1024)
+		if _, _, err := fs.WriteAtByInoReturnInfo(fiRand.SubvolID, fiRand.Ino, "randpool.bin", p, off); err != nil {
+			stopRead.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		}
+		if i == 30 {
+			if err := fs.TruncateByIno(fiRand.SubvolID, fiRand.Ino, 32*1024); err != nil {
+				stopRead.Store(true)
+				wg.Wait()
+				t.Fatal(err)
+			}
+		}
+	}
+	// Small files (< 4 KiB) use tier 0 (4 KiB) without memory waste
+	for i := 0; i < 20; i++ {
+		if err := fs.WriteFile(fmt.Sprintf("/small_%02d.txt", i), []byte("tiny-payload"), 0o644); err != nil {
+			stopRead.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+
+	if err := fs.Sync(); err != nil {
+		stopRead.Store(true)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	stopRead.Store(true)
+	wg.Wait()
+
+	// Verify every single 64 KiB block of the 20 MiB stream!
+	gotBig, err := fs.ReadFile("/stream20m.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotBig) != totalBig {
+		t.Fatalf("stream20m size=%d want=%d", len(gotBig), totalBig)
+	}
+	for i := 0; i < numSteps; i++ {
+		want := byte((i*7 + 3) & 0xFF)
+		if gotBig[i*step] != want || gotBig[(i+1)*step-1] != want {
+			t.Fatalf("stream20m corruption at block %d: got 0x%x/0x%x want 0x%x",
+				i, gotBig[i*step], gotBig[(i+1)*step-1], want)
+		}
+	}
+
+	rep, err := fs.Check(CheckOptions{CheckData: true})
+	if err != nil || rep.Errors > 0 {
+		t.Fatalf("Check failed: err=%v errs=%d", err, rep.Errors)
+	}
+}
+
+// BenchmarkW1Sequential256MiBWriteback simulates W1 (256 MiB high-entropy incompressible sequential
+// 64 KiB writes under ProfileSsd: 32 MiB dirty threshold, 128 MiB backpressure, zstd + blake2b)
+// to quantify dirtySeg pooling heap/GC reduction and deferred post_sb_sync barrier reduction.
+func BenchmarkW1Sequential256MiBWriteback(b *testing.B) {
+	const totalBytes = 256 * 1024 * 1024
+	const chunkSize = 64 * 1024
+
+	// Prepare 64 KiB high-entropy incompressible chunk (reused across writes).
+	chunk := make([]byte, chunkSize)
+	if _, err := rand.Read(chunk); err != nil {
+		b.Fatal(err)
+	}
+
+	rawBuf := make([]byte, 512*1024*1024)
+	mem := blockdev.NewMemoryDevice(rawBuf, 4096, false)
+	cdev := &benchSyncCounterDev{Device: mem}
+	mk := DefaultMkfsOptions()
+	mk.CsumType = CsumTypeBlake2
+	if _, err := Format([]blockdev.Device{cdev}, mk); err != nil {
+		b.Fatal(err)
+	}
+
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		Compression:     CompressZstd,
+		FlushIntervalMs: -1, // deterministic threshold commits on 32 MiB boundaries
+	})
+	fs, err := OpenWithFSOptions(cdev, opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer fs.Close()
+
+	fi, err := fs.CreateFileReturnInfo("/w1_256m.bin", 0o644)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+	cdev.syncCalls.Store(0)
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		if err := fs.TruncateByIno(fi.SubvolID, fi.Ino, 0); err != nil {
+			b.Fatal(err)
+		}
+		for off := int64(0); off < totalBytes; off += chunkSize {
+			if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "w1_256m.bin", chunk, off); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := fs.Sync(); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(cdev.syncCalls.Load())/float64(b.N), "syncs/op")
+}
+
+// TestDeferredTrimNeverErasesReusedSameGenExtent verifies that discardLogicalIntervalsLocked
+// intersects deferred/online discard candidates with live allocator state so a range allocated
+// and freed within the same transaction (pin == false) and then reused in the next transaction
+// is NEVER zeroed by a deferred TRIM.
+func TestDeferredTrimNeverErasesReusedSameGenExtent(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	opts.DiscardOnFree = true
+	fs, _ := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	// Create a non-inline file (8 KiB) and commit it so we have a clean base.
+	fiA, err := fs.CreateFileReturnInfo("/a.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiB, err := fs.CreateFileReturnInfo("/b.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fiA.SubvolID, fiA.Ino, "a.bin", bytes.Repeat([]byte{0x11}, 8192), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now in ONE deferred commit (TriggerThreshold), perform two separated writes to the same
+	// sector of a.bin (forcing same-generation extent allocation + replacement so pin == false
+	// on the first newly allocated sector, which gets queued in deferredDiscards).
+	fs.mu.Lock()
+	fs.dirtyFiles[inodeKey{subvolID: fiA.SubvolID, ino: fiA.Ino}] = &dirtyFile{
+		baseInode: InodeItem{Size: 8192, Mode: ModeReg | 0o644, NLink: 1},
+		hasBase:   true,
+		size:      8192,
+		segs: []dirtySeg{
+			{off: 0, data: bytes.Repeat([]byte{0x22}, 4096)},
+			{off: 0, data: bytes.Repeat([]byte{0x33}, 4096)},
+		},
+	}
+	fs.mu.Unlock()
+	if err := fs.FlushInternal(TriggerThreshold); err != nil {
+		t.Fatal(err)
+	}
+	if !fs.needsDiskSync.Load() {
+		t.Fatal("expected needsDiskSync after TriggerThreshold")
+	}
+
+	// Next commit reuses free space (including the unpinned same-gen freed sector) for b.bin,
+	// and finalization flushes deferredDiscards from the previous generation.
+	wantB := bytes.Repeat([]byte{0xAB}, 64*1024)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fiB.SubvolID, fiB.Ino, "b.bin", wantB, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify both files' contents are intact (NOT zeroed by TRIM) and Check -data passes!
+	gotA, err := fs.ReadFile("/a.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotA[:4096], bytes.Repeat([]byte{0x33}, 4096)) {
+		t.Fatalf("a.bin first sector corrupted after deferred TRIM: got %x", gotA[:16])
+	}
+	gotB, err := fs.ReadFile("/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotB, wantB) {
+		t.Fatalf("b.bin corrupted (erased) by deferred TRIM on reused extent!")
+	}
+	rep, err := fs.Check(CheckOptions{CheckData: true})
+	if err != nil || rep.Errors != 0 {
+		t.Fatalf("Check -data failed after deferred TRIM: err=%v errors=%d issues=%v", err, rep.Errors, rep.Issues)
+	}
+}
+
+// TestBalanceDrainsPendingSyncAndProtectsPinnedAwaiting verifies that removeEmptyBlockGroupLocked
+// refuses to detach a block group carrying pinnedAwaiting entries and that Balance drains pending
+// superblock sync before touching block groups.
+func TestBalanceDrainsPendingSyncAndProtectsPinnedAwaiting(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, _ := makeCrashSimTestFS(t, 96*1024*1024, opts)
+
+	// Write and commit data, then overwrite via deferred commit so pinnedAwaiting is non-empty.
+	fi, err := fs.CreateFileReturnInfo("/bal.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "bal.bin", bytes.Repeat([]byte{0x55}, 32*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "bal.bin", bytes.Repeat([]byte{0x66}, 32*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.FlushInternal(TriggerThreshold); err != nil {
+		t.Fatal(err)
+	}
+	if !fs.needsDiskSync.Load() {
+		t.Fatal("expected needsDiskSync after TriggerThreshold")
+	}
+
+	// Directly verify removeEmptyBlockGroupLocked rejects a BG with synthetic pinnedAwaiting
+	// even if Used==0 and allocated==nil (when needsDiskSync is false so guard itself is tested).
+	fs.mu.Lock()
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		fs.mu.Unlock()
+		t.Fatal(err)
+	}
+	var dataBG *bgState
+	for _, bg := range alloc.groups {
+		if bg.item.Flags&BlockGroupData != 0 {
+			dataBG = bg
+			break
+		}
+	}
+	if dataBG == nil {
+		fs.mu.Unlock()
+		t.Fatal("missing data BG")
+	}
+	origUsed := dataBG.item.Used
+	origAlloc := dataBG.allocated
+	origAwaiting := dataBG.pinnedAwaiting
+	origFlat := dataBG.pinnedAwaitingFlat
+	savedNeeds := fs.needsDiskSync.Swap(false)
+	dataBG.item.Used = 0
+	dataBG.allocated = nil
+	dataBG.pinnedAwaiting = []pinnedGenEntry{{freeGen: fs.sb.Generation + 10, iv: interval{start: dataBG.item.Start, end: dataBG.item.Start + 4096}}}
+	rebuildPinnedAwaitingFlat(dataBG)
+
+	remErr := fs.removeEmptyBlockGroupLocked(dataBG.item.Start)
+
+	dataBG.item.Used = origUsed
+	dataBG.allocated = origAlloc
+	dataBG.pinnedAwaiting = origAwaiting
+	dataBG.pinnedAwaitingFlat = origFlat
+	fs.needsDiskSync.Store(savedNeeds)
+	fs.mu.Unlock()
+
+	if remErr == nil {
+		t.Fatal("expected removeEmptyBlockGroupLocked to reject BG carrying pinnedAwaiting")
+	}
+
+	// Now run full Balance while needsDiskSync == true; it must drain pending sync and succeed cleanly.
+	if _, err := fs.Balance(BalanceOptions{HasDataUsage: true, DataUsageMax: 100}); err != nil {
+		t.Fatalf("Balance failed with pending deferred post_sb_sync: %v", err)
+	}
+	if fs.needsDiskSync.Load() {
+		t.Fatal("expected Balance to drain needsDiskSync")
+	}
+}
+
+// TestWriteRacingWithCloseNeverPanics verifies that concurrent WriteAtByInoReturnInfo,
+// TruncateByIno, and SetSyncMode calls racing with Close() return ErrClosed (or succeed cleanly)
+// and never panic on a nil dirtyFiles map or trigger data races under -race.
+func TestWriteRacingWithCloseNeverPanics(t *testing.T) {
+	for iter := 0; iter < 5; iter++ {
+		opts := ResolveFSOptions(ResolveOptionsInput{
+			PostSbSync:      PostSbSyncOnFlush,
+			DirtyMB:         1,
+			FlushIntervalMs: 10,
+		})
+		fs, _ := makeCrashSimTestFS(t, 64*1024*1024, opts)
+		fi, err := fs.CreateFileReturnInfo("/race_close.bin", 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fs.Sync(); err != nil {
+			t.Fatal(err)
+		}
+
+		var wg sync.WaitGroup
+		startedCh := make(chan struct{}, 4)
+		payload := bytes.Repeat([]byte{0x77}, 8192)
+		for w := 0; w < 4; w++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				signaled := false
+				for i := 0; i < 40; i++ {
+					_, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "race_close.bin", payload, int64((id*40+i)*4096))
+					if !signaled {
+						startedCh <- struct{}{}
+						signaled = true
+					}
+					if err != nil {
+						if errors.Is(err, ErrClosed) {
+							return
+						}
+					}
+					if i%10 == 0 {
+						if err := fs.TruncateByIno(fi.SubvolID, fi.Ino, 4096); errors.Is(err, ErrClosed) {
+							return
+						}
+					}
+				}
+			}(w)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				_ = fs.SetSyncMode(i%2 == 0)
+			}
+		}()
+
+		// Deterministic barrier: wait until at least 2 writers have executed writes before Close().
+		<-startedCh
+		<-startedCh
+		_ = fs.Close()
+		wg.Wait()
+
+		// Subsequent writes after Close must cleanly return ErrClosed without panicking.
+		if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "race_close.bin", payload, 0); !errors.Is(err, ErrClosed) {
+			t.Fatalf("iter %d: expected ErrClosed after Close, got %v", iter, err)
+		}
+		if err := fs.TruncateByIno(fi.SubvolID, fi.Ino, 0); !errors.Is(err, ErrClosed) {
+			t.Fatalf("iter %d: expected ErrClosed on TruncateByIno after Close, got %v", iter, err)
+		}
+	}
+}
+
+// TestAllocDataRangeReclaimsPinsWhenNewChunkTooSmall verifies that allocDataRange still calls
+// reclaimPinnedAwaitingOnNoSpaceLocked when a newly allocated chunk is smaller than the requested
+// extent length (so chunk allocation succeeded with cerr==nil, yet retry returned ErrNoSpace).
+func TestAllocDataRangeReclaimsPinsWhenNewChunkTooSmall(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	// Create a deferred pin on the data BG.
+	fi, err := fs.CreateFileReturnInfo("/pin.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "pin.bin", bytes.Repeat([]byte{0x12}, 256*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "pin.bin", bytes.Repeat([]byte{0x34}, 256*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.FlushInternal(TriggerThreshold); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dataBG *bgState
+	for _, bg := range alloc.groups {
+		if bg.item.Flags&BlockGroupData != 0 {
+			dataBG = bg
+			break
+		}
+	}
+	if dataBG == nil || len(dataBG.pinnedAwaiting) == 0 {
+		t.Fatalf("expected non-empty pinnedAwaiting in data BG")
+	}
+
+	// Pin the entire remaining free space of dataBG in pinnedAwaiting, leaving only a 128 KiB
+	// unpinned gap — then request an extent of length equal to dataBG.item.Length (minus Used)
+	// after making a huge contiguous request that even a newly carved chunk cannot satisfy, OR
+	// request a span that fits ONLY once pinnedAwaiting in dataBG is reclaimed!
+	// Specifically: set dataBG.pinnedAwaiting to cover the whole free tail (say 4 MiB) and
+	// allocate a new chunk of size <= 2 MiB? Simpler: temporarily request an extent larger than
+	// any unallocated device gap (so chunk allocation returns a smaller chunk), yet smaller than
+	// dataBG's free space once pinnedAwaiting is reclaimed!
+	// Wait: easier deterministic setup: fill remaining device space except 4 MiB (minChunk),
+	// mark all free space in dataBG except 0 as pinnedAwaiting, and ask for 6 MiB!
+	// Chunk allocation will succeed with a 4 MiB chunk (< 6 MiB), retry fails with ErrNoSpace,
+	// and reclaimPinnedAwaitingOnNoSpaceLocked MUST sync + release dataBG's pinnedAwaiting so 6 MiB succeeds!
+	txObj, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeInBG := freeSpaceIntervals(dataBG)
+	var largestFree interval
+	for _, iv := range freeInBG {
+		if iv.end-iv.start > largestFree.end-largestFree.start {
+			largestFree = iv
+		}
+	}
+	if largestFree.end-largestFree.start < 6*1024*1024 {
+		t.Skipf("largest free gap %d < 6 MiB", largestFree.end-largestFree.start)
+	}
+	// Mark all of largestFree as pinnedAwaiting so initial allocRange returns ErrNoSpace.
+	dataBG.pinnedAwaiting = append(dataBG.pinnedAwaiting, pinnedGenEntry{
+		freeGen: fs.lastWrittenSbGen,
+		iv:      largestFree,
+	})
+	rebuildPinnedAwaitingFlat(dataBG)
+	// Also ensure any new chunk carved from remaining device space is strictly < 6 MiB by
+	// reserving device space or setting dataBG to hold a >6 MiB free gap while dev has only 4 MiB left:
+	// First check total free device space; if > 4 MiB, allocate chunks until <= 4 MiB remains?
+	// Even better: call allocDataRange(largestFree.end - largestFree.start) which is guaranteed
+	// to fit in dataBG ONLY after reclaiming pinnedAwaiting, and larger than any chunk if we cap desired?
+	// Actually, if a 64 MiB volume has a 24 MiB dataBG (with 20 MiB free) and only ~20 MiB dev space left,
+	// chunk allocator caps SINGLE chunk at devTotal/8 = 8 MiB! So requesting 10 MiB guarantees:
+	//   1) Initial allocRange -> ErrNoSpace (largestFree is in pinnedAwaiting)
+	//   2) allocateNewChunk -> SUCCEEDS with an 8 MiB chunk (cerr == nil)!
+	//   3) Retry allocRange(10 MiB) -> STILL ErrNoSpace (8 MiB < 10 MiB)!
+	//   4) Fix triggers reclaimPinnedAwaitingOnNoSpaceLocked() -> SyncAll() + releases largestFree (>= 10 MiB)!
+	//   5) Final retry allocRange(10 MiB) -> SUCCEEDS!
+	reqLen := uint64(10 * 1024 * 1024)
+	if largestFree.end-largestFree.start < reqLen {
+		t.Skipf("largest free gap %d < %d", largestFree.end-largestFree.start, reqLen)
+	}
+	syncsBefore := cdev.syncCalls.Load()
+	addr, err := txObj.allocDataRange(reqLen)
+	if err != nil {
+		t.Fatalf("allocDataRange(%d) failed even though pinnedAwaiting held enough space: %v", reqLen, err)
+	}
+	if addr == 0 {
+		t.Fatal("expected non-zero allocated address")
+	}
+	if cdev.syncCalls.Load() <= syncsBefore {
+		t.Fatalf("expected reclaimPinnedAwaitingOnNoSpaceLocked to execute SyncAll()")
+	}
+	fs.rollbackFailedCommitLocked()
+}
+
+// TestWritableOpenExecutesStartupSyncAllBarrier verifies that writable Open executes a startup
+// SyncAll() crash barrier before returning (and fails if SyncAll fails), while read-only Open
+// does not issue a SyncAll().
+func TestWritableOpenExecutesStartupSyncAllBarrier(t *testing.T) {
+	cdev := newCrashSimDevice(64 * 1024 * 1024)
+	if _, err := Format([]blockdev.Device{cdev}, DefaultMkfsOptions()); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Writable open MUST execute startup SyncAll barrier.
+	cdev.ResetCounters()
+	fs, err := OpenWithFSOptions(cdev, ResolveFSOptions(ResolveOptionsInput{FlushIntervalMs: -1}))
+	if err != nil {
+		t.Fatalf("writable OpenWithFSOptions failed: %v", err)
+	}
+	if got := cdev.syncCalls.Load(); got < 1 {
+		_ = fs.Close()
+		t.Fatalf("expected >= 1 SyncAll on writable Open, got %d", got)
+	}
+	_ = fs.Close()
+
+	// 2. Writable open MUST fail cleanly if startup SyncAll fails.
+	cdev.failNextSync.Store(true)
+	if fs2, err := OpenWithFSOptions(cdev, ResolveFSOptions(ResolveOptionsInput{FlushIntervalMs: -1})); err == nil {
+		_ = fs2.Close()
+		t.Fatal("expected writable OpenWithFSOptions to fail when startup SyncAll fails")
+	}
+
+	// 3. Read-only open must NOT call SyncAll.
+	roCdev := cdev.ReadOnlyView()
+	fsRO, err := OpenWithFSOptions(roCdev, ResolveFSOptions(ResolveOptionsInput{ReadOnly: true, FlushIntervalMs: -1}))
+	if err != nil {
+		t.Fatalf("read-only OpenWithFSOptions failed: %v", err)
+	}
+	defer fsRO.Close()
+	if got := roCdev.syncCalls.Load(); got != 0 {
+		t.Fatalf("expected 0 SyncAll on read-only Open, got %d", got)
+	}
+}
+
+// TestCommitOwnershipPreventsBatchOvertaking stresses concurrent background/decoupled flushes
+// racing against locked commits (SetVolumeLabel, Discard, CreateSubvol, continuous writes to
+// the same inode) to verify no newer batch can overtake an already-swapped older batch.
+func TestCommitOwnershipPreventsBatchOvertaking(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		BackpressureMB:  4,
+		FlushIntervalMs: 5,
+	})
+	fs, _ := makeCrashSimTestFS(t, 128*1024*1024, opts)
+
+	fi, err := fs.CreateFileReturnInfo("/overtake.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	const iterations = 60
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+
+	// Concurrent background/explicit flusher exercising commitStagedAndDirtyUnderCommitMu.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			if err := fs.FlushInternal(TriggerThreshold); err != nil {
+				errCh <- fmt.Errorf("FlushInternal: %w", err)
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	// Concurrent locked-commit callers (SetVolumeLabel, Discard, CreateSubvol).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			switch i % 3 {
+			case 0:
+				if err := fs.SetVolumeLabel(fmt.Sprintf("LBL-%d", i%10)); err != nil {
+					errCh <- fmt.Errorf("SetVolumeLabel: %w", err)
+					return
+				}
+			case 1:
+				if _, err := fs.Discard(); err != nil {
+					errCh <- fmt.Errorf("Discard: %w", err)
+					return
+				}
+			case 2:
+				sv := fmt.Sprintf("/sv_%d", i)
+				if _, err := fs.SubvolCreate(sv); err != nil && !errors.Is(err, ErrExist) {
+					errCh <- fmt.Errorf("SubvolCreate: %w", err)
+					return
+				}
+			}
+		}
+	}()
+
+	// Monotonic overwrites of the same 64 KiB file: latest sequence MUST win, never overwritten by an older batch!
+	var finalWant []byte
+	for seq := 1; seq <= iterations; seq++ {
+		buf := bytes.Repeat([]byte{byte(seq)}, 64*1024)
+		if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "overtake.bin", buf, 0); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("WriteAt seq=%d: %v", seq, err)
+		}
+		finalWant = buf
+		if seq%5 == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	stop.Store(true)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := fs.ReadFile("/overtake.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, finalWant) {
+		t.Fatalf("batch overtaking detected! got first byte 0x%02x (len=%d), want 0x%02x (len=%d)",
+			got[0], len(got), finalWant[0], len(finalWant))
+	}
+	rep, err := fs.Check(CheckOptions{CheckData: true})
+	if err != nil || rep.Errors != 0 {
+		t.Fatalf("Check -data failed: err=%v errors=%d issues=%v", err, rep.Errors, rep.Issues)
+	}
+}
+
+// TestEncodedReceiveConcurrentWithBackgroundFlush verifies that applySendEncodedWrite performs
+// dirtyFile lookup, mutation, and dirty-byte accounting atomically under a single wbMu lock
+// without racing against concurrent background flushes.
+func TestEncodedReceiveConcurrentWithBackgroundFlush(t *testing.T) {
+	// Build a v2 compressed send stream from a source filesystem.
+	srcFS, _ := makeCrashSimTestFS(t, 64*1024*1024, ResolveFSOptions(ResolveOptionsInput{
+		Compression:     CompressZstd,
+		FlushIntervalMs: -1,
+	}))
+	if _, err := srcFS.SubvolCreate("/src"); err != nil {
+		t.Fatal(err)
+	}
+	wantPayload := bytes.Repeat([]byte("encoded-receive-concurrent-pattern-0123456789abcdef"), 4096)
+	if err := srcFS.WriteFileWithOptions("/src/enc.bin", wantPayload, 0o644, WriteOptions{
+		HasCompress: true,
+		Compress:    CompressZstd,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcFS.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := srcFS.SubvolSetRO("/src", true); err != nil {
+		t.Fatal(err)
+	}
+	var streamBuf bytes.Buffer
+	if err := srcFS.Send("/src", &streamBuf, SendOptions{Proto: 2, Compressed: true}); err != nil {
+		t.Fatalf("Send v2 compressed failed: %v", err)
+	}
+	streamBytes := streamBuf.Bytes()
+
+	// Receive repeatedly into destination FS while a background goroutine continuously flushes.
+	dstFS, _ := makeCrashSimTestFS(t, 128*1024*1024, ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: 5,
+	}))
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			_ = dstFS.FlushInternal(TriggerTimer)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	for i := 0; i < 4; i++ {
+		dir := fmt.Sprintf("/recv_%d", i)
+		if err := dstFS.Mkdir(dir, 0o755); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatal(err)
+		}
+		if _, err := dstFS.Receive(dir, bytes.NewReader(streamBytes)); err != nil {
+			stop.Store(true)
+			wg.Wait()
+			t.Fatalf("Receive iter %d failed: %v", i, err)
+		}
+	}
+	stop.Store(true)
+	wg.Wait()
+
+	if err := dstFS.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
+		got, err := dstFS.ReadFile(fmt.Sprintf("/recv_%d/src/enc.bin", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, wantPayload) {
+			t.Fatalf("recv_%d data mismatch (got len=%d want len=%d)", i, len(got), len(wantPayload))
+		}
+	}
+}
+
+// TestSetVolumeLabelAdvancesSyncedSbGenAndMetricsAlignment verifies that:
+//  1. Deferred on-flush commits increment commit.post_sb_sync_skipped and keep last_synced_sb_gen < last_written_sb_gen with pending_pin_bytes > 0;
+//  2. SetVolumeLabel syncs mirrors, advances last_synced_sb_gen == last_written_sb_gen, and drains pending_pin_bytes to 0;
+//  3. metrics.json exposes commit.post_sb_sync_skipped, last_written_sb_gen, last_synced_sb_gen, pending_pin_bytes, and config.effective_vhdx_log.
+func TestSetVolumeLabelAdvancesSyncedSbGenAndMetricsAlignment(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, _ := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	fi, err := fs.CreateFileReturnInfo("/lbl.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "lbl.bin", bytes.Repeat([]byte{0x11}, 64*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Overwrite with deferred threshold commit so pinnedAwaiting > 0 and post_sb_sync_skipped >= 1.
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "lbl.bin", bytes.Repeat([]byte{0x22}, 64*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.FlushInternal(TriggerThreshold); err != nil {
+		t.Fatal(err)
+	}
+
+	readMetrics := func() (cfgMap, commitMap map[string]any) {
+		raw, err := SerializeMetricsSnapshotJSON(fs, fs.DeviceSet(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc["config"].(map[string]any), doc["commit"].(map[string]any)
+	}
+
+	cfg1, cm1 := readMetrics()
+	if _, ok := cfg1["effective_vhdx_log"]; !ok {
+		t.Fatal("missing config.effective_vhdx_log in metrics.json")
+	}
+	if cm1["post_sb_sync_skipped"].(float64) < 1 {
+		t.Fatalf("expected commit.post_sb_sync_skipped >= 1, got %v", cm1["post_sb_sync_skipped"])
+	}
+	wGen1 := uint64(cm1["last_written_sb_gen"].(float64))
+	sGen1 := uint64(cm1["last_synced_sb_gen"].(float64))
+	pin1 := uint64(cm1["pending_pin_bytes"].(float64))
+	if !(sGen1 < wGen1 && pin1 > 0) {
+		t.Fatalf("expected last_synced_sb_gen(%d) < last_written_sb_gen(%d) and pending_pin_bytes(%d) > 0", sGen1, wGen1, pin1)
+	}
+
+	// SetVolumeLabel syncs superblocks and MUST advance last_synced_sb_gen and drain pending_pin_bytes!
+	if err := fs.SetVolumeLabel("SYNCED_LBL"); err != nil {
+		t.Fatal(err)
+	}
+	_, cm2 := readMetrics()
+	wGen2 := uint64(cm2["last_written_sb_gen"].(float64))
+	sGen2 := uint64(cm2["last_synced_sb_gen"].(float64))
+	pin2 := uint64(cm2["pending_pin_bytes"].(float64))
+	if sGen2 != wGen2 || pin2 != 0 || fs.needsDiskSync.Load() {
+		t.Fatalf("after SetVolumeLabel: written=%d synced=%d pendingPin=%d needsDiskSync=%v",
+			wGen2, sGen2, pin2, fs.needsDiskSync.Load())
+	}
+}
+
+

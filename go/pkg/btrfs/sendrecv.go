@@ -1386,17 +1386,31 @@ func (fs *FS) applyEncodedWrite(subvolID uint64, p string, c parsedSendCmd) erro
 	// Preserve compression on receive when writing compressed encoded extents!
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if fs.closedAtomic.Load() {
+		return ErrClosed
+	}
 	r, err := fs.resolvePath(subvolID, p)
 	if err != nil {
 		return err
 	}
 	now := TimespecFromTime(time.Now().UTC())
-	df := fs.getOrCreateDirtyFileLocked(subvolID, r.ino, r.item)
+	k := inodeKey{subvolID: subvolID, ino: r.ino}
+	fs.wbMu.Lock()
+	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+		fs.wbMu.Unlock()
+		return ErrClosed
+	}
+	df, ok := fs.dirtyFiles[k]
+	if !ok {
+		df = newDirtyFile(r.item)
+		fs.dirtyFiles[k] = df
+	}
 	if diskAlgo != CompressNone {
 		df.hasCompressOverride = true
 		df.compressOverride = diskAlgo
 	}
-	fs.addDirtyBytesLocked(df.write(fileOff, plain, now))
+	fs.addDirtyBytesUnderWbLocked(df.write(fileOff, plain, now))
+	fs.wbMu.Unlock()
 	return fs.maybeAutoCommitLocked()
 }
 

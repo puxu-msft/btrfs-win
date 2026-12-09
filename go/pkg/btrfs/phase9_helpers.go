@@ -17,13 +17,27 @@ func (fs *FS) SetVolumeLabel(label string) error {
 	if strings.ContainsRune(label, 0) {
 		return fmt.Errorf("%w: volume label cannot contain NUL byte", ErrInvalidPath)
 	}
+	if fs.readOnly {
+		return ErrReadOnlyFS
+	}
+	// Hold commitMu across SetVolumeLabel (strict commitMu -> fs.mu order) so no background
+	// writeback batch can interleave with superblock mirror writes.
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
+	if err := fs.getStickyWriteError(); err != nil {
+		return err
+	}
+	if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
+		return err
+	}
+
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -55,6 +69,10 @@ func (fs *FS) SetVolumeLabel(label string) error {
 		return fmt.Errorf("btrfs: sync superblocks after SetVolumeLabel: %w", err)
 	}
 	fs.sb = &newSB
+	if newSB.Generation > fs.lastWrittenSbGen {
+		fs.lastWrittenSbGen = newSB.Generation
+	}
+	fs.onSuperblocksSyncedUpToLocked(newSB.Generation)
 	return nil
 }
 

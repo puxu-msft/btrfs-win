@@ -196,12 +196,26 @@ func (d *Device) loadSectorBitmapLocked(chunkIdx uint64, allocate bool) ([]byte,
 
 	sbOff := d.fileEndOff
 	newEnd := sbOff + vhdxMiB
+	if d.diffOrderHook != nil {
+		d.diffOrderHook("bitmap_eof_truncate")
+	}
 	if err := d.file.Truncate(newEnd); err != nil {
 		return nil, 0, fmt.Errorf("vhdx: grow file for sector bitmap chunk %d: %w", chunkIdx, err)
 	}
 	d.fileEndOff = newEnd
+	// Crash-safety barrier: flush child EOF extension + zero-initialized 1 MiB sector bitmap block
+	// to stable storage BEFORE publishing SB_BLOCK_PRESENT in the BAT ([MS-VHDX] §4.2).
+	if d.diffOrderHook != nil {
+		d.diffOrderHook("bitmap_eof_sync")
+	}
+	if err := d.file.Sync(); err != nil {
+		return nil, 0, fmt.Errorf("vhdx: sync new sector bitmap EOF extension for chunk %d: %w", chunkIdx, err)
+	}
 	bm := make([]byte, vhdxMiB)
 	newEntry := (uint64(sbOff/vhdxMiB) << 20) | sbStatePresent
+	if d.diffOrderHook != nil {
+		d.diffOrderHook("bitmap_bat_write")
+	}
 	if err := d.writeBATEntryLocked(sbBATIdx, newEntry); err != nil {
 		return nil, 0, err
 	}
@@ -280,14 +294,30 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		// so unwritten bytes remain zero rather than falling back to the parent.
 		physBlkOff := d.fileEndOff
 		newEnd := physBlkOff + int64(d.blockSize)
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("zero_to_present_truncate")
+		}
 		if err := d.file.Truncate(newEnd); err != nil {
 			return fmt.Errorf("vhdx: grow file for diff zero-to-present block %d: %w", blkIdx, err)
 		}
 		d.fileEndOff = newEnd
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("zero_to_present_write")
+		}
 		if _, err := d.file.WriteAt(slice, physBlkOff+int64(inBlk)); err != nil {
 			return err
 		}
+		// Barrier-sync EOF extension + payload BEFORE publishing PAYLOAD_BLOCK_FULLY_PRESENT in BAT!
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("zero_to_present_sync")
+		}
+		if err := d.file.Sync(); err != nil {
+			return fmt.Errorf("vhdx: sync diff zero-to-present block %d before BAT update: %w", blkIdx, err)
+		}
 		newEntry := (uint64(physBlkOff/vhdxMiB) << 20) | batStateFullyPresent
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("zero_to_present_bat_write")
+		}
 		return d.writeBATEntryLocked(batIdx, newEntry)
 
 	case batStateNotPresent, batStateUndefined, batStateUnmapped:
@@ -295,14 +325,30 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		if inBlk == 0 && n == d.blockSize {
 			physBlkOff := d.fileEndOff
 			newEnd := physBlkOff + int64(d.blockSize)
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("full_payload_truncate")
+			}
 			if err := d.file.Truncate(newEnd); err != nil {
 				return fmt.Errorf("vhdx: grow file for diff full block %d: %w", blkIdx, err)
 			}
 			d.fileEndOff = newEnd
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("full_payload_write")
+			}
 			if _, err := d.file.WriteAt(slice, physBlkOff); err != nil {
 				return err
 			}
+			// Barrier-sync EOF extension + payload BEFORE publishing PAYLOAD_BLOCK_FULLY_PRESENT in BAT.
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("full_payload_sync")
+			}
+			if err := d.file.Sync(); err != nil {
+				return fmt.Errorf("vhdx: sync diff full block %d before BAT update: %w", blkIdx, err)
+			}
 			newEntry := (uint64(physBlkOff/vhdxMiB) << 20) | batStateFullyPresent
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("full_payload_bat_write")
+			}
 			return d.writeBATEntryLocked(batIdx, newEntry)
 		}
 
@@ -315,6 +361,9 @@ func (d *Device) writeDiffBlockLocked(slice []byte, curOff, blkIdx, inBlk uint64
 		}
 		physBlkOff := d.fileEndOff
 		newEnd := physBlkOff + int64(d.blockSize)
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("payload_truncate")
+		}
 		if err := d.file.Truncate(newEnd); err != nil {
 			return fmt.Errorf("vhdx: grow file for diff partial block %d: %w", blkIdx, err)
 		}
@@ -380,6 +429,9 @@ func (d *Device) writePartialSectorsLocked(slice []byte, curOff, blkIdx, inBlk u
 		}
 	}
 
+	if d.diffOrderHook != nil {
+		d.diffOrderHook("payload_write")
+	}
 	if _, err := d.file.WriteAt(slice, physBlkOff+int64(inBlk)); err != nil {
 		return err
 	}
@@ -410,6 +462,9 @@ func (d *Device) writePartialSectorsLocked(slice []byte, curOff, blkIdx, inBlk u
 	// Barrier-sync payload BEFORE publishing any new sector bitmap bit or BAT entry so a crash
 	// never exposes uninitialized payload bytes with bit=1 ([MS-VHDX] §4.2).
 	if needBitmapSync {
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("payload_sync")
+		}
 		if err := d.file.Sync(); err != nil {
 			return fmt.Errorf("vhdx: sync differencing payload before bitmap/BAT update: %w", err)
 		}
@@ -462,17 +517,26 @@ func (d *Device) writePartialSectorsLocked(slice []byte, curOff, blkIdx, inBlk u
 	}
 
 	if needBitmapSync {
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("bitmap_write")
+		}
 		if _, err := d.file.WriteAt(staged[firstByte-pageStart:lastByte-pageStart+1], sbOff+int64(firstByte)); err != nil {
 			return fmt.Errorf("vhdx: update sector bitmap at 0x%x: %w", sbOff+int64(firstByte), err)
 		}
 		copy(bm[pageStart:pageEnd], staged)
 		if brandNewBlock {
+			if d.diffOrderHook != nil {
+				d.diffOrderHook("bitmap_sync")
+			}
 			if err := d.file.Sync(); err != nil {
 				return fmt.Errorf("vhdx: sync sector bitmap before BAT update: %w", err)
 			}
 		}
 	}
 	if brandNewBlock {
+		if d.diffOrderHook != nil {
+			d.diffOrderHook("payload_bat_write")
+		}
 		return d.writeBATEntryLocked(batIdx, newBATEntry)
 	}
 	return nil

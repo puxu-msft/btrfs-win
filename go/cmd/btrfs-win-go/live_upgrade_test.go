@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,3 +179,87 @@ func TestProbeControlPipeOwnerAfterHandoffError(t *testing.T) {
 		}
 	})
 }
+
+func TestUpgradeOverridesHandshakeValidatesAckAndPostSbSync(t *testing.T) {
+	// 1. Verify resolveExpectedUpgradePostSbSync covers explicit override, inherited status, and default "always".
+	ovOnFlush := "on-flush"
+	ovAlways := "ALWAYS"
+	if got := resolveExpectedUpgradePostSbSync(&winfsp.LiveUpgradeHandoffRequest{OverridePostSbSync: &ovOnFlush}, &winfsp.LiveUpgradeStatusResponse{PostSbSync: "always"}); got != "on-flush" {
+		t.Fatalf("explicit override: got %q want on-flush", got)
+	}
+	if got := resolveExpectedUpgradePostSbSync(&winfsp.LiveUpgradeHandoffRequest{OverridePostSbSync: &ovAlways}, &winfsp.LiveUpgradeStatusResponse{PostSbSync: "on-flush"}); got != "always" {
+		t.Fatalf("explicit uppercase override: got %q want always", got)
+	}
+	if got := resolveExpectedUpgradePostSbSync(&winfsp.LiveUpgradeHandoffRequest{}, &winfsp.LiveUpgradeStatusResponse{PostSbSync: "always"}); got != "always" {
+		t.Fatalf("inherited always: got %q want always", got)
+	}
+	if got := resolveExpectedUpgradePostSbSync(&winfsp.LiveUpgradeHandoffRequest{}, &winfsp.LiveUpgradeStatusResponse{}); got != "always" {
+		t.Fatalf("default fallback: got %q want always", got)
+	}
+
+	// 2. Verify sendAndValidateStandbyOverrides over real duplex pipes for all ACK/failure cases
+	//    AND verify wire payload always carries resolved overridePostSbSync even when req had nil (inherited).
+	runCase := func(name string, serverReply string, closeWithoutReply bool, passNilOverride bool, expected string, wantErrSubstr string) {
+		t.Run(name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
+
+			wireErrCh := make(chan error, 1)
+			go func() {
+				defer c2.Close()
+				msg, ok, err := winfsp.ReadControlFrame(c2)
+				if err != nil || !ok || !strings.HasPrefix(msg, "OVERRIDES\t") {
+					wireErrCh <- fmt.Errorf("missing OVERRIDES prefix: %q (%v)", msg, err)
+					return
+				}
+				parsedReq, uerr := winfsp.UnmarshalHandoffRequest([]byte(msg[len("OVERRIDES\t"):]))
+				if uerr != nil {
+					wireErrCh <- uerr
+					return
+				}
+				if parsedReq.OverridePostSbSync == nil || *parsedReq.OverridePostSbSync != expected {
+					wireErrCh <- fmt.Errorf("wire OVERRIDES did not send resolved overridePostSbSync=%q: got %+v", expected, parsedReq.OverridePostSbSync)
+					return
+				}
+				wireErrCh <- nil
+				if closeWithoutReply {
+					return
+				}
+				_ = winfsp.WriteControlFrame(c2, serverReply)
+			}()
+
+			req := &winfsp.LiveUpgradeHandoffRequest{TargetPid: 4242}
+			if !passNilOverride && expected != "" {
+				v := expected
+				req.OverridePostSbSync = &v
+			}
+			err := sendAndValidateStandbyOverrides(c1, req, expected)
+			if werr := <-wireErrCh; werr != nil {
+				t.Fatalf("wire verification failed: %v", werr)
+			}
+			if wantErrSubstr == "" {
+				if err != nil {
+					t.Fatalf("expected success, got error: %v", err)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), wantErrSubstr) {
+					t.Fatalf("expected error containing %q, got %v", wantErrSubstr, err)
+				}
+			}
+		})
+	}
+
+	runCase("confirm_explicit_always", "OK\tpost_sb_sync=always", false, false, "always", "")
+	runCase("confirm_inherited_always", "OK\tpost_sb_sync=always", false, true, "always", "")
+	runCase("confirm_explicit_on_flush", "OK\tpost_sb_sync=on-flush", false, false, "on-flush", "")
+	runCase("confirm_inherited_on_flush", "OK\tpost_sb_sync=on-flush", false, true, "on-flush", "")
+	runCase("reject_err_reply", "ERR\tinvalid override", false, false, "always", "rejected OVERRIDES")
+	runCase("reject_eof", "", true, false, "always", "read OVERRIDES ACK failed")
+	runCase("reject_bare_ok", "OK", false, true, "always", `did not match required "OK\tpost_sb_sync=always"`)
+	runCase("reject_legacy_capability_token", "OK\tPOST_SB_SYNC", false, true, "always", `did not match required "OK\tpost_sb_sync=always"`)
+	runCase("reject_inherit_ack", "OK\tpost_sb_sync=inherit", false, true, "always", `did not match required "OK\tpost_sb_sync=always"`)
+	runCase("reject_mismatched_policy", "OK\tpost_sb_sync=on-flush", false, false, "always", `did not match required "OK\tpost_sb_sync=always"`)
+	runCase("reject_extra_trailing_tokens", "OK\tpost_sb_sync=always\textra=1", false, false, "always", `did not match required "OK\tpost_sb_sync=always"`)
+}
+

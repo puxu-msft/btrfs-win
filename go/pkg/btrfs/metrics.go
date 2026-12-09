@@ -92,10 +92,11 @@ type Metrics struct {
 	BtreeDelayedRefsTotal atomic.Int64
 	BtreeCsumItemsTotal   atomic.Int64
 
-	TreeWriteNs atomic.Int64
-	PreSbSyncNs atomic.Int64
-	SbWriteNs   atomic.Int64
-	PostSbSyncNs atomic.Int64
+	TreeWriteNs       atomic.Int64
+	PreSbSyncNs       atomic.Int64
+	SbWriteNs         atomic.Int64
+	PostSbSyncNs      atomic.Int64
+	PostSbSyncSkipped atomic.Int64
 
 	// Latency histograms (zero-allocation fixed buckets + CAS max)
 	CommitTotalLatency blockdev.LatencyHistogram
@@ -269,6 +270,7 @@ func SerializeMetricsSnapshotJSON(
 
 	configObj := map[string]any{
 		"profile":                  TuningProfileName(opts.Profile),
+		"post_sb_sync":             PostSbSyncModeName(opts.PostSbSync),
 		"compression":              CompressionName(opts.Compression),
 		"csum":                     CsumTypeName(sb.CsumType),
 		"dirty_mb":                 round2(float64(opts.DirtyFlushThresholdBytes) / (1024 * 1024)),
@@ -382,6 +384,8 @@ func SerializeMetricsSnapshotJSON(
 		},
 	}
 
+	lastWrittenSbGen, lastSyncedSbGen, pendingPinBytes := fs.SbSyncStats()
+
 	root["commit"] = map[string]any{
 		"list_extents_us":            m.ListExtentsNs.Load() / 1000,
 		"list_extents_calls":         m.ListExtentsCalls.Load(),
@@ -407,6 +411,10 @@ func SerializeMetricsSnapshotJSON(
 		"pre_sb_sync_us":             m.PreSbSyncNs.Load() / 1000,
 		"sb_write_us":                m.SbWriteNs.Load() / 1000,
 		"post_sb_sync_us":            m.PostSbSyncNs.Load() / 1000,
+		"post_sb_sync_skipped":       m.PostSbSyncSkipped.Load(),
+		"last_written_sb_gen":        lastWrittenSbGen,
+		"last_synced_sb_gen":         lastSyncedSbGen,
+		"pending_pin_bytes":          pendingPinBytes,
 		"commit_total_latency":       m.CommitTotalLatency.Snapshot(),
 		"pre_sb_sync_latency":        m.PreSbSyncLatency.Snapshot(),
 	}
@@ -415,6 +423,7 @@ func SerializeMetricsSnapshotJSON(
 	if ds == nil {
 		ds = fs.DeviceSet()
 	}
+	effectiveVhdxLog := false
 	if ds != nil {
 		var (
 			vWriteCalls, vWriteBytes, vReadCalls, vReadBytes int64
@@ -433,6 +442,9 @@ func SerializeMetricsSnapshotJSON(
 				continue
 			}
 			vhdxCount++
+			if vm.EffectiveWriteLog.Load() {
+				effectiveVhdxLog = true
+			}
 			vWriteCalls += vm.WriteCalls.Load()
 			vWriteBytes += vm.WriteBytes.Load()
 			vReadCalls += vm.ReadCalls.Load()
@@ -451,6 +463,7 @@ func SerializeMetricsSnapshotJSON(
 		if vhdxCount > 0 {
 			root["vhdx"] = map[string]any{
 				"devices":               vhdxCount,
+				"effective_vhdx_log":    effectiveVhdxLog,
 				"write_calls":           vWriteCalls,
 				"write_bytes":           vWriteBytes,
 				"read_calls":            vReadCalls,
@@ -468,6 +481,7 @@ func SerializeMetricsSnapshotJSON(
 			}
 		}
 	}
+	configObj["effective_vhdx_log"] = effectiveVhdxLog
 
 	hits, misses, evictions := fs.NodeCacheStats()
 	root["node_cache"] = map[string]any{

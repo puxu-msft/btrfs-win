@@ -119,6 +119,7 @@ func TestLiveUpgradeTypesFramingAndPipeRoundTrip(t *testing.T) {
 			MountPoint:    "U:",
 			EnableStreams: true,
 			Profile:       "ssd",
+			PostSbSync:    "always",
 		},
 		RequestDetailedTiming: true,
 	}
@@ -147,9 +148,20 @@ func TestLiveUpgradeTypesFramingAndPipeRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(decoded.Handles) != len(handles) || decoded.MountHandle != 0x201 ||
-		decoded.Handles[3].IsOrphaned != true || decoded.Handles[0].GrantedAccess != 0x0012019F {
-		t.Fatalf("decoded payload mismatch: handles=%d mountHandle=0x%x granted=0x%x",
-			len(decoded.Handles), decoded.MountHandle, decoded.Handles[0].GrantedAccess)
+		decoded.Handles[3].IsOrphaned != true || decoded.Handles[0].GrantedAccess != 0x0012019F ||
+		decoded.Config.EffectivePostSbSync() != btrfs.PostSbSyncAlways {
+		t.Fatalf("decoded payload mismatch: handles=%d mountHandle=0x%x granted=0x%x postSbSync=%q",
+			len(decoded.Handles), decoded.MountHandle, decoded.Handles[0].GrantedAccess, decoded.Config.PostSbSync)
+	}
+	// Verify ApplyOverrides propagates OverridePostSbSync and legacy empty string defaults to always.
+	overrideMode := "on-flush"
+	overridden := decoded.Config.ApplyOverrides(&LiveUpgradeHandoffRequest{OverridePostSbSync: &overrideMode}, "U:")
+	if overridden.EffectivePostSbSync() != btrfs.PostSbSyncOnFlush || overridden.BuildFSOptions(nil).PostSbSync != btrfs.PostSbSyncOnFlush {
+		t.Fatalf("OverridePostSbSync failed: cfg=%+v", overridden)
+	}
+	legacy := LiveUpgradeMountConfig{}
+	if legacy.EffectivePostSbSync() != btrfs.PostSbSyncAlways {
+		t.Fatalf("legacy empty PostSbSync did not default to always: %v", legacy.EffectivePostSbSync())
 	}
 
 	// Windows-only: verify real NamedPipe round-trip.

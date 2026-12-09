@@ -199,6 +199,12 @@ func (t *tx) beginOp() {
 }
 
 func (t *tx) commitOp() {
+	if u := t.opUndo; u != nil && len(u.droppedDirtyFiles) > 0 {
+		// Dropped dirtyFiles are no longer rollback-reachable and already detached from dirtyFiles.
+		for _, df := range u.droppedDirtyFiles {
+			df.release()
+		}
+	}
 	t.opUndo = nil
 }
 
@@ -284,8 +290,10 @@ func (t *tx) rollbackOp() {
 	t.uuidTreeDirty = u.uuidTreeDirty
 	t.quotaDeltas = u.quotaDeltas
 	t.fs.wbMu.Lock()
-	for k, df := range u.droppedDirtyFiles {
-		t.fs.dirtyFiles[k] = df
+	if t.fs.dirtyFiles != nil {
+		for k, df := range u.droppedDirtyFiles {
+			t.fs.dirtyFiles[k] = df
+		}
 	}
 	t.fs.totalDirtyBytes = u.prevTotalDirty
 	t.fs.dirtyAtomic.Store(int64(u.prevTotalDirty))
@@ -455,6 +463,25 @@ func (t *tx) openTree(owner uint64, allowROSubvol bool) (*cowTree, error) {
 	return ct, nil
 }
 
+func (t *tx) reclaimPinnedAwaitingOnNoSpaceLocked() bool {
+	if t.alloc == nil || !t.alloc.hasPinnedAwaitingSync() {
+		return false
+	}
+	targetGen := t.fs.lastWrittenSbGen
+	if targetGen == 0 {
+		return false
+	}
+	postT0 := time.Now()
+	if err := t.fs.devices.SyncAll(); err != nil {
+		return false
+	}
+	if t.fs.metrics != nil {
+		t.fs.metrics.PostSbSyncNs.Add(time.Since(postT0).Nanoseconds())
+	}
+	t.fs.onSuperblocksSyncedUpToLocked(targetGen)
+	return true
+}
+
 func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 	nodeSize := uint64(t.fs.sb.NodeSize)
 	reqType := BlockGroupMetadata
@@ -474,14 +501,21 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 			}
 			if cerr == nil {
 				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
-			} else {
-				err = cerr
+			} else if !errors.Is(cerr, ErrNoSpace) {
+				return 0, cerr
+			}
+			if err != nil && errors.Is(err, ErrNoSpace) && t.reclaimPinnedAwaitingOnNoSpaceLocked() {
+				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
 			}
 		} else if reqType == BlockGroupSystem {
-			if cerr := t.allocateNewChunk(BlockGroupSystem); cerr == nil {
+			cerr := t.allocateNewChunk(BlockGroupSystem)
+			if cerr == nil {
 				addr, err = t.alloc.allocRangeWithProfile(reqType, false, 0, nodeSize, nodeSize)
-			} else {
-				err = cerr
+			} else if !errors.Is(cerr, ErrNoSpace) {
+				return 0, cerr
+			}
+			if err != nil && errors.Is(err, ErrNoSpace) && t.reclaimPinnedAwaitingOnNoSpaceLocked() {
+				addr, err = t.alloc.allocRangeWithProfile(reqType, false, 0, nodeSize, nodeSize)
 			}
 		}
 	}
@@ -573,8 +607,13 @@ func (t *tx) allocDataRange(length uint64) (uint64, error) {
 		}
 		if cerr == nil {
 			addr, err = t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
-		} else {
-			err = cerr
+		} else if !errors.Is(cerr, ErrNoSpace) {
+			return 0, cerr
+		}
+		// Reclaim deferred post_sb_sync pins if either chunk allocation hit ENOSPC OR the newly
+		// allocated chunk was smaller than the requested contiguous extent length.
+		if err != nil && errors.Is(err, ErrNoSpace) && t.reclaimPinnedAwaitingOnNoSpaceLocked() {
+			addr, err = t.alloc.allocRangeWithProfile(BlockGroupData, t.hasOverrideDataProfile, t.overrideDataProfile, length, sectorSize)
 		}
 	}
 	return addr, err
@@ -1314,6 +1353,8 @@ type preparedCommitPlan struct {
 	preSbSyncNs      int64
 	sbWriteNs        int64
 	postSbSyncNs     int64
+	preSbSynced      bool // true once mandatory pre_sb_sync completed (guarantees all superblocks < gen are durable)
+	postSbSynced     bool // true once post_sb_sync completed (guarantees superblocks <= gen are durable)
 }
 
 func (fs *FS) capturePreCommitStateLocked() *preCommitFSState {
@@ -1366,17 +1407,22 @@ func (fs *FS) restorePreCommitStateLocked(st *preCommitFSState) {
 	fs.qgroupLimits = st.qgroupLimits
 }
 
-// commit executes the complete COW commit pipeline synchronously while caller holds fs.mu.Lock().
+// commit executes the complete COW commit pipeline synchronously while caller holds fs.mu.Lock()
+// with post-superblock sync enabled.
 func (t *tx) commit() error {
+	return t.commitWithSync(true)
+}
+
+func (t *tx) commitWithSync(syncToDisk bool) error {
 	plan, err := t.commitPhase1PrepareInMemory()
 	if err != nil || plan == nil {
 		return err
 	}
-	if err := t.commitPhase2PersistToDisk(plan); err != nil {
+	if err := t.commitPhase2PersistToDisk(plan, syncToDisk); err != nil {
 		return err
 	}
 	t.publishProvisionalStateLocked(plan)
-	t.commitPhase3FinalizeInMemory(plan, true)
+	t.commitPhase3FinalizeInMemory(plan, true, syncToDisk)
 	return nil
 }
 
@@ -1952,8 +1998,9 @@ func (t *tx) publishProvisionalStateLocked(plan *preparedCommitPlan) {
 }
 
 // commitPhase2PersistToDisk executes ALL disk I/O and barriers (data writes, coalesced tree writes,
-// pre-SB SyncAll, superblock mirror writes, and post-SB SyncAll) completely OUTSIDE fs.mu.
-func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan) error {
+// mandatory pre-SB SyncAll, superblock mirror writes, and optional post-SB SyncAll when syncToDisk is true)
+// completely OUTSIDE fs.mu.
+func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool) error {
 	// 1. Write all new file data blocks to disk (coalesced up to 8 MiB per run).
 	if err := t.flushPendingDataIO(); err != nil {
 		return err
@@ -2007,11 +2054,13 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan) error {
 		t.fs.metrics.TreeWriteNs.Add(plan.treeWriteNs)
 	}
 
-	// 3. Barrier sync all member devices before updating superblocks (true COW crash-consistency ordering).
+	// 3. Mandatory COW barrier sync across all member devices BEFORE writing superblocks.
+	// Also guarantees any previously written unsynced superblocks (< t.gen) are now durable on disk.
 	preSbT0 := time.Now()
 	if err := t.fs.devices.SyncAll(); err != nil {
 		return fmt.Errorf("btrfs: sync data/metadata before superblock write: %w", err)
 	}
+	plan.preSbSynced = true
 	plan.preSbSyncNs = time.Since(preSbT0).Nanoseconds()
 	if t.fs.metrics != nil {
 		t.fs.metrics.PreSbSyncNs.Add(plan.preSbSyncNs)
@@ -2042,22 +2091,26 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan) error {
 		t.fs.metrics.SbWriteNs.Add(plan.sbWriteNs)
 	}
 
-	// 5. Final barrier sync across all member devices.
-	postSbT0 := time.Now()
-	if err := t.fs.devices.SyncAll(); err != nil {
-		return fmt.Errorf("btrfs: sync superblocks: %w", err)
-	}
-	plan.postSbSyncNs = time.Since(postSbT0).Nanoseconds()
-	if t.fs.metrics != nil {
-		t.fs.metrics.PostSbSyncNs.Add(plan.postSbSyncNs)
+	// 5. Optional post-superblock barrier sync (always executed on Flush/Unmount/Handoff/SyncMode/post-sb-sync=always;
+	// skipped on intermediate commits in on-flush mode while freed blocks stay pinned in pinnedAwaitingSync).
+	if syncToDisk {
+		postSbT0 := time.Now()
+		if err := t.fs.devices.SyncAll(); err != nil {
+			return fmt.Errorf("btrfs: sync superblocks: %w", err)
+		}
+		plan.postSbSynced = true
+		plan.postSbSyncNs = time.Since(postSbT0).Nanoseconds()
+		if t.fs.metrics != nil {
+			t.fs.metrics.PostSbSyncNs.Add(plan.postSbSyncNs)
+		}
 	}
 	t.sbPublishAmbiguous = false
 	return nil
 }
 
-// commitPhase3FinalizeInMemory completes cache warming, unpins freed extents, updates per-member
-// superblock metadata, and records final commit latency under short fs.mu.Lock().
-func (t *tx) commitPhase3FinalizeInMemory(plan *preparedCommitPlan, fullUnpin bool) {
+// commitPhase3FinalizeInMemory completes cache warming, manages crash-safe pinned space & deferred
+// discards based on whether post_sb_sync ran, updates per-member superblocks, and records latency.
+func (t *tx) commitPhase3FinalizeInMemory(plan *preparedCommitPlan, fullUnpin bool, syncToDisk bool) {
 	for _, ms := range plan.memberSnaps {
 		cp := plan.newSB
 		cp.DevItem = ms.devItem
@@ -2070,15 +2123,67 @@ func (t *tx) commitPhase3FinalizeInMemory(plan *preparedCommitPlan, fullUnpin bo
 	for bytenr, node := range t.dirtyNodes {
 		t.fs.nodeCache.Put(bytenr, node)
 	}
-	if fullUnpin {
-		t.alloc.unpinAll()
-	} else {
-		t.alloc.clearInFlightPinned()
+	if t.gen > t.fs.lastWrittenSbGen {
+		t.fs.lastWrittenSbGen = t.gen
 	}
 
-	// Online discard/TRIM of newly freed data extents (only AFTER superblocks are safely synced!).
-	if t.fs.discardOnCommit && len(t.freedDataExtents) > 0 {
-		t.fs.discardLogicalIntervalsLocked(t.freedDataExtents)
+	if syncToDisk && plan.postSbSynced {
+		// Superblock for t.gen (and all earlier gens) is durably synced on disk.
+		if t.gen > t.fs.lastSyncedSbGen {
+			t.fs.lastSyncedSbGen = t.gen
+		}
+		if fullUnpin {
+			t.alloc.unpinSyncedUpTo(t.gen)
+		} else {
+			t.alloc.releaseSyncedPinsUpTo(t.gen)
+		}
+		if t.fs.lastUnsyncedGen <= t.gen {
+			t.fs.needsDiskSync.Store(false)
+		}
+		// Issue any previously deferred discards <= t.gen plus current tx's freed extents.
+		t.fs.flushDeferredDiscardsUpToLocked(t.gen)
+		if t.fs.discardOnCommit && len(t.freedDataExtents) > 0 {
+			t.fs.discardLogicalIntervalsLocked(t.freedDataExtents)
+		}
+	} else {
+		// pre_sb_sync ran (so superblocks < t.gen are durable), while t.gen's superblock is not yet post-synced!
+		// Keep t.gen's freed blocks in pinnedAwaitingSync and defer t.gen's discards until a later SyncAll().
+		if t.fs.metrics != nil {
+			t.fs.metrics.PostSbSyncSkipped.Add(1)
+		}
+		if fullUnpin {
+			t.alloc.promotePinnedToInFlight(t.gen)
+		}
+		t.alloc.deferInFlightPinnedToAwaitingSync(t.gen)
+		if t.gen > 0 {
+			if t.gen-1 > t.fs.lastSyncedSbGen {
+				t.fs.lastSyncedSbGen = t.gen - 1
+			}
+			// Earlier gens < t.gen were made durable by t.gen's pre_sb_sync; flush their deferred discards & saved pins.
+			t.fs.flushDeferredDiscardsUpToLocked(t.gen - 1)
+			if len(t.fs.savedPinnedAwaiting) > 0 {
+				kept := t.fs.savedPinnedAwaiting[:0]
+				for _, e := range t.fs.savedPinnedAwaiting {
+					if e.freeGen >= t.gen {
+						kept = append(kept, e)
+					}
+				}
+				if len(kept) == 0 {
+					t.fs.savedPinnedAwaiting = nil
+				} else {
+					t.fs.savedPinnedAwaiting = kept
+				}
+			}
+		}
+		if t.fs.discardOnCommit && len(t.freedDataExtents) > 0 {
+			copied := append([]interval(nil), t.freedDataExtents...)
+			t.fs.deferredDiscards = append(t.fs.deferredDiscards, deferredDiscardBatch{
+				freeGen:   t.gen,
+				intervals: copied,
+			})
+		}
+		t.fs.lastUnsyncedGen = t.gen
+		t.fs.needsDiskSync.Store(true)
 	}
 
 	totalCommitNs := time.Since(plan.commitT0).Nanoseconds()

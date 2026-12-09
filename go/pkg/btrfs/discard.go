@@ -52,6 +52,20 @@ func safeSubtractProtected(ivs []interval, devSize uint64, align uint64) []inter
 //   2. Free (unallocated & unpinned) regions inside every allocated block group.
 // Protected regions [0, 1 MiB) and all superblock locations are strictly excluded.
 func (fs *FS) Discard() (DiscardReport, error) {
+	if fs.readOnly {
+		return DiscardReport{}, ErrReadOnlyFS
+	}
+	// Hold commitMu across Discard (strict commitMu -> fs.mu order) so no background
+	// writeback batch can interleave or overtake between flush and free-space trimming.
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
+	if err := fs.getStickyWriteError(); err != nil {
+		return DiscardReport{}, err
+	}
+	if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
+		return DiscardReport{}, err
+	}
+
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
@@ -59,9 +73,16 @@ func (fs *FS) Discard() (DiscardReport, error) {
 		return DiscardReport{}, ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return DiscardReport{}, err
 		}
+	}
+	if fs.needsDiskSync.Load() {
+		if err := fs.devices.SyncAll(); err != nil {
+			fs.recordStickyWriteError(err)
+			return DiscardReport{}, err
+		}
+		fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
 	}
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
@@ -152,28 +173,68 @@ func (fs *FS) Discard() (DiscardReport, error) {
 	return rep, nil
 }
 
+// subtractIntervals removes all intervals in sub (sorted, non-overlapping) from ivs.
+func subtractIntervals(ivs []interval, sub []interval) []interval {
+	if len(ivs) == 0 || len(sub) == 0 {
+		return ivs
+	}
+	cur := ivs
+	for _, s := range sub {
+		if len(cur) == 0 {
+			break
+		}
+		// Quick reject when s is strictly outside [cur[0].start, cur[last].end).
+		if s.end <= cur[0].start || s.start >= cur[len(cur)-1].end {
+			continue
+		}
+		cur, _ = removeInterval(cur, s)
+	}
+	return cur
+}
+
 // discardLogicalIntervalsLocked issues online discard for specific logical data ranges
 // that were just freed and committed (used when mount -discard is enabled).
+// Every candidate interval is intersected against live allocator state so ranges that
+// were reallocated (e.g. same-tx or cross-tx reuse) or remain pinned are NEVER discarded.
 func (fs *FS) discardLogicalIntervalsLocked(ivs []interval) {
+	if fs.alloc == nil || len(ivs) == 0 {
+		return
+	}
 	candidatesByDev := make(map[uint64][]interval, fs.devices.Count())
 	for _, iv := range ivs {
 		if iv.end <= iv.start {
 			continue
 		}
-		segs, err := fs.chunks.MapSegments(iv.start, iv.end-iv.start)
-		if err != nil {
+		bg := fs.alloc.findBG(iv.start)
+		if bg == nil {
 			continue
 		}
-		for _, seg := range segs {
-			for _, tgt := range seg.Targets {
-				if tgt.Offset < 0 {
-					continue
+		bgEnd := bg.item.Start + bg.item.Length
+		clamped := interval{start: max(iv.start, bg.item.Start), end: min(iv.end, bgEnd)}
+		if clamped.end <= clamped.start {
+			continue
+		}
+		freeSub := []interval{clamped}
+		freeSub = subtractIntervals(freeSub, bg.allocated)
+		freeSub = subtractIntervals(freeSub, bg.pinned)
+		freeSub = subtractIntervals(freeSub, bg.pinnedInFlight)
+		freeSub = subtractIntervals(freeSub, bg.pinnedAwaitingFlat)
+		for _, fiv := range freeSub {
+			segs, err := fs.chunks.MapSegments(fiv.start, fiv.end-fiv.start)
+			if err != nil {
+				continue
+			}
+			for _, seg := range segs {
+				for _, tgt := range seg.Targets {
+					if tgt.Offset < 0 {
+						continue
+					}
+					pStart := uint64(tgt.Offset)
+					candidatesByDev[tgt.DevID] = insertInterval(candidatesByDev[tgt.DevID], interval{
+						start: pStart,
+						end:   pStart + seg.Length,
+					})
 				}
-				pStart := uint64(tgt.Offset)
-				candidatesByDev[tgt.DevID] = insertInterval(candidatesByDev[tgt.DevID], interval{
-					start: pStart,
-					end:   pStart + seg.Length,
-				})
 			}
 		}
 	}

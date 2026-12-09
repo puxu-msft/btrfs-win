@@ -82,13 +82,27 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 		return CheckReport{}, ErrReadOnlyFS
 	}
 	if !fs.readOnly {
-		if err := fs.Sync(); err != nil {
+		// Hold commitMu across Check/repair (strict commitMu -> fs.mu order) so no background
+		// decoupled commit can publish provisional roots between the initial flush and fs.mu.Lock().
+		fs.commitMu.Lock()
+		defer fs.commitMu.Unlock()
+		if err := fs.getStickyWriteError(); err != nil {
+			return CheckReport{}, err
+		}
+		if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
 			return CheckReport{}, err
 		}
 	}
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+	if !fs.readOnly && fs.needsDiskSync.Load() {
+		if err := fs.devices.SyncAll(); err != nil {
+			fs.recordStickyWriteError(err)
+			return CheckReport{}, err
+		}
+		fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+	}
 
 	prevSuppress := fs.suppressSelfHeal
 	fs.suppressSelfHeal = true
@@ -1201,8 +1215,8 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	// Apply collected safe metadata repairs in a single atomic COW transaction
 	// =========================================================================
 	if opts.Repair && (len(devBytesUsedFix) > 0 || len(dirtyBGs) > 0 || needSBBytesUsedFix || len(inodeFixes) > 0) {
-		// Reload allocator fresh from healed disk state so bg.item.Used reflects exact EXTENT_TREE sum.
-		fs.alloc = nil
+		// Reload allocator fresh from healed disk state while preserving any unsynced pin protection.
+		fs.invalidateAllocatorPreservingPinsLocked()
 		t, terr := fs.ensureActiveTxLocked()
 		if terr != nil {
 			return rep, fmt.Errorf("btrfs check -repair: begin tx: %w", terr)
@@ -1271,7 +1285,7 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 			}
 		}
 
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return rep, fmt.Errorf("btrfs check -repair: commit metadata fixes: %w", err)
 		}
 		fs.dirLowerClear()
