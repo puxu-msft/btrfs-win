@@ -337,6 +337,8 @@ public sealed unsafe partial class VhdxBlockDevice
         try
         {
             var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
+            if (_pendingBatIndices.Count > 0)
+                FlushPendingBatLocked(handle);
             long oldLen = RandomAccess.GetLength(handle);
             if (_leaveAllocated)
                 return new VhdxCompactReport(oldLen, oldLen, 0, 0, 0);

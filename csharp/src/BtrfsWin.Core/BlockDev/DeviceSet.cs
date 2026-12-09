@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using BtrfsWin.Core.Btrfs;
 
@@ -36,6 +37,7 @@ public sealed class DeviceSet : IDisposable
     public bool ReadOnly { get; }
     public Superblock AuthoritativeSuperblock { get; }
     public ulong TotalSize { get; }
+    public long OpenDurationTicks { get; internal set; }
 
     private DeviceSet(MemberDevice[] members, Superblock bestSb, bool ownsDevices)
     {
@@ -134,7 +136,8 @@ public sealed class DeviceSet : IDisposable
         if (paths.Count == 0)
             throw new ArgumentException("btrfs: at least one device path is required", nameof(paths));
 
-        var opened = new List<(IBlockDevice Dev, string Path)>(paths.Count);
+        long openT0 = Stopwatch.GetTimestamp();
+        var opened = new List<(IBlockDevice Dev, string Path, Superblock? Sb)>(paths.Count);
         var openedFullPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
@@ -144,19 +147,36 @@ public sealed class DeviceSet : IDisposable
                 string key = BlockDeviceFactory.IsRawDevicePath(rawPath) ? rawPath : Path.GetFullPath(rawPath);
                 if (!openedFullPaths.Add(key))
                     continue;
-                opened.Add((BlockDeviceFactory.Open(rawPath, readOnly, vhdxOptions, part), rawPath));
+                opened.Add((BlockDeviceFactory.Open(rawPath, readOnly, vhdxOptions, part), rawPath, null));
             }
 
-            // Determine target FSID and expected NumDevices from first device.
+            // Determine target FSID and expected NumDevices from first device (reuse pre-read superblock below!).
             var firstSb = BtrfsFileSystem.ReadBestSuperblock(opened[0].Dev);
+            opened[0] = (opened[0].Dev, opened[0].Path, firstSb);
+
+            // Fast path for single-device volumes: skip redundant superblock re-read.
+            if (opened.Count == 1 && firstSb.NumDevices == 1)
+            {
+                var member = new MemberDevice(firstSb.DevItem.DevId, opened[0].Dev, opened[0].Path, firstSb);
+                return new DeviceSet([member], firstSb, ownsDevices: true)
+                {
+                    OpenDurationTicks = Stopwatch.GetTimestamp() - openT0,
+                };
+            }
 
             // Optional directory scan to auto-discover missing sibling member images sharing the same FSID.
             if (!string.IsNullOrWhiteSpace(scanDir) && (ulong)opened.Count < firstSb.NumDevices && Directory.Exists(scanDir))
             {
-                var knownIds = new HashSet<ulong>();
-                foreach (var (d, _) in opened)
+                var knownIds = new HashSet<ulong> { firstSb.DevItem.DevId };
+                for (int i = 1; i < opened.Count; i++)
                 {
-                    try { knownIds.Add(BtrfsFileSystem.ReadBestSuperblock(d).DevItem.DevId); } catch { }
+                    try
+                    {
+                        var sbI = BtrfsFileSystem.ReadBestSuperblock(opened[i].Dev);
+                        opened[i] = (opened[i].Dev, opened[i].Path, sbI);
+                        knownIds.Add(sbI.DevItem.DevId);
+                    }
+                    catch { }
                 }
 
                 foreach (string candidate in Directory.EnumerateFiles(scanDir))
@@ -178,7 +198,7 @@ public sealed class DeviceSet : IDisposable
                         if (candSb.Fsid.AsSpan().SequenceEqual(firstSb.Fsid) && knownIds.Add(candSb.DevItem.DevId))
                         {
                             openedFullPaths.Add(full);
-                            opened.Add((probe, full));
+                            opened.Add((probe, full, candSb));
                             probe = null;
                         }
                     }
@@ -193,18 +213,46 @@ public sealed class DeviceSet : IDisposable
                 }
             }
 
-            var devs = new List<IBlockDevice>(opened.Count);
-            var devPaths = new List<string>(opened.Count);
-            foreach (var (d, p) in opened)
+            var members = new List<MemberDevice>(opened.Count);
+            byte[] expectedFsid = firstSb.Fsid;
+            Superblock bestSb = firstSb;
+            var seenDevIds = new HashSet<ulong>();
+
+            foreach (var (d, p, cachedSb) in opened)
             {
-                devs.Add(d);
-                devPaths.Add(p);
+                var sb = cachedSb ?? BtrfsFileSystem.ReadBestSuperblock(d);
+                if (!sb.Fsid.AsSpan().SequenceEqual(expectedFsid))
+                {
+                    throw new BtrfsException(
+                        BtrfsErrorKind.CorruptData,
+                        $"btrfs: device '{p}' has mismatched FSID {BtrfsFormatting.FormatUuid(sb.Fsid)} (expected {BtrfsFormatting.FormatUuid(expectedFsid)})");
+                }
+                ulong devId = sb.DevItem.DevId;
+                if (!seenDevIds.Add(devId))
+                    continue;
+                members.Add(new MemberDevice(devId, d, p, sb));
+                if (sb.Generation > bestSb.Generation ||
+                    (sb.Generation == bestSb.Generation && devId < bestSb.DevItem.DevId))
+                {
+                    bestSb = sb;
+                }
             }
-            return FromDevices(devs, devPaths, ownsDevices: true);
+
+            if ((ulong)members.Count != bestSb.NumDevices)
+            {
+                throw new BtrfsException(
+                    BtrfsErrorKind.CorruptData,
+                    $"btrfs: incomplete multi-device volume {BtrfsFormatting.FormatUuid(bestSb.Fsid)}: found {members.Count} of {bestSb.NumDevices} devices");
+            }
+
+            return new DeviceSet(members.ToArray(), bestSb, ownsDevices: true)
+            {
+                OpenDurationTicks = Stopwatch.GetTimestamp() - openT0,
+            };
         }
         catch
         {
-            foreach (var (d, _) in opened)
+            foreach (var (d, _, _) in opened)
             {
                 try { d.Dispose(); } catch { }
             }

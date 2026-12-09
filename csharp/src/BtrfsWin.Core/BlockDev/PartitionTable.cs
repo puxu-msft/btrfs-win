@@ -30,6 +30,7 @@ public sealed class PartitionSliceBlockDevice : IBlockDevice
         _ownsInner = ownsInner;
     }
 
+    internal IBlockDevice Inner => _inner;
     public long BaseOffset => _baseOffset;
     public long Size => _length;
     public int SectorSize => _inner.SectorSize;

@@ -1,4 +1,6 @@
+using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using BtrfsWin.Core.Btrfs;
@@ -268,6 +270,10 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
     private readonly bool _leaveAllocated;
     private readonly bool _enableWriteLog;
     private Dictionary<ulong, byte[]>? _sectorBitmaps;
+    private readonly HashSet<ulong> _pendingBatIndices = [];
+
+    public VhdxMetrics Metrics { get; } = new();
+    internal int PendingBatCount => _pendingBatIndices.Count;
 
     private long _fileEndOff;
     private bool _fileWriteGuidRotated;
@@ -707,6 +713,8 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         }
     }
 
+    private readonly record struct BatExtentEntry(long Start, long End, long BatIdx);
+
     private static void ValidateBatExtents(
         ulong[] batEntries,
         ulong totalPayloadBlocks,
@@ -719,12 +727,15 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         List<(long Start, long End)> fixedRegions,
         string path)
     {
-        var occupied = new List<(long Start, long End)>(fixedRegions.Count + 4);
-        AddInterval(occupied, 0, VhdxMiB);
+        // O(N log N) collect -> sort -> single linear overlap scan (eliminates O(N^2) List.Insert shifts on large/fragmented VHDX).
+        var extents = new List<BatExtentEntry>(fixedRegions.Count + Math.Min(batEntries.Length, 4096) + 4)
+        {
+            new(0, VhdxMiB, -1),
+        };
         if (logEnd > logStart)
-            AddInterval(occupied, logStart, logEnd);
+            extents.Add(new(logStart, logEnd, -1));
         foreach (var r in fixedRegions)
-            AddInterval(occupied, r.Start, r.End);
+            extents.Add(new(r.Start, r.End, -1));
 
         ulong sbBlocksCount = hasParent && totalPayloadBlocks > 0
             ? (totalPayloadBlocks + chunkRatio - 1) / chunkRatio
@@ -751,7 +762,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 if (offMb == 0 || offMb > (ulong)(effectiveFileLen / VhdxMiB) - 1)
                     throw new IOException($"vhdx: sector bitmap BAT[{i}] offset 0x{offMb << 20:x} out of bounds (fileLen={effectiveFileLen})");
                 long physOff = (long)(offMb * (ulong)VhdxMiB);
-                CheckAndAddBatExtent(occupied, physOff, VhdxMiB, i, path);
+                extents.Add(new(physOff, physOff + VhdxMiB, (long)i));
             }
             else
             {
@@ -767,28 +778,30 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 if (offMb == 0 || blkMbs > (ulong)(effectiveFileLen / VhdxMiB) || offMb > (ulong)(effectiveFileLen / VhdxMiB) - blkMbs)
                     throw new IOException($"vhdx: payload BAT[{i}] extent [0x{offMb << 20:x}, +0x{blockSize:x}) exceeds file length {effectiveFileLen} in '{path}'");
                 long physOff = (long)(offMb * (ulong)VhdxMiB);
-                CheckAndAddBatExtent(occupied, physOff, (long)blockSize, i, path);
+                extents.Add(new(physOff, physOff + (long)blockSize, (long)i));
+            }
+        }
+
+        extents.Sort(static (a, b) =>
+        {
+            int c = a.Start.CompareTo(b.Start);
+            return c != 0 ? c : a.BatIdx.CompareTo(b.BatIdx);
+        });
+
+        for (int i = 1; i < extents.Count; i++)
+        {
+            var prev = extents[i - 1];
+            var cur = extents[i];
+            if (cur.Start < prev.End)
+            {
+                long culprit = cur.BatIdx >= 0 ? cur.BatIdx : prev.BatIdx;
+                var a = cur.BatIdx >= 0 ? cur : prev;
+                var b = cur.BatIdx >= 0 ? prev : cur;
+                throw new IOException(
+                    $"vhdx: BAT[{culprit}] extent [0x{a.Start:x}, 0x{a.End:x}) overlaps existing container/block extent [0x{b.Start:x}, 0x{b.End:x}) in '{path}'");
             }
         }
         _ = sbBlocksCount;
-    }
-
-    private static void CheckAndAddBatExtent(List<(long Start, long End)> occupied, long start, long length, ulong batIdx, string path)
-    {
-        long end = start + length;
-        int lo = 0, hi = occupied.Count;
-        while (lo < hi)
-        {
-            int mid = lo + ((hi - lo) >> 1);
-            if (occupied[mid].End <= start) lo = mid + 1;
-            else hi = mid;
-        }
-        if (lo < occupied.Count && occupied[lo].Start < end)
-        {
-            throw new IOException(
-                $"vhdx: BAT[{batIdx}] extent [0x{start:x}, 0x{end:x}) overlaps existing container/block extent [0x{occupied[lo].Start:x}, 0x{occupied[lo].End:x}) in '{path}'");
-        }
-        occupied.Insert(lo, (start, end));
     }
 
     private ulong PayloadBatIndex(ulong blkIdx) => blkIdx + (blkIdx / _chunkRatio);
@@ -845,9 +858,14 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         if (offset < 0 || offset + buffer.Length > _virtualSize)
             throw new ArgumentOutOfRangeException(nameof(offset), $"vhdx: read off={offset} len={buffer.Length} size={_virtualSize}");
 
+        long lockT0 = Stopwatch.GetTimestamp();
         _rwLock.EnterReadLock();
+        long lockWait = Stopwatch.GetTimestamp() - lockT0;
+        if (lockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, lockWait);
         try
         {
+            Interlocked.Increment(ref Metrics.ReadCalls);
+            Interlocked.Add(ref Metrics.ReadBytes, buffer.Length);
             var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
             int done = 0;
             while (done < buffer.Length)
@@ -966,9 +984,14 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         if (offset < 0 || offset + buffer.Length > _virtualSize)
             throw new ArgumentOutOfRangeException(nameof(offset), $"vhdx: write off={offset} len={buffer.Length} size={_virtualSize}");
 
+        long lockT0 = Stopwatch.GetTimestamp();
         _rwLock.EnterWriteLock();
+        long lockWait = Stopwatch.GetTimestamp() - lockT0;
+        if (lockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, lockWait);
         try
         {
+            Interlocked.Increment(ref Metrics.WriteCalls);
+            Interlocked.Add(ref Metrics.WriteBytes, buffer.Length);
             var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
             EnsureWriteGuidsRotatedLocked(handle, rotateDataGuid: true);
 
@@ -993,19 +1016,25 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 }
                 else if (_parent is null)
                 {
-                    // Standalone dynamic VHDX allocation path: flush newly written payload BEFORE publishing BAT!
+                    // Standalone dynamic VHDX allocation path: extend file & write payload now,
+                    // deferring BAT publication until Sync()/Dispose() so all blocks allocated in a transaction
+                    // share ONE payload FlushToDisk barrier -> ONE coalesced BAT write -> ONE BAT FlushToDisk barrier.
+                    // On crash before Sync(), on-disk BAT remains NotPresent so BAT never points to unflushed payload.
                     if (!CpuCapabilities.IsAllZero(slice))
                     {
                         long physBlkOff = _fileEndOff;
                         long newEnd = physBlkOff + (long)_blockSize;
+                        long slT0 = Stopwatch.GetTimestamp();
                         RandomAccess.SetLength(handle, newEnd);
+                        Interlocked.Add(ref Metrics.SetLengthTicks, Stopwatch.GetTimestamp() - slT0);
                         _fileEndOff = newEnd;
 
                         RandomAccess.Write(handle, slice, physBlkOff + (long)inBlk);
-                        RandomAccess.FlushToDisk(handle);
 
                         ulong newEntry = (((ulong)physBlkOff / (ulong)VhdxMiB) << 20) | BatStateFullyPresent;
-                        WriteBatEntryLocked(handle, batIdx, newEntry);
+                        _batEntries[batIdx] = newEntry;
+                        _pendingBatIndices.Add(batIdx);
+                        Interlocked.Increment(ref Metrics.BlocksAllocated);
                     }
                 }
                 else
@@ -1347,15 +1376,94 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         _logActive = false;
     }
 
+    private void FlushPendingBatLocked(SafeFileHandle handle)
+    {
+        if (_pendingBatIndices.Count == 0)
+            return;
+
+        // Barrier 1: Flush all newly allocated payload blocks and file length extension BEFORE publishing BAT.
+        long allocFlushT0 = Stopwatch.GetTimestamp();
+        RandomAccess.FlushToDisk(handle);
+        Interlocked.Add(ref Metrics.AllocFlushTicks, Stopwatch.GetTimestamp() - allocFlushT0);
+
+        long batT0 = Stopwatch.GetTimestamp();
+        int count = _pendingBatIndices.Count;
+        if (!_enableWriteLog)
+        {
+            ulong[] sorted = new ulong[count];
+            _pendingBatIndices.CopyTo(sorted);
+            if (count > 1)
+                Array.Sort(sorted);
+
+            Span<byte> eb = stackalloc byte[8];
+            int i = 0;
+            while (i < count)
+            {
+                ulong firstIdx = sorted[i];
+                int run = 1;
+                while (i + run < count && sorted[i + run] == firstIdx + (ulong)run && run < 512)
+                    run++;
+
+                if (run == 1)
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(eb, _batEntries[firstIdx]);
+                    RandomAccess.Write(handle, eb, _batFileOff + (long)firstIdx * 8);
+                }
+                else
+                {
+                    byte[] buf = ArrayPool<byte>.Shared.Rent(run * 8);
+                    try
+                    {
+                        for (int k = 0; k < run; k++)
+                            BinaryPrimitives.WriteUInt64LittleEndian(buf.AsSpan(k * 8, 8), _batEntries[firstIdx + (ulong)k]);
+                        RandomAccess.Write(handle, buf.AsSpan(0, run * 8), _batFileOff + (long)firstIdx * 8);
+                    }
+                    finally
+                    {
+                        ArrayPool<byte>.Shared.Return(buf);
+                    }
+                }
+                i += run;
+            }
+
+            // Barrier 2: Flush published BAT entries to disk.
+            RandomAccess.FlushToDisk(handle);
+        }
+        else
+        {
+            var updates = new Dictionary<ulong, byte[]>(count);
+            foreach (ulong batIdx in _pendingBatIndices)
+                AddBatPageToUpdates(updates, batIdx);
+            CommitJournaledMetadataSectorsLocked(handle, updates);
+        }
+        Interlocked.Add(ref Metrics.BatFlushTicks, Stopwatch.GetTimestamp() - batT0);
+        Interlocked.Add(ref Metrics.BatEntriesPublished, count);
+        Interlocked.Increment(ref Metrics.BatBatchFlushes);
+        _pendingBatIndices.Clear();
+    }
+
     public void Sync()
     {
         if (ReadOnly)
             return;
+        long lockT0 = Stopwatch.GetTimestamp();
         _rwLock.EnterWriteLock();
+        long lockWait = Stopwatch.GetTimestamp() - lockT0;
+        if (lockWait > 0) Interlocked.Add(ref Metrics.RwLockWaitTicks, lockWait);
         try
         {
             if (_handle is not null && !_handle.IsInvalid)
-                RandomAccess.FlushToDisk(_handle);
+            {
+                long syncT0 = Stopwatch.GetTimestamp();
+                if (_pendingBatIndices.Count > 0)
+                    FlushPendingBatLocked(_handle);
+                else
+                    RandomAccess.FlushToDisk(_handle);
+                long syncDt = Stopwatch.GetTimestamp() - syncT0;
+                Interlocked.Increment(ref Metrics.SyncCalls);
+                Interlocked.Add(ref Metrics.SyncTicks, syncDt);
+                Metrics.SyncLatency.RecordTicks(syncDt);
+            }
         }
         finally
         {
@@ -1376,6 +1484,8 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         try
         {
             var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
+            if (_pendingBatIndices.Count > 0)
+                FlushPendingBatLocked(handle);
             if (_leaveAllocated)
                 return false;
 
@@ -1418,9 +1528,16 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         _rwLock.EnterWriteLock();
         try
         {
-            if (_handle is not null && !_handle.IsInvalid && _logActive && !LeaveLogDirtyOnDisposeForTest)
+            if (_handle is not null && !_handle.IsInvalid)
             {
-                try { ResetActiveLogLocked(_handle); } catch { }
+                if (_pendingBatIndices.Count > 0)
+                {
+                    try { FlushPendingBatLocked(_handle); } catch { }
+                }
+                if (_logActive && !LeaveLogDirtyOnDisposeForTest)
+                {
+                    try { ResetActiveLogLocked(_handle); } catch { }
+                }
             }
             _handle?.Dispose();
             _handle = null;
