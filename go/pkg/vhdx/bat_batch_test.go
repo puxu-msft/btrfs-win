@@ -9,6 +9,9 @@ import (
 )
 
 func TestDelayedBatchedBatPublishAndWriteLogCompat(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	for _, enableLog := range []bool{false, true} {
 		name := "no-log"
 		if enableLog {
@@ -78,6 +81,9 @@ func TestDelayedBatchedBatPublishAndWriteLogCompat(t *testing.T) {
 }
 
 func TestVhdxConcurrentAllocatedBlockWrites(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	p := filepath.Join(t.TempDir(), "concurrent.vhdx")
 	if err := Create(p, 64*vhdxMiB, false, true); err != nil {
 		t.Fatal(err)
@@ -133,6 +139,9 @@ func TestVhdxConcurrentAllocatedBlockWrites(t *testing.T) {
 }
 
 func BenchmarkVhdxConcurrentAllocatedWrites(b *testing.B) {
+	if runtime.GOOS != "windows" {
+		b.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	p := filepath.Join(b.TempDir(), "bench.vhdx")
 	if err := Create(p, 64*vhdxMiB, false, true); err != nil {
 		b.Fatal(err)
@@ -207,6 +216,9 @@ func TestVhdxSingleWriterExclusionOnWindows(t *testing.T) {
 }
 
 func TestVhdxWriteLogChunksLargeBatBatch(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	p := filepath.Join(t.TempDir(), "large-log-batch.vhdx")
 	if err := Create(p, 64*vhdxMiB, false, true); err != nil {
 		t.Fatal(err)

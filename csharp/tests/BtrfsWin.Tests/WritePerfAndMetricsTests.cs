@@ -931,10 +931,11 @@ public sealed class WritePerfAndMetricsTests : IDisposable
         string metricsPath = Path.Combine(_tempDir, "ext_metrics.json");
         string eventLogPath = Path.Combine(_tempDir, "ext_events.jsonl");
 
-        // Configure low thresholds & short throttle (120ms) so slow_commit + convergence_high_iters + throttling are deterministically tested.
+        // Configure low thresholds & throttle window (1500ms) wide enough for 3 real FlushFileBuffers on slow CI runners
+        // so slow_commit + convergence_high_iters + throttling are deterministically tested.
         var evLog = new BtrfsEventLog(
             eventLogPath,
-            throttleInterval: TimeSpan.FromMilliseconds(120),
+            throttleInterval: TimeSpan.FromMilliseconds(1500),
             slowCommitTotalMs: 0.0001,
             slowCommitPreSbSyncMs: 0.0001,
             highConvergenceIters: 1);
@@ -968,7 +969,7 @@ public sealed class WritePerfAndMetricsTests : IDisposable
             fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, i * payload.Length);
             fs.Flush();
         }
-        Thread.Sleep(160);
+        Thread.Sleep(1700);
         fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 3 * payload.Length);
         fs.Flush();
 

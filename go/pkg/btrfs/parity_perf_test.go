@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -500,23 +501,31 @@ func TestStagedNodeMapCOWAndIsolation(t *testing.T) {
 
 func TestMetricsJSONAndEventLogThrottling(t *testing.T) {
 	dir := t.TempDir()
-	vhdxPath := filepath.Join(dir, "metrics.vhdx")
-	if err := vhdx.Create(vhdxPath, 64*1024*1024, false, false); err != nil {
-		t.Fatal(err)
+	var dev blockdev.Device
+	hasVhdx := false
+	if runtime.GOOS == "windows" {
+		vhdxPath := filepath.Join(dir, "metrics.vhdx")
+		if err := vhdx.Create(vhdxPath, 64*1024*1024, false, false); err != nil {
+			t.Fatal(err)
+		}
+		vdev, err := vhdx.OpenDevice(vhdxPath, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer vdev.Close()
+		dev = vdev
+		hasVhdx = true
+	} else {
+		dev = blockdev.NewMemoryDevice(make([]byte, 64*1024*1024), 4096, false)
 	}
-	vdev, err := vhdx.OpenDevice(vhdxPath, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer vdev.Close()
 
-	if _, err := Format([]blockdev.Device{vdev}, DefaultMkfsOptions()); err != nil {
+	if _, err := Format([]blockdev.Device{dev}, DefaultMkfsOptions()); err != nil {
 		t.Fatal(err)
 	}
 
 	evPath := filepath.Join(dir, "events.jsonl")
 	evLog := NewEventLogWithOptions(evPath, EventLogOptions{
-		ThrottleInterval:      2 * time.Second,
+		ThrottleInterval:      10 * time.Second,
 		SlowCommitTotalMs:     10,
 		SlowCommitPreSbSyncMs: 5,
 		HighConvergenceIters:  2,
@@ -525,7 +534,7 @@ func TestMetricsJSONAndEventLogThrottling(t *testing.T) {
 		Profile:  ProfileSsd,
 		EventLog: evLog,
 	})
-	fs, err := OpenWithFSOptions(vdev, opts)
+	fs, err := OpenWithFSOptions(dev, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +574,11 @@ func TestMetricsJSONAndEventLogThrottling(t *testing.T) {
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		t.Fatalf("metrics.json invalid JSON: %v", err)
 	}
-	for _, section := range []string{"config", "startup", "winfsp", "writeback", "commit", "vhdx", "node_cache", "gc"} {
+	sections := []string{"config", "startup", "winfsp", "writeback", "commit", "node_cache", "gc"}
+	if hasVhdx {
+		sections = append(sections, "vhdx")
+	}
+	for _, section := range sections {
 		if _, ok := doc[section]; !ok {
 			t.Fatalf("metrics.json missing section %q", section)
 		}
