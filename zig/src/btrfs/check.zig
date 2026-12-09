@@ -60,6 +60,19 @@ pub const CheckReport = struct {
             .message = msg,
         });
     }
+
+    /// Reverts any issues recorded at `idx >= start_idx` from `repaired` back to `remaining` when
+    /// a post-repair device sync barrier fails (never claim a repair succeeded without durability!).
+    pub fn downgradeRepairedFrom(self: *CheckReport, start_idx: usize) void {
+        if (start_idx >= self.issues.items.len) return;
+        for (self.issues.items[start_idx..]) |*it| {
+            if (it.repaired) {
+                it.repaired = false;
+                self.repaired -|= 1;
+                self.remaining += 1;
+            }
+        }
+    }
 };
 
 fn stripeByteLen(ch: ondisk.ChunkItem) u64 {
@@ -292,7 +305,6 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         }
     }
 
-    var sb_repaired_any = false;
     var total_dev_bytes: u64 = 0;
     for (devs, 0..) |d, di| {
         const dev_best = dev_sbs[di].best_sb;
@@ -307,6 +319,8 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         }
         total_dev_bytes += d_item.total_bytes;
 
+        const dev_issue_start = report.issues.items.len;
+        var dev_sb_repaired = false;
         for (c.superblock_offsets, 0..) |sb_off, oi| {
             if (sb_off + c.superblock_size > d.size()) continue;
             const copy_opt = dev_sbs[di].copies[oi];
@@ -323,7 +337,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 if (repaired_sb.marshal(sb_off, &raw_sb_buf)) {
                     if (d.writeAt(&raw_sb_buf, sb_off)) |_| {
                         fixed = true;
-                        sb_repaired_any = true;
+                        dev_sb_repaired = true;
                     } else |_| {}
                 } else |_| {}
             }
@@ -338,10 +352,15 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 });
             }
         }
-    }
-    if (sb_repaired_any) {
-        for (devs) |d| {
-            if (!d.readOnly()) d.sync() catch {};
+        if (dev_sb_repaired) {
+            d.sync() catch |sync_err| {
+                report.downgradeRepairedFrom(dev_issue_start);
+                try report.record(allocator, 1, false, "device devid={d} superblock repair sync failed: {s}", .{
+                    d_item.devid,
+                    @errorName(sync_err),
+                });
+                return sync_err;
+            };
         }
     }
 
@@ -813,11 +832,16 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         .repaired_any = &mirror_repaired_any,
     };
 
+    const mirror_issue_start = report.issues.items.len;
     for (root_targets.items) |rt| {
         try walker.walk(rt.bytenr, rt.expected_level, null, rt.expected_gen, null, 0);
     }
     if (mirror_repaired_any) {
-        fs.syncAllDevices() catch {};
+        fs.syncAllDevices() catch |sync_err| {
+            report.downgradeRepairedFrom(mirror_issue_start);
+            try report.record(allocator, 3, false, "tree mirror repair sync failed: {s}", .{@errorName(sync_err)});
+            return sync_err;
+        };
         fs.node_cache.clear();
     }
 
@@ -2108,7 +2132,11 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         }
     }
     if (data_repaired_any) {
-        fs.syncAllDevices() catch {};
+        fs.syncAllDevices() catch |sync_err| {
+            report.downgradeRepairedFrom(0);
+            try report.record(allocator, 6, false, "data mirror repair sync failed: {s}", .{@errorName(sync_err)});
+            return sync_err;
+        };
         fs.comp_cache.clear();
     }
 

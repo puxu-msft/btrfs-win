@@ -151,6 +151,7 @@ pub const Tx = struct {
     pending_data_io: std.ArrayList(DataWrite) = .empty,
     dir_cache_ops: std.ArrayList(DirCacheOp) = .empty,
     subvol_ops: std.ArrayList(SubvolCommitOp) = .empty,
+    freed_dev_extents: std.ArrayList(fs_mod.PendingDevExtent) = .empty,
 
     force_meta_profile: ?u64 = null,
     force_data_profile: ?u64 = null,
@@ -468,9 +469,20 @@ pub const Tx = struct {
         const req_type: u64 = if (owner == c.chunk_tree_objectid) c.block_group_system else c.block_group_metadata;
         const req_prof: ?u64 = if (req_type == c.block_group_metadata) self.force_meta_profile else null;
         return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size) catch |err| {
-            if (err == fs_mod.FsError.NoSpace and (req_type == c.block_group_metadata or req_type == c.block_group_system)) {
-                try self.allocateNewChunkWithProfile(req_type, req_prof);
-                return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size);
+            if (err == fs_mod.FsError.NoSpace) {
+                // Before allocating a new chunk, try retiring durable awaiting-sync pins via a device sync barrier!
+                if (self.space.hasPinnedAwaitingSync() and !self.fs.in_flight_commit_active.load(.acquire)) {
+                    try self.fs.syncAllDevices();
+                    if (self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size)) |addr| {
+                        return addr;
+                    } else |err2| {
+                        if (err2 != fs_mod.FsError.NoSpace) return err2;
+                    }
+                }
+                if (req_type == c.block_group_metadata or req_type == c.block_group_system) {
+                    try self.allocateNewChunkWithProfile(req_type, req_prof);
+                    return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size);
+                }
             }
             return err;
         };
@@ -480,6 +492,14 @@ pub const Tx = struct {
         const sector_size: u64 = self.fs.sb.sectorsize;
         return self.space.allocRangeWithProfile(c.block_group_data, self.force_data_profile, length, sector_size) catch |err| blk: {
             if (err == fs_mod.FsError.NoSpace) {
+                if (self.space.hasPinnedAwaitingSync() and !self.fs.in_flight_commit_active.load(.acquire)) {
+                    try self.fs.syncAllDevices();
+                    if (self.space.allocRangeWithProfile(c.block_group_data, self.force_data_profile, length, sector_size)) |addr| {
+                        break :blk addr;
+                    } else |err2| {
+                        if (err2 != fs_mod.FsError.NoSpace) return err2;
+                    }
+                }
                 try self.allocateNewChunkWithProfile(c.block_group_data, self.force_data_profile);
                 break :blk try self.space.allocRangeWithProfile(c.block_group_data, self.force_data_profile, length, sector_size);
             }
@@ -985,6 +1005,18 @@ pub const Tx = struct {
                 &sctx,
                 ScanCtx.onItem,
             );
+            // Isolate physical DEV_EXTENT stripes freed in this tx or prior unsynced Balance removals
+            // so a new chunk can NEVER overwrite stripes still referenced by the last durable Superblock!
+            for (self.fs.pending_freed_dev_extents.items) |pde| {
+                if (pde.devid == slot.devid) {
+                    try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = pde.start, .end = pde.end });
+                }
+            }
+            for (self.freed_dev_extents.items) |fde| {
+                if (fde.devid == slot.devid) {
+                    try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = fde.start, .end = fde.end });
+                }
+            }
             if (findBestGap(cands[i].used.items, slot.dev_item.total_bytes, desired_stripe)) |g| {
                 cands[i].best_off = g.off;
                 cands[i].best_len = g.len;
@@ -1178,7 +1210,11 @@ pub const Tx = struct {
     }
 
     /// Removes a completely empty Block Group + Chunk + DevExtents + FreeSpaceTree entries (used by balance).
+    /// Strictly refuses to remove any block group that still has live allocations OR pinned extents!
     pub fn removeEmptyBlockGroupTx(self: *Tx, bg_start: u64, bg_len: u64) !void {
+        if (self.space.findBg(bg_start)) |bg| {
+            if (bg.item.used != 0 or bg.hasAnyPins()) return fs_mod.FsError.Unsupported;
+        }
         const ch = try self.fs.chunks.findChunk(bg_start, bg_len);
         const stripes_copy = try self.allocator.dupe(ondisk.Stripe, ch.stripes);
         const profile = ch.chunk_type & c.block_group_profile_mask;
@@ -1242,6 +1278,12 @@ pub const Tx = struct {
                 .objectid = s.devid,
                 .key_type = c.dev_extent_key,
                 .offset = s.offset,
+            });
+            try self.freed_dev_extents.append(self.allocator, .{
+                .devid = s.devid,
+                .start = s.offset,
+                .end = s.offset + stripe_disk_len,
+                .gen = self.gen,
             });
             if (self.fs.getDeviceSlot(s.devid)) |slot| {
                 slot.dev_item.bytes_used -|= stripe_disk_len;
@@ -1335,6 +1377,7 @@ pub const Tx = struct {
     /// tree writes, pre-SB SyncAll, SB mirror writes, post-SB SyncAll) and reacquires `fs.lock` before returning!
     pub fn commitEx(self: *Tx, do_sync: bool, decouple_fs_lock: bool) !void {
         try self.fs.checkStickyErrorLocked();
+        const effective_sync = do_sync or (self.fs.post_sb_sync == .always);
         const commit_t0 = metrics.monotonicNs();
         const pool = self.fs.devicePool();
         if (!decouple_fs_lock) {
@@ -1554,7 +1597,7 @@ pub const Tx = struct {
             if (!changed and self.delayed_refs.items.len == 0 and self.csum_removes.items.len == 0 and self.rst_removes.items.len == 0) {
                 if (self.relocating_data_bg) |dbg| {
                     if (self.space.findBg(dbg.start)) |bg| {
-                        if (bg.item.used == 0) {
+                        if (bg.item.used == 0 and !bg.hasAnyPins()) {
                             try self.removeEmptyBlockGroupTx(dbg.start, dbg.end - dbg.start);
                             self.relocating_data_bg = null;
                             continue;
@@ -1564,7 +1607,7 @@ pub const Tx = struct {
                 }
                 if (self.relocating_meta_bg) |rbg| {
                     if (self.space.findBg(rbg.start)) |bg| {
-                        if (bg.item.used == 0) {
+                        if (bg.item.used == 0 and !bg.hasAnyPins()) {
                             try self.removeEmptyBlockGroupTx(rbg.start, rbg.end - rbg.start);
                             self.relocating_meta_bg = null;
                             continue;
@@ -1740,7 +1783,10 @@ pub const Tx = struct {
         const qlimit_need: u32 = @intCast(self.quota_limit_updates.count() + applied_quota_deltas.count());
         if (qinfo_need > 0) try self.fs.qgroup_infos.ensureUnusedCapacity(self.fs.allocator, qinfo_need);
         if (qlimit_need > 0) try self.fs.qgroup_limits.ensureUnusedCapacity(self.fs.allocator, qlimit_need);
-        if (!do_sync or decouple_fs_lock) {
+        if (self.freed_dev_extents.items.len > 0) {
+            try self.fs.pending_freed_dev_extents.ensureUnusedCapacity(self.fs.allocator, self.freed_dev_extents.items.len);
+        }
+        if (!effective_sync or decouple_fs_lock) {
             try self.space.preparePendingSyncPins();
         }
 
@@ -1911,7 +1957,12 @@ pub const Tx = struct {
                     tx.fs.clearStagedStateLocked(false);
                 }
 
-                tx.space.onTxCommitted(sb_synced_now);
+                if (!sb_synced_now and tx.freed_dev_extents.items.len > 0) {
+                    for (tx.freed_dev_extents.items) |fde| {
+                        tx.fs.pending_freed_dev_extents.appendAssumeCapacity(fde);
+                    }
+                }
+                tx.space.onTxCommittedWithGen(tx.gen, sb_synced_now);
             }
         }.apply;
 
@@ -1982,11 +2033,15 @@ pub const Tx = struct {
                 _ = tx.fs.metrics.tree_write_ns.fetchAdd(out_tree_ns.*, .monotonic);
 
                 // Mandatory pre-Superblock barrier sync on ALL member devices!
+                // Abort BEFORE writing any Superblock if a concurrent error latched forced read-only!
+                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
                 const ps_t0 = metrics.monotonicNs();
-                try tx.fs.syncAllDevices();
+                try tx.fs.syncAllDevicesBarrier();
                 out_pre_sb_ns.* = metrics.elapsedNs(ps_t0);
                 _ = tx.fs.metrics.pre_sb_sync_ns.fetchAdd(out_pre_sb_ns.*, .monotonic);
                 tx.fs.metrics.pre_sb_sync_latency.recordNs(out_pre_sb_ns.*);
+
+                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
                 // Write per-device Superblock mirrors using immutable DevItem snapshots.
                 const sw_t0 = metrics.monotonicNs();
@@ -2003,13 +2058,17 @@ pub const Tx = struct {
                 }
                 out_sb_ns.* = metrics.elapsedNs(sw_t0);
                 _ = tx.fs.metrics.sb_write_ns.fetchAdd(out_sb_ns.*, .monotonic);
+                tx.fs.last_written_sb_gen.store(tx.gen, .release);
 
                 if (sync_after_sb) {
                     const post_t0 = metrics.monotonicNs();
-                    try tx.fs.syncAllDevices();
+                    try tx.fs.syncAllDevicesBarrier();
                     out_post_sb_ns.* = metrics.elapsedNs(post_t0);
                     _ = tx.fs.metrics.post_sb_sync_ns.fetchAdd(out_post_sb_ns.*, .monotonic);
+                } else {
+                    _ = tx.fs.metrics.post_sb_sync_skipped.fetchAdd(1, .monotonic);
                 }
+                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
             }
         }.run;
 
@@ -2056,7 +2115,7 @@ pub const Tx = struct {
                 new_sb,
                 dev_snaps,
                 true,
-                do_sync,
+                effective_sync,
                 &tree_write_ns,
                 &pre_sb_ns,
                 &sb_write_ns,
@@ -2067,7 +2126,15 @@ pub const Tx = struct {
             self.fs.lock.lockExclusive();
             self.fs.in_flight_commit_active.store(false, .release);
 
-            if (disk_res) |_| {
+            // Fail-closed if forced read-only latched during Phase 3 (NEVER report .committed or clear pins!).
+            const final_disk_res: anyerror!void = if (disk_res) |_| blk: {
+                if (self.fs.isReadOnlyForcedAtomic()) {
+                    break :blk self.fs.hasStickyErrorAtomic() orelse fs_mod.FsError.ReadOnlyFs;
+                }
+                break :blk {};
+            } else |err| err;
+
+            if (final_disk_res) |_| {
                 for (self.fs.devices.items) |*slot| slot.sb_gen = self.gen;
                 for (staged.items) |sb_item| {
                     self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
@@ -2079,8 +2146,11 @@ pub const Tx = struct {
                 self.fs.in_flight_nodes.deinit();
                 self.fs.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();
 
-                if (do_sync) {
-                    self.space.onDevicesSynced();
+                if (effective_sync) {
+                    self.fs.retireDurablePinsLocked(self.gen);
+                } else if (self.gen > 0) {
+                    // pre_sb_sync succeeded in Phase 3 -> all generations <= self.gen - 1 are durable and safe to retire!
+                    self.fs.retireDurablePinsLocked(self.gen - 1);
                 }
                 self.commit_state = .committed;
             } else |err| {
@@ -2122,7 +2192,7 @@ pub const Tx = struct {
                 new_sb,
                 dev_snaps,
                 false,
-                do_sync,
+                effective_sync,
                 &tree_write_ns,
                 &pre_sb_ns,
                 &sb_write_ns,
@@ -2134,14 +2204,14 @@ pub const Tx = struct {
                 }
                 return err;
             };
-            self.space.onDevicesSynced();
+            self.fs.retireDurablePinsLocked(if (effective_sync) self.gen else (self.gen -| 1));
             for (self.fs.devices.items) |*slot| slot.sb_gen = self.gen;
             for (staged.items) |sb_item| {
                 self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
                 sb_item.blk.release();
             }
             staged.clearRetainingCapacity();
-            publishInMemoryState(self, new_sb, prepared_sv_adds.items, &sv_adds_transferred, &applied_quota_deltas, do_sync);
+            publishInMemoryState(self, new_sb, prepared_sv_adds.items, &sv_adds_transferred, &applied_quota_deltas, effective_sync);
             self.commit_state = .committed;
         }
 

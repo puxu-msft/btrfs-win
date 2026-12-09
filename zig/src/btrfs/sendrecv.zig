@@ -1546,9 +1546,15 @@ fn finalizeReceivedSubvol(
     staging_path: []const u8,
     final_name: []const u8,
 ) !void {
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+    fs.wb_lock.lockExclusive();
+    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+    fs.wb_lock.unlockExclusive();
+    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try write.flushLocked(fs, false);
 
     const Ctx = struct {
         subvol_id: u64,

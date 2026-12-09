@@ -28,6 +28,10 @@ pub const VhdxOpenOptions = struct {
     enable_log_journal: bool = false,
 };
 
+pub const CompactOptions = struct {
+    enable_log_journal: bool = true,
+};
+
 pub const CompactReport = struct {
     blocks_moved: usize = 0,
     bytes_before: u64 = 0,
@@ -1065,6 +1069,7 @@ pub fn buildLogEntry(
 /// Sector Bitmap partial blocks, sparse discard hole-punching, compaction, and opt-in metadata log journaling.
 pub const VhdxDevice = if (builtin.os.tag == .windows) WindowsVhdxDevice else struct {
     metrics: btrfs_metrics.VhdxMetrics = .{},
+    enable_log_journal: bool = false,
     pub fn open(_: std.mem.Allocator, _: []const u8, _: bool) blockdev.Error!@This() {
         return blockdev.Error.OpenFailed;
     }
@@ -1575,6 +1580,15 @@ const WindowsVhdxDevice = struct {
         errdefer allocator.free(extra_regions);
 
         const file_end_off = divCeilU64(min_safe_end, vhdx_mib) * vhdx_mib;
+        const want_journal = opts.enable_log_journal and !read_only;
+        if (want_journal) {
+            // Strictly reject opening when log journaling was explicitly requested but the VHDX log region
+            // is missing, undersized, unsupported version, or out of bounds — NEVER silently fall back to unjournaled writes!
+            const log_end = std.math.add(u64, hdr.log_offset, @as(u64, hdr.log_length)) catch return blockdev.Error.IoFailed;
+            if (hdr.log_version != 0 or hdr.log_length < vhdx_mib or hdr.log_offset < vhdx_mib or log_end > actual_file_size) {
+                return blockdev.Error.IoFailed;
+            }
+        }
 
         return .{
             .allocator = allocator,
@@ -1597,7 +1611,7 @@ const WindowsVhdxDevice = struct {
             .replayed_log_entries = replay_res.entries_replayed,
             .log_overlay = log_overlay,
             .parent = parent_dev,
-            .enable_log_journal = opts.enable_log_journal and !read_only,
+            .enable_log_journal = want_journal,
         };
     }
 
@@ -1723,11 +1737,16 @@ const WindowsVhdxDevice = struct {
 
     /// Writes modified 4 KiB metadata sector(s) through the [MS-VHDX] circular log when `enable_log_journal` is enabled.
     fn writeJournaledMetadataSectorsLocked(self: *VhdxDevice, sectors: []const JournalSector) blockdev.Error!void {
-        if (!self.enable_log_journal or self.header.log_length < vhdx_mib or self.header.log_offset < vhdx_mib) {
+        if (!self.enable_log_journal) {
             for (sectors) |s| {
                 if (!writeExactAt(self.handle, &s.data, s.file_off)) return blockdev.Error.IoFailed;
             }
             return;
+        }
+        // Fail closed if journaling is enabled yet the log region is unusable (NEVER silently downgrade!).
+        if (self.header.log_version != 0 or self.header.log_length < vhdx_mib or self.header.log_offset < vhdx_mib) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
         }
 
         const activating_journal = !self.journal_active;
@@ -1831,9 +1850,20 @@ const WindowsVhdxDevice = struct {
         {
             return blockdev.Error.IoFailed;
         }
+        // Crash-ordering invariant: flush extended zeroed 1 MiB sector-bitmap EOF BEFORE publishing its BAT entry!
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
         self.file_end_off = new_end;
         const new_sb_entry: u64 = ((phys_sb_off / vhdx_mib) << 20) | sb_block_present;
         try self.commitBatEntryLocked(sb_idx, new_sb_entry);
+        if (!self.enable_log_journal) {
+            if (FlushFileBuffers(self.handle) == 0) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
+        }
         return phys_sb_off;
     }
 
@@ -1956,6 +1986,11 @@ const WindowsVhdxDevice = struct {
             }
             self.file_end_off = new_end;
             if (!writeExactAt(self.handle, slice, phys_blk_off + in_blk)) return blockdev.Error.IoFailed;
+            // Strict ordering: flush child EOF + payload BEFORE publishing BAT entry!
+            if (FlushFileBuffers(self.handle) == 0) {
+                self.sticky_err = blockdev.Error.IoFailed;
+                return blockdev.Error.IoFailed;
+            }
             const new_entry: u64 = ((phys_blk_off / vhdx_mib) << 20) | bat_state_fully_present;
             try self.commitBatEntryLocked(bat_idx, new_entry);
             return;
@@ -2026,6 +2061,13 @@ const WindowsVhdxDevice = struct {
 
         if (!writeExactAt(self.handle, slice, phys_blk_off + in_blk)) return blockdev.Error.IoFailed;
 
+        // Strict crash-ordering invariant for differencing VHDX:
+        // Flush child EOF extension, RMW boundary sectors, and payload BEFORE updating Sector Bitmap or BAT!
+        if (FlushFileBuffers(self.handle) == 0) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
+
         var s = first_sec;
         while (s <= last_sec) : (s += 1) {
             bm[@intCast(s / 8)] |= @as(u8, 1) << @intCast(s & 7);
@@ -2038,6 +2080,11 @@ const WindowsVhdxDevice = struct {
         if (!self.enable_log_journal) {
             if (!writeExactAt(self.handle, bm, blk_bm_off)) return blockdev.Error.IoFailed;
             if (new_entry != entry) {
+                // Flush Sector Bitmap BEFORE publishing BAT transition so crash never exposes an unwritten bitmap!
+                if (FlushFileBuffers(self.handle) == 0) {
+                    self.sticky_err = blockdev.Error.IoFailed;
+                    return blockdev.Error.IoFailed;
+                }
                 try self.commitBatEntryLocked(bat_idx, new_entry);
             }
             return;
@@ -2425,9 +2472,14 @@ const WindowsVhdxDevice = struct {
 ///   3. Preserves all unknown optional regions (ZIG-VHDX-RANGES).
 ///   4. Checkpoints the log before truncating the physical file and clearing FILE_ATTRIBUTE_SPARSE_FILE.
 pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!CompactReport {
+    return compactWithOptions(allocator, path, .{});
+}
+
+pub fn compactWithOptions(allocator: std.mem.Allocator, path: []const u8, opts: CompactOptions) VhdxError!CompactReport {
     if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
-    // Enable MS-VHDX metadata log journaling during compaction so every BAT relocation is crash-recoverable!
-    var dev = VhdxDevice.openWithOptions(allocator, path, false, .{ .enable_log_journal = true }) catch |err| switch (err) {
+    // By default enable MS-VHDX metadata log journaling during compaction so every BAT relocation is crash-recoverable
+    // (fails closed if log region is unusable unless caller explicitly opts out via `enable_log_journal = false`).
+    var dev = VhdxDevice.openWithOptions(allocator, path, false, .{ .enable_log_journal = opts.enable_log_journal }) catch |err| switch (err) {
         blockdev.Error.OpenFailed => return VhdxError.OpenFailed,
         blockdev.Error.OutOfMemory => return VhdxError.OutOfMemory,
         blockdev.Error.InvalidPath => return VhdxError.InvalidPath,

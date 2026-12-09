@@ -132,6 +132,25 @@ pub fn formatUtcIso8601(buf: *[32]u8) []const u8 {
 
 pub const file_info_timeout_infinite: u32 = 0xFFFFFFFF;
 
+pub const PostSbSyncMode = enum {
+    on_flush,
+    always,
+
+    pub fn parse(raw: []const u8) !PostSbSyncMode {
+        const s = std.mem.trim(u8, raw, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(s, "on-flush")) return .on_flush;
+        if (std.ascii.eqlIgnoreCase(s, "always")) return .always;
+        return error.InvalidPostSbSync;
+    }
+
+    pub fn name(self: PostSbSyncMode) []const u8 {
+        return switch (self) {
+            .on_flush => "on-flush",
+            .always => "always",
+        };
+    }
+};
+
 pub const TuningProfile = enum {
     default,
     hdd,
@@ -237,7 +256,8 @@ pub const TuningOverrides = struct {
     profile: TuningProfile = .default,
     dirty_mb: u32 = 0,
     backpressure_mb: u32 = 0,
-    flush_interval_ms: u64 = 0,
+    /// 0 = inherit profile preset; < 0 (e.g. -1) = explicitly disable periodic background flusher; > 0 = explicit ms.
+    flush_interval_ms: i64 = 0,
     node_cache_nodes: usize = 0,
     comp_cache_mb: u32 = 0,
     staged_max_ops: usize = 0,
@@ -282,7 +302,12 @@ pub fn resolveTuning(ov: TuningOverrides) ResolvedTuning {
         .profile = preset.profile,
         .dirty_threshold_bytes = dirty_bytes,
         .dirty_backpressure_bytes = bp_bytes,
-        .flush_interval_ms = if (ov.flush_interval_ms > 0) ov.flush_interval_ms else preset.background_flush_interval_ms,
+        .flush_interval_ms = if (ov.flush_interval_ms < 0)
+            0
+        else if (ov.flush_interval_ms > 0)
+            @intCast(ov.flush_interval_ms)
+        else
+            preset.background_flush_interval_ms,
         .node_cache_entries = if (ov.node_cache_nodes > 0) ov.node_cache_nodes else preset.node_cache_capacity,
         .comp_cache_bytes = if (ov.comp_cache_mb > 0)
             @as(usize, ov.comp_cache_mb) * 1024 * 1024
@@ -485,6 +510,7 @@ pub const BtrfsMetrics = struct {
     pre_sb_sync_ns: std.atomic.Value(u64) = .init(0),
     sb_write_ns: std.atomic.Value(u64) = .init(0),
     post_sb_sync_ns: std.atomic.Value(u64) = .init(0),
+    post_sb_sync_skipped: std.atomic.Value(u64) = .init(0),
 
     commit_total_latency: LatencyHistogram align(64) = .{},
     pre_sb_sync_latency: LatencyHistogram align(64) = .{},
@@ -1026,6 +1052,8 @@ pub fn writeFileAtomic(allocator: std.mem.Allocator, path: []const u8, data: []c
 
 pub const MetricsConfigSnapshot = struct {
     profile: TuningProfile = .default,
+    post_sb_sync: PostSbSyncMode = .always,
+    effective_vhdx_log: bool = false,
     compression: u8 = c.compress_none,
     csum_type: u16 = c.csum_type_crc32c,
     dirty_threshold_bytes: usize = 64 * 1024 * 1024,
@@ -1045,6 +1073,7 @@ pub const MetricsConfigSnapshot = struct {
 
 pub const VhdxAggregateMetrics = struct {
     devices: usize = 0,
+    effective_vhdx_log: bool = false,
     write_calls: u64 = 0,
     write_bytes: u64 = 0,
     read_calls: u64 = 0,
@@ -1060,8 +1089,9 @@ pub const VhdxAggregateMetrics = struct {
     rwlock_wait_ns: u64 = 0,
     sync_latency: LatencyHistogramSnapshot = .{},
 
-    pub fn add(self: *VhdxAggregateMetrics, vm: *const VhdxMetrics) void {
+    pub fn add(self: *VhdxAggregateMetrics, vm: *const VhdxMetrics, effective_log: bool) void {
         self.devices += 1;
+        if (effective_log) self.effective_vhdx_log = true;
         self.write_calls += vm.write_calls.load(.monotonic);
         self.write_bytes += vm.write_bytes.load(.monotonic);
         self.read_calls += vm.read_calls.load(.monotonic);
@@ -1088,6 +1118,9 @@ pub const NodeCacheSnapshot = struct {
 
 pub const SnapshotInput = struct {
     generation: u64,
+    last_written_sb_gen: u64 = 0,
+    last_synced_sb_gen: u64 = 0,
+    pending_pin_bytes: u64 = 0,
     dirty_bytes_current: u64,
     flushing_bytes_current: u64,
     btrfs_metrics: *const BtrfsMetrics,
@@ -1144,6 +1177,9 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
     const comp_mb = @as(f64, @floatFromInt(cfg.comp_cache_bytes)) / (1024.0 * 1024.0);
     try w.writeAll("  \"config\": {\n    \"profile\": ");
     try writeJsonEscaped(w, cfg.profile.name());
+    try w.writeAll(",\n    \"post_sb_sync\": ");
+    try writeJsonEscaped(w, cfg.post_sb_sync.name());
+    try w.print(",\n    \"effective_vhdx_log\": {}", .{cfg.effective_vhdx_log});
     try w.writeAll(",\n    \"compression\": ");
     try writeJsonEscaped(w, compress.compressAlgoName(cfg.compression));
     try w.writeAll(",\n    \"csum\": ");
@@ -1330,7 +1366,8 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             "    \"csum_us\": {d},\n    \"csum_bytes\": {d},\n" ++
             "    \"data_write_us\": {d},\n    \"data_write_calls\": {d},\n    \"data_write_bytes\": {d},\n" ++
             "    \"btree_converge_us\": {d},\n    \"btree_dirty_nodes_total\": {d},\n    \"btree_delayed_refs_total\": {d},\n    \"btree_csum_items_total\": {d},\n" ++
-            "    \"tree_write_us\": {d},\n    \"pre_sb_sync_us\": {d},\n    \"sb_write_us\": {d},\n    \"post_sb_sync_us\": {d},\n",
+            "    \"tree_write_us\": {d},\n    \"pre_sb_sync_us\": {d},\n    \"sb_write_us\": {d},\n    \"post_sb_sync_us\": {d},\n" ++
+            "    \"post_sb_sync_skipped\": {d},\n    \"last_written_sb_gen\": {d},\n    \"last_synced_sb_gen\": {d},\n    \"pending_pin_bytes\": {d},\n",
         .{
             nsToUs(m.list_extents_ns.load(.monotonic)),
             m.list_extents_calls.load(.monotonic),
@@ -1356,6 +1393,10 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             nsToUs(m.pre_sb_sync_ns.load(.monotonic)),
             nsToUs(m.sb_write_ns.load(.monotonic)),
             nsToUs(m.post_sb_sync_ns.load(.monotonic)),
+            m.post_sb_sync_skipped.load(.monotonic),
+            in.last_written_sb_gen,
+            in.last_synced_sb_gen,
+            in.pending_pin_bytes,
         },
     );
     try writeHistogramJson(w, "    ", "commit_total_latency", m.commit_total_latency.snapshot());
@@ -1369,6 +1410,7 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             try w.print(
                 "  \"vhdx\": {{\n" ++
                     "    \"devices\": {d},\n" ++
+                    "    \"effective_vhdx_log\": {},\n" ++
                     "    \"write_calls\": {d},\n    \"write_bytes\": {d},\n" ++
                     "    \"read_calls\": {d},\n    \"read_bytes\": {d},\n" ++
                     "    \"blocks_allocated\": {d},\n" ++
@@ -1377,6 +1419,7 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
                     "    \"sync_calls\": {d},\n    \"sync_us\": {d},\n    \"rwlock_wait_us\": {d},\n",
                 .{
                     vx.devices,
+                    vx.effective_vhdx_log,
                     vx.write_calls,
                     vx.write_bytes,
                     vx.read_calls,

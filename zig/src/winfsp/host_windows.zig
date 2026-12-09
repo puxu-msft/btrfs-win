@@ -542,6 +542,7 @@ const FileNode = struct {
     id: u64 = 0, // stable opaque integer handle ID for WinFsp UserContext2 across live upgrades
     lock: blockdev.RwLock = .{}, // protects `path` (updated only on rename of this path) and `dir_snap`
     inode: *InodeState,
+    ref_count: u32 = 1, // protected by Host.handle_lock; preserves Go/C# multi-open refCount > 1 across live upgrades
     deleted: bool = false, // protected by Host.handle_lock
     delete_pending: std.atomic.Value(bool) = .init(false),
     path: []u8,
@@ -873,7 +874,7 @@ pub const Host = struct {
             .case_sensitive = opts.case_sensitive,
             .enable_streams = opts.enable_streams,
             .enable_acl = opts.enable_acl,
-            .flush_interval_ms = if (opts.flush_interval_ms == 0) 5000 else opts.flush_interval_ms,
+            .flush_interval_ms = opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
             .unc_prefix = norm_unc,
@@ -965,12 +966,19 @@ pub const Host = struct {
             host.standard_dispatcher_active.store(true, .release);
         }
 
-        // Start FS background flusher if not already running in async writeback mode.
-        if (writeback and !fs.async_writeback_enabled) {
-            host.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{host}) catch null;
-        }
+        // Start FS background flusher if not already running in async writeback mode (unless disabled via -flush-interval-ms -1).
+        host.maybeStartFlusherThread();
 
         return host;
+    }
+
+    fn maybeStartFlusherThread(self: *Host) void {
+        if (self.read_only or !self.writeback or self.flush_interval_ms == 0 or
+            self.flusher_thread != null or self.fs.async_writeback_enabled or self.stopping.load(.acquire))
+        {
+            return;
+        }
+        self.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{self}) catch null;
     }
 
     fn flusherLoop(self: *Host) void {
@@ -1216,6 +1224,7 @@ pub const Host = struct {
         self.handle_lock.lockExclusive();
         defer self.handle_lock.unlockExclusive();
 
+        const handle_id = self.next_handle_id.fetchAdd(1, .monotonic);
         const gop = self.inodes.getOrPutAssumeCapacity(key);
         const inode_st: *InodeState = if (gop.found_existing) blk: {
             self.allocator.destroy(prep.spare_inode);
@@ -1226,9 +1235,10 @@ pub const Host = struct {
             st.xattr_meta_packed.store(xattr_meta.pack(), .release);
             break :blk st;
         } else blk: {
-            const fcb_id = self.next_handle_id.fetchAdd(1, .monotonic);
+            // Use handle_id as the initial fcb_id so single-handle opens have user_context == user_context2 == id,
+            // guaranteeing cross-engine live-upgrade compatibility back to Go/C# (which index handles by UserContext)!
             prep.spare_inode.* = .{
-                .fcb_id = fcb_id,
+                .fcb_id = handle_id,
                 .subvol_id = subvol_id,
                 .ino = ino,
                 .open_count = 1,
@@ -1240,7 +1250,6 @@ pub const Host = struct {
             break :blk prep.spare_inode;
         };
 
-        const handle_id = self.next_handle_id.fetchAdd(1, .monotonic);
         prep.node.* = .{
             .id = handle_id,
             .inode = inode_st,
@@ -1291,10 +1300,13 @@ pub const Host = struct {
     fn nodeFromCtx(self: *Host, ctx: ?*anyopaque) ?*FileNode {
         const p = ctx orelse return null;
         const fc: *const abi.FullContext = @ptrCast(@alignCast(p));
-        if (fc.user_context2 == 0) return null;
+        // Support both Zig FullContext (user_context2 == handle.id) AND handles inherited via
+        // cross-engine live upgrade from Go/C# (which store handle.id in user_context with user_context2 == 0)!
+        const lookup_id = if (fc.user_context2 != 0) fc.user_context2 else fc.user_context;
+        if (lookup_id == 0) return null;
         self.handle_lock.lockShared();
         defer self.handle_lock.unlockShared();
-        return self.handles_by_id.get(fc.user_context2);
+        return self.handles_by_id.get(lookup_id);
     }
 
     fn markNodeDeleted(self: *Host, node: *FileNode) void {
@@ -1340,10 +1352,16 @@ pub const Host = struct {
         {
             self.handle_lock.lockExclusive();
             defer self.handle_lock.unlockExclusive();
+            const st = node.inode;
+            // Preserve Go/C# multi-open refCount > 1 on shared handle IDs: keep node alive until last close!
+            if (node.ref_count > 1) {
+                node.ref_count -= 1;
+                if (st.open_count > 1) st.open_count -= 1;
+                return;
+            }
             _ = self.handles.remove(node);
             _ = self.handles_by_id.remove(node.id);
             self.metrics.setOpenHandleCount(self.handles.count());
-            const st = node.inode;
             if (st.open_count > 1) {
                 st.open_count -= 1;
             } else {
@@ -1585,9 +1603,7 @@ pub const Host = struct {
         self.custom_gate_state = .go;
         self.custom_gate_cond.broadcast();
         self.custom_gate_lock.unlockExclusive();
-        if (self.writeback and !self.fs.async_writeback_enabled and self.flusher_thread == null and !self.stopping.load(.acquire)) {
-            self.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{self}) catch null;
-        }
+        self.maybeStartFlusherThread();
     }
 
     /// Aborts a staged standby takeover BEFORE the gate was released (e.g., if sending `OK` over the
@@ -1893,8 +1909,8 @@ pub const Host = struct {
             for (0..filled) |i| {
                 allocator.free(list[i].path);
                 allocator.free(list[i].name);
-                if (list[i].stream_name) |sn| allocator.free(sn);
-                if (list[i].stream_xattr_key) |sk| allocator.free(sk);
+                if (list[i].streamName) |sn| allocator.free(sn);
+                if (list[i].streamXattrKey) |sk| allocator.free(sk);
             }
             allocator.free(list);
         }
@@ -1915,21 +1931,21 @@ pub const Host = struct {
 
             list[filled] = .{
                 .id = node.id,
-                .fcb_id = node.inode.fcb_id,
+                .fcbId = node.inode.fcb_id,
                 .path = p_dup,
                 .name = n_dup,
-                .subvol_id = node.subvol_id,
+                .subvolId = node.subvol_id,
                 .ino = node.ino,
-                .is_dir = node.is_dir,
-                .is_symlink = node.isSymlink(),
-                .is_dir_symlink = node.isDirSymlink(),
-                .is_empty_subvol_stub = node.is_empty_subvol_stub,
-                .stream_name = sn_dup,
-                .stream_xattr_key = sk_dup,
-                .granted_access = node.granted_access,
-                .delete_pending = node.delete_pending.load(.acquire),
-                .is_orphaned = node.isOrphan(),
-                .ref_count = node.inode.open_count,
+                .isDir = node.is_dir,
+                .isSymlink = node.isSymlink(),
+                .isDirSymlink = node.isDirSymlink(),
+                .isEmptySubvolStub = node.is_empty_subvol_stub,
+                .streamName = sn_dup,
+                .streamXattrKey = sk_dup,
+                .grantedAccess = node.granted_access,
+                .deletePending = node.delete_pending.load(.acquire),
+                .isOrphaned = node.isOrphan(),
+                .refCount = node.ref_count,
             };
             filled += 1;
         }
@@ -1943,8 +1959,8 @@ pub const Host = struct {
         for (handles) |h| {
             allocator.free(h.path);
             allocator.free(h.name);
-            if (h.stream_name) |sn| allocator.free(sn);
-            if (h.stream_xattr_key) |sk| allocator.free(sk);
+            if (h.streamName) |sn| allocator.free(sn);
+            if (h.streamXattrKey) |sk| allocator.free(sk);
         }
         allocator.free(handles);
     }
@@ -1959,23 +1975,24 @@ pub const Host = struct {
 
         var max_id: u64 = next_id_in;
         for (records) |r| {
-            const key: NodeKey = .{ .subvol_id = r.subvol_id, .ino = r.ino };
+            const rc: u32 = @max(@as(u32, 1), r.refCount);
+            const key: NodeKey = .{ .subvol_id = r.subvolId, .ino = r.ino };
             const gop = self.inodes.getOrPutAssumeCapacity(key);
             const st: *InodeState = if (gop.found_existing) blk: {
                 const existing = gop.value_ptr.*;
-                existing.open_count += 1;
-                if (r.is_orphaned) existing.is_orphan.store(true, .release);
+                existing.open_count += rc;
+                if (r.isOrphaned) existing.is_orphan.store(true, .release);
                 break :blk existing;
             } else blk: {
                 const fresh = try self.allocator.create(InodeState);
                 fresh.* = .{
-                    .fcb_id = if (r.fcb_id != 0) r.fcb_id else r.id,
-                    .subvol_id = r.subvol_id,
+                    .fcb_id = if (r.fcbId != 0) r.fcbId else r.id,
+                    .subvol_id = r.subvolId,
                     .ino = r.ino,
-                    .open_count = 1,
-                    .is_orphan = .init(r.is_orphaned),
-                    .is_symlink = .init(r.is_symlink),
-                    .is_dir_symlink = .init(r.is_dir_symlink),
+                    .open_count = rc,
+                    .is_orphan = .init(r.isOrphaned),
+                    .is_symlink = .init(r.isSymlink),
+                    .is_dir_symlink = .init(r.isDirSymlink),
                     .xattr_meta_packed = .init(0),
                 };
                 gop.value_ptr.* = fresh;
@@ -1984,7 +2001,7 @@ pub const Host = struct {
 
             const path_dup = try self.allocator.dupe(u8, r.path);
             errdefer self.allocator.free(path_dup);
-            const stream_dup: []u8 = if (r.stream_name) |sn|
+            const stream_dup: []u8 = if (r.streamName) |sn|
                 (if (sn.len > 0) try self.allocator.dupe(u8, sn) else &.{})
             else
                 &.{};
@@ -1994,16 +2011,17 @@ pub const Host = struct {
             node.* = .{
                 .id = r.id,
                 .inode = st,
-                .deleted = r.is_orphaned,
-                .delete_pending = .init(r.delete_pending),
+                .ref_count = rc,
+                .deleted = r.isOrphaned,
+                .delete_pending = .init(r.deletePending),
                 .path = path_dup,
                 .stream_name = stream_dup,
-                .subvol_id = r.subvol_id,
+                .subvol_id = r.subvolId,
                 .ino = r.ino,
-                .is_dir = r.is_dir,
-                .is_empty_subvol_stub = r.is_empty_subvol_stub,
+                .is_dir = r.isDir,
+                .is_empty_subvol_stub = r.isEmptySubvolStub,
                 .is_hidden = .init(isHiddenName(path_dup)),
-                .granted_access = r.granted_access,
+                .granted_access = r.grantedAccess,
             };
             self.handles.putAssumeCapacity(node, {});
             self.handles_by_id.putAssumeCapacity(r.id, node);
@@ -2083,9 +2101,7 @@ pub const Host = struct {
             }
         }
         try self.startCustomOverlappedThreads(defaultDispatcherThreadCount());
-        if (self.writeback and !self.fs.async_writeback_enabled) {
-            self.flusher_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, flusherLoop, .{self}) catch null;
-        }
+        self.maybeStartFlusherThread();
     }
 
     /// Finalizes a confirmed handoff: closes ONLY this process's local copies of VolumeHandle & MountHandle
@@ -2134,7 +2150,7 @@ pub const Host = struct {
     ) !*Host {
         out_import_ms.* = 0;
         out_start_threads_ms.* = 0;
-        if (payload.protocol_version != live_upgrade.current_protocol_version) return WinFspError.LiveUpgradeUnsupported;
+        if (payload.protocolVersion != live_upgrade.current_protocol_version) return WinFspError.LiveUpgradeUnsupported;
 
         const api = try loadWinFspApi(allocator);
         if (!api.live_upgrade_supported) return WinFspError.LiveUpgradeUnsupported;
@@ -2145,18 +2161,18 @@ pub const Host = struct {
         const cfg = payload.config;
         const tuning = cfg.resolveTuning();
         const sb = fs.superblock();
-        const read_only = cfg.read_only or dev.readOnly() or fs.isReadOnly();
-        const sync_mode = cfg.sync_mode;
+        const read_only = cfg.readOnly or dev.readOnly() or fs.isReadOnly();
+        const sync_mode = cfg.syncMode;
         const writeback = !read_only and !sync_mode;
         fs.setWriteback(writeback);
         if (cfg.compression != btrfs.constants.compress_none) {
             fs.setDefaultCompress(cfg.compression);
         }
 
-        const raw_label = if (payload.volume_label.len > 0)
-            payload.volume_label
-        else if (cfg.volume_name.len > 0)
-            cfg.volume_name
+        const raw_label = if (payload.volumeLabel.len > 0)
+            payload.volumeLabel
+        else if (cfg.volumeName.len > 0)
+            cfg.volumeName
         else if (sb.labelSlice().len > 0)
             sb.labelSlice()
         else
@@ -2164,13 +2180,13 @@ pub const Host = struct {
         const vol_label = try allocator.dupe(u8, raw_label);
         errdefer allocator.free(vol_label);
 
-        const norm_unc = if (cfg.unc_prefix.len > 0)
-            abi.normalizeUncPrefix(allocator, cfg.unc_prefix) catch try allocator.alloc(u8, 0)
+        const norm_unc = if (cfg.uncPrefix.len > 0)
+            abi.normalizeUncPrefix(allocator, cfg.uncPrefix) catch try allocator.alloc(u8, 0)
         else
             try allocator.alloc(u8, 0);
         errdefer allocator.free(norm_unc);
 
-        const mp_req = try allocator.dupe(u8, payload.mount_point);
+        const mp_req = try allocator.dupe(u8, payload.mountPoint);
         errdefer allocator.free(mp_req);
 
         const ev = CreateEventW(null, 1, 0, null) orelse return WinFspError.EventCreationFailed;
@@ -2182,8 +2198,8 @@ pub const Host = struct {
 
         var mp_w: ?[:0]u16 = null;
         errdefer if (mp_w) |m| allocator.free(m);
-        if (payload.mount_point.len > 0) {
-            mp_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, payload.mount_point) catch return WinFspError.InvalidPath;
+        if (payload.mountPoint.len > 0) {
+            mp_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, payload.mountPoint) catch return WinFspError.InvalidPath;
         }
 
         const host = try allocator.create(Host);
@@ -2201,18 +2217,18 @@ pub const Host = struct {
             .writeback = writeback,
             .sync_mode = sync_mode,
             .discard_on_unmount = cfg.discard and !read_only,
-            .hide_dot_files = cfg.hide_dot_files,
-            .case_sensitive = cfg.case_sensitive,
-            .enable_streams = cfg.enable_streams,
-            .enable_acl = cfg.enable_acl,
-            .flush_interval_ms = if (tuning.flush_interval_ms == 0) 5000 else tuning.flush_interval_ms,
+            .hide_dot_files = cfg.hideDotFiles,
+            .case_sensitive = cfg.caseSensitive,
+            .enable_streams = cfg.enableStreams,
+            .enable_acl = cfg.enableAcl,
+            .flush_interval_ms = tuning.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
             .unc_prefix = norm_unc,
             .mount_point_req = mp_req,
             .default_sd = sd_bytes,
             .fs_ptr = fs_struct,
-            .iface = makeInterface(cfg.enable_streams),
+            .iface = makeInterface(cfg.enableStreams),
             .case_cache_max_dirs = tuning.dir_case_cache_max_dirs,
             .case_cache_max_entries = tuning.dir_case_cache_max_entries,
             .effective_file_info_timeout_ms = eff_timeout,
@@ -2231,25 +2247,25 @@ pub const Host = struct {
 
         // Populate 792-byte FSP_FILE_SYSTEM struct matching WinFsp 2.x ABI!
         fs_struct.user_context = host;
-        fs_struct.volume_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.volume_handle)))));
-        _ = abi.copyUtf16Fixed(&fs_struct.volume_name, payload.volume_name);
+        fs_struct.volume_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.volumeHandle)))));
+        _ = abi.copyUtf16Fixed(&fs_struct.volume_name, payload.volumeName);
         fs_struct.operations = api.operations;
         fs_struct.interface = &host.iface;
         fs_struct.op_guard_strategy = abi.op_guard_strategy_fine;
         fs_struct.op_guard_lock = null; // SRWLOCK_INIT == 0
         fs_struct.enter_operation = api.op_enter;
         fs_struct.leave_operation = api.op_leave;
-        fs_struct.debug_log = if (cfg.debug_log) 0xFFFFFFFF else 0;
+        fs_struct.debug_log = if (cfg.debugLog) 0xFFFFFFFF else 0;
         fs_struct.um_file_context_is_user_context2 = 0;
         fs_struct.um_file_context_is_full_context = 1; // Matches VolFlagUmFileContextIsFullContext!
         fs_struct.um_flags = 1; // UmNoReparsePointsDirCheck = 1
         if (mp_w) |m| fs_struct.mount_point = m.ptr;
-        if (payload.mount_handle != 0) {
-            fs_struct.mount_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.mount_handle)))));
+        if (payload.mountHandle != 0) {
+            fs_struct.mount_handle = @ptrFromInt(@as(usize, @bitCast(@as(isize, @intCast(payload.mountHandle)))));
         }
 
         const imp_t0 = btrfs_metrics.monotonicNs();
-        try host.importOpenHandles(payload.handles, payload.next_handle_id);
+        try host.importOpenHandles(payload.handleSlice(), payload.nextHandleId);
         out_import_ms.* = btrfs_metrics.nsToMsF64(btrfs_metrics.elapsedNs(imp_t0));
 
         const thr_t0 = btrfs_metrics.monotonicNs();
@@ -5201,5 +5217,118 @@ test "ZIG-WIN-UNMOUNT-WRITEBACK: dispatcher self-stop still runs final flush and
     try std.testing.expectError(blockdev.Error.IoFailed, th.host.stop());
     // Subsequent stop() returns the exact latched failure.
     try std.testing.expectError(blockdev.Error.IoFailed, th.host.stop());
+}
+
+test "Cross-engine importOpenHandles preserves refCount across closes and orphan purge" {
+    const alloc = std.testing.allocator;
+    const mkfs = btrfs.mkfs;
+
+    const img = try alloc.alloc(u8, 48 * 1024 * 1024);
+    defer alloc.free(img);
+    @memset(img, 0);
+    var md = blockdev.MemoryDevice.init(img, 512, false);
+    _ = try mkfs.format(alloc, &.{md.device()}, mkfs.defaultMkfsOptions());
+
+    const fs = try btrfs.FS.openWithOptions(alloc, md.device(), .{ .writeback = true, .async_writeback = false });
+    defer fs.close();
+
+    try fs.writeFile("/multi_ref.txt", "hello-refcount", 0o644);
+    var st = try fs.stat(alloc, "/multi_ref.txt");
+    defer st.deinit(alloc);
+    // Unlink path into orphan inode (mimicking an open unlinked file transferred from Go/C# with refCount=2).
+    _ = try fs.unlinkPathKeepOrphan("/multi_ref.txt", true);
+
+    var th = try makeTestHost(alloc, fs, md.device(), false, false);
+    defer th.host.deinit();
+
+    const recs = [_]live_upgrade.OpenHandleState{.{
+        .id = 77,
+        .path = "/multi_ref.txt",
+        .name = "multi_ref.txt",
+        .subvolId = st.subvol_id,
+        .ino = st.ino,
+        .isOrphaned = true,
+        .refCount = 2,
+        .grantedAccess = abi.generic_all,
+    }};
+    try th.host.importOpenHandles(&recs, 100);
+    try std.testing.expectEqual(@as(u32, 2), th.host.openCountForIno(st.subvol_id, st.ino));
+
+    // Simulate Go/C# UserContext-only handle (user_context = 77, user_context2 = 0).
+    var fc: abi.FullContext = .{ .user_context = 77, .user_context2 = 0 };
+    try std.testing.expect(th.host.nodeFromCtx(&fc) != null);
+
+    // 1st close: ref_count drops 2 -> 1; handle MUST stay alive, readable/writable, and orphan NOT purged yet!
+    th.host.releaseFileNode(&fc);
+    try std.testing.expectEqual(@as(u32, 1), th.host.openCountForIno(st.subvol_id, st.ino));
+    try std.testing.expect(th.host.nodeFromCtx(&fc) != null);
+
+    var rbuf: [32]u8 = undefined;
+    var rlen: u32 = 0;
+    try std.testing.expectEqual(abi.status_success, cbRead(&th.fsp_fs, &fc, &rbuf, 0, rbuf.len, &rlen));
+    try std.testing.expectEqualStrings("hello-refcount", rbuf[0..rlen]);
+
+    var wlen: u32 = 0;
+    const more = "-still-alive";
+    try std.testing.expectEqual(abi.status_success, cbWrite(&th.fsp_fs, &fc, more.ptr, rlen, more.len, 0, 0, &wlen, null));
+    try std.testing.expectEqual(@as(u32, more.len), wlen);
+
+    // Exported refCount must reflect remaining ref_count == 1!
+    const exp = try th.host.exportOpenHandlesAlloc(alloc);
+    defer Host.freeExportedHandles(alloc, exp.handles);
+    try std.testing.expectEqual(@as(usize, 1), exp.handles.len);
+    try std.testing.expectEqual(@as(u32, 1), exp.handles[0].refCount);
+
+    // 2nd close: ref_count hits 0 -> handle removed & orphan inode purged cleanly!
+    th.host.releaseFileNode(&fc);
+    try std.testing.expectEqual(@as(u32, 0), th.host.openCountForIno(st.subvol_id, st.ino));
+    try std.testing.expect(th.host.nodeFromCtx(&fc) == null);
+    try std.testing.expectError(btrfs.FsError.NotFound, fs.statByIno(st.subvol_id, st.ino, false));
+}
+
+test "Host maybeStartFlusherThread respects disabled flush_interval_ms == 0 and never overwrites live thread" {
+    const alloc = std.testing.allocator;
+    const mkfs = btrfs.mkfs;
+
+    const img = try alloc.alloc(u8, 48 * 1024 * 1024);
+    defer alloc.free(img);
+    @memset(img, 0);
+    var md = blockdev.MemoryDevice.init(img, 512, false);
+    _ = try mkfs.format(alloc, &.{md.device()}, mkfs.defaultMkfsOptions());
+
+    const fs = try btrfs.FS.openWithOptions(alloc, md.device(), .{
+        .writeback = true,
+        .async_writeback = false,
+        .flush_interval_ms = 0,
+    });
+    defer fs.close();
+
+    var th = try makeTestHost(alloc, fs, md.device(), false, false);
+    defer {
+        th.host.stopping.store(true, .release);
+        if (th.host.flusher_thread) |ft| {
+            ft.join();
+            th.host.flusher_thread = null;
+        }
+        th.host.deinit();
+    }
+
+    // 1. Disabled flusher (`flush_interval_ms == 0`, e.g. from `-flush-interval-ms -1` across takeover/rollback):
+    //    releaseCustomOverlappedGate() and maybeStartFlusherThread() MUST NOT spawn a flusher thread!
+    th.host.flush_interval_ms = 0;
+    th.host.releaseCustomOverlappedGate();
+    try std.testing.expect(th.host.flusher_thread == null);
+    th.host.maybeStartFlusherThread();
+    try std.testing.expect(th.host.flusher_thread == null);
+
+    // 2. Positive interval spawns exactly one flusher thread; repeated calls MUST NOT overwrite the existing handle!
+    th.host.flush_interval_ms = 500;
+    th.host.maybeStartFlusherThread();
+    try std.testing.expect(th.host.flusher_thread != null);
+    const first_handle = th.host.flusher_thread.?.getHandle();
+    th.host.maybeStartFlusherThread();
+    th.host.releaseCustomOverlappedGate();
+    try std.testing.expect(th.host.flusher_thread != null);
+    try std.testing.expectEqual(first_handle, th.host.flusher_thread.?.getHandle());
 }
 

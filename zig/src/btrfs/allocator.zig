@@ -16,16 +16,34 @@ pub const Interval = struct {
     }
 };
 
+/// Generation-tagged freed extent awaiting a device sync barrier before reuse.
+/// Once a device barrier confirms superblock generation >= `gen` is durable, this span may retire.
+pub const PinnedSpan = struct {
+    start: u64,
+    end: u64,
+    gen: u64,
+
+    pub fn lessThan(_: void, a: PinnedSpan, b: PinnedSpan) bool {
+        if (a.start != b.start) return a.start < b.start;
+        if (a.end != b.end) return a.end < b.end;
+        return a.gen < b.gen;
+    }
+};
+
 pub const BgState = struct {
     item: ondisk.BlockGroupItem,
     allocated: std.ArrayList(Interval) = .empty,
     pinned: std.ArrayList(Interval) = .empty,
-    /// Freed spans from prior async (`do_sync=false`) commits that must stay pinned until the next
-    /// device barrier confirms their publishing superblock is durable (ZIG-TX-ORDER).
-    pinned_awaiting_sync: std.ArrayList(Interval) = .empty,
+    /// Freed spans from prior async (`do_sync=false`) commits that must stay pinned until a
+    /// device barrier confirms their publishing superblock generation is durable (ZIG-TX-ORDER).
+    pinned_awaiting_sync: std.ArrayList(PinnedSpan) = .empty,
     alloc_hint: u64 = 0,
     dirty: bool = false,
     ro_relocating: bool = false,
+
+    pub inline fn hasAnyPins(self: *const BgState) bool {
+        return self.pinned.items.len > 0 or self.pinned_awaiting_sync.items.len > 0;
+    }
 
     pub fn deinit(self: *BgState, allocator: std.mem.Allocator) void {
         self.allocated.deinit(allocator);
@@ -176,6 +194,77 @@ pub fn unionIntervals(allocator: std.mem.Allocator, a: []const Interval, b: []co
     return merged.toOwnedSlice(allocator);
 }
 
+pub fn unionIntervalsWithPinned(allocator: std.mem.Allocator, base: []const Interval, spans: []const PinnedSpan) std.mem.Allocator.Error![]Interval {
+    if (base.len == 0 and spans.len == 0) return try allocator.alloc(Interval, 0);
+    var all: std.ArrayList(Interval) = .empty;
+    defer all.deinit(allocator);
+    try all.ensureTotalCapacity(allocator, base.len + spans.len);
+    all.appendSliceAssumeCapacity(base);
+    for (spans) |sp| {
+        if (sp.end > sp.start) all.appendAssumeCapacity(.{ .start = sp.start, .end = sp.end });
+    }
+    std.mem.sort(Interval, all.items, {}, Interval.lessThan);
+
+    var merged: std.ArrayList(Interval) = .empty;
+    errdefer merged.deinit(allocator);
+    for (all.items) |iv| {
+        if (merged.items.len == 0 or merged.items[merged.items.len - 1].end < iv.start) {
+            try merged.append(allocator, iv);
+        } else if (iv.end > merged.items[merged.items.len - 1].end) {
+            merged.items[merged.items.len - 1].end = iv.end;
+        }
+    }
+    return merged.toOwnedSlice(allocator);
+}
+
+/// Inserts a generation-tagged `PinnedSpan` into `list` keeping entries sorted & non-overlapping
+/// (retaining the maximum `gen` across merged/overlapping spans so no span ever retires early).
+pub fn insertPinnedSpan(allocator: std.mem.Allocator, list: *std.ArrayList(PinnedSpan), span_in: PinnedSpan) std.mem.Allocator.Error!void {
+    if (span_in.end <= span_in.start) return;
+    var sp = span_in;
+    var lo: usize = 0;
+    var hi: usize = list.items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (list.items[mid].end < sp.start) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    const first = lo;
+    var last_idx = first;
+    while (last_idx < list.items.len and list.items[last_idx].start <= sp.end) : (last_idx += 1) {
+        const cur = list.items[last_idx];
+        // Only merge adjacent spans when they share the same generation; overlapping spans conservatively adopt max gen.
+        if (cur.end == sp.start and cur.gen != sp.gen) {
+            // Keep separate generations unmerged when merely adjacent so older gen can still retire!
+            if (last_idx == first) {
+                return list.insert(allocator, first + 1, sp);
+            }
+            break;
+        }
+        if (cur.start == sp.end and cur.gen != sp.gen) break;
+        if (cur.start < sp.start) sp.start = cur.start;
+        if (cur.end > sp.end) sp.end = cur.end;
+        if (cur.gen > sp.gen) sp.gen = cur.gen;
+    }
+    if (first == last_idx) {
+        try list.insert(allocator, first, sp);
+        return;
+    }
+    list.items[first] = sp;
+    const remove_count = last_idx - first - 1;
+    if (remove_count > 0) {
+        const tail_start = first + 1 + remove_count;
+        const tail_len = list.items.len - tail_start;
+        if (tail_len > 0) {
+            std.mem.copyForwards(PinnedSpan, list.items[first + 1 .. first + 1 + tail_len], list.items[tail_start..]);
+        }
+        list.shrinkRetainingCapacity(list.items.len - remove_count);
+    }
+}
+
 /// Returns the exact free-space intervals inside `bg` (complement of `bg.allocated`).
 pub fn freeSpaceIntervals(allocator: std.mem.Allocator, bg: *const BgState) std.mem.Allocator.Error![]Interval {
     const bg_start = bg.item.start;
@@ -189,6 +278,51 @@ pub fn freeSpaceIntervals(allocator: std.mem.Allocator, bg: *const BgState) std.
             try free.append(allocator, .{ .start = cur, .end = iv.start });
         }
         if (iv.end > cur) cur = iv.end;
+    }
+    if (cur < bg_end) {
+        try free.append(allocator, .{ .start = cur, .end = bg_end });
+    }
+    return free.toOwnedSlice(allocator);
+}
+
+/// Returns TRIM/discard-safe free intervals inside `bg`, strictly excluding ALL allocated extents AND
+/// ALL pinned spans (`allocated ∪ pinned ∪ pinned_awaiting_sync ∪ extra_retained_pins`).
+pub fn discardableFreeSpaceIntervals(
+    allocator: std.mem.Allocator,
+    bg: *const BgState,
+    extra_retained_pins: []const PinnedSpan,
+) std.mem.Allocator.Error![]Interval {
+    const bg_start = bg.item.start;
+    const bg_end = bg.item.start + bg.item.length;
+
+    const busy1 = try unionIntervals(allocator, bg.allocated.items, bg.pinned.items);
+    defer allocator.free(busy1);
+    const busy2 = try unionIntervalsWithPinned(allocator, busy1, bg.pinned_awaiting_sync.items);
+    defer allocator.free(busy2);
+
+    var extra_in_bg: std.ArrayList(PinnedSpan) = .empty;
+    defer extra_in_bg.deinit(allocator);
+    for (extra_retained_pins) |sp| {
+        const s = @max(sp.start, bg_start);
+        const e = @min(sp.end, bg_end);
+        if (e > s) try extra_in_bg.append(allocator, .{ .start = s, .end = e, .gen = sp.gen });
+    }
+    const busy_final = if (extra_in_bg.items.len > 0)
+        try unionIntervalsWithPinned(allocator, busy2, extra_in_bg.items)
+    else
+        null;
+    defer if (busy_final) |bf| allocator.free(bf);
+    const busy = busy_final orelse busy2;
+
+    var free: std.ArrayList(Interval) = .empty;
+    errdefer free.deinit(allocator);
+    var cur = bg_start;
+    for (busy) |iv| {
+        if (iv.start > cur) {
+            try free.append(allocator, .{ .start = cur, .end = @min(iv.start, bg_end) });
+        }
+        if (iv.end > cur) cur = iv.end;
+        if (cur >= bg_end) break;
     }
     if (cur < bg_end) {
         try free.append(allocator, .{ .start = cur, .end = bg_end });
@@ -700,6 +834,21 @@ pub const SpaceAllocator = struct {
         }
     }
 
+    /// Retires only `pinned_awaiting_sync` spans whose publishing generation is `<= synced_gen`,
+    /// preserving pins belonging to newer unsynced generations!
+    pub fn retirePinnedUpToGen(self: *SpaceAllocator, synced_gen: u64) void {
+        for (self.groups.items) |bg| {
+            var w: usize = 0;
+            for (bg.pinned_awaiting_sync.items) |sp| {
+                if (sp.gen > synced_gen) {
+                    bg.pinned_awaiting_sync.items[w] = sp;
+                    w += 1;
+                }
+            }
+            bg.pinned_awaiting_sync.shrinkRetainingCapacity(w);
+        }
+    }
+
     pub fn hasPinnedAwaitingSync(self: *const SpaceAllocator) bool {
         for (self.groups.items) |bg| {
             if (bg.pinned_awaiting_sync.items.len > 0) return true;
@@ -707,24 +856,50 @@ pub const SpaceAllocator = struct {
         return false;
     }
 
-    /// Exports all `pinned_awaiting_sync` intervals across every block group so they survive
-    /// SpaceAllocator invalidation/reconstruction across pre-publish transaction rollbacks.
-    pub fn exportPinnedAwaitingSyncInto(self: *const SpaceAllocator, allocator: std.mem.Allocator, dst: *std.ArrayList(Interval)) std.mem.Allocator.Error!void {
+    pub fn pendingPinBytes(self: *const SpaceAllocator) u64 {
+        var total: u64 = 0;
         for (self.groups.items) |bg| {
-            for (bg.pinned_awaiting_sync.items) |iv| {
-                try insertInterval(allocator, dst, iv);
+            for (bg.pinned.items) |iv| total += iv.end -| iv.start;
+            for (bg.pinned_awaiting_sync.items) |sp| total += sp.end -| sp.start;
+        }
+        return total;
+    }
+
+    /// Exports all `pinned_awaiting_sync` spans preserving exact block-group boundaries and generations
+    /// (NEVER merges across block-group boundaries!).
+    pub fn exportPinnedAwaitingSyncInto(self: *const SpaceAllocator, allocator: std.mem.Allocator, dst: *std.ArrayList(PinnedSpan)) std.mem.Allocator.Error!void {
+        for (self.groups.items) |bg| {
+            for (bg.pinned_awaiting_sync.items) |sp| {
+                if (sp.end > sp.start) {
+                    try dst.append(allocator, sp);
+                }
             }
         }
     }
 
-    /// Re-applies previously retained `pinned_awaiting_sync` intervals onto a freshly initialized allocator.
-    pub fn importPinnedAwaitingSync(self: *SpaceAllocator, pins: []const Interval) std.mem.Allocator.Error!void {
-        for (pins) |iv| {
-            const bg = self.findBg(iv.start) orelse continue;
-            const bg_end = bg.item.start + bg.item.length;
-            const clipped: Interval = .{ .start = iv.start, .end = @min(iv.end, bg_end) };
-            if (clipped.end > clipped.start) {
-                try insertInterval(self.allocator, &bg.pinned_awaiting_sync, clipped);
+    pub const PinRestoreError = error{
+        PinRestoreIncomplete,
+        OutOfMemory,
+    };
+
+    /// Re-applies previously retained `pinned_awaiting_sync` spans onto a freshly initialized allocator,
+    /// splitting any span that crosses multiple block groups across EVERY intersecting block group.
+    /// Fails closed (`PinRestoreIncomplete`) if any single byte cannot be mapped into an existing block group!
+    pub fn importPinnedAwaitingSync(self: *SpaceAllocator, pins: []const PinnedSpan) PinRestoreError!void {
+        for (pins) |sp| {
+            if (sp.end <= sp.start) continue;
+            var cursor = sp.start;
+            while (cursor < sp.end) {
+                const bg = self.findBg(cursor) orelse return error.PinRestoreIncomplete;
+                const bg_end = bg.item.start + bg.item.length;
+                const seg_end = @min(sp.end, bg_end);
+                if (seg_end <= cursor) return error.PinRestoreIncomplete;
+                try insertPinnedSpan(self.allocator, &bg.pinned_awaiting_sync, .{
+                    .start = cursor,
+                    .end = seg_end,
+                    .gen = sp.gen,
+                });
+                cursor = seg_end;
             }
         }
     }
@@ -739,10 +914,7 @@ pub const SpaceAllocator = struct {
         return total;
     }
 
-    /// Called after a transaction commits its Superblock:
-    /// - When `sb_synced == true`, the new Superblock is durable, so all pinned spans can be unpinned immediately.
-    /// - When `sb_synced == false`, move current `pinned` into `pinned_awaiting_sync` (no-fail when pre-reserved)
-    ///   so future transactions cannot overwrite extents still referenced by the last durable Superblock!
+    /// Pre-reserves capacity so `onTxCommittedWithGen` is 100% infallible past the Superblock publish point.
     pub fn preparePendingSyncPins(self: *SpaceAllocator) std.mem.Allocator.Error!void {
         for (self.groups.items) |bg| {
             if (bg.pinned.items.len > 0) {
@@ -752,32 +924,43 @@ pub const SpaceAllocator = struct {
     }
 
     pub fn onTxCommitted(self: *SpaceAllocator, sb_synced: bool) void {
+        self.onTxCommittedWithGen(0, sb_synced);
+    }
+
+    pub fn onTxCommittedWithGen(self: *SpaceAllocator, tx_gen: u64, sb_synced: bool) void {
         for (self.groups.items) |bg| {
             if (sb_synced) {
                 bg.pinned.clearRetainingCapacity();
                 bg.pinned_awaiting_sync.clearRetainingCapacity();
             } else if (bg.pinned.items.len > 0) {
-                if (bg.pinned_awaiting_sync.items.len == 0) {
-                    const tmp = bg.pinned_awaiting_sync;
-                    bg.pinned_awaiting_sync = bg.pinned;
-                    bg.pinned = tmp;
-                } else {
-                    for (bg.pinned.items) |iv| {
-                        bg.pinned_awaiting_sync.appendAssumeCapacity(iv);
-                    }
-                    std.mem.sort(Interval, bg.pinned_awaiting_sync.items, {}, Interval.lessThan);
+                for (bg.pinned.items) |iv| {
+                    bg.pinned_awaiting_sync.appendAssumeCapacity(.{
+                        .start = iv.start,
+                        .end = iv.end,
+                        .gen = tx_gen,
+                    });
+                }
+                if (bg.pinned_awaiting_sync.items.len > 1) {
+                    std.mem.sort(PinnedSpan, bg.pinned_awaiting_sync.items, {}, PinnedSpan.lessThan);
                     var w: usize = 0;
-                    for (bg.pinned_awaiting_sync.items) |iv| {
-                        if (w == 0 or bg.pinned_awaiting_sync.items[w - 1].end < iv.start) {
-                            bg.pinned_awaiting_sync.items[w] = iv;
+                    for (bg.pinned_awaiting_sync.items) |sp| {
+                        if (w == 0) {
+                            bg.pinned_awaiting_sync.items[0] = sp;
+                            w = 1;
+                            continue;
+                        }
+                        const prev = &bg.pinned_awaiting_sync.items[w - 1];
+                        if (prev.end < sp.start or (prev.end == sp.start and prev.gen != sp.gen)) {
+                            bg.pinned_awaiting_sync.items[w] = sp;
                             w += 1;
-                        } else if (iv.end > bg.pinned_awaiting_sync.items[w - 1].end) {
-                            bg.pinned_awaiting_sync.items[w - 1].end = iv.end;
+                        } else {
+                            if (sp.end > prev.end) prev.end = sp.end;
+                            if (sp.gen > prev.gen) prev.gen = sp.gen;
                         }
                     }
                     bg.pinned_awaiting_sync.shrinkRetainingCapacity(w);
-                    bg.pinned.clearRetainingCapacity();
                 }
+                bg.pinned.clearRetainingCapacity();
             }
             bg.dirty = false;
         }
@@ -930,7 +1113,7 @@ pub const SpaceAllocator = struct {
                 const busy1 = try unionIntervals(self.allocator, bg.allocated.items, bg.pinned.items);
                 defer self.allocator.free(busy1);
                 const busy = if (bg.pinned_awaiting_sync.items.len > 0)
-                    try unionIntervals(self.allocator, busy1, bg.pinned_awaiting_sync.items)
+                    try unionIntervalsWithPinned(self.allocator, busy1, bg.pinned_awaiting_sync.items)
                 else
                     null;
                 defer if (busy) |b| self.allocator.free(b);

@@ -41,6 +41,9 @@ pub const DirtyFile = struct {
     atime: ?ondisk.Timespec = null,
     mtime: ?ondisk.Timespec = null,
     ctime: ?ondisk.Timespec = null,
+    /// True when `ctime` was explicitly requested via `setBasicByIno` / `setTimes` (must be preserved even if older
+    /// than current live inode ctime); false when set automatically by data writes/truncates.
+    ctime_explicit: bool = false,
     perm: ?u32 = null, // POSIX permission bits 0o7777
 
     runs: std.ArrayList(DirtyRun) = .empty,
@@ -97,6 +100,25 @@ pub const DirtyFile = struct {
         self.buffered_bytes = 0;
     }
 
+    /// Returns true if this DirtyFile is a pre-seeded clean cache entry with no buffered data,
+    /// no truncate, and no metadata updates (so flushes can skip it with zero B-tree work).
+    pub inline fn isPristine(self: *const DirtyFile) bool {
+        return self.runs.items.len == 0 and
+            !self.size_dirty and
+            self.min_disk_size == self.committed_size and
+            self.atime == null and
+            self.mtime == null and
+            self.ctime == null and
+            self.perm == null;
+    }
+
+    inline fn initialAllocCapacity(write_len: usize) usize {
+        if (write_len >= initial_run_capacity) return write_len;
+        if (write_len <= 256) return 256;
+        if (write_len <= 1024) return 1024;
+        return initial_run_capacity;
+    }
+
     /// Non-destructively constructs a new combined DirtyFile representing `older` (failed flushing batch)
     /// overlaid with `self` (newer writes). Neither `self` nor `older` is mutated if allocation fails,
     /// guaranteeing zero data loss under OOM!
@@ -113,6 +135,7 @@ pub const DirtyFile = struct {
             .atime = older.atime,
             .mtime = older.mtime,
             .ctime = older.ctime,
+            .ctime_explicit = older.ctime_explicit,
             .perm = older.perm,
             .first_dirty_tick_ms = @min(older.first_dirty_tick_ms, self.first_dirty_tick_ms),
         };
@@ -142,7 +165,10 @@ pub const DirtyFile = struct {
         combined.size_dirty = combined.size_dirty or self.size_dirty;
         if (self.atime) |at| combined.atime = at;
         if (self.mtime) |mt| combined.mtime = mt;
-        if (self.ctime) |ct| combined.ctime = ct;
+        if (self.ctime) |ct| {
+            combined.ctime = ct;
+            combined.ctime_explicit = self.ctime_explicit;
+        }
         if (self.perm) |p| combined.perm = p;
         return combined;
     }
@@ -174,7 +200,7 @@ pub const DirtyFile = struct {
         if (self.runs.items.len == 0) {
             var run: DirtyRun = .{ .offset = off };
             errdefer run.deinit(allocator);
-            try run.data.ensureTotalCapacity(allocator, @max(data.len, initial_run_capacity));
+            try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
             run.data.appendSliceAssumeCapacity(data);
             try self.runs.append(allocator, run);
             self.buffered_bytes += data.len;
@@ -186,7 +212,7 @@ pub const DirtyFile = struct {
             } else if (off >= last.end()) {
                 var run: DirtyRun = .{ .offset = off };
                 errdefer run.deinit(allocator);
-                try run.data.ensureTotalCapacity(allocator, @max(data.len, initial_run_capacity));
+                try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
                 run.data.appendSliceAssumeCapacity(data);
                 try self.runs.append(allocator, run);
                 self.buffered_bytes += data.len;
@@ -201,6 +227,7 @@ pub const DirtyFile = struct {
         }
         self.mtime = now;
         self.ctime = now;
+        self.ctime_explicit = false;
         return @as(isize, @intCast(self.buffered_bytes)) - @as(isize, @intCast(old_bytes));
     }
 
@@ -320,6 +347,7 @@ pub const DirtyFile = struct {
         self.size_dirty = true;
         self.mtime = now;
         self.ctime = now;
+        self.ctime_explicit = false;
         return @as(isize, @intCast(self.buffered_bytes)) - @as(isize, @intCast(old_bytes));
     }
 

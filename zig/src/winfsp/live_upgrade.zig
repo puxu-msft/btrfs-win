@@ -10,91 +10,103 @@ pub const takeover_prefix = "TAKEOVER\t";
 
 pub const OpenHandleState = struct {
     id: u64 = 0,
-    fcb_id: u64 = 0,
+    fcbId: u64 = 0,
     path: []const u8 = "",
     name: []const u8 = "",
-    subvol_id: u64 = 0,
+    subvolId: u64 = 0,
     ino: u64 = 0,
-    is_dir: bool = false,
-    is_symlink: bool = false,
-    is_dir_symlink: bool = false,
-    is_empty_subvol_stub: bool = false,
-    stream_name: ?[]const u8 = null,
-    stream_xattr_key: ?[]const u8 = null,
-    granted_access: u32 = 0,
-    delete_pending: bool = false,
-    is_orphaned: bool = false,
-    ref_count: u32 = 1,
+    isDir: bool = false,
+    isSymlink: bool = false,
+    isDirSymlink: bool = false,
+    isEmptySubvolStub: bool = false,
+    streamName: ?[]const u8 = null,
+    streamXattrKey: ?[]const u8 = null,
+    grantedAccess: u32 = 0,
+    deletePending: bool = false,
+    isOrphaned: bool = false,
+    refCount: u32 = 1,
 };
 
 pub const LiveUpgradeMountConfig = struct {
-    device_spec: []const u8 = "",
-    scan_dir: []const u8 = "",
+    deviceSpec: []const u8 = "",
+    scanDir: ?[]const u8 = null,
     part: u32 = 0,
-    mount_point: []const u8 = "",
-    volume_name: []const u8 = "",
-    unc_prefix: []const u8 = "",
+    mountPoint: []const u8 = "",
+    volumeName: []const u8 = "",
+    uncPrefix: []const u8 = "",
     subvol: []const u8 = "",
-    read_only: bool = false,
-    sync_mode: bool = false,
+    readOnly: bool = false,
+    syncMode: bool = false,
     discard: bool = false,
-    vhdx_log: bool = false,
-    hide_dot_files: bool = false,
-    case_sensitive: bool = false,
-    enable_streams: bool = true,
-    enable_acl: bool = false,
-    debug_log: bool = false,
+    vhdxLog: bool = false,
+    hideDotFiles: bool = false,
+    caseSensitive: bool = false,
+    enableStreams: bool = true,
+    enableAcl: bool = false,
+    debugLog: bool = false,
     compression: u8 = 0,
-    control_pipe: []const u8 = "",
-    ready_file: []const u8 = "",
-    stop_file: []const u8 = "",
-    metrics_file: []const u8 = "",
-    metrics_interval_sec: u32 = 5,
-    flush_interval_ms: u64 = 0,
-    dirty_mb: u32 = 0,
+    controlPipe: []const u8 = "",
+    readyFile: []const u8 = "",
+    stopFile: []const u8 = "",
+    metricsFile: []const u8 = "",
+    metricsIntervalSec: u32 = 5,
+    flushIntervalMs: i64 = 0,
+    dirtyMb: u32 = 0,
     profile: []const u8 = "",
-    backpressure_mb: u32 = 0,
-    node_cache_nodes: usize = 0,
-    comp_cache_mb: u32 = 0,
-    staged_max_ops: usize = 0,
-    staged_max_dirty_nodes: usize = 0,
-    staged_max_delayed_refs: usize = 0,
-    file_info_timeout_ms: ?u32 = null,
-    dir_case_cache_max_dirs: usize = 0,
-    dir_case_cache_max_entries: usize = 0,
-    event_log: []const u8 = "",
+    postSbSync: ?[]const u8 = "always",
+    backpressureMb: u32 = 0,
+    nodeCacheNodes: usize = 0,
+    compCacheMb: u32 = 0,
+    stagedMaxOps: usize = 0,
+    stagedMaxDirtyNodes: usize = 0,
+    stagedMaxDelayedRefs: usize = 0,
+    fileInfoTimeoutMs: ?u32 = null,
+    dirCaseCacheMaxDirs: usize = 0,
+    dirCaseCacheMaxEntries: usize = 0,
+    eventLog: []const u8 = "",
+
+    pub fn scanDirStr(self: *const LiveUpgradeMountConfig) []const u8 {
+        return self.scanDir orelse "";
+    }
 
     pub fn effectiveProfile(self: *const LiveUpgradeMountConfig) metrics.TuningProfile {
         return metrics.TuningProfile.parse(self.profile) catch .default;
     }
 
+    pub fn effectivePostSbSync(self: *const LiveUpgradeMountConfig) metrics.PostSbSyncMode {
+        const raw = self.postSbSync orelse return .always;
+        if (raw.len == 0) return .always;
+        return metrics.PostSbSyncMode.parse(raw) catch .always;
+    }
+
     pub fn resolveTuning(self: *const LiveUpgradeMountConfig) metrics.ResolvedTuning {
         return metrics.resolveTuning(.{
             .profile = self.effectiveProfile(),
-            .dirty_mb = self.dirty_mb,
-            .backpressure_mb = self.backpressure_mb,
-            .flush_interval_ms = self.flush_interval_ms,
-            .node_cache_nodes = self.node_cache_nodes,
-            .comp_cache_mb = self.comp_cache_mb,
-            .staged_max_ops = self.staged_max_ops,
-            .staged_max_dirty_nodes = self.staged_max_dirty_nodes,
-            .staged_max_delayed_refs = self.staged_max_delayed_refs,
-            .file_info_timeout_ms = self.file_info_timeout_ms,
-            .case_cache_dirs = self.dir_case_cache_max_dirs,
-            .case_cache_entries = self.dir_case_cache_max_entries,
+            .dirty_mb = self.dirtyMb,
+            .backpressure_mb = self.backpressureMb,
+            .flush_interval_ms = self.flushIntervalMs,
+            .node_cache_nodes = self.nodeCacheNodes,
+            .comp_cache_mb = self.compCacheMb,
+            .staged_max_ops = self.stagedMaxOps,
+            .staged_max_dirty_nodes = self.stagedMaxDirtyNodes,
+            .staged_max_delayed_refs = self.stagedMaxDelayedRefs,
+            .file_info_timeout_ms = self.fileInfoTimeoutMs,
+            .case_cache_dirs = self.dirCaseCacheMaxDirs,
+            .case_cache_entries = self.dirCaseCacheMaxEntries,
         });
     }
 
     pub fn buildOpenOptions(self: *const LiveUpgradeMountConfig, event_log: ?*metrics.BtrfsEventLog, vhdx_open_ns: u64) btrfs.OpenOptions {
         const t = self.resolveTuning();
-        const wb_on = !self.read_only and !self.sync_mode;
+        const wb_on = !self.readOnly and !self.syncMode;
         return .{
-            .read_only = self.read_only,
+            .read_only = self.readOnly,
             .writeback = wb_on,
             .async_writeback = wb_on and t.flush_interval_ms > 0,
             .compress = self.compression,
-            .discard = !self.read_only and self.discard,
+            .discard = !self.readOnly and self.discard,
             .profile = t.profile,
+            .post_sb_sync = self.effectivePostSbSync(),
             .dirty_threshold_bytes = t.dirty_threshold_bytes,
             .dirty_backpressure_bytes = t.dirty_backpressure_bytes,
             .flush_interval_ms = t.flush_interval_ms,
@@ -110,114 +122,161 @@ pub const LiveUpgradeMountConfig = struct {
 
     pub fn applyOverrides(self: LiveUpgradeMountConfig, req: LiveUpgradeHandoffRequest, effective_mount_point: []const u8) LiveUpgradeMountConfig {
         var out = self;
-        out.mount_point = effective_mount_point;
-        if (req.override_volume_name) |v| {
-            if (v.len > 0) out.volume_name = v;
+        out.mountPoint = effective_mount_point;
+        if (req.overrideVolumeName) |v| {
+            if (v.len > 0) out.volumeName = v;
         }
-        if (req.override_compression) |v| out.compression = v;
-        if (req.override_metrics_file) |v| out.metrics_file = v;
-        if (req.override_metrics_interval_sec) |v| out.metrics_interval_sec = v;
-        if (req.override_flush_interval_ms) |v| out.flush_interval_ms = v;
-        if (req.override_dirty_mb) |v| out.dirty_mb = v;
-        if (req.override_profile) |v| out.profile = v;
-        if (req.override_backpressure_mb) |v| out.backpressure_mb = v;
-        if (req.override_node_cache_nodes) |v| out.node_cache_nodes = v;
-        if (req.override_comp_cache_mb) |v| out.comp_cache_mb = v;
-        if (req.override_staged_max_ops) |v| out.staged_max_ops = v;
-        if (req.override_staged_max_dirty_nodes) |v| out.staged_max_dirty_nodes = v;
-        if (req.override_staged_max_delayed_refs) |v| out.staged_max_delayed_refs = v;
-        if (req.override_file_info_timeout_ms) |v| out.file_info_timeout_ms = v;
-        if (req.override_dir_case_cache_max_dirs) |v| out.dir_case_cache_max_dirs = v;
-        if (req.override_dir_case_cache_max_entries) |v| out.dir_case_cache_max_entries = v;
-        if (req.override_event_log) |v| out.event_log = v;
+        if (req.overrideCompression) |v| out.compression = v;
+        if (req.overrideMetricsFile) |v| out.metricsFile = v;
+        if (req.overrideMetricsIntervalSec) |v| out.metricsIntervalSec = v;
+        if (req.overrideFlushIntervalMs) |v| out.flushIntervalMs = v;
+        if (req.overrideDirtyMb) |v| out.dirtyMb = v;
+        if (req.overrideProfile) |v| out.profile = v;
+        if (req.effectiveOverridePostSbSync()) |v| {
+            if (v.len > 0) out.postSbSync = v;
+        }
+        if (req.overrideBackpressureMb) |v| out.backpressureMb = v;
+        if (req.overrideNodeCacheNodes) |v| out.nodeCacheNodes = v;
+        if (req.overrideCompCacheMb) |v| out.compCacheMb = v;
+        if (req.overrideStagedMaxOps) |v| out.stagedMaxOps = v;
+        if (req.overrideStagedMaxDirtyNodes) |v| out.stagedMaxDirtyNodes = v;
+        if (req.overrideStagedMaxDelayedRefs) |v| out.stagedMaxDelayedRefs = v;
+        if (req.overrideFileInfoTimeoutMs) |v| out.fileInfoTimeoutMs = v;
+        if (req.overrideDirCaseCacheMaxDirs) |v| out.dirCaseCacheMaxDirs = v;
+        if (req.overrideDirCaseCacheMaxEntries) |v| out.dirCaseCacheMaxEntries = v;
+        if (req.overrideEventLog) |v| out.eventLog = v;
         return out;
     }
 };
 
 pub const StandbyTakeoverTimings = struct {
-    standby_recv_ms: f64 = 0,
-    standby_decode_ms: f64 = 0,
-    standby_vhdx_open_ms: f64 = 0,
-    standby_fs_open_ms: f64 = 0,
-    standby_import_handles_ms: f64 = 0,
-    standby_start_threads_ms: f64 = 0,
-    payload_bytes: u64 = 0,
-    handles_transferred: usize = 0,
+    standbyRecvMs: f64 = 0,
+    standbyDecodeMs: f64 = 0,
+    standbyVhdxOpenMs: f64 = 0,
+    standbyFsOpenMs: f64 = 0,
+    standbyImportHandlesMs: f64 = 0,
+    standbyStartThreadsMs: f64 = 0,
+    payloadBytes: u64 = 0,
+    handlesTransferred: usize = 0,
 };
 
 pub const LiveUpgradeHandoffPayload = struct {
-    protocol_version: i32 = current_protocol_version,
-    old_pid: u32 = 0,
-    volume_handle: i64 = 0,
-    mount_handle: i64 = 0,
-    volume_name: []const u8 = "",
-    mount_point: []const u8 = "",
-    volume_label: []const u8 = "",
-    next_handle_id: u64 = 1,
-    handles: []const OpenHandleState = &.{},
+    protocolVersion: i32 = current_protocol_version,
+    oldPid: u32 = 0,
+    volumeHandle: i64 = 0,
+    mountHandle: i64 = 0,
+    volumeName: []const u8 = "",
+    mountPoint: []const u8 = "",
+    volumeLabel: []const u8 = "",
+    nextHandleId: u64 = 1,
+    handles: ?[]const OpenHandleState = &.{},
     config: LiveUpgradeMountConfig = .{},
-    simulate_takeover_failure: bool = false,
-    request_detailed_timing: bool = true,
+    simulateTakeoverFailure: bool = false,
+    requestDetailedTiming: bool = true,
+
+    pub fn handleSlice(self: *const LiveUpgradeHandoffPayload) []const OpenHandleState {
+        return self.handles orelse &.{};
+    }
 };
 
 pub const LiveUpgradeStatusResponse = struct {
     pid: u32 = 0,
-    mount_point: []const u8 = "",
-    control_pipe: []const u8 = "",
-    live_upgrade_active: bool = false,
-    fallback_reason: []const u8 = "",
-    open_handles: usize = 0,
-    winfsp_service_version: u32 = 0,
-    device_spec: []const u8 = "",
-    last_takeover: ?StandbyTakeoverTimings = null,
+    mountPoint: []const u8 = "",
+    controlPipe: []const u8 = "",
+    liveUpgradeActive: bool = false,
+    fallbackReason: []const u8 = "",
+    openHandles: usize = 0,
+    winFspServiceVersion: u32 = 0,
+    deviceSpec: []const u8 = "",
+    postSbSync: ?[]const u8 = "always",
+    lastTakeover: ?StandbyTakeoverTimings = null,
+
+    pub fn effectivePostSbSyncStr(self: LiveUpgradeStatusResponse) []const u8 {
+        if (self.postSbSync) |v| {
+            if (v.len > 0) return v;
+        }
+        return "always";
+    }
 };
 
+/// Parses a `OVERRIDES` ACK (`OK\tpost_sb_sync=<always|on-flush>`).
+pub const OverridesAckInfo = struct {
+    accepted: bool = false,
+    supports_post_sb_sync: bool = false,
+    ack_post_sb_sync: ?metrics.PostSbSyncMode = null,
+};
+
+pub fn parseOverridesAckReply(reply: []const u8) OverridesAckInfo {
+    if (!std.mem.startsWith(u8, reply, "OK\t")) {
+        return .{ .accepted = false };
+    }
+    const rest = reply[3..];
+    var info: OverridesAckInfo = .{ .accepted = false };
+    if (std.mem.startsWith(u8, rest, "post_sb_sync=")) {
+        const val = rest["post_sb_sync=".len..];
+        if (metrics.PostSbSyncMode.parse(val)) |mode| {
+            info.accepted = true;
+            info.supports_post_sb_sync = true;
+            info.ack_post_sb_sync = mode;
+        } else |_| {}
+    }
+    return info;
+}
+
 pub const LiveUpgradeHandoffRequest = struct {
-    takeover_pipe: []const u8 = "",
-    target_pid: u32 = 0,
-    simulate_failure: bool = false,
-    override_volume_name: ?[]const u8 = null,
-    override_compression: ?u8 = null,
-    override_metrics_file: ?[]const u8 = null,
-    override_metrics_interval_sec: ?u32 = null,
-    override_flush_interval_ms: ?u64 = null,
-    override_dirty_mb: ?u32 = null,
-    override_profile: ?[]const u8 = null,
-    override_backpressure_mb: ?u32 = null,
-    override_node_cache_nodes: ?usize = null,
-    override_comp_cache_mb: ?u32 = null,
-    override_staged_max_ops: ?usize = null,
-    override_staged_max_dirty_nodes: ?usize = null,
-    override_staged_max_delayed_refs: ?usize = null,
-    override_file_info_timeout_ms: ?u32 = null,
-    override_dir_case_cache_max_dirs: ?usize = null,
-    override_dir_case_cache_max_entries: ?usize = null,
-    override_event_log: ?[]const u8 = null,
+    takeoverPipe: []const u8 = "",
+    targetPid: u32 = 0,
+    simulateFailure: bool = false,
+    overrideVolumeName: ?[]const u8 = null,
+    overrideCompression: ?u8 = null,
+    overrideMetricsFile: ?[]const u8 = null,
+    overrideMetricsIntervalSec: ?u32 = null,
+    overrideFlushIntervalMs: ?i64 = null,
+    overrideDirtyMb: ?u32 = null,
+    overrideProfile: ?[]const u8 = null,
+    overridePostSbSync: ?[]const u8 = null,
+    overrideBackpressureMb: ?u32 = null,
+    overrideNodeCacheNodes: ?usize = null,
+    overrideCompCacheMb: ?u32 = null,
+    overrideStagedMaxOps: ?usize = null,
+    overrideStagedMaxDirtyNodes: ?usize = null,
+    overrideStagedMaxDelayedRefs: ?usize = null,
+    overrideFileInfoTimeoutMs: ?u32 = null,
+    overrideDirCaseCacheMaxDirs: ?usize = null,
+    overrideDirCaseCacheMaxEntries: ?usize = null,
+    overrideEventLog: ?[]const u8 = null,
+
+    pub fn effectiveOverridePostSbSync(self: LiveUpgradeHandoffRequest) ?[]const u8 {
+        if (self.overridePostSbSync) |v| {
+            if (v.len > 0) return v;
+        }
+        return null;
+    }
 };
 
 pub const LiveUpgradeHandoffResponse = struct {
     succeeded: bool = false,
-    rolled_back: bool = false,
-    old_pid: u32 = 0,
-    new_pid: u32 = 0,
-    handles_transferred: usize = 0,
-    payload_bytes: u64 = 0,
-    has_detailed_timings: bool = false,
-    drain_ms: f64 = 0,
-    flush_close_ms: f64 = 0,
-    export_handles_ms: f64 = 0,
-    serialize_ms: f64 = 0,
-    pipe_send_ms: f64 = 0,
-    standby_recv_ms: f64 = 0,
-    standby_decode_ms: f64 = 0,
-    standby_vhdx_open_ms: f64 = 0,
-    standby_fs_open_ms: f64 = 0,
-    standby_import_handles_ms: f64 = 0,
-    standby_start_threads_ms: f64 = 0,
-    takeover_ms: f64 = 0,
-    detach_ms: f64 = 0,
-    total_ms: f64 = 0,
-    err_msg: []const u8 = "",
+    rolledBack: bool = false,
+    oldPid: u32 = 0,
+    newPid: u32 = 0,
+    handlesTransferred: usize = 0,
+    payloadBytes: u64 = 0,
+    hasDetailedTimings: bool = false,
+    drainMs: f64 = 0,
+    flushCloseMs: f64 = 0,
+    exportHandlesMs: f64 = 0,
+    serializeMs: f64 = 0,
+    pipeSendMs: f64 = 0,
+    standbyRecvMs: f64 = 0,
+    standbyDecodeMs: f64 = 0,
+    standbyVhdxOpenMs: f64 = 0,
+    standbyFsOpenMs: f64 = 0,
+    standbyImportHandlesMs: f64 = 0,
+    standbyStartThreadsMs: f64 = 0,
+    takeoverMs: f64 = 0,
+    detachMs: f64 = 0,
+    totalMs: f64 = 0,
+    @"error": []const u8 = "",
 };
 
 /// Computes deterministic local NamedPipe name matching C# (`btrfs-win-ctrl-<DRIVE>` or SHA-256 hash).
@@ -244,11 +303,11 @@ pub fn defaultControlPipeName(allocator: std.mem.Allocator, mount_point: []const
     return std.fmt.allocPrint(allocator, "btrfs-win-ctrl-{s}", .{hex[0..16]});
 }
 
-/// Serializes any Plan D struct to compact UTF-8 JSON using std.json.
+/// Serializes any Plan D struct to compact camelCase UTF-8 JSON matching Go & C# wire format.
 pub fn serializeJsonAlloc(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -728,55 +787,175 @@ test "LiveUpgrade defaultControlPipeName, config overrides, and JSON roundtrip" 
     const handles = [_]OpenHandleState{
         .{
             .id = 42,
-            .fcb_id = 10,
+            .fcbId = 10,
             .path = "/dir/test.bin",
             .name = "test.bin",
-            .subvol_id = 5,
+            .subvolId = 5,
             .ino = 257,
-            .is_dir = false,
-            .stream_name = "Zone.Identifier",
-            .stream_xattr_key = "user.ads.Zone.Identifier",
-            .granted_access = 0x12019f,
-            .ref_count = 2,
+            .isDir = false,
+            .streamName = "Zone.Identifier",
+            .streamXattrKey = "user.ads.Zone.Identifier",
+            .grantedAccess = 0x12019f,
+            .refCount = 2,
         },
     };
     const payload: LiveUpgradeHandoffPayload = .{
-        .old_pid = 1234,
-        .volume_handle = 0x100,
-        .mount_handle = 0x201,
-        .volume_name = "\\Device\\Volume{1}",
-        .mount_point = "V:",
-        .volume_label = "TestBtrfs",
-        .next_handle_id = 50,
+        .oldPid = 1234,
+        .volumeHandle = 0x100,
+        .mountHandle = 0x201,
+        .volumeName = "\\Device\\Volume{1}",
+        .mountPoint = "V:",
+        .volumeLabel = "TestBtrfs",
+        .nextHandleId = 50,
         .handles = &handles,
         .config = .{
-            .device_spec = "C:\\Temp\\disk.vhdx",
-            .mount_point = "V:",
+            .deviceSpec = "C:\\Temp\\disk.vhdx",
+            .mountPoint = "V:",
             .profile = "hdd",
-            .dirty_mb = 96,
+            .dirtyMb = 96,
         },
     };
     const json = try serializeJsonAlloc(alloc, payload);
     defer alloc.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"protocolVersion\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"oldPid\":1234") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"volumeHandle\":256") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"mountHandle\":513") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"nextHandleId\":50") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"subvolId\":5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"streamName\":\"Zone.Identifier\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"deviceSpec\":\"C:\\\\Temp\\\\disk.vhdx\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"dirtyMb\":96") != null);
 
     var parsed = try parseJsonAlloc(LiveUpgradeHandoffPayload, alloc, json);
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(u32, 1234), parsed.value.old_pid);
-    try std.testing.expectEqual(@as(i64, 0x201), parsed.value.mount_handle);
-    try std.testing.expectEqual(@as(usize, 1), parsed.value.handles.len);
-    try std.testing.expectEqual(@as(u64, 42), parsed.value.handles[0].id);
-    try std.testing.expectEqualStrings("Zone.Identifier", parsed.value.handles[0].stream_name.?);
+    try std.testing.expectEqual(@as(u32, 1234), parsed.value.oldPid);
+    try std.testing.expectEqual(@as(i64, 0x201), parsed.value.mountHandle);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.handleSlice().len);
+    try std.testing.expectEqual(@as(u64, 42), parsed.value.handleSlice()[0].id);
+    try std.testing.expectEqualStrings("Zone.Identifier", parsed.value.handleSlice()[0].streamName.?);
 
     const req: LiveUpgradeHandoffRequest = .{
-        .takeover_pipe = "btrfs-win-takeover-1",
-        .override_profile = "ssd",
-        .override_dirty_mb = 48,
-        .override_file_info_timeout_ms = metrics.file_info_timeout_infinite,
+        .takeoverPipe = "btrfs-win-takeover-1",
+        .targetPid = 9001,
+        .overrideProfile = "ssd",
+        .overridePostSbSync = "always",
+        .overrideDirtyMb = 48,
+        .overrideFileInfoTimeoutMs = metrics.file_info_timeout_infinite,
     };
     const merged = parsed.value.config.applyOverrides(req, "V:");
     try std.testing.expectEqualStrings("ssd", merged.profile);
-    try std.testing.expectEqual(@as(u32, 48), merged.dirty_mb);
-    try std.testing.expectEqual(@as(?u32, metrics.file_info_timeout_infinite), merged.file_info_timeout_ms);
+    try std.testing.expectEqualStrings("always", merged.postSbSync.?);
+    try std.testing.expectEqual(metrics.PostSbSyncMode.always, merged.effectivePostSbSync());
+    try std.testing.expectEqual(metrics.PostSbSyncMode.always, merged.buildOpenOptions(null, 0).post_sb_sync);
+    try std.testing.expectEqual(@as(u32, 48), merged.dirtyMb);
+    try std.testing.expectEqual(@as(?u32, metrics.file_info_timeout_infinite), merged.fileInfoTimeoutMs);
+
+    // Cross-engine Go/C# wire-format byte-for-byte camelCase verification across ALL 7 structs!
+    const req_json = try serializeJsonAlloc(alloc, req);
+    defer alloc.free(req_json);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "\"takeoverPipe\":\"btrfs-win-takeover-1\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "\"targetPid\":9001") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "\"overridePostSbSync\":\"always\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "\"overrideDirtyMb\":48") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "takeover_pipe") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req_json, "override_post_sb_sync") == null);
+
+    // 1. Go/C# STATUS JSON sample -> Zig decode -> Zig re-encode
+    const go_status_json =
+        \\{"pid":4321,"mountPoint":"U:","controlPipe":"btrfs-win-ctrl-U","liveUpgradeActive":true,"fallbackReason":"","openHandles":3,"winFspServiceVersion":33554434,"deviceSpec":"C:\\Temp\\u.vhdx","postSbSync":"on-flush","lastTakeover":{"standbyRecvMs":0.5,"standbyDecodeMs":0.2,"standbyVhdxOpenMs":1.1,"standbyFsOpenMs":2.2,"standbyImportHandlesMs":0.1,"standbyStartThreadsMs":0.8,"payloadBytes":1024,"handlesTransferred":3}}
+    ;
+    var st_p = try parseJsonAlloc(LiveUpgradeStatusResponse, alloc, go_status_json);
+    defer st_p.deinit();
+    try std.testing.expectEqual(@as(u32, 4321), st_p.value.pid);
+    try std.testing.expectEqualStrings("U:", st_p.value.mountPoint);
+    try std.testing.expectEqualStrings("btrfs-win-ctrl-U", st_p.value.controlPipe);
+    try std.testing.expect(st_p.value.liveUpgradeActive);
+    try std.testing.expectEqual(@as(usize, 3), st_p.value.openHandles);
+    try std.testing.expectEqual(@as(u32, 33554434), st_p.value.winFspServiceVersion);
+    try std.testing.expectEqualStrings("on-flush", st_p.value.effectivePostSbSyncStr());
+    try std.testing.expectEqual(@as(u64, 1024), st_p.value.lastTakeover.?.payloadBytes);
+    const st_re = try serializeJsonAlloc(alloc, st_p.value);
+    defer alloc.free(st_re);
+    try std.testing.expect(std.mem.indexOf(u8, st_re, "\"liveUpgradeActive\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_re, "\"winFspServiceVersion\":33554434") != null);
+    try std.testing.expect(std.mem.indexOf(u8, st_re, "\"postSbSync\":\"on-flush\"") != null);
+
+    // 2. Go/C# OVERRIDES / HANDOFF request sample (camelCase + optional overrides)
+    const go_req_json =
+        \\{"takeoverPipe":"btrfs-win-takeover-99","targetPid":8888,"simulateFailure":false,"overridePostSbSync":"on-flush","overrideMetricsFile":"C:\\Temp\\m.json","overrideProfile":"ssd"}
+    ;
+    var req_p = try parseJsonAlloc(LiveUpgradeHandoffRequest, alloc, go_req_json);
+    defer req_p.deinit();
+    try std.testing.expectEqualStrings("btrfs-win-takeover-99", req_p.value.takeoverPipe);
+    try std.testing.expectEqual(@as(u32, 8888), req_p.value.targetPid);
+    try std.testing.expectEqualStrings("on-flush", req_p.value.effectiveOverridePostSbSync().?);
+    try std.testing.expectEqualStrings("ssd", req_p.value.overrideProfile.?);
+
+    // 3. Go/C# HANDOFF response sample (including `"error"` field and all 15 timing fields)
+    const go_resp_json =
+        \\{"succeeded":true,"rolledBack":false,"oldPid":100,"newPid":200,"handlesTransferred":4,"payloadBytes":2048,"hasDetailedTimings":true,"drainMs":1.2,"flushCloseMs":3.4,"exportHandlesMs":0.1,"serializeMs":0.2,"pipeSendMs":0.3,"standbyRecvMs":0.4,"standbyDecodeMs":0.5,"standbyVhdxOpenMs":1.5,"standbyFsOpenMs":2.5,"standbyImportHandlesMs":0.6,"standbyStartThreadsMs":0.7,"takeoverMs":6.2,"detachMs":0.8,"totalMs":12.3,"error":""}
+    ;
+    var resp_p = try parseJsonAlloc(LiveUpgradeHandoffResponse, alloc, go_resp_json);
+    defer resp_p.deinit();
+    try std.testing.expect(resp_p.value.succeeded);
+    try std.testing.expectEqual(@as(u32, 100), resp_p.value.oldPid);
+    try std.testing.expectEqual(@as(u32, 200), resp_p.value.newPid);
+    try std.testing.expectEqual(@as(usize, 4), resp_p.value.handlesTransferred);
+    try std.testing.expectApproxEqAbs(@as(f64, 12.3), resp_p.value.totalMs, 0.001);
+    const resp_re = try serializeJsonAlloc(alloc, resp_p.value);
+    defer alloc.free(resp_re);
+    try std.testing.expect(std.mem.indexOf(u8, resp_re, "\"rolledBack\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_re, "\"error\":\"\"") != null);
+
+    // 4. Go/C# TAKEOVER payload sample with Go nil handles (`"handles":null`) and C# nullable `"scanDir":null`
+    const go_takeover_json =
+        \\{"protocolVersion":1,"oldPid":555,"volumeHandle":128,"mountHandle":257,"volumeName":"\\Device\\Volume{X}","mountPoint":"U:","volumeLabel":"CrossVol","nextHandleId":10,"handles":null,"config":{"deviceSpec":"C:\\Temp\\u.vhdx","scanDir":null,"part":0,"mountPoint":"U:","volumeName":"CrossVol","uncPrefix":"","subvol":"","readOnly":false,"syncMode":false,"discard":false,"vhdxLog":false,"hideDotFiles":false,"caseSensitive":false,"enableStreams":true,"enableAcl":false,"debugLog":false,"compression":0,"controlPipe":"btrfs-win-ctrl-U","readyFile":"","stopFile":"","metricsFile":"C:\\Temp\\m.json","metricsIntervalSec":1,"flushIntervalMs":500,"dirtyMb":64,"profile":"default","postSbSync":"on-flush","backpressureMb":192,"nodeCacheNodes":16384,"compCacheMb":64,"stagedMaxOps":4096,"stagedMaxDirtyNodes":512,"stagedMaxDelayedRefs":2048,"fileInfoTimeoutMs":4294967295,"dirCaseCacheMaxDirs":1024,"dirCaseCacheMaxEntries":262144,"eventLog":""},"simulateTakeoverFailure":false,"requestDetailedTiming":true}
+    ;
+    var tk_p = try parseJsonAlloc(LiveUpgradeHandoffPayload, alloc, go_takeover_json);
+    defer tk_p.deinit();
+    try std.testing.expectEqual(@as(u32, 555), tk_p.value.oldPid);
+    try std.testing.expectEqual(@as(usize, 0), tk_p.value.handleSlice().len);
+    try std.testing.expectEqualStrings("", tk_p.value.config.scanDirStr());
+    try std.testing.expectEqual(metrics.PostSbSyncMode.on_flush, tk_p.value.config.effectivePostSbSync());
+    try std.testing.expectEqual(@as(?u32, metrics.file_info_timeout_infinite), tk_p.value.config.fileInfoTimeoutMs);
+
+    // 5. Go signed `-1` sentinel for `flushIntervalMs` / `overrideFlushIntervalMs` (disables periodic flusher
+    //    without overflowing and round-trips `-1` cleanly to subsequent hops)!
+    const go_neg_flush_req_json =
+        \\{"takeoverPipe":"btrfs-win-takeover-neg","targetPid":7777,"simulateFailure":false,"overrideFlushIntervalMs":-1,"overridePostSbSync":"always"}
+    ;
+    var neg_req_p = try parseJsonAlloc(LiveUpgradeHandoffRequest, alloc, go_neg_flush_req_json);
+    defer neg_req_p.deinit();
+    try std.testing.expectEqual(@as(?i64, -1), neg_req_p.value.overrideFlushIntervalMs);
+    const neg_cfg = tk_p.value.config.applyOverrides(neg_req_p.value, "U:");
+    try std.testing.expectEqual(@as(i64, -1), neg_cfg.flushIntervalMs);
+    const neg_opts = neg_cfg.buildOpenOptions(null, 0);
+    try std.testing.expect(neg_opts.writeback);
+    try std.testing.expect(!neg_opts.async_writeback);
+    try std.testing.expectEqual(@as(u64, 0), neg_opts.flush_interval_ms);
+    const neg_cfg_re = try serializeJsonAlloc(alloc, neg_cfg);
+    defer alloc.free(neg_cfg_re);
+    try std.testing.expect(std.mem.indexOf(u8, neg_cfg_re, "\"flushIntervalMs\":-1") != null);
+
+    var neg_cfg_p = try parseJsonAlloc(LiveUpgradeMountConfig, alloc, neg_cfg_re);
+    defer neg_cfg_p.deinit();
+    try std.testing.expectEqual(@as(i64, -1), neg_cfg_p.value.flushIntervalMs);
+
+    // Strict 3-language OVERRIDES ACK verification: ONLY exact `OK\tpost_sb_sync=<always|on-flush>` is accepted!
+    try std.testing.expect(!parseOverridesAckReply("OK").accepted);
+    try std.testing.expect(!parseOverridesAckReply("OK\tpost_sb_sync=inherit").accepted);
+    try std.testing.expect(!parseOverridesAckReply("ERR\tinvalid overrides").accepted);
+
+    const always_ov = parseOverridesAckReply("OK\tpost_sb_sync=always");
+    try std.testing.expect(always_ov.accepted);
+    try std.testing.expect(always_ov.supports_post_sb_sync);
+    try std.testing.expectEqual(@as(?metrics.PostSbSyncMode, .always), always_ov.ack_post_sb_sync);
+
+    const on_flush_ov = parseOverridesAckReply("OK\tpost_sb_sync=on-flush");
+    try std.testing.expect(on_flush_ov.accepted);
+    try std.testing.expect(on_flush_ov.supports_post_sb_sync);
+    try std.testing.expectEqual(@as(?metrics.PostSbSyncMode, .on_flush), on_flush_ov.ack_post_sb_sync);
 }
 
 test "LiveUpgrade Windows NamedPipe chunked frame roundtrip" {

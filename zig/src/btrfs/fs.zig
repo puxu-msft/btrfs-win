@@ -42,6 +42,13 @@ pub const DeviceSlot = struct {
     sb_gen: u64 = 0,
 };
 
+pub const PendingDevExtent = struct {
+    devid: u64,
+    start: u64,
+    end: u64,
+    gen: u64,
+};
+
 pub const OpenOptions = struct {
     read_only: bool = false,
     disable_read_heal: bool = false,
@@ -50,6 +57,7 @@ pub const OpenOptions = struct {
     compress: u8 = c.compress_none,
     discard: bool = false,
     profile: metrics_mod.TuningProfile = .default,
+    post_sb_sync: metrics_mod.PostSbSyncMode = .always,
     dirty_threshold_bytes: usize = 64 * 1024 * 1024, // 64 MiB batch commit threshold
     dirty_backpressure_bytes: usize = 192 * 1024 * 1024, // 192 MiB backpressure high-watermark
     flush_interval_ms: u64 = 5000,
@@ -445,6 +453,8 @@ pub const FS = struct {
     disable_read_heal: bool = false,
     read_only_forced: bool = false,
     read_only_forced_atomic: std.atomic.Value(bool) = .init(false),
+    /// Set ONLY when forced read-only is caused by a write/commit/rollback failure (NOT policy RO such as mounting a RO subvol).
+    write_failure_forced_ro_atomic: std.atomic.Value(bool) = .init(false),
     read_only_reason_buf: [256]u8 = @splat(0),
     read_only_reason_len: usize = 0,
     sticky_write_err: ?anyerror = null,
@@ -488,7 +498,14 @@ pub const FS = struct {
     space: ?*alloc_mod.SpaceAllocator = null,
     // Preserved across pre-publish SpaceAllocator invalidation so extents still referenced by the last durable
     // superblock can NEVER be overwritten before a device sync barrier completes!
-    retained_pinned_awaiting_sync: std.ArrayList(alloc_mod.Interval) = .empty,
+    retained_pinned_awaiting_sync: std.ArrayList(alloc_mod.PinnedSpan) = .empty,
+    // Physical DEV_EXTENT stripes freed by Balance block-group removal; isolated from reallocation & TRIM
+    // until a device barrier confirms the removal superblock generation is durable!
+    pending_freed_dev_extents: std.ArrayList(PendingDevExtent) = .empty,
+
+    // Superblock durability tracking (used by FS.close(), metrics.json, and generation-based pin retirement).
+    last_written_sb_gen: std.atomic.Value(u64) = .init(0),
+    last_synced_sb_gen: std.atomic.Value(u64) = .init(0),
 
     // Staged metadata COW transaction & 64-shard immutable node map (coalesces pure FS-tree metadata ops
     // in writeback mode so thousands of small-file creates/renames/xattrs share one atomic COW commit).
@@ -515,6 +532,7 @@ pub const FS = struct {
     writeback_enabled: bool = false,
     async_writeback_enabled: bool = false,
     profile: metrics_mod.TuningProfile = .default,
+    post_sb_sync: metrics_mod.PostSbSyncMode = .always,
     dirty_threshold_bytes: usize = 64 * 1024 * 1024,
     dirty_backpressure_bytes: usize = 192 * 1024 * 1024,
     flush_interval_ms: u64 = 5000,
@@ -527,6 +545,10 @@ pub const FS = struct {
     flushing_bytes_total: usize = 0,
     flushing_active: bool = false,
     dirty_count_atomic: std.atomic.Value(usize) = .init(0),
+    flushing_count_atomic: std.atomic.Value(usize) = .init(0),
+    /// Non-zero while `setSubvolumeReadOnly(..., true)` is draining & latching a subvolume RO flag;
+    /// forces `wb_lock`-only fast paths onto the `fs.lock` shared path so no write slips past the transition.
+    wb_ro_subvol_transition: std.atomic.Value(u32) = .init(0),
     dirty_bytes_atomic: std.atomic.Value(u64) = .init(0),
     flushing_bytes_atomic: std.atomic.Value(u64) = .init(0),
     dirty_since_ms: std.atomic.Value(u64) = .init(0),
@@ -599,6 +621,11 @@ pub const FS = struct {
         const forced_ro_compat = unknown_compat_ro != 0;
         const effective_ro = any_ro or opts.read_only or forced_ro_compat;
 
+        // Writable mounts MUST provide all member devices declared by the superblock (fail closed on missing disk!).
+        if (!effective_ro and sb.num_devices > 0 and slots.items.len < sb.num_devices) {
+            return FsError.MissingDevice;
+        }
+
         const self = try allocator.create(FS);
         errdefer allocator.destroy(self);
 
@@ -619,7 +646,8 @@ pub const FS = struct {
             .devices = slots,
             .read_only = effective_ro,
             .read_only_atomic = .init(effective_ro),
-            .disable_read_heal = opts.disable_read_heal,
+            // Suppress read-time mirror self-healing writes during startup tree loading BEFORE the initial SyncAll barrier!
+            .disable_read_heal = true,
             .sb = sb,
             .chunks = chunk.ChunkMap.init(allocator),
             .node_cache = node_cache,
@@ -629,6 +657,7 @@ pub const FS = struct {
             .writeback_enabled = opts.writeback and !effective_ro,
             .async_writeback_enabled = opts.writeback and opts.async_writeback and !effective_ro,
             .profile = opts.profile,
+            .post_sb_sync = opts.post_sb_sync,
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
             .dirty_backpressure_bytes = effective_bp,
             .flush_interval_ms = opts.flush_interval_ms,
@@ -642,7 +671,7 @@ pub const FS = struct {
             self.metrics.vhdx_open_ns.store(opts.vhdx_open_ns, .monotonic);
         }
         if (forced_ro_compat) {
-            self.setForcedReadOnlyFmt("unknown compat_ro_flags 0x{x}", .{unknown_compat_ro});
+            self.setPolicyReadOnlyFmt("unknown compat_ro_flags 0x{x}", .{unknown_compat_ro});
         }
         moved = true;
         errdefer self.deinitInner();
@@ -659,20 +688,36 @@ pub const FS = struct {
         const rt_t0 = metrics_mod.monotonicNs();
         try self.loadRootTreeLocked();
         self.metrics.root_tree_load_ns.store(metrics_mod.elapsedNs(rt_t0), .monotonic);
+
+        self.last_written_sb_gen.store(self.sb.generation, .release);
+        self.last_synced_sb_gen.store(self.sb.generation, .release);
+
+        // Startup crash barrier for writable mounts:
+        // 1. Flush all member devices FIRST (establishing durable baseline before any write/repair/TRIM).
+        // 2. Repair any lagging or corrupt superblock mirrors across all members and issue a SECOND barrier.
+        // 3. Only THEN re-enable optional read-time mirror self-healing!
+        if (!self.read_only) {
+            try self.syncAllDevicesBarrier();
+            if (try self.syncStartupSuperblockMirrorsLocked()) {
+                try self.syncAllDevicesBarrier();
+            }
+        }
+        self.disable_read_heal = opts.disable_read_heal;
+
         if (self.sb.log_root != 0) {
             if (!self.read_only) {
                 if (subvol_ops.recoverLogTreeLocked(self)) {
                     self.recovered_dirty_log = true;
                 } else |err| {
                     // Graceful read-only degradation when fsync log_root is corrupt or unreplayable.
-                    self.setForcedReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
+                    self.setPolicyReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
                 }
             } else if (!self.read_only_forced) {
                 // Probe log_root readability even on RO opens (e.g. `inspect`) so forced-RO status is accurately surfaced.
                 if (self.readNode(self.sb.log_root)) |blk| {
                     blk.release();
                 } else |err| {
-                    self.setForcedReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
+                    self.setPolicyReadOnlyFmt("corrupt or unreplayable log_root 0x{x} ({s})", .{ self.sb.log_root, @errorName(err) });
                 }
             }
         }
@@ -703,7 +748,7 @@ pub const FS = struct {
         }
     }
 
-    pub fn setForcedReadOnlyFmt(self: *FS, comptime fmt: []const u8, args: anytype) void {
+    pub fn setPolicyReadOnlyFmt(self: *FS, comptime fmt: []const u8, args: anytype) void {
         self.read_only = true;
         self.read_only_forced = true;
         self.read_only_atomic.store(true, .release);
@@ -717,6 +762,11 @@ pub const FS = struct {
         if (self.event_log) |log| {
             log.logForcedReadOnly(msg);
         }
+    }
+
+    pub fn setForcedReadOnlyFmt(self: *FS, comptime fmt: []const u8, args: anytype) void {
+        self.write_failure_forced_ro_atomic.store(true, .release);
+        self.setPolicyReadOnlyFmt(fmt, args);
     }
 
     pub inline fn isReadOnlyAtomic(self: *const FS) bool {
@@ -819,12 +869,55 @@ pub const FS = struct {
         return null;
     }
 
-    pub fn syncAllDevices(self: *FS) !void {
-        if (self.isReadOnlyAtomic()) return;
+    /// Unconditionally flushes every writable member block device (NEVER returns a no-op success
+    /// when forced read-only!). Safe to invoke outside `fs.lock` because `devices` slice is immutable.
+    pub fn syncAllDevicesBarrier(self: *const FS) !void {
         for (self.devices.items) |slot| {
+            if (slot.dev.readOnly()) continue;
             try slot.dev.sync();
         }
-        self.retained_pinned_awaiting_sync.clearRetainingCapacity();
+    }
+
+    pub inline fn needsDiskSync(self: *const FS) bool {
+        return self.last_written_sb_gen.load(.acquire) > self.last_synced_sb_gen.load(.acquire);
+    }
+
+    pub fn retireDurablePinsLocked(self: *FS, synced_gen: u64) void {
+        var prev = self.last_synced_sb_gen.load(.acquire);
+        while (synced_gen > prev) {
+            if (self.last_synced_sb_gen.cmpxchgWeak(prev, synced_gen, .acq_rel, .acquire)) |actual| {
+                prev = actual;
+            } else {
+                break;
+            }
+        }
+        if (self.space) |sp| sp.retirePinnedUpToGen(synced_gen);
+        var w_ret: usize = 0;
+        for (self.retained_pinned_awaiting_sync.items) |sp| {
+            if (sp.gen > synced_gen) {
+                self.retained_pinned_awaiting_sync.items[w_ret] = sp;
+                w_ret += 1;
+            }
+        }
+        self.retained_pinned_awaiting_sync.shrinkRetainingCapacity(w_ret);
+        var w_de: usize = 0;
+        for (self.pending_freed_dev_extents.items) |de| {
+            if (de.gen > synced_gen) {
+                self.pending_freed_dev_extents.items[w_de] = de;
+                w_de += 1;
+            }
+        }
+        self.pending_freed_dev_extents.shrinkRetainingCapacity(w_de);
+    }
+
+    pub fn syncAllDevices(self: *FS) !void {
+        if (self.isReadOnlyForcedAtomic()) {
+            return self.hasStickyErrorAtomic() orelse FsError.ReadOnlyFs;
+        }
+        if (self.read_only) return;
+        const written_before_sync = self.last_written_sb_gen.load(.acquire);
+        try self.syncAllDevicesBarrier();
+        self.retireDurablePinsLocked(written_before_sync);
     }
 
     pub fn healedBlocks(self: *const FS) u64 {
@@ -851,10 +944,22 @@ pub const FS = struct {
 
     /// Stops background flusher, flushes all dirty writeback data & staged metadata with device sync,
     /// and propagates any flush/sync or sticky write error (MUST be checked before live-upgrade handoff!).
+    /// Healthy policy read-only mounts (e.g. mounting a read-only subvolume with no write error) succeed cleanly!
     pub fn flushAndSyncForClose(self: *FS) anyerror!void {
         self.stopBackgroundFlusher();
+        if (self.hasStickyErrorAtomic()) |err| return err;
+        if (self.write_failure_forced_ro_atomic.load(.acquire)) {
+            return FsError.ReadOnlyFs;
+        }
         if (!self.isReadOnlyAtomic()) {
             try write_ops.flushWithTrigger(self, true, .unmount);
+            if (self.needsDiskSync()) {
+                self.commit_lock.lockExclusive();
+                defer self.commit_lock.unlockExclusive();
+                self.lock.lockExclusive();
+                defer self.lock.unlockExclusive();
+                try self.syncAllDevices();
+            }
         }
         if (self.hasStickyErrorAtomic()) |err| return err;
     }
@@ -863,8 +968,9 @@ pub const FS = struct {
         self.stopBackgroundFlusher();
         if (!self.isReadOnlyAtomic() and
             (self.dirty_count_atomic.load(.acquire) > 0 or
-                self.flushing_bytes_atomic.load(.acquire) > 0 or
-                self.has_staged_tx_atomic.load(.acquire)))
+                self.flushing_count_atomic.load(.acquire) > 0 or
+                self.has_staged_tx_atomic.load(.acquire) or
+                self.needsDiskSync()))
         {
             write_ops.flushWithTrigger(self, true, .unmount) catch {};
         }
@@ -891,6 +997,7 @@ pub const FS = struct {
             self.space = null;
         }
         self.retained_pinned_awaiting_sync.deinit(self.allocator);
+        self.pending_freed_dev_extents.deinit(self.allocator);
         self.clearSubvolLinks();
         self.subvol_links.deinit(self.allocator);
         self.subvols.deinit(self.allocator);
@@ -1191,7 +1298,7 @@ pub const FS = struct {
 
         if (self.getSubvolRootLocked(target_id)) |ri| {
             if ((ri.flags & c.root_subvol_readonly) != 0 and !self.read_only) {
-                self.setForcedReadOnlyFmt("mounted subvolume {d} is read-only", .{target_id});
+                self.setPolicyReadOnlyFmt("mounted subvolume {d} is read-only", .{target_id});
             }
         }
         return target_id;
@@ -1344,13 +1451,29 @@ pub const FS = struct {
         errdefer sp.deinit();
         if (self.retained_pinned_awaiting_sync.items.len > 0) {
             sp.importPinnedAwaitingSync(self.retained_pinned_awaiting_sync.items) catch |err| {
-                // OOM importing retained pins: push durable superblock barrier via syncAllDevices() so
-                // previously awaiting-sync extents are safe to release; if sync also fails, propagate error!
-                self.syncAllDevices() catch {
-                    self.setForcedReadOnlyFmt("unable to preserve pinned_awaiting_sync ({s})", .{@errorName(err)});
+                // Fail-closed if an in-flight decoupled commit is active (provisional sb.generation is NOT durable!).
+                if (self.in_flight_commit_active.load(.acquire)) {
+                    self.setForcedReadOnlyFmt("unable to preserve pinned_awaiting_sync during in-flight commit ({s})", .{@errorName(err)});
                     self.recordWriteErrorLocked(err);
                     return err;
+                }
+                // Capture ONLY already-written superblock generation BEFORE syncing (NEVER use provisional sb.generation!).
+                const written_before_sync = self.last_written_sb_gen.load(.acquire);
+                self.syncAllDevicesBarrier() catch |sync_err| {
+                    self.setForcedReadOnlyFmt("unable to preserve pinned_awaiting_sync ({s}/{s})", .{
+                        @errorName(err), @errorName(sync_err),
+                    });
+                    self.recordWriteErrorLocked(sync_err);
+                    return sync_err;
                 };
+                self.retireDurablePinsLocked(written_before_sync);
+                sp.retirePinnedUpToGen(written_before_sync);
+                if (self.retained_pinned_awaiting_sync.items.len > 0) {
+                    // Any remaining pins belong to a generation > written_before_sync -> fail closed!
+                    self.setForcedReadOnlyFmt("unretired pins remain after barrier at gen {d}", .{written_before_sync});
+                    self.recordWriteErrorLocked(err);
+                    return err;
+                }
             };
         }
         self.space = sp;
@@ -1361,15 +1484,28 @@ pub const FS = struct {
         if (self.space) |sp| {
             if (sp.hasPinnedAwaitingSync()) {
                 // CRITICAL (ZIG-TX-ORDER): NEVER drop `pinned_awaiting_sync` when rolling back a pre-publish
-                // transaction! Export them to `retained_pinned_awaiting_sync` (zero-I/O fast path); only on
-                // OOM fall back to a device sync barrier, and force RO if both fail.
+                // transaction! Export exact per-BG spans without cross-BG merging; if export OOMs while an
+                // in-flight commit is active, fail-closed immediately (never retire pins for an unfinished publish!).
                 sp.exportPinnedAwaitingSyncInto(self.allocator, &self.retained_pinned_awaiting_sync) catch |err| {
-                    self.syncAllDevices() catch |sync_err| {
-                        self.setForcedReadOnlyFmt("failed to preserve pinned_awaiting_sync on rollback ({s}/{s})", .{
-                            @errorName(err), @errorName(sync_err),
-                        });
-                        self.recordWriteErrorLocked(sync_err);
-                    };
+                    if (self.in_flight_commit_active.load(.acquire)) {
+                        self.setForcedReadOnlyFmt("failed to export pinned_awaiting_sync during in-flight commit ({s})", .{@errorName(err)});
+                        self.recordWriteErrorLocked(err);
+                    } else {
+                        const written_before_sync = self.last_written_sb_gen.load(.acquire);
+                        self.syncAllDevicesBarrier() catch |sync_err| {
+                            self.setForcedReadOnlyFmt("failed to preserve pinned_awaiting_sync on rollback ({s}/{s})", .{
+                                @errorName(err), @errorName(sync_err),
+                            });
+                            self.recordWriteErrorLocked(sync_err);
+                        };
+                        if (!self.isReadOnlyForcedAtomic()) {
+                            self.retireDurablePinsLocked(written_before_sync);
+                            if (sp.hasPinnedAwaitingSync() or self.retained_pinned_awaiting_sync.items.len > 0) {
+                                self.setForcedReadOnlyFmt("unretired pins remain after rollback barrier at gen {d}", .{written_before_sync});
+                                self.recordWriteErrorLocked(err);
+                            }
+                        }
+                    }
                 };
             }
             sp.deinit();
@@ -1427,9 +1563,8 @@ pub const FS = struct {
 
     /// Overlays `dirty > flushing > disk` metadata onto `inode` (acquires only `wb_lock` briefly).
     pub fn applyDirtyToInodeLocked(self: *FS, subvol_id: u64, ino: u64, inode: *ondisk.InodeItem) void {
-        if (self.dirty_count_atomic.load(.acquire) == 0 and self.flushing_bytes_atomic.load(.acquire) == 0) {
-            // Fast path when no dirty or flushing state exists anywhere.
-            if (!self.flushing_active) return;
+        if (self.dirty_count_atomic.load(.acquire) == 0 and self.flushing_count_atomic.load(.acquire) == 0) {
+            return;
         }
         self.wb_lock.lockShared();
         defer self.wb_lock.unlockShared();
@@ -1519,10 +1654,19 @@ pub const FS = struct {
         const gen = self.sb.generation;
         const csum_type = self.sb.csum_type;
         const comp_algo = self.default_compress;
+        var pin_bytes: u64 = 0;
+        if (self.space) |sp| {
+            pin_bytes = sp.pendingPinBytes();
+        } else {
+            for (self.retained_pinned_awaiting_sync.items) |sp| pin_bytes += sp.end -| sp.start;
+        }
         self.lock.unlockShared();
 
         return .{
             .generation = gen,
+            .last_written_sb_gen = self.last_written_sb_gen.load(.acquire),
+            .last_synced_sb_gen = self.last_synced_sb_gen.load(.acquire),
+            .pending_pin_bytes = pin_bytes,
             .dirty_bytes_current = self.currentDirtyBytes(),
             .flushing_bytes_current = self.currentFlushingBytes(),
             .btrfs_metrics = &self.metrics,
@@ -1534,11 +1678,13 @@ pub const FS = struct {
             },
             .config = .{
                 .profile = self.profile,
+                .post_sb_sync = self.post_sb_sync,
+                .effective_vhdx_log = if (vhdx_agg) |va| va.effective_vhdx_log else false,
                 .compression = comp_algo,
                 .csum_type = csum_type,
                 .dirty_threshold_bytes = self.dirty_threshold_bytes,
                 .backpressure_bytes = self.dirty_backpressure_bytes,
-                .flush_interval_ms = if (self.writeback_enabled) @as(i64, @intCast(self.flush_interval_ms)) else -1,
+                .flush_interval_ms = if (self.writeback_enabled and self.flush_interval_ms > 0) @as(i64, @intCast(self.flush_interval_ms)) else -1,
                 .node_cache_capacity = self.node_cache.capacity(),
                 .comp_cache_bytes = self.comp_cache.shards[0].max_bytes * cache.CompressedExtentCache.num_shards,
                 .staged_max_ops = self.staged_max_ops,
@@ -1655,6 +1801,53 @@ pub const FS = struct {
         };
         var ctx: Ctx = .{ .fs = self };
         try self.scanRange(self.sb.chunk_root, min_key, max_key, &ctx, Ctx.onItem);
+    }
+
+    /// Detects and repairs any corrupt or lagging superblock mirrors across all member devices during
+    /// writable startup (AFTER the first startup SyncAll barrier and BEFORE any allocations).
+    /// Returns true if at least one mirror was repaired (caller must follow with a second SyncAll barrier).
+    fn syncStartupSuperblockMirrorsLocked(self: *FS) !bool {
+        var repaired_any = false;
+        var cur_buf: [c.superblock_size]u8 = undefined;
+        var fix_buf: [c.superblock_size]u8 = undefined;
+
+        for (self.devices.items) |*slot| {
+            if (slot.dev.readOnly()) continue;
+            var auth_sb = self.sb;
+            auth_sb.dev_item = slot.dev_item;
+
+            for (c.superblock_offsets) |sb_off| {
+                if (sb_off + c.superblock_size > slot.dev.size()) continue;
+                var needs_repair = false;
+                if (slot.dev.readAt(&cur_buf, sb_off)) |_| {
+                    if (ondisk.Superblock.parse(&cur_buf, sb_off)) |parsed| {
+                        if (parsed.generation != auth_sb.generation or
+                            parsed.root != auth_sb.root or
+                            parsed.chunk_root != auth_sb.chunk_root or
+                            parsed.log_root != auth_sb.log_root or
+                            parsed.bytes_used != auth_sb.bytes_used or
+                            parsed.dev_item.devid != auth_sb.dev_item.devid or
+                            parsed.dev_item.bytes_used != auth_sb.dev_item.bytes_used or
+                            !std.mem.eql(u8, &parsed.fsid, &auth_sb.fsid))
+                        {
+                            needs_repair = true;
+                        }
+                    } else |_| {
+                        needs_repair = true;
+                    }
+                } else |_| {
+                    needs_repair = true;
+                }
+
+                if (needs_repair) {
+                    try auth_sb.marshal(sb_off, &fix_buf);
+                    _ = try slot.dev.writeAt(&fix_buf, sb_off);
+                    repaired_any = true;
+                }
+            }
+            slot.sb_gen = self.sb.generation;
+        }
+        return repaired_any;
     }
 
     pub fn loadRootTreeLocked(self: *FS) !void {
@@ -2348,7 +2541,7 @@ pub const FS = struct {
         var has_wb_layer = false;
 
         // Inspect dirty > flushing state under wb_lock; satisfy single-run hits immediately with zero disk I/O!
-        if (self.dirty_count_atomic.load(.acquire) > 0 or self.flushing_bytes_atomic.load(.acquire) > 0 or self.flushing_active) {
+        if (self.dirty_count_atomic.load(.acquire) > 0 or self.flushing_count_atomic.load(.acquire) > 0) {
             self.wb_lock.lockShared();
             defer self.wb_lock.unlockShared();
 

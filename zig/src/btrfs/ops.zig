@@ -410,11 +410,21 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
 /// Relocates qualifying DATA and/or METADATA block groups to target RAID profiles via atomic COW transactions,
 /// preserving compressed extents, reflinks, snapshots, CSUM_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE, and RAID_STRIPE_TREE.
 pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    try fs.flush(true);
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
+    // Serialize Balance against all concurrent decoupled commits, writeback flushes, and wb_lock-only writes!
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    fs.wb_lock.lockExclusive();
+    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+    fs.wb_lock.unlockExclusive();
+    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+    try write.flushLocked(fs, true);
 
     var report: BalanceReport = .{};
     const alloc = fs.allocator;
@@ -615,6 +625,7 @@ fn relocateDataBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64
     }
 
     try t.commit(true);
+    try removeEmptyBgAfterRelocateLocked(fs, bg_start, bg_len);
     return old_exts.items.len;
 }
 
@@ -646,18 +657,44 @@ fn relocateMetaBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64
     }
 
     try t.commit(true);
+    try removeEmptyBgAfterRelocateLocked(fs, bg_start, bg_len);
+}
+
+/// Phase-2 durable removal of a relocated block group: runs in a SEPARATE synced COW transaction AFTER
+/// relocation commit(true) has persisted and retired every pinned extent inside the source block group!
+fn removeEmptyBgAfterRelocateLocked(fs: *FS, bg_start: u64, bg_len: u64) !void {
+    const sp = try fs.ensureSpaceAllocatorLocked();
+    const bg = sp.findBg(bg_start) orelse return;
+    if (bg.item.used != 0 or bg.hasAnyPins()) return;
+
+    const t2 = try Tx.begin(fs);
+    defer t2.deinit();
+    t2.allow_ro_subvol_write = true;
+    try t2.removeEmptyBlockGroupTx(bg_start, bg_len);
+    try t2.commit(true);
 }
 
 // --- Discard / TRIM (Unallocated Physical Regions + Free Space Inside Block Groups) ---
 
 /// Discards/trims unallocated physical disk ranges and free intervals inside block groups across all member devices.
-/// Strictly protects `[0, 1 MiB)` and a 64 KiB guard around every Superblock offset!
+/// Strictly protects `[0, 1 MiB)`, a 64 KiB guard around every Superblock offset, ALL pinned spans,
+/// and any physical DEV_EXTENTs freed by Balance whose removal superblock is not yet durable!
 pub fn discard(fs: *FS) !DiscardReport {
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    try fs.flush(true);
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
+    // Hold commit_lock + fs.lock + wb admission gate across drain, scan, and destructive TRIM I/O!
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    fs.wb_lock.lockExclusive();
+    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+    fs.wb_lock.unlockExclusive();
+    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+    try write.flushLocked(fs, true);
 
     const alloc = fs.allocator;
     const space = try fs.ensureSpaceAllocatorLocked();
@@ -673,7 +710,7 @@ pub fn discard(fs: *FS) !DiscardReport {
     }
     for (per_dev_free) |*l| l.* = .empty;
 
-    // 1. Unallocated physical disk regions outside all DEV_EXTENTs on each member device.
+    // 1. Unallocated physical disk regions outside all DEV_EXTENTs (and any pending-freed DEV_EXTENTs).
     for (fs.devices.items, 0..) |slot, i| {
         var dev_used: std.ArrayList(Interval) = .empty;
         defer dev_used.deinit(alloc);
@@ -698,6 +735,11 @@ pub fn discard(fs: *FS) !DiscardReport {
             &sde,
             ScanDe.onItem,
         );
+        for (fs.pending_freed_dev_extents.items) |pde| {
+            if (pde.devid == slot.devid) {
+                try alloc_mod.insertInterval(alloc, &dev_used, .{ .start = pde.start, .end = pde.end });
+            }
+        }
 
         const dev_size = slot.dev.size();
         var cur: u64 = one_mib;
@@ -712,9 +754,9 @@ pub fn discard(fs: *FS) !DiscardReport {
         }
     }
 
-    // 2. Free intervals inside every Block Group mapped through ChunkMap to all physical stripes/copies.
+    // 2. Discard-safe free intervals inside every Block Group (strictly excluding allocated ∪ pinned ∪ pinned_awaiting_sync!).
     for (space.groups.items) |bg| {
-        const free_ivs = try alloc_mod.freeSpaceIntervals(alloc, bg);
+        const free_ivs = try alloc_mod.discardableFreeSpaceIntervals(alloc, bg, fs.retained_pinned_awaiting_sync.items);
         defer alloc.free(free_ivs);
         for (free_ivs) |iv| {
             var pos = iv.start;

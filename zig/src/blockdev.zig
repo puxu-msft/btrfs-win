@@ -559,7 +559,7 @@ pub const OpenedDeviceSet = struct {
         var agg: @import("btrfs/metrics.zig").VhdxAggregateMetrics = .{};
         for (self.holders) |*h| {
             switch (h.*) {
-                .vhdx => |vd| agg.add(&vd.metrics),
+                .vhdx => |vd| agg.add(&vd.metrics, vd.enable_log_journal),
                 else => {},
             }
         }

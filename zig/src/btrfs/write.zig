@@ -201,6 +201,46 @@ pub fn runMetadataTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(c
     try runMetadataTxLocked(fs, ctx, fn_body);
 }
 
+fn preseedNewRegularFileLocked(fs: *FS, subvol_id: u64, ino: u64, inode: ondisk.InodeItem) void {
+    if (!fs.writeback_enabled or fs.simple_quota_enabled or fs.isReadOnlyAtomic()) return;
+    if (inode.isDir() or (inode.flags & c.inode_ro_verity) != 0) return;
+    const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
+    fs.wb_lock.lockExclusive();
+    defer fs.wb_lock.unlockExclusive();
+    if (fs.dirty_files.count() >= maxDirtyFilesLimit(fs)) return;
+    if (fs.dirty_files.contains(key) or fs.flushing_files.contains(key)) return;
+    fs.dirty_files.put(fs.allocator, key, wb.DirtyFile.initWithInode(subvol_id, ino, inode, 0)) catch return;
+    fs.dirty_count_atomic.store(fs.dirty_files.count(), .release);
+}
+
+fn isTimespecGe(a: ondisk.Timespec, b: ondisk.Timespec) bool {
+    return a.sec > b.sec or (a.sec == b.sec and a.nsec >= b.nsec);
+}
+
+/// Refreshes cached `base_inode` inside `dirty_files` after an in-place metadata mutation (rename/link/xattr/unlink)
+/// while preserving any buffered data runs and explicit metadata overrides. Also advances buffered `df.ctime`
+/// whenever `fresh.ctime >= df.ctime` so an earlier write's ctime never overwrites a later metadata change!
+/// Caller holds `fs.lock` exclusively.
+fn refreshDirtyBaseInodeLocked(fs: *FS, subvol_id: u64, ino: u64, fresh: ondisk.InodeItem) void {
+    if (fs.dirty_count_atomic.load(.acquire) == 0) return;
+    fs.wb_lock.lockExclusive();
+    defer fs.wb_lock.unlockExclusive();
+    if (fs.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino })) |df| {
+        df.base_inode = fresh;
+        df.has_base_inode = true;
+        if (df.ctime) |cur_ct| {
+            // A subsequent in-place metadata op (rename/link/unlink/xattr) occurred AFTER the buffered state,
+            // so advance ctime whenever fresh.ctime >= cur_ct (or when cur_ct was auto-generated).
+            if (!df.ctime_explicit or isTimespecGe(fresh.ctime, cur_ct)) {
+                if (isTimespecGe(fresh.ctime, cur_ct)) {
+                    df.ctime = fresh.ctime;
+                    df.ctime_explicit = false;
+                }
+            }
+        }
+    }
+}
+
 fn getOrCreateDirtyFileWbLocked(fs: *FS, subvol_id: u64, ino: u64, disk_inode: ondisk.InodeItem) !*wb.DirtyFile {
     const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
     const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
@@ -320,12 +360,31 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
         if (w_dt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(w_dt, .monotonic);
         defer fs.wb_lock.unlockExclusive();
 
+        if (fs.dirty_files.count() > 0 and !has_staged) {
+            var any_non_pristine = false;
+            var pit = fs.dirty_files.valueIterator();
+            while (pit.next()) |df| {
+                if (!df.isPristine()) {
+                    any_non_pristine = true;
+                    break;
+                }
+            }
+            if (!any_non_pristine) {
+                var pit2 = fs.dirty_files.valueIterator();
+                while (pit2.next()) |df| df.deinit(fs.allocator);
+                fs.dirty_files.clearRetainingCapacity();
+                fs.dirty_count_atomic.store(0, .release);
+                fs.dirty_since_ms.store(0, .release);
+            }
+        }
+
         if (fs.dirty_files.count() == 0 and !has_staged) {
             if (do_sync) {
                 fs.syncAllDevices() catch |err| {
                     fs.recordWriteErrorLocked(err);
                     return err;
                 };
+                if (fs.space) |sp| sp.onDevicesSynced();
             }
             return;
         }
@@ -337,6 +396,7 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
             batch_files = fs.flushing_files.count();
             fs.flushing_bytes_total = batch_bytes;
             fs.flushing_bytes_atomic.store(batch_bytes, .release);
+            fs.flushing_count_atomic.store(batch_files, .release);
             fs.flushing_active = true;
             fs.dirty_bytes_total = 0;
             fs.dirty_bytes_atomic.store(0, .release);
@@ -366,6 +426,7 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
                 fs.dirty_count_atomic.store(fs.dirty_files.count(), .release);
                 fs.flushing_bytes_total = 0;
                 fs.flushing_bytes_atomic.store(0, .release);
+                fs.flushing_count_atomic.store(0, .release);
                 fs.flushing_active = false;
             } else {
                 // Non-destructive two-phase rollback: build all merged DirtyFiles and reserve map capacity
@@ -422,6 +483,7 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
                     fs.flushing_files.clearRetainingCapacity();
                     fs.flushing_bytes_total = 0;
                     fs.flushing_bytes_atomic.store(0, .release);
+                    fs.flushing_count_atomic.store(0, .release);
                     fs.flushing_active = false;
                 } else {
                     for (merged_list.items) |*mi| mi.df.deinit(fs.allocator);
@@ -450,6 +512,7 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
         fs.flushing_files.clearRetainingCapacity();
         fs.flushing_bytes_total = 0;
         fs.flushing_bytes_atomic.store(0, .release);
+        fs.flushing_count_atomic.store(0, .release);
         fs.flushing_active = false;
         fs.wb_cond.broadcast();
         fs.wb_lock.unlockExclusive();
@@ -503,6 +566,7 @@ fn flushFlushingMapInnerLocked(
     const now = ondisk.Timespec.nowUtc();
     for (keys.items) |fk| {
         const df = fs.flushing_files.getPtr(fk) orelse continue;
+        if (df.isPristine()) continue;
         const fs_tree = try t.tree(df.subvol_id);
 
         // Defensive check in case inode was deleted before flush ran.
@@ -527,7 +591,13 @@ fn flushFlushingMapInnerLocked(
         if (df.atime != null or df.mtime != null or df.ctime != null or df.perm != null) {
             if (df.atime) |at| cur_inode.atime = at;
             if (df.mtime) |mt| cur_inode.mtime = mt;
-            if (df.ctime) |ct_val| cur_inode.ctime = ct_val;
+            if (df.ctime) |ct_val| {
+                // Explicit setBasicByIno/setTimes ctime MUST be honored even if older than live inode ctime.
+                // Auto-generated data-write ctime must NOT regress a newer in-place metadata op's ctime!
+                if (df.ctime_explicit or isTimespecGe(ct_val, cur_inode.ctime)) {
+                    cur_inode.ctime = ct_val;
+                }
+            }
             if (df.perm) |perm| cur_inode.mode = (cur_inode.mode & c.mode_type_mask) | (perm & 0o7777);
             cur_inode.transid = t.gen;
             cur_inode.sequence += 1;
@@ -547,9 +617,20 @@ pub fn createFile(fs: *FS, p: []const u8, mode: u32) !void {
 
 pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.StatInfo {
     const mode = if (mode_in == 0) default_file_mode else (c.mode_reg | (mode_in & 0o7777));
-    var out_stat: fs_mod.StatInfo = .{};
-    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out: *fs_mod.StatInfo };
-    try runMetadataTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    var out_sv: u64 = 0;
+    var out_ino: u64 = 0;
+    var out_inode: ondisk.InodeItem = .{};
+    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out_sv: *u64, out_ino: *u64, out_inode: *ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = fs.default_subvol,
+        .p = p,
+        .mode = mode,
+        .out_sv = &out_sv,
+        .out_ino = &out_ino,
+        .out_inode = &out_inode,
+    }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -558,10 +639,13 @@ pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.Sta
             }
             const now = ondisk.Timespec.nowUtc();
             const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now);
-            ctx.out.* = fs_mod.statInfoFromInode(parent.parent.subvol_id, created.ino, created.inode);
+            ctx.out_sv.* = parent.parent.subvol_id;
+            ctx.out_ino.* = created.ino;
+            ctx.out_inode.* = created.inode;
         }
     }.exec);
-    return out_stat;
+    preseedNewRegularFileLocked(fs, out_sv, out_ino, out_inode);
+    return fs_mod.statInfoFromInode(out_sv, out_ino, out_inode);
 }
 
 pub fn writeFile(fs: *FS, p: []const u8, data: []const u8, mode: u32) !void {
@@ -577,7 +661,7 @@ pub fn writeFileWithOptions(fs: *FS, p: []const u8, data: []const u8, mode_in: u
     defer fs.lock.unlockExclusive();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
     // Flush any pending writeback state first so explicit CLI/API writes are immediately durable and consistent.
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
 
     const Ctx = struct { subvol_id: u64, p: []const u8, data: []const u8, mode: u32, opts: WriteOpts };
     try runTxLocked(fs, true, Ctx{ .subvol_id = subvol_id, .p = p, .data = data, .mode = mode, .opts = opts }, struct {
@@ -812,6 +896,8 @@ pub fn writeAtByInoExt(
         var need_sync_flush = false;
 
         // Try ultra-fast wb_lock-only path when file already has a cached base_inode in dirty/flushing.
+        if (fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+            (fs.dirty_count_atomic.load(.acquire) > 0 or fs.flushing_count_atomic.load(.acquire) > 0))
         {
             const wt0 = metrics.monotonicNs();
             fs.wb_lock.lockExclusive();
@@ -824,8 +910,9 @@ pub fn writeAtByInoExt(
 
             const existing_df = fs.dirty_files.getPtr(key);
             const existing_fl = fs.flushing_files.getPtr(key);
-            const has_cached = (existing_df != null and existing_df.?.has_base_inode) or
-                (existing_fl != null and existing_fl.?.has_base_inode);
+            const has_cached = fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+                ((existing_df != null and existing_df.?.has_base_inode) or
+                    (existing_fl != null and existing_fl.?.has_base_inode));
             if (has_cached) {
                 const df = if (existing_df) |d| d else blk: {
                     const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
@@ -1054,9 +1141,98 @@ pub fn truncateInSubvol(fs: *FS, subvol_id: u64, p: []const u8, size: u64) !void
 }
 
 pub fn truncateByIno(fs: *FS, subvol_id: u64, ino: u64, new_size: u64, set_alloc_only: bool) !fs_mod.StatInfo {
+    if (fs.writeback_enabled and !fs.simple_quota_enabled) {
+        const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
+        // Ultra-fast wb_lock-only path when inode already has cached base_inode in dirty/flushing (0 fs.lock!).
+        if (fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+            (fs.dirty_count_atomic.load(.acquire) > 0 or fs.flushing_count_atomic.load(.acquire) > 0))
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            if (fs.hasStickyErrorAtomic()) |err| return err;
+            if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+            const existing_df = fs.dirty_files.getPtr(key);
+            const existing_fl = fs.flushing_files.getPtr(key);
+            const has_cached = fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+                ((existing_df != null and existing_df.?.has_base_inode) or
+                    (existing_fl != null and existing_fl.?.has_base_inode));
+            if (has_cached) {
+                const cur_ref = existing_df orelse existing_fl.?;
+                var base = cur_ref.base_inode;
+                if (base.isDir()) return fs_mod.FsError.IsDir;
+                if ((base.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
+
+                if (set_alloc_only and new_size >= cur_ref.virtual_size) {
+                    base.size = cur_ref.virtual_size;
+                    if (cur_ref.atime) |at| base.atime = at;
+                    if (cur_ref.mtime) |mt| base.mtime = mt;
+                    if (cur_ref.ctime) |ct_val| base.ctime = ct_val;
+                    if (cur_ref.perm) |p| base.mode = (base.mode & c.mode_type_mask) | (p & 0o7777);
+                    return fs_mod.statInfoFromInode(subvol_id, ino, base);
+                }
+
+                const df = if (existing_df) |d| d else blk: {
+                    const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
+                    gop.value_ptr.* = wb.DirtyFile.initLayeredAfterFlushing(existing_fl.?, ondisk.monotonicMillis());
+                    break :blk gop.value_ptr;
+                };
+                const now = ondisk.Timespec.nowUtc();
+                const delta = df.truncate(fs.allocator, new_size, now);
+                fs.applyDirtyDeltaWbLocked(delta);
+
+                base.size = df.virtual_size;
+                if (df.atime) |at| base.atime = at;
+                if (df.mtime) |mt| base.mtime = mt;
+                if (df.ctime) |ct_val| base.ctime = ct_val;
+                if (df.perm) |p| base.mode = (base.mode & c.mode_type_mask) | (p & 0o7777);
+                return fs_mod.statInfoFromInode(subvol_id, ino, base);
+            }
+        }
+
+        // Cold path: hold fs.lock (SHARED, never exclusive!) across wb_lock acquisition (strict fs.lock -> wb_lock order).
+        fs.lock.lockShared();
+        defer fs.lock.unlockShared();
+        try fs.checkSubvolWritableLocked(subvol_id);
+        const disk_inode = try fs.getInodeLocked(subvol_id, ino);
+        if (disk_inode.isDir()) return fs_mod.FsError.IsDir;
+        if ((disk_inode.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
+
+        fs.wb_lock.lockExclusive();
+        defer fs.wb_lock.unlockExclusive();
+        if (fs.hasStickyErrorAtomic()) |err| return err;
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        if (set_alloc_only) {
+            var cur_size = disk_inode.size;
+            if (fs.dirty_files.getPtr(key)) |d| {
+                cur_size = d.virtual_size;
+            } else if (fs.flushing_files.getPtr(key)) |fl| {
+                cur_size = fl.virtual_size;
+            }
+            if (new_size >= cur_size) {
+                var eff = disk_inode;
+                eff.size = cur_size;
+                return fs_mod.statInfoFromInode(subvol_id, ino, eff);
+            }
+        }
+
+        const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+        const now = ondisk.Timespec.nowUtc();
+        const delta = df.truncate(fs.allocator, new_size, now);
+        fs.applyDirtyDeltaWbLocked(delta);
+        var updated = disk_inode;
+        updated.size = df.virtual_size;
+        if (df.atime) |at| updated.atime = at;
+        if (df.mtime) |mt| updated.mtime = mt;
+        if (df.ctime) |ct_val| updated.ctime = ct_val;
+        if (df.perm) |p| updated.mode = (updated.mode & c.mode_type_mask) | (p & 0o7777);
+        return fs_mod.statInfoFromInode(subvol_id, ino, updated);
+    }
+
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     return truncateByInoLocked(fs, subvol_id, ino, new_size, set_alloc_only);
 }
 
@@ -1188,8 +1364,25 @@ pub fn linkInSubvol(fs: *FS, subvol_id: u64, existing_path: []const u8, new_link
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
-    const Ctx = struct { subvol_id: u64, existing_path: []const u8, new_link_path: []const u8 };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .existing_path = existing_path, .new_link_path = new_link_path }, struct {
+    var upd_sv: u64 = 0;
+    var upd_ino: u64 = 0;
+    var upd_inode: ondisk.InodeItem = .{};
+    const Ctx = struct {
+        subvol_id: u64,
+        existing_path: []const u8,
+        new_link_path: []const u8,
+        upd_sv: *u64,
+        upd_ino: *u64,
+        upd_inode: *ondisk.InodeItem,
+    };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = subvol_id,
+        .existing_path = existing_path,
+        .new_link_path = new_link_path,
+        .upd_sv = &upd_sv,
+        .upd_ino = &upd_ino,
+        .upd_inode = &upd_inode,
+    }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const src = try resolvePathTx(t, ctx.subvol_id, ctx.existing_path);
             if (src.is_empty_subvol_stub) return fs_mod.FsError.Unsupported;
@@ -1215,8 +1408,12 @@ pub fn linkInSubvol(fs: *FS, subvol_id: u64, existing_path: []const u8, new_link
             inode.sequence += 1;
             const in_bytes = inode.toBytes();
             try fs_tree.put(.{ .objectid = src.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.upd_sv.* = src.subvol_id;
+            ctx.upd_ino.* = src.ino;
+            ctx.upd_inode.* = inode;
         }
     }.exec);
+    if (upd_ino != 0) refreshDirtyBaseInodeLocked(fs, upd_sv, upd_ino, upd_inode);
 }
 
 pub const EaOp = struct {
@@ -1416,12 +1613,14 @@ pub fn applyEaBatchByIno(fs: *FS, subvol_id: u64, ino: u64, ops: []const EaOp) !
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     if (ops.len == 0) return fs.queryXattrMetaByInoLocked(subvol_id, ino, false);
 
+    var upd_inode: ?ondisk.InodeItem = null;
     const Ctx = struct {
         subvol_id: u64,
         ino: u64,
         ops: []const EaOp,
+        upd_inode: *?ondisk.InodeItem,
     };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .ops = ops }, struct {
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .ops = ops, .upd_inode = &upd_inode }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -1432,9 +1631,11 @@ pub fn applyEaBatchByIno(fs: *FS, subvol_id: u64, ino: u64, ops: []const EaOp) !
                 in.sequence += 1;
                 const in_bytes = in.toBytes();
                 try fs_tree.put(.{ .objectid = ctx.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+                ctx.upd_inode.* = in;
             }
         }
     }.exec);
+    if (upd_inode) |fresh| refreshDirtyBaseInodeLocked(fs, subvol_id, ino, fresh);
 
     return fs.queryXattrMetaByInoLocked(subvol_id, ino, false);
 }
@@ -1446,8 +1647,9 @@ pub fn setXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8, value:
     try fs.checkStickyErrorLocked();
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
-    const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, value: []const u8 };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .value = value }, struct {
+    var upd_inode: ondisk.InodeItem = .{};
+    const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, value: []const u8, upd_inode: *ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .value = value, .upd_inode = &upd_inode }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -1458,8 +1660,10 @@ pub fn setXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8, value:
             in.sequence += 1;
             const in_bytes = in.toBytes();
             try fs_tree.put(.{ .objectid = ctx.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.upd_inode.* = in;
         }
     }.exec);
+    refreshDirtyBaseInodeLocked(fs, subvol_id, ino, upd_inode);
 }
 
 pub fn removeXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8) !bool {
@@ -1470,8 +1674,9 @@ pub fn removeXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8) !bo
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var removed = false;
-    const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, removed: *bool };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .removed = &removed }, struct {
+    var upd_inode: ondisk.InodeItem = .{};
+    const Ctx = struct { subvol_id: u64, ino: u64, name: []const u8, removed: *bool, upd_inode: *ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .name = name, .removed = &removed, .upd_inode = &upd_inode }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
@@ -1483,9 +1688,11 @@ pub fn removeXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8) !bo
                 in.sequence += 1;
                 const in_bytes = in.toBytes();
                 try fs_tree.put(.{ .objectid = ctx.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+                ctx.upd_inode.* = in;
             }
         }
     }.exec);
+    if (removed) refreshDirtyBaseInodeLocked(fs, subvol_id, ino, upd_inode);
     return removed;
 }
 
@@ -1664,6 +1871,9 @@ pub fn createInodeFull(
         }
     }.exec);
 
+    if (!is_dir) {
+        preseedNewRegularFileLocked(fs, out_subvol, out_ino, out_inode);
+    }
     return .{
         .stat = fs_mod.statInfoFromInode(out_subvol, out_ino, out_inode),
         .xattr_meta = fs.queryXattrMetaByInoLocked(out_subvol, out_ino, false),
@@ -1684,7 +1894,7 @@ pub fn overwriteInodeFull(
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
     const do_sync = !fs.writeback_enabled;
 
     var dos_buf: [16]u8 = undefined;
@@ -1840,7 +2050,7 @@ pub fn convertInodeToSymlink(
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
     const do_sync = !fs.writeback_enabled;
 
     const Ctx = struct {
@@ -1951,7 +2161,7 @@ pub fn clearSymlinkReparse(
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
     const do_sync = !fs.writeback_enabled;
 
     const Ctx = struct {
@@ -2146,6 +2356,11 @@ pub fn unlinkPathKeepOrphanExpected(
             ctx.out.* = try unlinkInDirKeepOrphanTx(t, parent.parent.subvol_id, fs_tree, parent.parent.ino, parent.name, now, ctx.keep_orphan);
         }
     }.exec);
+    if (res.ino != 0) {
+        if (fs.getInodeLocked(res.subvol_id, res.ino)) |u_in| {
+            refreshDirtyBaseInodeLocked(fs, res.subvol_id, res.ino, u_in);
+        } else |_| {}
+    }
     return res;
 }
 
@@ -2207,6 +2422,9 @@ pub fn renameKeepOrphanExpected(
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
     var out_res: RenameOrphanResult = .{};
+    var moved_sv: u64 = 0;
+    var moved_ino: u64 = 0;
+    var moved_inode: ondisk.InodeItem = .{};
     const Ctx = struct {
         start_sv: u64,
         old_path: []const u8,
@@ -2215,6 +2433,9 @@ pub fn renameKeepOrphanExpected(
         exp_ino: ?u64,
         keep_victim: bool,
         out: *RenameOrphanResult,
+        moved_sv: *u64,
+        moved_ino: *u64,
+        moved_inode: *ondisk.InodeItem,
     };
     try runMetadataTxLocked(fs, Ctx{
         .start_sv = fs.default_subvol,
@@ -2224,6 +2445,9 @@ pub fn renameKeepOrphanExpected(
         .exp_ino = expected_src_ino,
         .keep_victim = keep_victim_orphan,
         .out = &out_res,
+        .moved_sv = &moved_sv,
+        .moved_ino = &moved_ino,
+        .moved_inode = &moved_inode,
     }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const old_parent = try resolveParent(t, ctx.start_sv, ctx.old_path);
@@ -2282,8 +2506,17 @@ pub fn renameKeepOrphanExpected(
             src_inode.sequence += 1;
             const in_bytes = src_inode.toBytes();
             try fs_tree.put(.{ .objectid = src_ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.moved_sv.* = subvol;
+            ctx.moved_ino.* = src_ino;
+            ctx.moved_inode.* = src_inode;
         }
     }.exec);
+    if (moved_ino != 0) refreshDirtyBaseInodeLocked(fs, moved_sv, moved_ino, moved_inode);
+    if (out_res.replaced and out_res.replaced_ino != 0) {
+        if (fs.getInodeLocked(out_res.replaced_subvol, out_res.replaced_ino)) |v_in| {
+            refreshDirtyBaseInodeLocked(fs, out_res.replaced_subvol, out_res.replaced_ino, v_in);
+        } else |_| {}
+    }
     return out_res;
 }
 
@@ -2362,9 +2595,17 @@ pub fn setBasicWithDosAttribByIno(
         fs.wb_lock.lockExclusive();
         defer fs.wb_lock.unlockExclusive();
         if (fs.dirty_files.getPtr(.{ .subvol_id = subvol_id, .ino = ino })) |df| {
+            df.base_inode = out_inode;
+            df.has_base_inode = true;
             if (atime) |at| df.atime = at;
             if (mtime) |mt| df.mtime = mt;
-            if (ctime) |ct_val| df.ctime = ct_val;
+            if (ctime) |ct_val| {
+                df.ctime = ct_val;
+                df.ctime_explicit = true;
+            } else if (df.ctime != null) {
+                df.ctime = out_inode.ctime;
+                df.ctime_explicit = false;
+            }
             if (new_perm) |p| df.perm = p & 0o7777;
             out_inode.size = df.virtual_size;
         }
@@ -2383,8 +2624,19 @@ pub fn setXattr(fs: *FS, p: []const u8, name: []const u8, value: []const u8) !vo
     defer fs.lock.unlockExclusive();
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
-    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8, value: []const u8 };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name, .value = value }, struct {
+    var upd_sv: u64 = 0;
+    var upd_ino: u64 = 0;
+    var upd_inode: ondisk.InodeItem = .{};
+    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8, value: []const u8, upd_sv: *u64, upd_ino: *u64, upd_inode: *ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = fs.default_subvol,
+        .p = p,
+        .name = name,
+        .value = value,
+        .upd_sv = &upd_sv,
+        .upd_ino = &upd_ino,
+        .upd_inode = &upd_inode,
+    }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
             if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
@@ -2443,8 +2695,12 @@ pub fn setXattr(fs: *FS, p: []const u8, name: []const u8, value: []const u8) !vo
             in.sequence += 1;
             const in_bytes = in.toBytes();
             try fs_tree.put(.{ .objectid = target.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.upd_sv.* = target.subvol_id;
+            ctx.upd_ino.* = target.ino;
+            ctx.upd_inode.* = in;
         }
     }.exec);
+    if (upd_ino != 0) refreshDirtyBaseInodeLocked(fs, upd_sv, upd_ino, upd_inode);
 }
 
 /// Removes extended attribute `name` from `p` (returns FsError.NotFound if absent).
@@ -2454,8 +2710,18 @@ pub fn removeXattr(fs: *FS, p: []const u8, name: []const u8) !void {
     defer fs.lock.unlockExclusive();
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
-    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8 };
-    try runMetadataTxLocked(fs, Ctx{ .subvol_id = fs.default_subvol, .p = p, .name = name }, struct {
+    var upd_sv: u64 = 0;
+    var upd_ino: u64 = 0;
+    var upd_inode: ondisk.InodeItem = .{};
+    const Ctx = struct { subvol_id: u64, p: []const u8, name: []const u8, upd_sv: *u64, upd_ino: *u64, upd_inode: *ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = fs.default_subvol,
+        .p = p,
+        .name = name,
+        .upd_sv = &upd_sv,
+        .upd_ino = &upd_ino,
+        .upd_inode = &upd_inode,
+    }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const target = try resolvePathTx(t, ctx.subvol_id, ctx.p);
             if (target.is_empty_subvol_stub) return fs_mod.FsError.ReadOnlyFs;
@@ -2498,8 +2764,12 @@ pub fn removeXattr(fs: *FS, p: []const u8, name: []const u8) !void {
             in.sequence += 1;
             const in_bytes = in.toBytes();
             try fs_tree.put(.{ .objectid = target.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.upd_sv.* = target.subvol_id;
+            ctx.upd_ino.* = target.ino;
+            ctx.upd_inode.* = in;
         }
     }.exec);
+    if (upd_ino != 0) refreshDirtyBaseInodeLocked(fs, upd_sv, upd_ino, upd_inode);
 }
 
 /// Applies Btrfs chattr flags (`+C`, `-C`, `+m`, `-m`) to `p`.
@@ -2533,7 +2803,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
     const do_sync = !fs.writeback_enabled;
 
     const Ctx = struct { subvol_id: u64, p: []const u8, set_mask: u64, clear_mask: u64 };
@@ -2612,8 +2882,27 @@ pub fn rename(fs: *FS, old_path: []const u8, new_path: []const u8) !void {
 }
 
 pub fn renameInSubvol(fs: *FS, subvol_id: u64, old_path: []const u8, new_path: []const u8) !void {
-    const Ctx = struct { subvol_id: u64, old_path: []const u8, new_path: []const u8 };
-    try runMetadataTx(fs, Ctx{ .subvol_id = subvol_id, .old_path = old_path, .new_path = new_path }, struct {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    var moved_sv: u64 = 0;
+    var moved_ino: u64 = 0;
+    var moved_inode: ondisk.InodeItem = .{};
+    const Ctx = struct {
+        subvol_id: u64,
+        old_path: []const u8,
+        new_path: []const u8,
+        moved_sv: *u64,
+        moved_ino: *u64,
+        moved_inode: *ondisk.InodeItem,
+    };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = subvol_id,
+        .old_path = old_path,
+        .new_path = new_path,
+        .moved_sv = &moved_sv,
+        .moved_ino = &moved_ino,
+        .moved_inode = &moved_inode,
+    }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const old_parent = try resolveParent(t, ctx.subvol_id, ctx.old_path);
             const new_parent = try resolveParent(t, ctx.subvol_id, ctx.new_path);
@@ -2659,8 +2948,12 @@ pub fn renameInSubvol(fs: *FS, subvol_id: u64, old_path: []const u8, new_path: [
             src_inode.sequence += 1;
             const in_bytes = src_inode.toBytes();
             try fs_tree.put(.{ .objectid = src_ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.moved_sv.* = subvol;
+            ctx.moved_ino.* = src_ino;
+            ctx.moved_inode.* = src_inode;
         }
     }.exec);
+    if (moved_ino != 0) refreshDirtyBaseInodeLocked(fs, moved_sv, moved_ino, moved_inode);
 }
 
 pub fn setTimes(fs: *FS, p: []const u8, atime: ?ondisk.Timespec, mtime: ?ondisk.Timespec, ctime: ?ondisk.Timespec) !void {
@@ -2709,9 +3002,84 @@ pub fn setBasicByIno(
     ctime: ?ondisk.Timespec,
     new_perm: ?u32,
 ) !fs_mod.StatInfo {
+    if (fs.writeback_enabled and !fs.simple_quota_enabled) {
+        const key: wb.FileKey = .{ .subvol_id = subvol_id, .ino = ino };
+        if (fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+            (fs.dirty_count_atomic.load(.acquire) > 0 or fs.flushing_count_atomic.load(.acquire) > 0))
+        {
+            fs.wb_lock.lockExclusive();
+            defer fs.wb_lock.unlockExclusive();
+            if (fs.hasStickyErrorAtomic()) |err| return err;
+            if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+            const existing_df = fs.dirty_files.getPtr(key);
+            const existing_fl = fs.flushing_files.getPtr(key);
+            const has_cached = fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+                ((existing_df != null and existing_df.?.has_base_inode) or
+                    (existing_fl != null and existing_fl.?.has_base_inode));
+            if (has_cached) {
+                const df = if (existing_df) |d| d else blk: {
+                    const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
+                    gop.value_ptr.* = wb.DirtyFile.initLayeredAfterFlushing(existing_fl.?, ondisk.monotonicMillis());
+                    break :blk gop.value_ptr;
+                };
+                if (atime) |at| df.atime = at;
+                if (mtime) |mt| df.mtime = mt;
+                if (ctime) |ct_val| {
+                    df.ctime = ct_val;
+                    df.ctime_explicit = true;
+                } else if (atime != null or mtime != null or new_perm != null) {
+                    df.ctime = ondisk.Timespec.nowUtc();
+                    df.ctime_explicit = false;
+                }
+                if (new_perm) |p| df.perm = p & 0o7777;
+                fs.applyDirtyDeltaWbLocked(0);
+
+                var base = df.base_inode;
+                base.size = df.virtual_size;
+                if (df.atime) |at| base.atime = at;
+                if (df.mtime) |mt| base.mtime = mt;
+                if (df.ctime) |ct_val| base.ctime = ct_val;
+                if (df.perm) |p| base.mode = (base.mode & c.mode_type_mask) | (p & 0o7777);
+                return fs_mod.statInfoFromInode(subvol_id, ino, base);
+            }
+        }
+
+        fs.lock.lockShared();
+        defer fs.lock.unlockShared();
+        try fs.checkSubvolWritableLocked(subvol_id);
+        const disk_inode = try fs.getInodeLocked(subvol_id, ino);
+
+        fs.wb_lock.lockExclusive();
+        defer fs.wb_lock.unlockExclusive();
+        if (fs.hasStickyErrorAtomic()) |err| return err;
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+        if (atime) |at| df.atime = at;
+        if (mtime) |mt| df.mtime = mt;
+        if (ctime) |ct_val| {
+            df.ctime = ct_val;
+            df.ctime_explicit = true;
+        } else if (atime != null or mtime != null or new_perm != null) {
+            df.ctime = ondisk.Timespec.nowUtc();
+            df.ctime_explicit = false;
+        }
+        if (new_perm) |p| df.perm = p & 0o7777;
+        fs.applyDirtyDeltaWbLocked(0);
+
+        var updated = disk_inode;
+        updated.size = df.virtual_size;
+        if (df.atime) |at| updated.atime = at;
+        if (df.mtime) |mt| updated.mtime = mt;
+        if (df.ctime) |ct_val| updated.ctime = ct_val;
+        if (df.perm) |p| updated.mode = (updated.mode & c.mode_type_mask) | (p & 0o7777);
+        return fs_mod.statInfoFromInode(subvol_id, ino, updated);
+    }
+
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
     return setBasicByInoLocked(fs, subvol_id, ino, atime, mtime, ctime, new_perm);
 }
 
@@ -2736,8 +3104,10 @@ fn setBasicByInoLocked(
             if (mtime) |mt| df.mtime = mt;
             if (ctime) |ct_val| {
                 df.ctime = ct_val;
+                df.ctime_explicit = true;
             } else if (atime != null or mtime != null or new_perm != null) {
                 df.ctime = ondisk.Timespec.nowUtc();
+                df.ctime_explicit = false;
             }
             if (new_perm) |p| df.perm = p & 0o7777;
             fs.applyDirtyDeltaWbLocked(0);

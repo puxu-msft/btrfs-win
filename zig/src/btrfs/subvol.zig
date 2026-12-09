@@ -647,10 +647,18 @@ fn dropTreeBlockTx(t: *Tx, bytenr: u64, level: u8, drop_owner: u64, is_shared_re
 /// Rejects root subvolume (5), default subvolume, or any subvolume containing nested child subvolumes.
 pub fn deleteSubvolume(fs: *FS, p: []const u8) !void {
     if (std.mem.trim(u8, p, "/\\").len == 0) return fs_mod.FsError.Unsupported;
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    fs.wb_lock.lockExclusive();
+    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+    fs.wb_lock.unlockExclusive();
+    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try write.flushLocked(fs, false);
 
     const Ctx = struct { start_sv: u64, p: []const u8 };
     try write.runTxLocked(fs, true, Ctx{ .start_sv = fs.default_subvol, .p = p }, struct {
@@ -726,10 +734,22 @@ pub fn deleteSubvolume(fs: *FS, p: []const u8) !void {
 
 /// Toggles the read-only flag (`ROOT_SUBVOL_RDONLY`) on the subvolume or snapshot at `p`.
 pub fn setSubvolumeReadOnly(fs: *FS, p: []const u8, read_only: bool) !void {
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    if (read_only) {
+        // Close wb_lock-only admission gate under commit_lock + fs.lock BEFORE draining writeback so
+        // neither fast-path nor cold-path writes can slip past the drain into a newly read-only subvolume!
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+    }
+    defer if (read_only) {
+        _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+    };
+    if (fs.dirty_count_atomic.load(.acquire) > 0) try write.flushLocked(fs, false);
 
     const Ctx = struct { start_sv: u64, p: []const u8, read_only: bool };
     try write.runTxLocked(fs, true, Ctx{ .start_sv = fs.default_subvol, .p = p, .read_only = read_only }, struct {
