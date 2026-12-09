@@ -432,6 +432,11 @@ public sealed partial class BtrfsFileSystem
                         _committedSnap = nextSnap;
                         _baseForNextTx = nextSnap;
                         Volatile.Write(ref _snapshot, nextSnap);
+                        ulong minReaderGen = MinActiveReaderGeneration();
+                        AdvanceSyncedSuperblockGenLocked(nextSnap.Sb.Generation, minReaderGen);
+                        Volatile.Write(ref _needsDiskSync, 0);
+                        _persistentAllocator?.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Volatile.Read(ref _syncedSbGen));
+                        FlushEligibleDiscardsLocked(minReaderGen);
                         return;
                     }
                 }

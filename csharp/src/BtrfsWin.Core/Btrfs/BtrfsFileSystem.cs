@@ -285,15 +285,94 @@ public sealed partial class BtrfsFileSystem : IDisposable
     {
         if (_pendingDiscards.Count == 0)
             return;
+        ulong syncedGen = Volatile.Read(ref _syncedSbGen);
+        FsSnapshot liveSnap = Volatile.Read(ref _snapshot);
+        SpaceAllocator? alloc = null;
+
         for (int i = _pendingDiscards.Count - 1; i >= 0; i--)
         {
             var item = _pendingDiscards[i];
-            if (item.FreedAtGen < minActiveReaderGen)
+            // Never discard an extent until its freeing superblock generation is durably synced on disk
+            // AND no active reader holds an older snapshot lease!
+            if (item.FreedAtGen <= syncedGen && item.FreedAtGen < minActiveReaderGen)
             {
-                TryDiscardLogicalRangeSafe(item.Chunks, item.Logical, item.Length);
                 _pendingDiscards.RemoveAt(i);
+
+                // Critical safety check: an extent freed in the same generation (pin == false) or after a prior
+                // pin release may have already been reallocated, re-pinned, or had its chunk removed/remapped.
+                // Intersect with live SpaceAllocator (excluding BOTH Allocated AND Pinned) and verify the live
+                // ChunkMap still maps to the exact same physical stripes before issuing any TRIM!
+                alloc ??= GetOrCreateAllocatorLocked(_committedSnap);
+                var safeRanges = alloc.ClipRangeToFreeExcludingPinned(item.Logical, item.Length);
+                for (int r = 0; r < safeRanges.Count; r++)
+                {
+                    var iv = safeRanges[r];
+                    ulong sliceLen = iv.End - iv.Start;
+                    if (sliceLen == 0)
+                        continue;
+                    if (!IsChunkMappingStillIdentical(item.Chunks, liveSnap.ChunksMap, iv.Start, sliceLen))
+                        continue;
+                    TryDiscardLogicalRangeSafe(liveSnap.ChunksMap, iv.Start, sliceLen);
+                }
             }
         }
+    }
+
+    private static bool IsChunkMappingStillIdentical(ChunkMap origChunks, ChunkMap liveChunks, ulong logical, ulong length)
+    {
+        try
+        {
+            var origChunk = origChunks.FindChunk(logical, length);
+            var liveChunk = liveChunks.FindChunk(logical, length);
+            if (origChunk.Logical != liveChunk.Logical ||
+                origChunk.Length != liveChunk.Length ||
+                origChunk.Type != liveChunk.Type ||
+                origChunk.StripeLen != liveChunk.StripeLen ||
+                origChunk.NumStripes != liveChunk.NumStripes ||
+                origChunk.SubStripes != liveChunk.SubStripes ||
+                origChunk.Stripes.Length != liveChunk.Stripes.Length)
+            {
+                return false;
+            }
+            for (int i = 0; i < origChunk.Stripes.Length; i++)
+            {
+                if (origChunk.Stripes[i].DevId != liveChunk.Stripes[i].DevId ||
+                    origChunk.Stripes[i].Offset != liveChunk.Stripes[i].Offset)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    internal void AdvanceSyncedSuperblockGenLocked(ulong syncedGen, ulong minActiveReaderGen = ulong.MaxValue)
+    {
+        if (syncedGen > _syncedSbGen)
+            Volatile.Write(ref _syncedSbGen, syncedGen);
+        PrunePreservedPinsLocked(Volatile.Read(ref _syncedSbGen), minActiveReaderGen);
+    }
+
+    internal void PrunePreservedPinsLocked(ulong syncedGen, ulong minActiveReaderGen)
+    {
+        if (_preservedPinnedExtents.Count == 0)
+            return;
+        _preservedPinnedExtents.RemoveWhere(pe => pe.FreedAtGen <= syncedGen && pe.FreedAtGen < minActiveReaderGen);
+    }
+
+    internal void ResetAllocatorPreservingPinsLocked()
+    {
+        if (_persistentAllocator is null)
+            return;
+        ulong committedGen = _committedSnap.Sb.Generation;
+        var pins = _persistentAllocator.CollectPinnedUpToGen(committedGen);
+        for (int i = 0; i < pins.Count; i++)
+            _preservedPinnedExtents.Add(pins[i]);
+        _persistentAllocator = null;
     }
 
     private void RecordStickyWriteError(Exception ex)
@@ -332,11 +411,34 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private FsSnapshot _committedSnap = null!;
     private FsSnapshot _baseForNextTx = null!;
     private SpaceAllocator? _persistentAllocator;
+    private ulong _syncedSbGen;
+    private readonly HashSet<PinnedExtent> _preservedPinnedExtents = [];
     private BtrfsTransaction? _stagedTx;
     private StagedNodeMap? _stagedNodeMap;
     private InFlightNodeState? _inFlightNodes;
     private int _stagedOps;
     private int _hasStagedTx;
+
+    internal ulong CommittedSuperblockGeneration => Volatile.Read(ref _committedSnap).Sb.Generation;
+    internal ulong SyncedSuperblockGeneration => Volatile.Read(ref _syncedSbGen);
+    internal bool NeedsDiskSync => Volatile.Read(ref _needsDiskSync) != 0;
+    internal int PendingDiscardCount { get { lock (_metaLock) return _pendingDiscards.Count; } }
+    internal ulong TotalPinnedBytes
+    {
+        get
+        {
+            lock (_metaLock)
+            {
+                if (_persistentAllocator is not null)
+                    return _persistentAllocator.TotalPinnedBytes();
+                ulong sum = 0;
+                foreach (var pe in _preservedPinnedExtents)
+                    sum += pe.Interval.End - pe.Interval.Start;
+                return sum;
+            }
+        }
+    }
+    internal ulong TotalPinnedBytesForTest => TotalPinnedBytes;
 
     internal readonly ShardedLruCache<ulong, TreeNode> NodeCache;
     private readonly ShardedLruCache<CompressedExtentKey, byte[]> _compressedExtentCache;
@@ -501,6 +603,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         Volatile.Write(ref fs.Metrics.RootTreeLoadTicks, Stopwatch.GetTimestamp() - rootT0);
         fs._committedSnap = fullSnap;
         fs._baseForNextTx = fullSnap;
+        fs._syncedSbGen = fullSnap.Sb.Generation;
         Volatile.Write(ref fs._snapshot, fullSnap);
 
         if (forceRo && !string.IsNullOrEmpty(roReason))
@@ -515,7 +618,58 @@ public sealed partial class BtrfsFileSystem : IDisposable
             else
                 fs.ForceReadOnly($"dirty Linux log_root at 0x{fullSnap.Sb.LogRoot:x} (preserved intact; mount read-only until Linux replays)");
         }
+
+        // Crash-recovery reopen barrier:
+        // 1. Flush all writable member devices so any deferred post_sb_sync data/tree/superblock writes in the
+        //    OS page cache become durable BEFORE treating the selected superblock as durable.
+        // 2. If a prior torn power loss flushed only a subset of superblock mirrors (e.g., mirror 0 or mirror 1
+        //    only), heal any lagging/corrupt superblock mirrors to fullSnap.Sb.Generation and sync them durably!
+        if (!fs.ReadOnly)
+        {
+            devices.SyncAll();
+            if (HealStaleSuperblockMirrorsOnWritableOpen(devices, fullSnap))
+                devices.SyncAll();
+        }
+
         return fs;
+    }
+
+    private static bool HealStaleSuperblockMirrorsOnWritableOpen(DeviceSet devices, FsSnapshot snap)
+    {
+        bool healedAny = false;
+        var buf = new byte[BtrfsConstants.SuperblockSize];
+        foreach (var member in devices.Members)
+        {
+            var devSb = snap.Sb.Clone();
+            if (snap.DevItems.TryGetValue(member.DevId, out var di))
+                devSb.DevItem = di.Clone();
+
+            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+            {
+                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                    continue;
+                bool needsHeal = false;
+                try
+                {
+                    member.Device.ReadAt(buf, sbOff);
+                    var existing = Superblock.Parse(buf, (ulong)sbOff);
+                    if (existing.Generation != snap.Sb.Generation)
+                        needsHeal = true;
+                }
+                catch
+                {
+                    needsHeal = true;
+                }
+
+                if (needsHeal)
+                {
+                    byte[] rawSb = devSb.Marshal((ulong)sbOff);
+                    member.Device.WriteAt(rawSb, sbOff);
+                    healedAny = true;
+                }
+            }
+        }
+        return healedAny;
     }
 
     private FsSnapshot BuildInitialSnapshot(Superblock sb, ChunkMap chunks, byte[] chunkTreeUuid, Dictionary<ulong, DevItem> devItems)
@@ -681,7 +835,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
             return;
         if (Volatile.Read(ref _stickyWriteError) is not null)
             return;
-        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0 && Volatile.Read(ref _needsDiskSync) == 0)
+        if (Volatile.Read(ref _hasDirtyData) == 0 && Volatile.Read(ref _hasStagedTx) == 0)
             return;
         TriggerBackgroundFlush(WritebackTrigger.Timer);
     }
@@ -705,8 +859,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
             {
                 Volatile.Write(ref _bgFlushRequested, 0);
                 bool hasWork = Volatile.Read(ref _hasDirtyData) != 0 ||
-                               Volatile.Read(ref _hasStagedTx) != 0 ||
-                               Volatile.Read(ref _needsDiskSync) != 0;
+                               Volatile.Read(ref _hasStagedTx) != 0;
                 if (!hasWork)
                     break;
 
@@ -753,7 +906,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (!ReadOnly)
         {
             try { FlushInternal(WritebackTrigger.Unmount); }
-            catch { }
+            catch (Exception ex) { RecordStickyWriteError(ex); }
         }
 
         lock (_wbLock)

@@ -447,6 +447,35 @@ internal static class VhdxLog
     /// Builds a spec-compliant [MS-VHDX] log entry containing one or more 4 KiB sector updates
     /// and/or zero-range descriptors, ready to be written into the circular log buffer.
     /// </summary>
+    /// <summary>
+    /// Computes the encoded byte length of a single [MS-VHDX] log entry containing the specified update counts.
+    /// </summary>
+    public static int EntryByteLength(int dataUpdateCount, int zeroUpdateCount = 0)
+    {
+        int totalDesc = dataUpdateCount + zeroUpdateCount;
+        int descSectors = totalDesc <= MaxDescriptorsInFirstSector
+            ? 1
+            : 1 + ((totalDesc - MaxDescriptorsInFirstSector + MaxDescriptorsPerExtraSector - 1) / MaxDescriptorsPerExtraSector);
+        return (descSectors + dataUpdateCount) * LogSectorSize;
+    }
+
+    /// <summary>
+    /// Computes the maximum number of 4 KiB data sector updates per journaled log entry for a circular log
+    /// region of <paramref name="logLength"/> bytes. Caps each entry to at most half of the circular log region
+    /// (when possible) so writing batch K never overwrites the previously flushed valid batch K-1 mid-write!
+    /// </summary>
+    public static int MaxDataUpdatesPerEntry(uint logLength)
+    {
+        if (logLength < (uint)(LogSectorSize * 2))
+            return 0;
+
+        uint budget = logLength >= (uint)(LogSectorSize * 4) ? logLength / 2u : logLength;
+        int n = (int)(budget / LogSectorSize) - 1;
+        while (n > 0 && (uint)EntryByteLength(n) > budget)
+            n--;
+        return Math.Max(n, (uint)EntryByteLength(1) <= logLength ? 1 : 0);
+    }
+
     public static byte[] BuildLogEntry(
         uint tailOffset,
         ulong sequenceNumber,

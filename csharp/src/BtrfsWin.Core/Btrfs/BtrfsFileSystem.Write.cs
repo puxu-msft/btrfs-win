@@ -13,7 +13,47 @@ public sealed partial class BtrfsFileSystem
 
     private SpaceAllocator GetOrCreateAllocatorLocked(FsSnapshot snap)
     {
-        return _persistentAllocator ??= SpaceAllocator.Create(this, snap);
+        if (_persistentAllocator is not null)
+            return _persistentAllocator;
+
+        var alloc = SpaceAllocator.Create(this, snap);
+        if (_preservedPinnedExtents.Count > 0)
+        {
+            PrunePreservedPinsLocked(Volatile.Read(ref _syncedSbGen), MinActiveReaderGeneration());
+            if (_preservedPinnedExtents.Count > 0)
+                alloc.RestorePinnedExtents(_preservedPinnedExtents);
+        }
+        _persistentAllocator = alloc;
+        return alloc;
+    }
+
+    private bool ShouldSyncAfterSuperblock(WritebackTrigger trigger)
+    {
+        if (Options.SyncMode || Options.PostSbSync == PostSbSyncMode.Always)
+            return true;
+        return trigger is WritebackTrigger.ExplicitFlush or WritebackTrigger.WinFspFlush or WritebackTrigger.Unmount;
+    }
+
+    private void CompletePendingDiskSyncOutsideMetaLock(ulong targetSyncedGen)
+    {
+        try
+        {
+            Devices.SyncAll();
+        }
+        catch (Exception ex)
+        {
+            RecordStickyWriteError(ex);
+            throw;
+        }
+        lock (_metaLock)
+        {
+            ulong minReaderGen = MinActiveReaderGeneration();
+            AdvanceSyncedSuperblockGenLocked(targetSyncedGen, minReaderGen);
+            if (_committedSnap.Sb.Generation <= Volatile.Read(ref _syncedSbGen))
+                Volatile.Write(ref _needsDiskSync, 0);
+            _persistentAllocator?.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Volatile.Read(ref _syncedSbGen));
+            FlushEligibleDiscardsLocked(minReaderGen);
+        }
     }
 
     private void RunTx(Action<BtrfsTransaction> body, bool? forceSync = null)
@@ -43,130 +83,152 @@ public sealed partial class BtrfsFileSystem
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
 
-        bool needStagedFlush = false;
-        if (!_metaLock.TryEnter())
+        bool retriedAfterPinSync = false;
+        while (true)
         {
-            long mlT0 = Stopwatch.GetTimestamp();
-            _metaLock.Enter();
-            long mlWait = Stopwatch.GetTimestamp() - mlT0;
-            if (mlWait > 0) Interlocked.Add(ref Metrics.MetaLockWaitTicks, mlWait);
-        }
-        try
-        {
-            ThrowIfStickyWriteError();
-            var baseSnap = _baseForNextTx;
-            if (_stagedTx is null)
+            bool needStagedFlush = false;
+            bool needRetryAfterPinSync = false;
+            if (!_metaLock.TryEnter())
             {
-                var alloc = GetOrCreateAllocatorLocked(baseSnap);
-                _stagedTx = new BtrfsTransaction(this, baseSnap, alloc);
-                _stagedNodeMap = StagedNodeMap.Empty;
-                _stagedOps = 0;
+                long mlT0 = Stopwatch.GetTimestamp();
+                _metaLock.Enter();
+                long mlWait = Stopwatch.GetTimestamp() - mlT0;
+                if (mlWait > 0) Interlocked.Add(ref Metrics.MetaLockWaitTicks, mlWait);
             }
-
-            // Capture lightweight O(touched) per-operation undo state so any mid-op failure rolls back ONLY this operation
-            // without cloning all dirty nodes or all SpaceAllocator block groups on every op!
-            _stagedTx.BeginOpUndo();
             try
             {
-                body(_stagedTx);
-            }
-            catch
-            {
-                _stagedTx.RollbackOpUndo(_stagedNodeMap);
-                throw;
-            }
-            _stagedTx.CommitOpUndo();
-
-            // Publish immutable clones ONLY for nodes touched in this op into the 64-shard COW StagedNodeMap.
-            var nextNodeMap = _stagedNodeMap!.WithUpdates(
-                _stagedTx.LastOpTouchedNodes,
-                _stagedTx.LastOpFreedNodes,
-                _stagedTx.DirtyNodes);
-            _stagedNodeMap = nextNodeMap;
-
-            var stagedSubvols = new Dictionary<ulong, RootItem>(baseSnap.Subvols);
-            foreach (var (owner, ct) in _stagedTx.Trees)
-            {
-                if (!ct.Dirty || !stagedSubvols.TryGetValue(owner, out var baseRi))
-                    continue;
-                stagedSubvols[owner] = new RootItem
+                ThrowIfStickyWriteError();
+                var baseSnap = _baseForNextTx;
+                if (_stagedTx is null)
                 {
-                    Inode = baseRi.Inode,
-                    Generation = _stagedTx.Gen,
-                    RootDirId = baseRi.RootDirId,
-                    Bytenr = ct.Root,
-                    ByteLimit = baseRi.ByteLimit,
-                    BytesUsed = ct.BytesUsed,
-                    LastSnapshot = baseRi.LastSnapshot,
-                    Flags = baseRi.Flags,
-                    Refs = baseRi.Refs,
-                    DropProgress = baseRi.DropProgress,
-                    DropLevel = baseRi.DropLevel,
-                    Level = ct.Level,
-                    IsV2 = baseRi.IsV2,
-                    GenerationV2 = _stagedTx.Gen,
-                    Uuid = baseRi.Uuid,
-                    ParentUuid = baseRi.ParentUuid,
-                    ReceivedUuid = baseRi.ReceivedUuid,
-                    CTransId = _stagedTx.Gen,
-                    OTransId = baseRi.OTransId,
-                    STransId = baseRi.STransId,
-                    RTransId = baseRi.RTransId,
-                    CTime = baseRi.CTime,
-                    OTime = baseRi.OTime,
-                    STime = baseRi.STime,
-                    RTime = baseRi.RTime,
-                    Reserved = baseRi.Reserved,
-                };
+                    var alloc = GetOrCreateAllocatorLocked(baseSnap);
+                    _stagedTx = new BtrfsTransaction(this, baseSnap, alloc);
+                    _stagedNodeMap = StagedNodeMap.Empty;
+                    _stagedOps = 0;
+                }
+
+                // Capture lightweight O(touched) per-operation undo state so any mid-op failure rolls back ONLY this operation
+                // without cloning all dirty nodes or all SpaceAllocator block groups on every op!
+                _stagedTx.BeginOpUndo();
+                try
+                {
+                    body(_stagedTx);
+                }
+                catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace && !retriedAfterPinSync && Volatile.Read(ref _needsDiskSync) != 0)
+                {
+                    _stagedTx.RollbackOpUndo(_stagedNodeMap);
+                    needRetryAfterPinSync = true;
+                }
+                catch
+                {
+                    _stagedTx.RollbackOpUndo(_stagedNodeMap);
+                    throw;
+                }
+
+                if (!needRetryAfterPinSync)
+                {
+                    _stagedTx.CommitOpUndo();
+
+                    // Publish immutable clones ONLY for nodes touched in this op into the 64-shard COW StagedNodeMap.
+                    var nextNodeMap = _stagedNodeMap!.WithUpdates(
+                        _stagedTx.LastOpTouchedNodes,
+                        _stagedTx.LastOpFreedNodes,
+                        _stagedTx.DirtyNodes);
+                    _stagedNodeMap = nextNodeMap;
+
+                    var stagedSubvols = new Dictionary<ulong, RootItem>(baseSnap.Subvols);
+                    foreach (var (owner, ct) in _stagedTx.Trees)
+                    {
+                        if (!ct.Dirty || !stagedSubvols.TryGetValue(owner, out var baseRi))
+                            continue;
+                        stagedSubvols[owner] = new RootItem
+                        {
+                            Inode = baseRi.Inode,
+                            Generation = _stagedTx.Gen,
+                            RootDirId = baseRi.RootDirId,
+                            Bytenr = ct.Root,
+                            ByteLimit = baseRi.ByteLimit,
+                            BytesUsed = ct.BytesUsed,
+                            LastSnapshot = baseRi.LastSnapshot,
+                            Flags = baseRi.Flags,
+                            Refs = baseRi.Refs,
+                            DropProgress = baseRi.DropProgress,
+                            DropLevel = baseRi.DropLevel,
+                            Level = ct.Level,
+                            IsV2 = baseRi.IsV2,
+                            GenerationV2 = _stagedTx.Gen,
+                            Uuid = baseRi.Uuid,
+                            ParentUuid = baseRi.ParentUuid,
+                            ReceivedUuid = baseRi.ReceivedUuid,
+                            CTransId = _stagedTx.Gen,
+                            OTransId = baseRi.OTransId,
+                            STransId = baseRi.STransId,
+                            RTransId = baseRi.RTransId,
+                            CTime = baseRi.CTime,
+                            OTime = baseRi.OTime,
+                            STime = baseRi.STime,
+                            RTime = baseRi.RTime,
+                            Reserved = baseRi.Reserved,
+                        };
+                    }
+
+                    var stagedSnap = new FsSnapshot
+                    {
+                        Sb = baseSnap.Sb,
+                        ChunksMap = _stagedTx.ActiveChunks,
+                        ChunkTreeUuid = baseSnap.ChunkTreeUuid,
+                        ExtentRoot = baseSnap.ExtentRoot,
+                        DevRoot = baseSnap.DevRoot,
+                        CsumRoot = baseSnap.CsumRoot,
+                        FreeSpaceRoot = baseSnap.FreeSpaceRoot,
+                        HasFreeSpace = baseSnap.HasFreeSpace,
+                        BlockGroupRoot = baseSnap.BlockGroupRoot,
+                        HasBlockGroup = baseSnap.HasBlockGroup,
+                        UuidRoot = baseSnap.UuidRoot,
+                        HasUuidTree = baseSnap.HasUuidTree,
+                        QuotaRoot = baseSnap.QuotaRoot,
+                        HasQuotaTree = baseSnap.HasQuotaTree,
+                        HasSimpleQuota = baseSnap.HasSimpleQuota,
+                        RaidStripeRoot = baseSnap.RaidStripeRoot,
+                        HasRaidStripeTree = baseSnap.HasRaidStripeTree,
+                        ExtraRoots = baseSnap.ExtraRoots,
+                        DevItems = baseSnap.DevItems,
+                        Subvols = stagedSubvols,
+                        SubvolLinks = baseSnap.SubvolLinks,
+                        DefaultSubvol = baseSnap.DefaultSubvol,
+                        StagedNodes = nextNodeMap,
+                    };
+
+                    Volatile.Write(ref _snapshot, stagedSnap);
+                    Volatile.Write(ref _hasStagedTx, 1);
+                    _stagedOps++;
+
+                    // Bound memory for massive bulk creates by committing staged metadata periodically (always with full COW barriers).
+                    if (_stagedOps >= Options.StagedMetaMaxOps ||
+                        _stagedTx.DirtyNodes.Count >= Options.StagedMetaMaxDirtyNodes ||
+                        _stagedTx.DelayedRefs.Count >= Options.StagedMetaMaxDelayedRefs)
+                    {
+                        needStagedFlush = true;
+                    }
+                }
+            }
+            finally
+            {
+                _metaLock.Exit();
             }
 
-            var stagedSnap = new FsSnapshot
+            if (needRetryAfterPinSync)
             {
-                Sb = baseSnap.Sb,
-                ChunksMap = _stagedTx.ActiveChunks,
-                ChunkTreeUuid = baseSnap.ChunkTreeUuid,
-                ExtentRoot = baseSnap.ExtentRoot,
-                DevRoot = baseSnap.DevRoot,
-                CsumRoot = baseSnap.CsumRoot,
-                FreeSpaceRoot = baseSnap.FreeSpaceRoot,
-                HasFreeSpace = baseSnap.HasFreeSpace,
-                BlockGroupRoot = baseSnap.BlockGroupRoot,
-                HasBlockGroup = baseSnap.HasBlockGroup,
-                UuidRoot = baseSnap.UuidRoot,
-                HasUuidTree = baseSnap.HasUuidTree,
-                QuotaRoot = baseSnap.QuotaRoot,
-                HasQuotaTree = baseSnap.HasQuotaTree,
-                HasSimpleQuota = baseSnap.HasSimpleQuota,
-                RaidStripeRoot = baseSnap.RaidStripeRoot,
-                HasRaidStripeTree = baseSnap.HasRaidStripeTree,
-                ExtraRoots = baseSnap.ExtraRoots,
-                DevItems = baseSnap.DevItems,
-                Subvols = stagedSubvols,
-                SubvolLinks = baseSnap.SubvolLinks,
-                DefaultSubvol = baseSnap.DefaultSubvol,
-                StagedNodes = nextNodeMap,
-            };
-
-            Volatile.Write(ref _snapshot, stagedSnap);
-            Volatile.Write(ref _hasStagedTx, 1);
-            _stagedOps++;
-
-            // Bound memory for massive bulk creates by committing staged metadata periodically (always with full COW barriers).
-            if (_stagedOps >= Options.StagedMetaMaxOps ||
-                _stagedTx.DirtyNodes.Count >= Options.StagedMetaMaxDirtyNodes ||
-                _stagedTx.DelayedRefs.Count >= Options.StagedMetaMaxDelayedRefs)
-            {
-                needStagedFlush = true;
+                retriedAfterPinSync = true;
+                FlushInternal(WritebackTrigger.ExplicitFlush, recordTrigger: false);
+                continue;
             }
-        }
-        finally
-        {
-            _metaLock.Exit();
-        }
 
-        // Preserve strict lock order (_commitLock -> _metaLock -> _wbLock) by releasing _metaLock first.
-        if (needStagedFlush)
-            FlushInternal(WritebackTrigger.StagedMeta);
+            // Preserve strict lock order (_commitLock -> _metaLock -> _wbLock) by releasing _metaLock first.
+            if (needStagedFlush)
+                FlushInternal(WritebackTrigger.StagedMeta);
+            return;
+        }
     }
 
     // Test-only fault-injection hook for verifying PrepareDirtyBatchOutsideLock exception rollback safety.
@@ -198,34 +260,35 @@ public sealed partial class BtrfsFileSystem
 
         if (batch is null && Volatile.Read(ref _hasStagedTx) == 0)
         {
-            bool needSync;
+            bool needSync = false;
+            ulong targetSyncedGen = 0;
+            bool stagedEmpty;
             lock (_metaLock)
             {
-                if (_stagedTx is null)
+                stagedEmpty = _stagedTx is null;
+                if (stagedEmpty)
                 {
-                    ulong minReaderGen = MinActiveReaderGeneration();
-                    _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
-                    FlushEligibleDiscardsLocked(minReaderGen);
                     needSync = syncToDisk && Volatile.Read(ref _needsDiskSync) != 0;
-                }
-                else
-                {
-                    needSync = false;
+                    targetSyncedGen = _committedSnap.Sb.Generation;
+                    if (!needSync)
+                    {
+                        ulong minReaderGen = MinActiveReaderGeneration();
+                        _persistentAllocator?.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Volatile.Read(ref _syncedSbGen));
+                        FlushEligibleDiscardsLocked(minReaderGen);
+                    }
                 }
             }
-            if (Volatile.Read(ref _hasStagedTx) == 0)
+            if (stagedEmpty)
             {
                 if (needSync)
-                {
-                    Devices.SyncAll();
-                    Volatile.Write(ref _needsDiskSync, 0);
-                }
+                    CompletePendingDiskSyncOutsideMetaLock(targetSyncedGen);
                 return;
             }
         }
 
         PreparedBatch? preparedBatch = null;
         bool committed = false;
+        bool enteredPhase2 = false;
         bool phase1Published = false;
         BtrfsTransaction? tx = null;
         BtrfsTransaction.PreparedCommitPlan? plan = null;
@@ -234,6 +297,7 @@ public sealed partial class BtrfsFileSystem
         FsSnapshot? prevStagedSnap = null;
         StagedNodeMap? prevStagedNodeMap = null;
         int prevStagedOps = 0;
+        ulong emptyTargetSyncedGen = 0;
 
         try
         {
@@ -247,81 +311,142 @@ public sealed partial class BtrfsFileSystem
 
             // Phase 2 (SHORT _metaLock): apply pre-prepared dirty batch, converge B-trees in memory,
             // publish _inFlightNodes + provisional nextSnap, and release _metaLock BEFORE tree/sync/SB disk I/O!
-            long metaHoldT0 = Stopwatch.GetTimestamp();
-            lock (_metaLock)
+            // If allocation hits NoSpace while reclaimable pinned_awaiting_sync ranges exist from a prior deferred
+            // commit, roll back cleanly, sync the prior superblock to release those pins, and retry once before failing!
+            bool retriedAfterPinSync = false;
+            while (true)
             {
-                ThrowIfStickyWriteError();
-                hadStaged = _stagedTx is not null;
-                if (batch is null && !hadStaged)
+                bool retryAfterPinSync = false;
+                ulong syncTargetGenForRetry = 0;
+                long metaHoldT0 = Stopwatch.GetTimestamp();
+                lock (_metaLock)
                 {
-                    ulong minReaderGen = MinActiveReaderGeneration();
-                    _persistentAllocator?.ReleasePinnedForReaders(minReaderGen);
-                    FlushEligibleDiscardsLocked(minReaderGen);
-                    committed = true;
-                }
-                else
-                {
-                    if (hadStaged)
+                    ThrowIfStickyWriteError();
+                    enteredPhase2 = true;
+                    hadStaged = _stagedTx is not null;
+                    tx = null;
+                    plan = null;
+                    preBatchSp = null;
+                    prevStagedSnap = null;
+                    prevStagedNodeMap = null;
+                    prevStagedOps = 0;
+
+                    if (batch is null && !hadStaged)
                     {
-                        prevStagedSnap = Volatile.Read(ref _snapshot);
-                        prevStagedNodeMap = _stagedNodeMap;
-                        prevStagedOps = _stagedOps;
+                        emptyTargetSyncedGen = _committedSnap.Sb.Generation;
+                        ulong minReaderGen = MinActiveReaderGeneration();
+                        _persistentAllocator?.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Volatile.Read(ref _syncedSbGen));
+                        FlushEligibleDiscardsLocked(minReaderGen);
+                        committed = true;
                     }
-                    tx = _stagedTx ?? new BtrfsTransaction(this, _baseForNextTx, GetOrCreateAllocatorLocked(_baseForNextTx));
-                    if (hadStaged)
-                        preBatchSp = tx.CreateSavepoint();
-                    if (batch is not null)
-                        ApplyDirtyBatchTx(tx, batch, preparedBatch);
-
-                    plan = tx.CommitPhase1PrepareInMemory();
-
-                    // Atomically swap snapshot + _inFlightNodes + clear _flushingFiles inside _wbLock so concurrent
-                    // ReadAtByIno/StatByIno never observe a gap between _flushingFiles and plan.NextSnap.
-                    lock (_wbLock)
+                    else
                     {
-                        Volatile.Write(ref _inFlightNodes, new InFlightNodeState(tx.Gen, plan.InFlightNodes));
-                        _stagedTx = null;
-                        _stagedNodeMap = null;
-                        _stagedOps = 0;
-                        Volatile.Write(ref _hasStagedTx, 0);
-                        _baseForNextTx = plan.NextSnap;
-                        Volatile.Write(ref _snapshot, plan.NextSnap);
-                        if (batch is not null)
+                        if (hadStaged)
                         {
-                            _flushingFiles = null;
-                            Volatile.Write(ref _flushingBytes, 0);
-                            if (_dirtyFiles.Count == 0)
-                                Volatile.Write(ref _hasDirtyData, 0);
+                            prevStagedSnap = Volatile.Read(ref _snapshot);
+                            prevStagedNodeMap = _stagedNodeMap;
+                            prevStagedOps = _stagedOps;
+                        }
+                        tx = _stagedTx ?? new BtrfsTransaction(this, _baseForNextTx, GetOrCreateAllocatorLocked(_baseForNextTx));
+                        if (hadStaged)
+                            preBatchSp = tx.CreateSavepoint();
+
+                        try
+                        {
+                            if (batch is not null)
+                                ApplyDirtyBatchTx(tx, batch, preparedBatch);
+
+                            plan = tx.CommitPhase1PrepareInMemory();
+                        }
+                        catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace &&
+                                                        !retriedAfterPinSync &&
+                                                        Volatile.Read(ref _needsDiskSync) != 0)
+                        {
+                            if (hadStaged && preBatchSp is not null)
+                                tx.RestoreSavepoint(preBatchSp);
+                            else
+                                ResetAllocatorPreservingPinsLocked();
+                            syncTargetGenForRetry = _committedSnap.Sb.Generation;
+                            retryAfterPinSync = true;
+                        }
+
+                        if (!retryAfterPinSync)
+                        {
+                            // Atomically swap snapshot + _inFlightNodes + clear _flushingFiles inside _wbLock so concurrent
+                            // ReadAtByIno/StatByIno never observe a gap between _flushingFiles and plan.NextSnap.
+                            lock (_wbLock)
+                            {
+                                Volatile.Write(ref _inFlightNodes, new InFlightNodeState(tx.Gen, plan!.InFlightNodes));
+                                _stagedTx = null;
+                                _stagedNodeMap = null;
+                                _stagedOps = 0;
+                                Volatile.Write(ref _hasStagedTx, 0);
+                                _baseForNextTx = plan.NextSnap;
+                                Volatile.Write(ref _snapshot, plan.NextSnap);
+                                if (batch is not null)
+                                {
+                                    _flushingFiles = null;
+                                    Volatile.Write(ref _flushingBytes, 0);
+                                    if (_dirtyFiles.Count == 0)
+                                        Volatile.Write(ref _hasDirtyData, 0);
+                                }
+                            }
+                            phase1Published = true;
                         }
                     }
-                    phase1Published = true;
                 }
+                long metaHoldDt = Stopwatch.GetTimestamp() - metaHoldT0;
+                if (metaHoldDt > 0) Interlocked.Add(ref Metrics.CommitMetaHoldTicks, metaHoldDt);
+
+                if (retryAfterPinSync)
+                {
+                    retriedAfterPinSync = true;
+                    CompletePendingDiskSyncOutsideMetaLock(syncTargetGenForRetry);
+                    continue;
+                }
+                break;
             }
-            long metaHoldDt = Stopwatch.GetTimestamp() - metaHoldT0;
-            if (metaHoldDt > 0) Interlocked.Add(ref Metrics.CommitMetaHoldTicks, metaHoldDt);
 
             if (committed || tx is null || plan is null)
             {
                 if (syncToDisk && Volatile.Read(ref _needsDiskSync) != 0)
-                {
-                    Devices.SyncAll();
-                    Volatile.Write(ref _needsDiskSync, 0);
-                }
+                    CompletePendingDiskSyncOutsideMetaLock(emptyTargetSyncedGen);
                 return;
             }
 
             // Phase 3 (COMPLETELY OUTSIDE _metaLock):
             // Parallel non-mutating tree serialization, tree writes + NodeCache warming,
-            // pre_sb_sync (1-2.5s on HDD!), superblock writes, and post_sb_sync.
+            // mandatory pre_sb_sync (never skipped), superblock writes, and optional post_sb_sync.
             // Concurrent RunMetadataTx operations run completely unblocked in parallel!
-            tx.CommitPhase2PersistToDisk(plan, onTreeNodesCached: () => Volatile.Write(ref _inFlightNodes, null));
+            ulong preSbFlushedGen = tx.BaseSnap.Sb.Generation;
+            tx.CommitPhase2PersistToDisk(
+                plan,
+                onTreeNodesCached: () => Volatile.Write(ref _inFlightNodes, null),
+                syncToDisk: syncToDisk,
+                onPreSbSynced: () =>
+                {
+                    lock (_metaLock)
+                    {
+                        AdvanceSyncedSuperblockGenLocked(preSbFlushedGen, MinActiveReaderGeneration());
+                    }
+                });
 
-            // Phase 4 (MICROSECOND _metaLock): confirm committed snapshot & release pinned space for this generation.
+            // Phase 4 (MICROSECOND _metaLock): confirm committed snapshot & release pinned space ONLY up to _syncedSbGen.
             lock (_metaLock)
             {
-                tx.CommitPhase3FinalizeInMemory();
+                ulong minReaderGen = MinActiveReaderGeneration();
+                if (syncToDisk)
+                {
+                    AdvanceSyncedSuperblockGenLocked(tx.Gen, minReaderGen);
+                    Volatile.Write(ref _needsDiskSync, 0);
+                }
+                else
+                {
+                    AdvanceSyncedSuperblockGenLocked(preSbFlushedGen, minReaderGen);
+                    Volatile.Write(ref _needsDiskSync, 1);
+                }
+                tx.CommitPhase3FinalizeInMemory(Volatile.Read(ref _syncedSbGen));
                 _committedSnap = plan.NextSnap;
-                Volatile.Write(ref _needsDiskSync, 0);
             }
 
             Interlocked.Increment(ref Metrics.CommitsTotal);
@@ -354,6 +479,40 @@ public sealed partial class BtrfsFileSystem
             bool indeterminate = tx is not null && tx.SuperblockPublishStarted;
             bool restoreBatchToDirty = !indeterminate;
 
+            void RestoreOrDisposeBatchLocked()
+            {
+                if (batch is null)
+                    return;
+                if (restoreBatchToDirty)
+                {
+                    foreach (var df in batch)
+                    {
+                        if (!_dirtyFiles.TryGetValue(df.Key, out var newer))
+                        {
+                            _dirtyFiles[df.Key] = df;
+                            Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + df.DirtyBytes);
+                        }
+                        else
+                        {
+                            long mergeDelta = newer.MergeOlderUnder(df);
+                            Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + mergeDelta);
+                            df.Dispose();
+                        }
+                    }
+                }
+                else
+                {
+                    foreach (var df in batch)
+                        df.Dispose();
+                }
+                _flushingFiles = null;
+                Volatile.Write(ref _flushingBytes, 0);
+                if (_dirtyFiles.Count > 0)
+                    Volatile.Write(ref _hasDirtyData, 1);
+            }
+
+            // Strictly obey lock order (_commitLock -> _metaLock -> _wbLock) and reverse snapshot + dirty overlay
+            // atomically inside the SAME _wbLock critical section so concurrent readers never observe a stale gap!
             lock (_metaLock)
             {
                 if (indeterminate)
@@ -368,14 +527,15 @@ public sealed partial class BtrfsFileSystem
                     Volatile.Write(ref _hasStagedTx, 0);
                     _persistentAllocator = null;
                     ForceReadOnly($"commit indeterminate after superblock publish began: {ex.Message}");
+                    lock (_wbLock)
+                        RestoreOrDisposeBatchLocked();
                 }
                 else if (phase1Published)
                 {
                     // Phase 2 already published plan.NextSnap to readers:
                     // - If subsequent staged metadata built on plan.NextSnap, freeze RW AND retain _inFlightNodes so the active
                     //   snapshot remains 100% readable without dangling tree pointers.
-                    // - Otherwise roll back cleanly to pre-batch staged snapshot (if any) or _committedSnap, clearing any
-                    //   compressed extents cached from the uncommitted generation, and drop _inFlightNodes once safe.
+                    // - Otherwise atomically roll back snapshot + restore dirty overlay under _metaLock -> _wbLock!
                     RecordStickyWriteError(ex);
                     if (_stagedTx is not null)
                     {
@@ -387,34 +547,47 @@ public sealed partial class BtrfsFileSystem
                         _persistentAllocator = null;
                         ForceReadOnly($"disk commit failed while subsequent staged metadata depended on it: {ex.Message}");
                         restoreBatchToDirty = false;
+                        lock (_wbLock)
+                            RestoreOrDisposeBatchLocked();
                     }
                     else
                     {
                         _compressedExtentCache.Clear();
-                        if (hadStaged && tx is not null && preBatchSp is not null && prevStagedSnap is not null)
+                        lock (_wbLock)
                         {
-                            tx.RestoreSavepoint(preBatchSp);
-                            _stagedTx = tx;
-                            _stagedNodeMap = prevStagedNodeMap;
-                            _stagedOps = prevStagedOps;
-                            Volatile.Write(ref _hasStagedTx, 1);
-                            _baseForNextTx = _committedSnap;
-                            Volatile.Write(ref _snapshot, prevStagedSnap);
-                        }
-                        else
-                        {
-                            _baseForNextTx = _committedSnap;
-                            Volatile.Write(ref _snapshot, _committedSnap);
-                            _persistentAllocator = null;
+                            RestoreOrDisposeBatchLocked();
+                            if (hadStaged && tx is not null && preBatchSp is not null && prevStagedSnap is not null)
+                            {
+                                tx.RestoreSavepoint(preBatchSp);
+                                _stagedTx = tx;
+                                _stagedNodeMap = prevStagedNodeMap;
+                                _stagedOps = prevStagedOps;
+                                Volatile.Write(ref _hasStagedTx, 1);
+                                _baseForNextTx = _committedSnap;
+                                Volatile.Write(ref _snapshot, prevStagedSnap);
+                            }
+                            else
+                            {
+                                _baseForNextTx = _committedSnap;
+                                Volatile.Write(ref _snapshot, _committedSnap);
+                                ResetAllocatorPreservingPinsLocked();
+                            }
                         }
                         if (tx is not null && MinActiveReaderGeneration() > tx.Gen)
                             Volatile.Write(ref _inFlightNodes, null);
                     }
                 }
+                else if (!enteredPhase2)
+                {
+                    // Fault occurred during off-lock PrepareDirtyBatchOutsideLock BEFORE Phase 2 touched _stagedTx or
+                    // _persistentAllocator: leave staged metadata & snapshot completely untouched, only restore batch!
+                    RecordStickyWriteError(ex);
+                    lock (_wbLock)
+                        RestoreOrDisposeBatchLocked();
+                }
                 else
                 {
-                    // Pre-publish failure (including PrepareDirtyBatchOutsideLock faults):
-                    // preserve already-confirmed staged metadata AND dirty file buffers intact!
+                    // Phase 2 pre-publish failure: preserve already-confirmed staged metadata, pinned extents, AND dirty buffers!
                     RecordStickyWriteError(ex);
                     if (hadStaged && tx is not null && preBatchSp is not null)
                     {
@@ -428,41 +601,10 @@ public sealed partial class BtrfsFileSystem
                         Volatile.Write(ref _hasStagedTx, 0);
                         _baseForNextTx = _committedSnap;
                         Volatile.Write(ref _snapshot, _committedSnap);
-                        _persistentAllocator = null;
+                        ResetAllocatorPreservingPinsLocked();
                     }
-                }
-            }
-
-            if (batch is not null)
-            {
-                lock (_wbLock)
-                {
-                    if (restoreBatchToDirty)
-                    {
-                        foreach (var df in batch)
-                        {
-                            if (!_dirtyFiles.TryGetValue(df.Key, out var newer))
-                            {
-                                _dirtyFiles[df.Key] = df;
-                                Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + df.DirtyBytes);
-                            }
-                            else
-                            {
-                                long mergeDelta = newer.MergeOlderUnder(df);
-                                Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + mergeDelta);
-                                df.Dispose();
-                            }
-                        }
-                    }
-                    else
-                    {
-                        foreach (var df in batch)
-                            df.Dispose();
-                    }
-                    _flushingFiles = null;
-                    Volatile.Write(ref _flushingBytes, 0);
-                    if (_dirtyFiles.Count > 0)
-                        Volatile.Write(ref _hasDirtyData, 1);
+                    lock (_wbLock)
+                        RestoreOrDisposeBatchLocked();
                 }
             }
             throw;
@@ -483,10 +625,13 @@ public sealed partial class BtrfsFileSystem
         // Drain any racing staged metadata until _stagedTx is empty under _metaLock, then execute the exclusive
         // transaction and publish nextSnap ONLY AFTER all disk barriers succeed (preventing uncommitted cache pollution
         // and preventing concurrent RunMetadataTx from racing ahead of exclusive RunTx).
+        bool retriedAfterPinSync = false;
         while (true)
         {
             ThrowIfStickyWriteError();
             bool needDrain;
+            bool needPinSyncRetry = false;
+            ulong syncTargetGenForRetry = 0;
             BtrfsTransaction.CommitTimingStats? stats = null;
 
             lock (_metaLock)
@@ -505,8 +650,18 @@ public sealed partial class BtrfsFileSystem
                         _committedSnap = nextSnap;
                         _baseForNextTx = nextSnap;
                         Volatile.Write(ref _snapshot, nextSnap);
+                        AdvanceSyncedSuperblockGenLocked(tx.Gen, MinActiveReaderGeneration());
                         Volatile.Write(ref _needsDiskSync, 0);
                         stats = tx.LastCommitStats;
+                    }
+                    catch (BtrfsException ex) when (ex.Kind == BtrfsErrorKind.NoSpace &&
+                                                    !tx.SuperblockPublishStarted &&
+                                                    !retriedAfterPinSync &&
+                                                    Volatile.Read(ref _needsDiskSync) != 0)
+                    {
+                        ResetAllocatorPreservingPinsLocked();
+                        syncTargetGenForRetry = _committedSnap.Sb.Generation;
+                        needPinSyncRetry = true;
                     }
                     catch (Exception ex)
                     {
@@ -519,12 +674,19 @@ public sealed partial class BtrfsFileSystem
                         }
                         else
                         {
-                            // Discard mutated allocator state on rollback so the next transaction rebuilds cleanly from disk.
-                            _persistentAllocator = null;
+                            // Discard mutated allocator state on rollback while preserving all pinned extents!
+                            ResetAllocatorPreservingPinsLocked();
                         }
                         throw;
                     }
                 }
+            }
+
+            if (needPinSyncRetry)
+            {
+                retriedAfterPinSync = true;
+                CompletePendingDiskSyncOutsideMetaLock(syncTargetGenForRetry);
+                continue;
             }
 
             if (!needDrain)
@@ -568,13 +730,14 @@ public sealed partial class BtrfsFileSystem
         if (recordTrigger)
             Metrics.RecordTrigger(trigger);
 
+        bool syncToDisk = ShouldSyncAfterSuperblock(trigger);
         long t0 = Stopwatch.GetTimestamp();
         lock (_commitLock)
         {
             long wait = Stopwatch.GetTimestamp() - t0;
             if (wait > 0) Interlocked.Add(ref Metrics.FlushingWaitTicks, wait);
             ThrowIfStickyWriteError();
-            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true, trigger);
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: syncToDisk, trigger);
         }
     }
 
@@ -746,7 +909,7 @@ public sealed partial class BtrfsFileSystem
                 ThrowIfStickyWriteError();
                 // If dirty buffer is STILL at/above backpressure after waiting for the in-flight commit, commit now.
                 if (Volatile.Read(ref _totalDirtyBytes) >= backpressureBytes)
-                    CommitStagedAndDirtyAlreadyLocked(syncToDisk: true, WritebackTrigger.Backpressure);
+                    CommitStagedAndDirtyAlreadyLocked(syncToDisk: ShouldSyncAfterSuperblock(WritebackTrigger.Backpressure), WritebackTrigger.Backpressure);
             }
         }
 

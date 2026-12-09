@@ -322,7 +322,7 @@ public sealed class Phase7CDefenderTests(ITestOutputHelper output)
             using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start CLI");
             var o = proc.StandardOutput.ReadToEndAsync();
             var e = proc.StandardError.ReadToEndAsync();
-            Assert.True(proc.WaitForExit(60_000), "CLI timed out");
+            Assert.True(proc.WaitForExit(90_000), "CLI timed out");
             return (proc.ExitCode, o.GetAwaiter().GetResult(), e.GetAwaiter().GetResult());
         }
 

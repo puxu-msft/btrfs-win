@@ -347,6 +347,24 @@ public sealed class WritePerfAndMetricsTests : IDisposable
             Assert.Equal(4, Volatile.Read(ref dev.Metrics.BlocksAllocated));
             Assert.Equal(0, Volatile.Read(ref dev.Metrics.BatBatchFlushes));
 
+            // Crash-safety proof (not just counter check): copy the host VHDX BEFORE Sync() and reopen RO;
+            // all 4 unpublished blocks MUST read clean zeros (on-disk BAT still NotPresent!).
+            string preSyncCrashCopy = Path.Combine(_tempDir, $"vhdx_bat_presync_{enableWriteLog}.vhdx");
+            using (var srcFs = new FileStream(vhdx, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (var dstFs = new FileStream(preSyncCrashCopy, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                srcFs.CopyTo(dstFs);
+            }
+            using (var crashRo = VhdxBlockDevice.Open(preSyncCrashCopy, readOnly: true))
+            {
+                byte[] crashProbe = new byte[4096];
+                for (int b = 0; b < 4; b++)
+                {
+                    crashRo.ReadAt(crashProbe, b * blkSize);
+                    Assert.True(CpuCapabilities.IsAllZero(crashProbe), $"Block {b} leaked into on-disk BAT before Sync()!");
+                }
+            }
+
             // In-process reads see newly written data immediately.
             byte[] probe = new byte[4096];
             for (int b = 0; b < 4; b++)

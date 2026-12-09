@@ -356,11 +356,14 @@ public sealed unsafe partial class VhdxBlockDevice
     /// </summary>
     public static VhdxCompactReport Compact(string path, VhdxOpenOptions? options = null)
     {
-        using var dev = Open(path, readOnly: false, options);
-        return dev.CompactInPlace();
+        var effectiveOpts = options ?? new VhdxOpenOptions { EnableWriteLog = true };
+        using var dev = Open(path, readOnly: false, effectiveOpts);
+        return dev.CompactInPlace(journalBat: effectiveOpts.EnableWriteLog);
     }
 
-    public VhdxCompactReport CompactInPlace()
+    public VhdxCompactReport CompactInPlace() => CompactInPlace(journalBat: true);
+
+    public VhdxCompactReport CompactInPlace(bool journalBat)
     {
         if (ReadOnly)
             throw new InvalidOperationException("vhdx: cannot compact read-only VHDX");
@@ -404,7 +407,7 @@ public sealed unsafe partial class VhdxBlockDevice
                     // On differencing disks keep BatStateZero so zeros still shadow parent data;
                     // on standalone dynamic disks BatStateNotPresent is cleanest.
                     ulong newState = _parent is not null ? BatStateZero : BatStateNotPresent;
-                    WriteBatEntryLocked(handle, batIdx, newState, forceLog: true);
+                    WriteBatEntryLocked(handle, batIdx, newState, forceLog: journalBat);
                     zeroFreed++;
                 }
             }
@@ -487,7 +490,9 @@ public sealed unsafe partial class VhdxBlockDevice
                     RandomAccess.FlushToDisk(handle);
 
                     ulong newEntry = (((ulong)target / (ulong)VhdxMiB) << 20) | blk.State;
-                    WriteBatEntryLocked(handle, blk.BatIndex, newEntry, forceLog: true);
+                    WriteBatEntryLocked(handle, blk.BatIndex, newEntry, forceLog: journalBat);
+                    if (_header.LogLength > 0 && _header.LogOffset >= (ulong)VhdxMiB)
+                        AddInterval(occupied, (long)_header.LogOffset, (long)(_header.LogOffset + _header.LogLength));
 
                     RemoveExactInterval(occupied, blk.PhysOffset, blk.PhysOffset + blk.Length);
                     blk.PhysOffset = target;
@@ -495,6 +500,10 @@ public sealed unsafe partial class VhdxBlockDevice
                     moved++;
                 }
             }
+
+            // Ensure any log region allocated lazily during Step 1/3 is included in occupied before computing truncation!
+            if (_header.LogLength > 0 && _header.LogOffset >= (ulong)VhdxMiB)
+                AddInterval(occupied, (long)_header.LogOffset, (long)(_header.LogOffset + _header.LogLength));
 
             // Step 4: Truncate host file to highest occupied 1 MiB boundary AFTER clearing log cleanly.
             long newEnd = VhdxMiB;
@@ -510,7 +519,8 @@ public sealed unsafe partial class VhdxBlockDevice
             if (_logActive)
                 ResetActiveLogLocked(handle);
 
-            if (newEnd < oldLen)
+            long curLen = RandomAccess.GetLength(handle);
+            if (newEnd < curLen)
             {
                 if (!modified)
                 {

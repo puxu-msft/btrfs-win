@@ -8,12 +8,15 @@ using Xunit.Abstractions;
 namespace BtrfsWin.Tests;
 
 /// <summary>
-/// Extreme concurrency &amp; microarchitecture benchmark and regression suite for C# Btrfs-win:
+/// Extreme concurrency &amp; microarchitecture benchmark suite for C# Btrfs-win:
 /// 1. ShardedLruCache 16-thread concurrent read/mixed throughput &amp; tail latency
 /// 2. WinFspDirCaseCache 16-thread concurrent lookup throughput &amp; heap allocation per op
 /// 3. Concurrent large-file commit with slow pre_sb_sync vs concurrent CreateFile/Stat metadata latency
 /// 4. VhdxBlockDevice 16-thread concurrent random writes on pre-allocated blocks
-/// 5. SIMD IsAllZero (early-exit non-zero + all-zero), FindFirstSetBit, EqualsDirectoryNameIgnoreCase &amp; Hash throughput
+/// 5. SIMD IsAllZero, CompProbe &amp; parallel BLAKE2b/CRC32C throughput
+/// 6. 16-thread StatByIno + case-insensitive path resolution throughput &amp; allocation
+/// 7. High-concurrency mixed writers + metadata mutators + readers stress test
+/// (Crash-consistency, TRIM, pin-rollback, and VHDX journal regressions live in <see cref="CrashAndDurabilityMatrixTests"/>.)
 /// </summary>
 public sealed class ConcurrencyOptBenchTests : IDisposable
 {
@@ -41,31 +44,6 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
         int p50Idx = Math.Clamp((int)(samplesTicks.Length * 0.50), 0, samplesTicks.Length - 1);
         int p99Idx = Math.Clamp((int)(samplesTicks.Length * 0.99), 0, samplesTicks.Length - 1);
         return (TicksToUs(samplesTicks[p50Idx]), TicksToUs(samplesTicks[p99Idx]), TicksToUs(samplesTicks[^1]));
-    }
-
-    /// <summary>
-    /// Block device wrapper that injects a realistic HDD Sync() latency (e.g., 250 ms) while allowing
-    /// full-speed memory I/O, faithfully reproducing the production pre_sb_sync blocking scenario deterministically.
-    /// </summary>
-    private sealed class SlowSyncBlockDevice(IBlockDevice inner, int syncDelayMs) : IBlockDevice
-    {
-        public long Size => inner.Size;
-        public int SectorSize => inner.SectorSize;
-        public bool ReadOnly => inner.ReadOnly;
-        public int SyncCalls => Volatile.Read(ref _syncCalls);
-        private int _syncCalls;
-
-        public int ReadAt(Span<byte> buffer, long offset) => inner.ReadAt(buffer, offset);
-        public int WriteAt(ReadOnlySpan<byte> buffer, long offset) => inner.WriteAt(buffer, offset);
-        public void Sync()
-        {
-            Interlocked.Increment(ref _syncCalls);
-            inner.Sync();
-            if (syncDelayMs > 0)
-                Thread.Sleep(syncDelayMs);
-        }
-        public bool Discard(long offset, long length) => inner.Discard(offset, length);
-        public void Dispose() => inner.Dispose();
     }
 
     [Fact]
@@ -195,16 +173,17 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
     [Fact]
     public async Task Bench3_ConcurrentCommitSlowSync_Vs_MetadataCreateAndStatLatency()
     {
-        // Reproduces production HDD pre_sb_sync (300 ms per Sync) while concurrent threads do CreateFile & Stat!
-        var mem = new byte[128 * 1024 * 1024];
-        using var memDev = new MemoryBlockDevice(mem, 512, readOnly: false);
+        // Reproduces production HDD pre_sb_sync (250 ms per Sync) while concurrent threads do CreateFile & Stat,
+        // synchronized deterministically via CrashSimBlockDevice.OnPreSbSync (no blind Thread.Sleep head-start!).
+        using var sim = new CrashSimBlockDevice(128L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: false);
         var mkOpts = MkfsOptions.Default();
         mkOpts.CsumType = BtrfsConstants.CsumTypeBlake2;
-        BtrfsMkfs.Format([memDev], mkOpts);
+        BtrfsMkfs.Format([sim], mkOpts);
+        sim.Sync();
 
         const int syncDelayMs = 250;
-        using var slowDev = new SlowSyncBlockDevice(memDev, syncDelayMs);
-        using var fs = BtrfsFileSystem.Open(slowDev, new BtrfsOptions
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
         {
             SyncMode = false,
             AsyncWriteback = true,
@@ -214,7 +193,6 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
             BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
         });
 
-        // Pre-create a data file and write 6 MiB compressible payload to trigger an in-flight commit with slow pre_sb_sync + post_sb_sync (~500 ms total sync).
         var dataFi = fs.CreateFileAndStat("/big_stream.bin", 0x1A4);
         fs.CreateFile("/stat_target.txt");
         fs.Flush();
@@ -226,17 +204,14 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
 
         fs.WriteAtByIno(dataFi.SubvolId, dataFi.Ino, compressible, 0);
 
-        // Start a heavy flush in background (will spend ~500 ms in pre_sb_sync + post_sb_sync + compression/BLAKE2b)
-        var flushStarted = new ManualResetEventSlim(false);
-        var flushTask = Task.Run(() =>
-        {
-            flushStarted.Set();
-            fs.Flush();
-        });
-        flushStarted.Wait();
-        Thread.Sleep(25); // Give flush a head start to enter compression/sync
+        using var preSbEntered = new ManualResetEventSlim(false);
+        sim.SyncDelayMs = syncDelayMs;
+        sim.OnPreSbSync = () => preSbEntered.Set();
 
-        // Meanwhile run concurrent CreateFile + Stat operations and measure their latency!
+        var flushTask = Task.Run(() => fs.Flush());
+        Assert.True(preSbEntered.Wait(TimeSpan.FromSeconds(10)), "Flush never entered pre_sb_sync");
+
+        // Run concurrent CreateFile + Stat directly inside the active pre_sb_sync window!
         const int createCount = 40;
         var createLatTicks = new long[createCount];
         var statLatTicks = new long[createCount];
@@ -252,20 +227,18 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
             var fi = fs.Stat("/stat_target.txt");
             statLatTicks[i] = Stopwatch.GetTimestamp() - t1;
             Assert.Equal("stat_target.txt", fi.Name);
-
-            Thread.Sleep(5); // Spread across the ~500 ms commit window
         }
         swMeta.Stop();
 
         await flushTask;
-        fs.Flush(); // Commit the newly created metadata files too
+        sim.OnPreSbSync = null;
+        sim.SyncDelayMs = 0;
+        fs.Flush();
 
         var (cP50, cP99, cMax) = ComputePercentilesUs(createLatTicks);
         var (sP50, sP99, sMax) = ComputePercentilesUs(statLatTicks);
 
-        // Verify full filesystem integrity after concurrent metadata + slow commit
-        var check = fs.Check(checkData: true);
-        Assert.Equal(0, check.Errors);
+        Assert.Equal(0, fs.Check(checkData: true).Errors);
         for (int i = 0; i < createCount; i++)
             Assert.True(fs.TryStat($"/meta_during_sync_{i:D3}.txt", out _));
         Assert.Equal((ulong)compressible.Length, fs.Stat("/big_stream.bin").Size);
@@ -493,14 +466,15 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
     [Fact]
     public async Task Regression_WriteAtByInoWithStat_And_HighConcurrencyMixedIoDuringSlowSync()
     {
-        var mem = new byte[128 * 1024 * 1024];
-        using var memDev = new MemoryBlockDevice(mem, 512, readOnly: false);
+        using var sim = new CrashSimBlockDevice(128L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: true);
         var mkOpts = MkfsOptions.Default();
         mkOpts.CsumType = BtrfsConstants.CsumTypeBlake2;
-        BtrfsMkfs.Format([memDev], mkOpts);
+        BtrfsMkfs.Format([sim], mkOpts);
+        sim.Sync();
 
-        using var slowDev = new SlowSyncBlockDevice(memDev, syncDelayMs: 60);
-        using var fs = BtrfsFileSystem.Open(slowDev, new BtrfsOptions
+        sim.SyncDelayMs = 40;
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
         {
             SyncMode = false,
             AsyncWriteback = true,
@@ -591,296 +565,5 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
         }
         var report = fs.Check(checkData: true);
         Assert.Equal(0, report.Errors);
-    }
-
-    [Fact]
-    public async Task Regression_ReadNodeMissSnap_CorruptDupPrimaryDuringStage3_NoAbBaDeadlock()
-    {
-        var mem = new byte[64 * 1024 * 1024];
-        using var memDev = new MemoryBlockDevice(mem, 512, readOnly: false);
-        var mkOpts = MkfsOptions.Default();
-        mkOpts.MetadataProfile = BtrfsConstants.BlockGroupDup;
-        BtrfsMkfs.Format([memDev], mkOpts);
-
-        using var slowDev = new SlowSyncBlockDevice(memDev, syncDelayMs: 250);
-        using var fs = BtrfsFileSystem.Open(slowDev, new BtrfsOptions
-        {
-            SyncMode = false,
-            AsyncWriteback = true,
-            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
-        });
-
-        var big = fs.CreateFileAndStat("/trigger.bin", 0x1A4);
-        fs.Mkdir("/dir");
-        for (int i = 0; i < 40; i++)
-            fs.CreateFile($"/dir/seed_{i:D2}.txt");
-        fs.Flush();
-
-        // Corrupt replica 0 of the FS_TREE root block in-place while replica 1 remains intact.
-        var snap = fs.CurrentSnapshot();
-        ulong fsRootLogical = snap.Subvols[BtrfsConstants.FsTreeObjectId].Bytenr;
-        var chunk = snap.ChunksMap.FindChunk(fsRootLogical, snap.Sb.NodeSize);
-        Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
-        int repCount = ChunkMap.MapStripeSegment(chunk, fsRootLogical, snap.Sb.NodeSize, reps, out _);
-        Assert.True(repCount >= 2, "Expected DUP metadata with >= 2 replicas");
-        mem[reps[0].PhysOffset + 40] ^= 0xFF; // Corrupt primary replica body
-
-        // Queue dirty data to trigger a slow Stage 3 commit (holding _commitLock across 250ms Sync),
-        // then evict NodeCache and concurrently run CreateFile (holding _metaLock -> ReadNodeMissSnap -> degraded DUP read).
-        byte[] data = new byte[256 * 1024];
-        Array.Fill(data, (byte)0x42);
-        fs.WriteAtByIno(big.SubvolId, big.Ino, data, 0);
-
-        var flushTask = Task.Run(() => fs.Flush());
-        await Task.Delay(30); // Let Flush enter Stage 3 (holding _commitLock during SlowSync)
-
-        fs.NodeCache.Clear();
-        var metaTask = Task.Run(() =>
-        {
-            // Must NOT AB-BA deadlock between _metaLock (held by RunMetadataTx) and _commitLock (held by Stage 3)!
-            fs.CreateFile("/dir/during_degraded_stage3.txt");
-            Assert.Equal("during_degraded_stage3.txt", fs.Stat("/dir/during_degraded_stage3.txt").Name);
-        });
-
-        var completed = await Task.WhenAny(Task.WhenAll(flushTask, metaTask), Task.Delay(TimeSpan.FromSeconds(10)));
-        Assert.True(completed != null && flushTask.IsCompleted && metaTask.IsCompleted, "Deadlock detected during degraded DUP ReadNodeMissSnap!");
-        await flushTask;
-        await metaTask;
-
-        fs.Flush();
-        Assert.Equal("during_degraded_stage3.txt", fs.Stat("/dir/during_degraded_stage3.txt").Name);
-    }
-
-    [Fact]
-    public void Regression_DeviceIoControlSync_OverlappedSparseDiscardAndCompact_NoIocpCrash()
-    {
-        if (!OperatingSystem.IsWindows())
-            return;
-
-        string vhdxPath = Path.Combine(_tempDir, "sparse_overlapped_iocp.vhdx");
-        VhdxNative.Create(vhdxPath, 32UL * 1024 * 1024, fixedSize: false, overwrite: true);
-
-        // Mark host VHDX sparse so Discard exercises DeviceIoControlSync(FSCTL_SET_ZERO_DATA) on FileOptions.Asynchronous handle,
-        // and Compact exercises DeviceIoControlSync(FSCTL_SET_SPARSE) without posting stack NativeOverlapped* to .NET IOCP.
-        using (var psi = Process.Start(new ProcessStartInfo("fsutil", $"sparse setflag \"{vhdxPath}\"")
-        {
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-        }))
-        {
-            psi?.WaitForExit(5000);
-        }
-
-        using var dev = VhdxBlockDevice.Open(vhdxPath, readOnly: false);
-        byte[] blk = new byte[2 * 1024 * 1024];
-        blk.AsSpan().Fill(0xAB);
-
-        for (int iter = 0; iter < 4; iter++)
-        {
-            dev.WriteAt(blk, (long)iter * blk.Length);
-            dev.Sync();
-            bool discarded = dev.Discard((long)iter * blk.Length, blk.Length);
-            Assert.True(discarded);
-        }
-
-        var report = dev.CompactInPlace();
-        Assert.True(report.NewFileBytes <= report.OldFileBytes);
-
-        // Verify post-compact read/write still works cleanly and no ThreadPool/IOCP corruption occurred.
-        byte[] verify = new byte[4096];
-        verify.AsSpan().Fill(0xCD);
-        dev.WriteAt(verify, 0);
-        dev.Sync();
-        byte[] readBack = new byte[4096];
-        dev.ReadAt(readBack, 0);
-        Assert.True(readBack.AsSpan().SequenceEqual(verify));
-    }
-
-    [Fact]
-    public void Regression_PrepareDirtyBatchFault_RestoresFlushingFilesAndRecordsStickyError()
-    {
-        var mem = new byte[32 * 1024 * 1024];
-        using var dev = new MemoryBlockDevice(mem, 512, readOnly: false);
-        BtrfsMkfs.Format([dev], MkfsOptions.Default());
-
-        using var fs = BtrfsFileSystem.Open(dev, new BtrfsOptions
-        {
-            SyncMode = false,
-            Compression = BtrfsConstants.CompressZstd,
-            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
-        });
-
-        var fi = fs.CreateFileAndStat("/prep_fault.bin", 0x1A4);
-        fs.Flush();
-
-        byte[] payload = new byte[256 * 1024];
-        for (int i = 0; i < payload.Length; i++)
-            payload[i] = (byte)((i * 31) & 0xFF);
-
-        fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 0);
-        Assert.True(fs.CurrentDirtyBytes >= payload.Length);
-
-        fs.InjectPrepareBatchFaultForTest = () => throw new InvalidOperationException("injected prepare fault");
-        Assert.Throws<InvalidOperationException>(() => fs.Flush());
-
-        // _flushingFiles must be cleared, dirty bytes restored to _dirtyFiles, data still readable, and StickyWriteError set!
-        Assert.NotNull(fs.StickyWriteError);
-        Assert.Equal(0, fs.CurrentFlushingBytes);
-        Assert.True(fs.CurrentDirtyBytes >= payload.Length);
-        byte[] readBack = fs.ReadFile("/prep_fault.bin");
-        Assert.True(readBack.AsSpan().SequenceEqual(payload));
-
-        // Subsequent Flush must NOT silently succeed after sticky write error!
-        fs.InjectPrepareBatchFaultForTest = null;
-        Assert.Throws<BtrfsException>(() => fs.Flush());
-    }
-
-    [Fact]
-    public async Task Regression_ExclusiveRunTx_And_SetVolumeLabel_WithConcurrentCreateFile_NeverFailOrLoseLabel()
-    {
-        var mem = new byte[64 * 1024 * 1024];
-        using var dev = new MemoryBlockDevice(mem, 512, readOnly: false);
-        BtrfsMkfs.Format([dev], MkfsOptions.Default());
-
-        using var fs = BtrfsFileSystem.Open(dev, new BtrfsOptions
-        {
-            SyncMode = false,
-            AsyncWriteback = true,
-            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
-        });
-
-        fs.Mkdir("/race");
-        fs.Flush();
-
-        using var cts = new CancellationTokenSource();
-        int createdCount = 0;
-        var creatorTask = Task.Run(() =>
-        {
-            int idx = 0;
-            while (!cts.IsCancellationRequested && idx < 200)
-            {
-                fs.CreateFile($"/race/f_{idx++:D4}.txt");
-                Interlocked.Increment(ref createdCount);
-            }
-        });
-
-        // Concurrently run exclusive RunTx ops (subvol/snapshot) and SetVolumeLabel while RunMetadataTx races!
-        for (int i = 0; i < 6; i++)
-        {
-            fs.CreateSubvolume($"/sv_{i}");
-            fs.CreateSnapshot($"/sv_{i}", $"/snap_{i}", readOnly: true);
-            fs.SetVolumeLabel($"Label_{i}");
-        }
-
-        cts.Cancel();
-        await creatorTask;
-        fs.Flush();
-
-        // Volume label must survive subsequent metadata flushes without being overwritten by racing staged snapshots.
-        Assert.Equal("Label_5", fs.Superblock.LabelString);
-        Assert.True(createdCount > 0);
-        for (int i = 0; i < 6; i++)
-        {
-            Assert.True(fs.TryStat($"/sv_{i}", out _));
-            Assert.True(fs.TryStat($"/snap_{i}", out _));
-        }
-        Assert.Equal(0, fs.Check(checkData: true).Errors);
-    }
-
-    [Fact]
-    public async Task Regression_ShardedLruCache_HighConcurrencyReadStorm_StrictlyRespectsCapacity()
-    {
-        // Tiny capacity: 64 shards * 4 entries/shard = 256 max entries total.
-        var cache = new ShardedLruCache<ulong, int>(maxTotalCost: 256, maxEntriesPerShard: 4);
-        for (ulong k = 0; k < 256; k++)
-            cache.Put(k, (int)k, 1);
-
-        using var cts = new CancellationTokenSource();
-        // 8 hot reader threads constantly re-setting Referenced=1 on existing keys
-        var readers = Enumerable.Range(0, 8).Select(t => Task.Run(() =>
-        {
-            uint rng = (uint)(0x1234567u + t * 997);
-            while (!cts.IsCancellationRequested)
-            {
-                rng ^= rng << 13;
-                rng ^= rng >> 17;
-                rng ^= rng << 5;
-                cache.TryGet(rng & 255u, out _);
-            }
-        })).ToArray();
-
-        // Insert 2048 brand-new keys while hot readers hammer Referenced=1
-        for (ulong k = 1000; k < 3048; k++)
-            cache.Put(k, (int)k, 1);
-
-        cts.Cancel();
-        await Task.WhenAll(readers);
-
-        // Forced CLOCK fallback MUST have evicted entries to keep every shard strictly within capacity!
-        Assert.True(cache.Evictions >= 1500, $"Expected >= 1500 evictions under concurrent read storm, got {cache.Evictions}");
-    }
-
-    private sealed class FailOnNextSyncDevice(IBlockDevice inner, int delayBeforeFailMs) : IBlockDevice
-    {
-        public long Size => inner.Size;
-        public int SectorSize => inner.SectorSize;
-        public bool ReadOnly => inner.ReadOnly;
-        public bool FailNextSync { get; set; }
-
-        public int ReadAt(Span<byte> buffer, long offset) => inner.ReadAt(buffer, offset);
-        public int WriteAt(ReadOnlySpan<byte> buffer, long offset) => inner.WriteAt(buffer, offset);
-        public void Sync()
-        {
-            if (FailNextSync)
-            {
-                FailNextSync = false;
-                if (delayBeforeFailMs > 0)
-                    Thread.Sleep(delayBeforeFailMs);
-                throw new IOException("injected pre_sb_sync failure");
-            }
-            inner.Sync();
-        }
-        public bool Discard(long offset, long length) => inner.Discard(offset, length);
-        public void Dispose() => inner.Dispose();
-    }
-
-    [Fact]
-    public async Task Regression_Stage3FailureWithSubsequentStagedMetadata_KeepsSnapshotReadableWithoutDanglingNodes()
-    {
-        var mem = new byte[64 * 1024 * 1024];
-        using var memDev = new MemoryBlockDevice(mem, 512, readOnly: false);
-        BtrfsMkfs.Format([memDev], MkfsOptions.Default());
-
-        using var failDev = new FailOnNextSyncDevice(memDev, delayBeforeFailMs: 200);
-        using var fs = BtrfsFileSystem.Open(failDev, new BtrfsOptions
-        {
-            SyncMode = false,
-            AsyncWriteback = true,
-            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
-        });
-
-        fs.CreateFile("/base.txt");
-        fs.Flush();
-
-        fs.CreateFile("/gen_n1.txt");
-        failDev.FailNextSync = true;
-
-        var flushTask = Task.Run(() => fs.Flush());
-        await Task.Delay(40); // Let Flush finish Stage 2 and pause inside Stage 3 pre_sb_sync
-
-        // Stage a dependent metadata operation on top of plan.NextSnap while Stage 3 is in flight!
-        fs.CreateFile("/gen_n2_dependent.txt");
-
-        await Assert.ThrowsAsync<IOException>(() => flushTask);
-
-        // Must freeze RW and keep the active snapshot + _inFlightNodes readable with zero dangling node errors!
-        Assert.NotNull(fs.StickyWriteError);
-        Assert.True(fs.IsReadOnly);
-        Assert.True(fs.ReadOnlyForced);
-        Assert.Equal("base.txt", fs.Stat("/base.txt").Name);
-        Assert.Equal("gen_n1.txt", fs.Stat("/gen_n1.txt").Name);
-        Assert.Equal("gen_n2_dependent.txt", fs.Stat("/gen_n2_dependent.txt").Name);
     }
 }

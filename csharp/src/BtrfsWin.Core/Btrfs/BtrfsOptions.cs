@@ -12,6 +12,20 @@ public enum BtrfsTuningProfile
     LowMem,
 }
 
+/// <summary>
+/// Controls whether intermediate writeback commits (threshold / backpressure / timer / staged-meta)
+/// execute a post-superblock device sync barrier immediately after writing superblocks:
+/// - <see cref="Always"/> (default): executes post_sb_sync on every commit, including intermediate background/threshold commits.
+/// - <see cref="OnFlush"/>: explicit throughput optimization mode; always runs pre_sb_sync (preserving 100% COW crash consistency),
+///   defers post_sb_sync until the next commit's pre_sb_sync or an explicit Flush/WinFspFlush/Unmount/LiveUpgrade,
+///   while keeping freed blocks in pinned_awaiting_sync and gating Discard until synced.
+/// </summary>
+public enum PostSbSyncMode
+{
+    OnFlush,
+    Always,
+}
+
 public readonly record struct BtrfsTuningPreset(
     BtrfsTuningProfile Profile,
     long DirtyFlushThresholdBytes,
@@ -108,9 +122,45 @@ public sealed class BtrfsOptions
     public bool DiscardOnFree { get; init; }
 
     /// <summary>
+    /// Controls post-superblock sync behavior on intermediate writeback commits (default: <see cref="PostSbSyncMode.Always"/>).
+    /// Explicit Flush / WinFsp Flush / Unmount / LiveUpgrade / SyncMode always execute post_sb_sync regardless of this setting.
+    /// </summary>
+    public PostSbSyncMode PostSbSync { get; init; } = PostSbSyncMode.Always;
+
+    /// <summary>
     /// Optional low-frequency JSONL structured event log sink (null = zero overhead, zero file I/O).
     /// </summary>
     public BtrfsEventLog? EventLog { get; init; }
+
+    public static PostSbSyncMode ParsePostSbSyncMode(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return PostSbSyncMode.Always;
+        return ParsePostSbSyncModeStrict(value);
+    }
+
+    public static PostSbSyncMode ParsePostSbSyncModeStrict(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            throw new BtrfsException(
+                BtrfsErrorKind.InvalidPath,
+                "btrfs: unsupported post-sb-sync mode '' (expected on-flush|always)");
+        return value.Trim().ToLowerInvariant() switch
+        {
+            "on-flush" => PostSbSyncMode.OnFlush,
+            "always" => PostSbSyncMode.Always,
+            _ => throw new BtrfsException(
+                BtrfsErrorKind.InvalidPath,
+                $"btrfs: unsupported post-sb-sync mode '{value}' (expected on-flush|always)"),
+        };
+    }
+
+    public static string PostSbSyncModeName(PostSbSyncMode mode) => mode switch
+    {
+        PostSbSyncMode.OnFlush => "on-flush",
+        PostSbSyncMode.Always => "always",
+        _ => "on-flush",
+    };
 
     public static BtrfsTuningProfile ParseTuningProfile(string? value)
     {
@@ -196,6 +246,7 @@ public sealed class BtrfsOptions
     /// <summary>
     /// Resolves effective <see cref="BtrfsOptions"/> following strict precedence:
     /// explicit override &gt; profile preset &gt; general safe default.
+    /// Binary-compatible overload preserving the original 14-parameter signature.
     /// </summary>
     public static BtrfsOptions Resolve(
         BtrfsTuningProfile profile,
@@ -211,7 +262,43 @@ public sealed class BtrfsOptions
         int stagedMaxOps = 0,
         int stagedMaxDirtyNodes = 0,
         int stagedMaxDelayedRefs = 0,
-        BtrfsEventLog? eventLog = null)
+        BtrfsEventLog? eventLog = null) =>
+        Resolve(
+            profile,
+            readOnly,
+            syncMode,
+            compression,
+            discard,
+            dirtyMb,
+            backpressureMb,
+            flushIntervalMs,
+            nodeCacheNodes,
+            compCacheMb,
+            stagedMaxOps,
+            stagedMaxDirtyNodes,
+            stagedMaxDelayedRefs,
+            eventLog,
+            PostSbSyncMode.Always);
+
+    /// <summary>
+    /// Resolves effective <see cref="BtrfsOptions"/> with explicit <see cref="PostSbSyncMode"/> selection.
+    /// </summary>
+    public static BtrfsOptions Resolve(
+        BtrfsTuningProfile profile,
+        bool readOnly,
+        bool syncMode,
+        byte compression,
+        bool discard,
+        int dirtyMb,
+        int backpressureMb,
+        int flushIntervalMs,
+        int nodeCacheNodes,
+        int compCacheMb,
+        int stagedMaxOps,
+        int stagedMaxDirtyNodes,
+        int stagedMaxDelayedRefs,
+        BtrfsEventLog? eventLog,
+        PostSbSyncMode postSbSync)
     {
         var preset = GetTuningPreset(profile);
         long dirtyBytes = dirtyMb > 0 ? (long)dirtyMb * 1024L * 1024L : preset.DirtyFlushThresholdBytes;
@@ -229,6 +316,7 @@ public sealed class BtrfsOptions
             SyncMode = syncMode,
             Compression = compression,
             DiscardOnFree = !readOnly && discard,
+            PostSbSync = postSbSync,
             DirtyFlushThresholdBytes = dirtyBytes,
             DirtyBackpressureBytes = bpBytes,
             BackgroundFlushInterval = flushIntervalMs > 0 ? TimeSpan.FromMilliseconds(flushIntervalMs) : preset.BackgroundFlushInterval,

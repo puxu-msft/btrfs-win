@@ -86,6 +86,7 @@ public sealed class BtrfsMetrics
     public long PreSbSyncTicks;
     public long SbWriteTicks;
     public long PostSbSyncTicks;
+    public long PostSbSyncSkipped;
 
     // Latency histograms (zero-allocation fixed buckets + CAS max)
     public LatencyHistogram CommitTotalLatency { get; } = new();
@@ -152,10 +153,24 @@ public sealed class BtrfsMetrics
             w.WriteNumber("generation", sb.Generation);
 
             // Effective config / profile metadata for self-describing A/B comparisons
+            bool effectiveVhdxLog = false;
+            if (devices is not null)
+            {
+                foreach (var mem in devices.Members)
+                {
+                    if (UnwrapVhdx(mem.Device) is { WriteLogEnabled: true })
+                    {
+                        effectiveVhdxLog = true;
+                        break;
+                    }
+                }
+            }
             w.WriteStartObject("config");
             w.WriteString("profile", BtrfsOptions.TuningProfileName(fs.Options.Profile));
             w.WriteString("compression", BtrfsOptions.CompressionName(fs.Options.Compression));
             w.WriteString("csum", Checksums.CsumTypeName(sb.CsumType));
+            w.WriteString("post_sb_sync", BtrfsOptions.PostSbSyncModeName(fs.Options.PostSbSync));
+            w.WriteBoolean("effective_vhdx_log", effectiveVhdxLog);
             w.WriteNumber("dirty_mb", Math.Round(fs.Options.DirtyFlushThresholdBytes / (1024.0 * 1024.0), 2));
             w.WriteNumber("backpressure_mb", Math.Round(fs.EffectiveBackpressureBytes / (1024.0 * 1024.0), 2));
             long flushMs = fs.Options.BackgroundFlushInterval == Timeout.InfiniteTimeSpan
@@ -305,6 +320,10 @@ public sealed class BtrfsMetrics
             w.WriteNumber("pre_sb_sync_us", ToMicroseconds(Volatile.Read(ref m.PreSbSyncTicks)));
             w.WriteNumber("sb_write_us", ToMicroseconds(Volatile.Read(ref m.SbWriteTicks)));
             w.WriteNumber("post_sb_sync_us", ToMicroseconds(Volatile.Read(ref m.PostSbSyncTicks)));
+            w.WriteNumber("post_sb_sync_skipped", Volatile.Read(ref m.PostSbSyncSkipped));
+            w.WriteNumber("last_written_sb_gen", fs.CommittedSuperblockGeneration);
+            w.WriteNumber("last_synced_sb_gen", fs.SyncedSuperblockGeneration);
+            w.WriteNumber("pending_pin_bytes", fs.TotalPinnedBytes);
             WriteHistogram(w, "commit_total_latency", m.CommitTotalLatency.Snapshot());
             WriteHistogram(w, "pre_sb_sync_latency", m.PreSbSyncLatency.Snapshot());
             w.WriteEndObject();

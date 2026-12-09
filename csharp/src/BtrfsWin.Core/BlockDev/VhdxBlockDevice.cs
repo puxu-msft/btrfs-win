@@ -288,6 +288,23 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
     // Test-only hook to simulate sudden power loss with an uncommitted dirty log left in place.
     internal bool LeaveLogDirtyOnDisposeForTest { get; set; }
 
+    // Test-only hook to exercise multi-batch circular log chunking with >1 MiB metadata sector updates
+    // without allocating multi-gigabyte payload blocks on CI runners.
+    internal void CommitJournaledMetadataSectorsForTest(Dictionary<ulong, byte[]> sectorUpdates)
+    {
+        _rwLock.EnterWriteLock();
+        try
+        {
+            var handle = _handle ?? throw new ObjectDisposedException(nameof(VhdxBlockDevice));
+            EnsureWriteGuidsRotatedLocked(handle, rotateDataGuid: true);
+            CommitJournaledMetadataSectorsLocked(handle, sectorUpdates);
+        }
+        finally
+        {
+            _rwLock.ExitWriteLock();
+        }
+    }
+
     public long Size => _virtualSize;
     public int SectorSize => _sectorSize;
     public bool ReadOnly { get; }
@@ -1337,26 +1354,54 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
 
     private void CommitJournaledMetadataSectorsLocked(SafeFileHandle handle, Dictionary<ulong, byte[]> sectorUpdates)
     {
+        if (sectorUpdates.Count == 0)
+            return;
+
         var list = new List<(ulong FileOffset, byte[] Sector4K)>(sectorUpdates.Count);
         foreach (var (off, data) in sectorUpdates)
             list.Add((off, data));
+        if (list.Count > 1)
+            list.Sort(static (a, b) => a.FileOffset.CompareTo(b.FileOffset));
 
+        // Ensure the circular log region exists before computing per-entry batch capacity.
+        if (!_logActive && (_header.LogLength < VhdxMiB || _header.LogOffset < (ulong)VhdxMiB))
+        {
+            long logOff = _fileEndOff;
+            long newEnd = logOff + VhdxMiB;
+            RandomAccess.SetLength(handle, newEnd);
+            _fileEndOff = newEnd;
+            RandomAccess.FlushToDisk(handle);
+            _header.LogOffset = (ulong)logOff;
+            _header.LogLength = (uint)VhdxMiB;
+            _header.LogVersion = 0;
+        }
+
+        int maxPerEntry = VhdxLog.MaxDataUpdatesPerEntry(_header.LogLength);
+        if (maxPerEntry < 1)
+            throw new IOException($"vhdx: log region length {_header.LogLength} is too small for journaled metadata commit");
+
+        // Automatically split large sparse BAT flushes across consecutive crash-safe circular log transactions
+        // so oversized batches never exceed _header.LogLength or overwrite the previous valid sequence mid-write.
+        if (list.Count <= maxPerEntry)
+        {
+            CommitSingleJournaledEntryLocked(handle, list);
+            return;
+        }
+
+        for (int off = 0; off < list.Count; off += maxPerEntry)
+        {
+            int take = Math.Min(maxPerEntry, list.Count - off);
+            var chunk = list.GetRange(off, take);
+            CommitSingleJournaledEntryLocked(handle, chunk);
+        }
+    }
+
+    private void CommitSingleJournaledEntryLocked(SafeFileHandle handle, List<(ulong FileOffset, byte[] Sector4K)> list)
+    {
         if (!_logActive)
         {
             // vhdx-first-log-entry: ALWAYS persist the first valid log entry to disk BEFORE writing non-zero
             // LogGuid into the VHDX headers! Every crash boundary is either a clean header or a valid replayable log.
-            if (_header.LogLength < VhdxMiB || _header.LogOffset < (ulong)VhdxMiB)
-            {
-                long logOff = _fileEndOff;
-                long newEnd = logOff + VhdxMiB;
-                RandomAccess.SetLength(handle, newEnd);
-                _fileEndOff = newEnd;
-                RandomAccess.FlushToDisk(handle);
-                _header.LogOffset = (ulong)logOff;
-                _header.LogLength = (uint)VhdxMiB;
-                _header.LogVersion = 0;
-            }
-
             byte[] pendingLogGuid = new byte[16];
             RandomNumberGenerator.Fill(pendingLogGuid);
             _logNextSeq = 1;

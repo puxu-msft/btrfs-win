@@ -922,8 +922,10 @@ public sealed partial class BtrfsFileSystem
 
             if (needsCowRepair)
             {
-                // Force SpaceAllocator to rebuild clean exact BG used/allocated state from EXTENT_TREE.
-                _persistentAllocator = null;
+                // Force SpaceAllocator to rebuild clean exact BG used/allocated state from EXTENT_TREE
+                // while preserving any active-reader or unsynced pinned extents.
+                lock (_metaLock)
+                    ResetAllocatorPreservingPinsLocked();
 
                 RunTxAlreadyLocked(tx =>
                 {

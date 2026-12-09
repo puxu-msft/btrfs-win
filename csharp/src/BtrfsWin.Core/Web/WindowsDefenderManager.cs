@@ -472,7 +472,7 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
             } | ConvertTo-Json -Depth 3 -Compress
             """;
 
-        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 45_000);
+        var (exitCode, stdout, stderr) = RunEncodedPowerShell(script, timeoutMs: 60_000, swallowTimeoutAsError: true);
         if (exitCode != 0 || string.IsNullOrWhiteSpace(stdout))
         {
             string err = !string.IsNullOrWhiteSpace(stderr) ? stderr : $"Get-MpComputerStatus exited with code {exitCode}";
@@ -594,7 +594,11 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
         }
     }
 
-    private static (int ExitCode, string Stdout, string Stderr) RunEncodedPowerShell(string script, int timeoutMs, string? targetEnvValue = null)
+    private static (int ExitCode, string Stdout, string Stderr) RunEncodedPowerShell(
+        string script,
+        int timeoutMs,
+        string? targetEnvValue = null,
+        bool swallowTimeoutAsError = false)
     {
         string encoded = WindowsDefenderManager.EncodePowerShellCommand(script);
         var psi = new ProcessStartInfo
@@ -607,6 +611,7 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
         };
         if (targetEnvValue is not null)
             psi.Environment[TargetEnvVarName] = targetEnvValue;
+        psi.ArgumentList.Add("-NoLogo");
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-NonInteractive");
         psi.ArgumentList.Add("-EncodedCommand");
@@ -619,7 +624,10 @@ public sealed class WindowsDefenderExecutor : IDefenderExecutor
         if (!proc.WaitForExit(timeoutMs))
         {
             try { proc.Kill(entireProcessTree: true); } catch { }
-            throw new DefenderOperationException(504, "DEFENDER_TIMEOUT", $"Windows Defender PowerShell command timed out after {timeoutMs}ms.");
+            string msg = $"Windows Defender PowerShell command timed out after {timeoutMs}ms.";
+            if (swallowTimeoutAsError)
+                return (-1, string.Empty, msg);
+            throw new DefenderOperationException(504, "DEFENDER_TIMEOUT", msg);
         }
         return (proc.ExitCode, outTask.GetAwaiter().GetResult().Trim(), errTask.GetAwaiter().GetResult().Trim());
     }

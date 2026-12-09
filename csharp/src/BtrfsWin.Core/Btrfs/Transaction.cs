@@ -742,9 +742,10 @@ internal sealed class BtrfsTransaction
     }
 
     /// <summary>
-    /// Multi-segment extent allocation: allocates ONE contiguous extent up to 8 MiB on disk,
-    /// computes sector checksums in parallel across CPU cores, and coalesces adjacent 1 MiB segments
-    /// into a single WriteLogical call via ArrayPool so HDD/VHDX sees large sequential I/O.
+    /// Zero-copy multi-segment extent allocation: allocates ONE contiguous extent up to 8 MiB on disk,
+    /// computes sector checksums in parallel directly from each 1 MiB segment (when not already precomputed),
+    /// and streams each 1 MiB segment directly to contiguous logical offsets without renting an 8 MiB LOH
+    /// staging buffer or performing a redundant 256 MiB Buffer.BlockCopy!
     /// </summary>
     public ulong AllocMultiSegmentDataExtent(
         List<DirtySegment> segments,
@@ -758,7 +759,7 @@ internal sealed class BtrfsTransaction
         byte[]? precomputedCsums = null)
     {
         uint sectorSize = BaseSnap.Sb.SectorSize;
-        int totalInt = checked((int)totalLength);
+        int sectorSizeInt = (int)sectorSize;
         if (endIdx - startIdx == 1)
         {
             var only = segments[startIdx];
@@ -766,30 +767,39 @@ internal sealed class BtrfsTransaction
         }
 
         ulong addr = AllocDataRange(totalLength);
-        byte[] coalesced = ArrayPool<byte>.Shared.Rent(totalInt);
-        try
+
+        if (withCsum)
         {
-            int dstOff = 0;
-            for (int i = startIdx; i < endIdx; i++)
+            if (precomputedCsums is not null)
             {
-                var seg = segments[i];
-                Buffer.BlockCopy(seg.Buffer, 0, coalesced, dstOff, seg.Length);
-                dstOff += seg.Length;
+                CsumWrites.Add(new CsumWrite(addr, precomputedCsums));
             }
-
-            if (withCsum)
+            else
             {
-                if (precomputedCsums is not null)
-                    CsumWrites.Add(new CsumWrite(addr, precomputedCsums));
-                else
-                    QueueCsumsParallel(addr, coalesced, 0, totalInt, (int)sectorSize);
+                long cT0 = Stopwatch.GetTimestamp();
+                ushort csumType = BaseSnap.Sb.CsumType;
+                int csumSz = Checksums.CsumSize(csumType);
+                int totalSectors = checked((int)(totalLength / sectorSize));
+                byte[] csums = new byte[totalSectors * csumSz];
+                int secCursor = 0;
+                for (int i = startIdx; i < endIdx; i++)
+                {
+                    var seg = segments[i];
+                    Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, secCursor * csumSz);
+                    secCursor += seg.Length / sectorSizeInt;
+                }
+                Interlocked.Add(ref Fs.Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
+                Interlocked.Add(ref Fs.Metrics.CsumBytes, checked((long)totalLength));
+                CsumWrites.Add(new CsumWrite(addr, csums));
             }
-
-            WriteDataLogicalWithMetrics(addr, coalesced.AsSpan(0, totalInt));
         }
-        finally
+
+        ulong curLogical = addr;
+        for (int i = startIdx; i < endIdx; i++)
         {
-            ArrayPool<byte>.Shared.Return(coalesced);
+            var seg = segments[i];
+            WriteDataLogicalWithMetrics(curLogical, seg.Buffer.AsSpan(0, seg.Length));
+            curLogical += (ulong)seg.Length;
         }
 
         QueueRstWriteIfNeeded(addr, totalLength);
@@ -1377,8 +1387,8 @@ internal sealed class BtrfsTransaction
         CaptureChunkAndDevUndoIfNeeded();
         var bg = Alloc.FindBg(logical)
             ?? throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: block group 0x{logical:x} not found during removal");
-        if (bg.Item.Used != 0 || bg.Allocated.Count != 0)
-            throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: cannot remove non-empty block group 0x{logical:x} (used={bg.Item.Used})");
+        if (bg.Item.Used != 0 || bg.Allocated.Count != 0 || bg.Pinned.Count != 0 || bg.PinnedByGen.Count != 0)
+            throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: cannot remove block group 0x{logical:x} with live or pinned extents (used={bg.Item.Used}, pinned={bg.Pinned.Count})");
 
         var chunk = ActiveChunks.FindChunk(logical, bg.Item.Length);
         bool hasBgt = (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoBlockGroupTree) != 0 && BaseSnap.HasBlockGroup;
@@ -1450,8 +1460,15 @@ internal sealed class BtrfsTransaction
     public FsSnapshot Commit(bool syncToDisk)
     {
         var plan = CommitPhase1PrepareInMemory();
-        CommitPhase2PersistToDisk(plan, onTreeNodesCached: null);
-        CommitPhase3FinalizeInMemory();
+        CommitPhase2PersistToDisk(
+            plan,
+            onTreeNodesCached: null,
+            syncToDisk: syncToDisk,
+            onPreSbSynced: () => Fs.AdvanceSyncedSuperblockGenLocked(BaseSnap.Sb.Generation, Fs.MinActiveReaderGeneration()));
+        ulong maxSyncedGen = syncToDisk ? Gen : BaseSnap.Sb.Generation;
+        ulong minReaderGen = Fs.MinActiveReaderGeneration();
+        Fs.AdvanceSyncedSuperblockGenLocked(maxSyncedGen, minReaderGen);
+        CommitPhase3FinalizeInMemory(Fs.SyncedSuperblockGeneration);
         return plan.NextSnap;
     }
 
@@ -1854,10 +1871,15 @@ internal sealed class BtrfsTransaction
     /// <summary>
     /// Phase 2 (runs COMPLETELY OUTSIDE _metaLock under _commitLock):
     /// parallel non-mutating tree serialization, coalesced tree writes + NodeCache warming,
-    /// mandatory pre-superblock SyncAll, superblock mirror writes, and mandatory post-superblock SyncAll.
+    /// mandatory pre-superblock SyncAll (never skipped!), superblock mirror writes, and
+    /// optional post-superblock SyncAll (controlled by <paramref name="syncToDisk"/>).
     /// Concurrent RunMetadataTx operations can stage Gen+1 in memory while pre_sb_sync/post_sb_sync run!
     /// </summary>
-    internal void CommitPhase2PersistToDisk(PreparedCommitPlan plan, Action? onTreeNodesCached)
+    internal void CommitPhase2PersistToDisk(
+        PreparedCommitPlan plan,
+        Action? onTreeNodesCached,
+        bool syncToDisk = true,
+        Action? onPreSbSynced = null)
     {
         // 3. Serialize (non-mutating), write all dirty tree blocks in sorted coalesced runs, and warm NodeCache.
         long treeWriteT0 = Stopwatch.GetTimestamp();
@@ -1931,11 +1953,13 @@ internal sealed class BtrfsTransaction
 
         // 4. Mandatory COW pre-superblock durability barrier across ALL member devices.
         // Never publish superblock roots before all referenced data extents and tree blocks are durable.
+        // This barrier also durably flushes any prior superblocks (<= BaseSnap.Sb.Generation) whose post_sb_sync was deferred.
         long preSbT0 = Stopwatch.GetTimestamp();
         Fs.Devices.SyncAll();
         long preSbDt = Stopwatch.GetTimestamp() - preSbT0;
         Interlocked.Add(ref Fs.Metrics.PreSbSyncTicks, preSbDt);
         Fs.Metrics.PreSbSyncLatency.RecordTicks(preSbDt);
+        onPreSbSynced?.Invoke();
 
         // 5. Write updated superblock mirrors for EVERY member device (each with its own DevItem!).
         long sbWriteT0 = Stopwatch.GetTimestamp();
@@ -1956,11 +1980,24 @@ internal sealed class BtrfsTransaction
         long sbWriteDt = Stopwatch.GetTimestamp() - sbWriteT0;
         Interlocked.Add(ref Fs.Metrics.SbWriteTicks, sbWriteDt);
 
-        // 6. Mandatory post-superblock durability barrier across ALL member devices before releasing pinned ranges or discarding!
-        long postSbT0 = Stopwatch.GetTimestamp();
-        Fs.Devices.SyncAll();
-        long postSbDt = Stopwatch.GetTimestamp() - postSbT0;
-        Interlocked.Add(ref Fs.Metrics.PostSbSyncTicks, postSbDt);
+        // 6. Post-superblock durability barrier across ALL member devices:
+        //    - When syncToDisk == true (Flush/WinFspFlush/Unmount/LiveUpgrade/SyncMode/PostSbSync=Always):
+        //      immediately sync superblocks so this generation's freed extents & discards can be released now.
+        //    - When syncToDisk == false (intermediate writeback with PostSbSync=OnFlush):
+        //      skip post_sb_sync; freed extents remain pinned_awaiting_sync and discards remain gated until
+        //      the next commit's pre_sb_sync or an explicit Flush/Unmount calls Devices.SyncAll()!
+        long postSbDt = 0;
+        if (syncToDisk)
+        {
+            long postSbT0 = Stopwatch.GetTimestamp();
+            Fs.Devices.SyncAll();
+            postSbDt = Stopwatch.GetTimestamp() - postSbT0;
+            Interlocked.Add(ref Fs.Metrics.PostSbSyncTicks, postSbDt);
+        }
+        else
+        {
+            Interlocked.Increment(ref Fs.Metrics.PostSbSyncSkipped);
+        }
 
         long totalCommitDt = Stopwatch.GetTimestamp() - plan.CommitT0;
         Fs.Metrics.CommitTotalLatency.RecordTicks(totalCommitDt);
@@ -1978,9 +2015,10 @@ internal sealed class BtrfsTransaction
 
     /// <summary>
     /// Phase 3 (microsecond _metaLock): enqueues post-commit discards and releases pinned extents
-    /// belonging to this generation (or earlier) once no active reader holds an older snapshot lease.
+    /// ONLY up to <paramref name="maxSyncedGen"/> (the highest superblock generation confirmed durable via SyncAll)
+    /// AND strictly below the minimum active reader generation lease.
     /// </summary>
-    internal void CommitPhase3FinalizeInMemory()
+    internal void CommitPhase3FinalizeInMemory(ulong maxSyncedGen)
     {
         if (Fs.Options.DiscardOnFree && FreedDataForDiscard.Count > 0)
         {
@@ -1989,7 +2027,7 @@ internal sealed class BtrfsTransaction
         }
 
         ulong minReaderGen = Fs.MinActiveReaderGeneration();
-        Alloc.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Gen);
+        Alloc.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: maxSyncedGen);
         Fs.FlushEligibleDiscardsLocked(minReaderGen);
     }
 

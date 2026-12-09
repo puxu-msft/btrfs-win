@@ -28,69 +28,6 @@ public sealed class ReviewHardeningRegressionTests
         return dir;
     }
 
-    private sealed class FaultInjectingBlockDevice(IBlockDevice inner) : IBlockDevice
-    {
-        public int SyncCount { get; private set; }
-        public int PreSuperblockSyncCount { get; private set; }
-        public int PostSuperblockSyncCount { get; private set; }
-        public bool FailNextWrite { get; set; }
-        public bool FailSuperblockWrite { get; set; }
-        public bool SawTreeWriteBeforeSync { get; private set; }
-        private bool _hadUnflushedTreeWrite;
-        private bool _hadUnflushedSbWrite;
-
-        public long Size => inner.Size;
-        public int SectorSize => inner.SectorSize;
-        public bool ReadOnly => inner.ReadOnly;
-
-        public int ReadAt(Span<byte> buffer, long offset) => inner.ReadAt(buffer, offset);
-
-        public int WriteAt(ReadOnlySpan<byte> buffer, long offset)
-        {
-            bool isSb = offset == BtrfsConstants.SuperblockOffset0 || offset == BtrfsConstants.SuperblockOffset1;
-            if (FailNextWrite && !isSb)
-            {
-                FailNextWrite = false;
-                throw new IOException("injected pre-superblock I/O failure");
-            }
-            if (FailSuperblockWrite && isSb)
-            {
-                FailSuperblockWrite = false;
-                throw new IOException("injected superblock publish I/O failure");
-            }
-            if (isSb)
-            {
-                if (_hadUnflushedTreeWrite)
-                    SawTreeWriteBeforeSync = true;
-                _hadUnflushedSbWrite = true;
-            }
-            else
-            {
-                _hadUnflushedTreeWrite = true;
-            }
-            return inner.WriteAt(buffer, offset);
-        }
-
-        public void Sync()
-        {
-            inner.Sync();
-            SyncCount++;
-            if (_hadUnflushedTreeWrite)
-            {
-                PreSuperblockSyncCount++;
-                _hadUnflushedTreeWrite = false;
-            }
-            if (_hadUnflushedSbWrite)
-            {
-                PostSuperblockSyncCount++;
-                _hadUnflushedSbWrite = false;
-            }
-        }
-
-        public bool Discard(long offset, long length) => inner.Discard(offset, length);
-        public void Dispose() => inner.Dispose();
-    }
-
     private static byte[] BuildEaBuffer(params (string Name, byte[] Value)[] entries)
     {
         using var ms = new MemoryStream();
@@ -125,17 +62,20 @@ public sealed class ReviewHardeningRegressionTests
     [Fact]
     public void BtrfsTx_DurabilityBarriers_PerOpSavepointRollback_StickyWriteError_And_SnapshotLease()
     {
-        var mem = new byte[32 * 1024 * 1024];
-        using var baseDev = new MemoryBlockDevice(mem, 512, readOnly: false);
-        BtrfsMkfs.Format([baseDev], MkfsOptions.Default());
+        using var sim = new CrashSimBlockDevice(32L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: true);
+        BtrfsMkfs.Format([sim], MkfsOptions.Default());
+        sim.Sync();
+        sim.ResetStats();
 
-        using var faultDev = new FaultInjectingBlockDevice(baseDev);
-        using (var fs = BtrfsFileSystem.Open(faultDev, new BtrfsOptions
+        using (var view = sim.OpenVolatileView(readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
         {
             SyncMode = false,
             BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
         }))
         {
+            sim.ResetStats();
+
             // tx-rollback: confirmed staged metadata ops survive a subsequent failing op in the same batch!
             fs.CreateFile("/keep1.txt");
             fs.Mkdir("/keepdir");
@@ -155,13 +95,13 @@ public sealed class ReviewHardeningRegressionTests
             }
 
             // tx-durability: superblock was NEVER written while unflushed tree blocks were pending!
-            Assert.False(faultDev.SawTreeWriteBeforeSync);
-            Assert.True(faultDev.PreSuperblockSyncCount >= 1);
-            Assert.True(faultDev.PostSuperblockSyncCount >= 1);
+            Assert.False(sim.SawSbWriteBeforePreSync);
+            Assert.True(sim.PreSbSyncCount >= 1);
+            Assert.True(sim.PostSbSyncCount >= 1);
 
             // WB-ASYNC-LOSS + WB-SB-PARTIAL: failure during superblock publish freezes RW and sticks across Flush()!
             fs.CreateFile("/before_sb_fault.txt");
-            faultDev.FailSuperblockWrite = true;
+            sim.FailNextSuperblockWrite = true;
             Assert.Throws<IOException>(() => fs.Flush());
             Assert.NotNull(fs.StickyWriteError);
             Assert.True(fs.IsReadOnly);
@@ -169,6 +109,14 @@ public sealed class ReviewHardeningRegressionTests
             Assert.Throws<BtrfsException>(() => fs.Flush());
             Assert.Throws<BtrfsException>(() => fs.CreateFile("/after_fault.txt"));
         }
+
+        // Verify true post-crash durability on the platter image (beyond mere sync counter checks):
+        using var durableRo = sim.OpenDurableSnapshotReadOnly();
+        using var roFs = BtrfsFileSystem.Open(durableRo);
+        Assert.Equal(0, roFs.Check(checkData: true).Errors);
+        Assert.Equal("durable-payload"u8.ToArray(), roFs.ReadFile("/keep1.txt"));
+        Assert.True(roFs.Stat("/keepdir").IsDir);
+        Assert.False(roFs.TryStat("/before_sb_fault.txt", out _));
     }
 
     // --- 2. Btrfs Core: SQUOTA-BUFFERED-WRITE & SNAP-NOCOW-ALIAS ---

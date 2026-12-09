@@ -65,8 +65,10 @@ public sealed class WinFspLiveUpgradeMountConfig
     public int DirCaseCacheMaxDirs { get; set; }
     public int DirCaseCacheMaxEntries { get; set; }
     public string EventLog { get; set; } = string.Empty;
+    public string PostSbSync { get; set; } = string.Empty;
 
     public BtrfsTuningProfile EffectiveProfile => BtrfsOptions.ParseTuningProfile(Profile);
+    public PostSbSyncMode EffectivePostSbSync => BtrfsOptions.ParsePostSbSyncMode(PostSbSync);
 
     public BtrfsOptions BuildBtrfsOptions(BtrfsEventLog? eventLog = null) =>
         BtrfsOptions.Resolve(
@@ -83,7 +85,8 @@ public sealed class WinFspLiveUpgradeMountConfig
             stagedMaxOps: StagedMaxOps,
             stagedMaxDirtyNodes: StagedMaxDirtyNodes,
             stagedMaxDelayedRefs: StagedMaxDelayedRefs,
-            eventLog: eventLog);
+            eventLog: eventLog,
+            postSbSync: EffectivePostSbSync);
 
     public (uint? FileInfoTimeoutMs, int DirCaseCacheMaxDirs, int DirCaseCacheMaxEntries) ResolveWinFspTuning()
     {
@@ -131,6 +134,9 @@ public sealed class WinFspLiveUpgradeMountConfig
         DirCaseCacheMaxDirs = req.OverrideDirCaseCacheMaxDirs ?? DirCaseCacheMaxDirs,
         DirCaseCacheMaxEntries = req.OverrideDirCaseCacheMaxEntries ?? DirCaseCacheMaxEntries,
         EventLog = req.OverrideEventLog is not null ? req.OverrideEventLog : EventLog,
+        PostSbSync = req.OverridePostSbSync is not null
+            ? BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(req.OverridePostSbSync))
+            : PostSbSync,
     };
 }
 
@@ -172,6 +178,8 @@ public sealed class WinFspLiveUpgradeStatusResponse
     public int OpenHandles { get; set; }
     public uint WinFspServiceVersion { get; set; }
     public string DeviceSpec { get; set; } = string.Empty;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PostSbSync { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WinFspStandbyTakeoverTimings? LastTakeover { get; set; }
 }
@@ -215,6 +223,8 @@ public sealed class WinFspLiveUpgradeHandoffRequest
     public int? OverrideDirCaseCacheMaxEntries { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OverrideEventLog { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OverridePostSbSync { get; set; }
 }
 
 public sealed class WinFspLiveUpgradeHandoffResponse
@@ -258,6 +268,42 @@ public static class WinFspLiveUpgrade
     public const int CurrentProtocolVersion = 1;
     public const int MaxControlFrameBytes = 512 * 1024 * 1024;
     private const int PipeChunkBytes = 1024 * 1024;
+
+    /// <summary>
+    /// Resolves the exact effective post_sb_sync mode string ("always" or "on-flush") to send in OVERRIDES,
+    /// taking explicit CLI override first, then inherited source STATUS policy, else global default ("always").
+    /// </summary>
+    public static string ResolveEffectivePostSbSync(string? sourcePostSbSync, string? overridePostSbSync)
+    {
+        if (overridePostSbSync is not null)
+            return BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(overridePostSbSync));
+        if (!string.IsNullOrWhiteSpace(sourcePostSbSync))
+            return BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(sourcePostSbSync));
+        return BtrfsOptions.PostSbSyncModeName(PostSbSyncMode.Always);
+    }
+
+    /// <summary>
+    /// Strictly validates the cross-language OVERRIDES acknowledgment from the standby process.
+    /// Standby MUST reply <c>OK\tpost_sb_sync=&lt;always|on-flush&gt;</c> matching <paramref name="expectedPostSbSync"/> exactly;
+    /// bare <c>OK</c>, valueless <c>OK\tPOST_SB_SYNC</c>, or a mismatched policy value is rejected before draining the active mount.
+    /// </summary>
+    public static void ValidatePostSbSyncHandshake(
+        string expectedPostSbSync,
+        string? overridesReply,
+        string targetExe)
+    {
+        if (overridesReply is not null && overridesReply.StartsWith("ERR\t", StringComparison.Ordinal))
+            throw new IOException($"upgrade: standby rejected overrides: {overridesReply[4..]}");
+
+        string normalizedExpected = BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(expectedPostSbSync));
+        string expectedFrame = $"OK\tpost_sb_sync={normalizedExpected}";
+
+        if (!string.Equals(overridesReply, expectedFrame, StringComparison.Ordinal))
+        {
+            throw new NotSupportedException(
+                $"upgrade: target binary '{targetExe}' did not acknowledge exact frame '{expectedFrame}' (reply='{overridesReply ?? "eof"}'); aborting before handoff");
+        }
+    }
     private static readonly byte[] TakeoverPrefixUtf8 = "TAKEOVER\t"u8.ToArray();
 
     /// <summary>

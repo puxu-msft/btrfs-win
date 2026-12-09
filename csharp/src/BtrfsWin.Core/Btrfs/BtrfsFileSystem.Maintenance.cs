@@ -372,90 +372,98 @@ public sealed partial class BtrfsFileSystem
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: cannot discard on read-only filesystem");
-        Flush();
 
-        var snap = CurrentSnapshot();
+        ThrowIfStickyWriteError();
         var report = new DiscardReport();
-        ulong sectorSize = snap.Sb.SectorSize;
 
-        // 1. Collect per-device DEV_EXTENT intervals from DEV_TREE.
-        var devUsed = new Dictionary<ulong, List<ByteInterval>>(Devices.Count);
-        foreach (var m in Devices.Members)
-            devUsed[m.DevId] = [];
-
-        ScanRangeSnap(
-            snap,
-            snap.DevRoot.Bytenr,
-            new DiskKey(0, BtrfsConstants.DevExtentKey, 0),
-            new DiskKey(ulong.MaxValue, BtrfsConstants.DevExtentKey, ulong.MaxValue),
-            item =>
-            {
-                if (item.Key.Type != BtrfsConstants.DevExtentKey) return true;
-                var de = DevExtent.Parse(item.Span);
-                if (devUsed.TryGetValue(item.Key.ObjectId, out var list))
-                    SpaceAllocator.InsertIntervalInPlace(list, new ByteInterval(item.Key.Offset, item.Key.Offset + de.Length));
-                return true;
-            });
-
-        // Build per-device candidate discard intervals.
-        var candidates = new Dictionary<ulong, List<ByteInterval>>(Devices.Count);
-        foreach (var m in Devices.Members)
-            candidates[m.DevId] = [];
-
-        // 2. Unallocated physical gaps outside all DEV_EXTENTs on each member device.
-        foreach (var m in Devices.Members)
-        {
-            ulong devTotal = (ulong)m.Device.Size;
-            ulong cur = 1024UL * 1024UL; // NEVER touch [0, 1 MiB)!
-            foreach (var iv in devUsed[m.DevId])
-            {
-                if (iv.Start > cur)
-                    SpaceAllocator.InsertIntervalInPlace(candidates[m.DevId], new ByteInterval(cur, iv.Start));
-                if (iv.End > cur)
-                    cur = iv.End;
-            }
-            if (devTotal > cur)
-                SpaceAllocator.InsertIntervalInPlace(candidates[m.DevId], new ByteInterval(cur, devTotal));
-        }
-
-        // 3. Free space inside all block groups (mapped through ChunkMap across all stripes & replicas).
-        Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
-        SpaceAllocator alloc;
+        // Serialize the durability barrier, committed-snapshot scan, and physical discard execution against
+        // concurrent commits/allocations, and exclude BOTH Allocated AND Pinned (unsynced or active-reader) intervals!
         lock (_commitLock)
-        lock (_metaLock)
         {
-            alloc = GetOrCreateAllocatorLocked(snap);
-            foreach (var bg in alloc.Groups)
+            ThrowIfStickyWriteError();
+            CommitStagedAndDirtyAlreadyLocked(syncToDisk: true, WritebackTrigger.ExplicitFlush);
+
+            lock (_metaLock)
             {
-                var freeIvs = SpaceAllocator.FreeSpaceIntervals(bg);
-                var chunk = snap.ChunksMap.FindChunk(bg.Item.Start, bg.Item.Length);
-                foreach (var iv in freeIvs)
-                {
-                    ulong pos = iv.Start;
-                    while (pos < iv.End)
+                var snap = _committedSnap;
+                ulong sectorSize = snap.Sb.SectorSize;
+
+                // 1. Collect per-device DEV_EXTENT intervals from DEV_TREE.
+                var devUsed = new Dictionary<ulong, List<ByteInterval>>(Devices.Count);
+                foreach (var m in Devices.Members)
+                    devUsed[m.DevId] = [];
+
+                ScanRangeSnap(
+                    snap,
+                    snap.DevRoot.Bytenr,
+                    new DiskKey(0, BtrfsConstants.DevExtentKey, 0),
+                    new DiskKey(ulong.MaxValue, BtrfsConstants.DevExtentKey, ulong.MaxValue),
+                    item =>
                     {
-                        int count = ChunkMap.MapStripeSegment(chunk, pos, iv.End - pos, reps, out ulong segLen);
-                        for (int r = 0; r < count; r++)
+                        if (item.Key.Type != BtrfsConstants.DevExtentKey) return true;
+                        var de = DevExtent.Parse(item.Span);
+                        if (devUsed.TryGetValue(item.Key.ObjectId, out var list))
+                            SpaceAllocator.InsertIntervalInPlace(list, new ByteInterval(item.Key.Offset, item.Key.Offset + de.Length));
+                        return true;
+                    });
+
+                // Build per-device candidate discard intervals.
+                var candidates = new Dictionary<ulong, List<ByteInterval>>(Devices.Count);
+                foreach (var m in Devices.Members)
+                    candidates[m.DevId] = [];
+
+                // 2. Unallocated physical gaps outside all DEV_EXTENTs on each member device.
+                foreach (var m in Devices.Members)
+                {
+                    ulong devTotal = (ulong)m.Device.Size;
+                    ulong cur = 1024UL * 1024UL; // NEVER touch [0, 1 MiB)!
+                    foreach (var iv in devUsed[m.DevId])
+                    {
+                        if (iv.Start > cur)
+                            SpaceAllocator.InsertIntervalInPlace(candidates[m.DevId], new ByteInterval(cur, iv.Start));
+                        if (iv.End > cur)
+                            cur = iv.End;
+                    }
+                    if (devTotal > cur)
+                        SpaceAllocator.InsertIntervalInPlace(candidates[m.DevId], new ByteInterval(cur, devTotal));
+                }
+
+                // 3. Free space inside all block groups excluding BOTH Allocated AND Pinned ranges.
+                Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+                var alloc = GetOrCreateAllocatorLocked(snap);
+                foreach (var bg in alloc.Groups)
+                {
+                    var freeIvs = SpaceAllocator.FreeSpaceIntervalsExcludingPinned(bg);
+                    var chunk = snap.ChunksMap.FindChunk(bg.Item.Start, bg.Item.Length);
+                    foreach (var iv in freeIvs)
+                    {
+                        ulong pos = iv.Start;
+                        while (pos < iv.End)
                         {
-                            if (candidates.TryGetValue(reps[r].DevId, out var list))
-                                SpaceAllocator.InsertIntervalInPlace(list, new ByteInterval((ulong)reps[r].PhysOffset, (ulong)reps[r].PhysOffset + segLen));
+                            int count = ChunkMap.MapStripeSegment(chunk, pos, iv.End - pos, reps, out ulong segLen);
+                            for (int r = 0; r < count; r++)
+                            {
+                                if (candidates.TryGetValue(reps[r].DevId, out var list))
+                                    SpaceAllocator.InsertIntervalInPlace(list, new ByteInterval((ulong)reps[r].PhysOffset, (ulong)reps[r].PhysOffset + segLen));
+                            }
+                            pos += segLen;
                         }
-                        pos += segLen;
                     }
                 }
+
+                // 4. Subtract protected windows ([0, 1 MiB) and all Superblock offsets) and execute aligned discards
+                //    while holding _commitLock + _metaLock so no concurrent allocation can claim these ranges mid-TRIM.
+                foreach (var m in Devices.Members)
+                {
+                    ulong align = Math.Max(sectorSize, (ulong)m.Device.SectorSize);
+                    foreach (var rawIv in candidates[m.DevId])
+                        DiscardIntervalProtectingSuperblocks(m.Device, rawIv.Start, rawIv.End, align, report);
+                }
+
+                Devices.SyncAll();
+                return report;
             }
         }
-
-        // 4. Subtract protected windows ([0, 1 MiB) and all Superblock offsets) and execute aligned discards.
-        foreach (var m in Devices.Members)
-        {
-            ulong align = Math.Max(sectorSize, (ulong)m.Device.SectorSize);
-            foreach (var rawIv in candidates[m.DevId])
-                DiscardIntervalProtectingSuperblocks(m.Device, rawIv.Start, rawIv.End, align, report);
-        }
-
-        Devices.SyncAll();
-        return report;
     }
 
     internal void TryDiscardLogicalRangeSafe(ChunkMap chunks, ulong logical, ulong length)
@@ -735,7 +743,7 @@ public sealed partial class BtrfsFileSystem
         RunTx(tx =>
         {
             var bg = tx.Alloc.FindBg(bgStart);
-            if (bg is null)
+            if (bg is null || bg.Item.Used != 0 || bg.Allocated.Count != 0 || bg.Pinned.Count != 0 || bg.PinnedByGen.Count != 0)
                 return;
             tx.PreferredDataProfile = targetProfile;
             tx.RemoveEmptyChunk(bgStart);

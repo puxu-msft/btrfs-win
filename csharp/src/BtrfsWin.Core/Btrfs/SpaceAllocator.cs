@@ -636,6 +636,130 @@ internal sealed class SpaceAllocator
         }
     }
 
+    /// <summary>
+    /// Collects all pinned extents whose FreedAtGen is at or below <paramref name="maxGenInclusive"/>
+    /// (covering both unsynced pins and active-reader pins).
+    /// </summary>
+    public List<PinnedExtent> CollectPinnedUpToGen(ulong maxGenInclusive)
+    {
+        var result = new List<PinnedExtent>();
+        foreach (var bg in Groups)
+        {
+            foreach (var pe in bg.PinnedByGen)
+            {
+                if (pe.FreedAtGen <= maxGenInclusive)
+                    result.Add(pe);
+            }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Re-applies preserved pinned extents onto a freshly rebuilt SpaceAllocator so extents protected by
+    /// either an unsynced superblock generation or an active reader lease can never be reallocated.
+    /// </summary>
+    public void RestorePinnedExtents(IEnumerable<PinnedExtent> pinnedExtents)
+    {
+        foreach (var pe in pinnedExtents)
+        {
+            var bg = FindBg(pe.Interval.Start);
+            if (bg is null)
+                continue;
+            InsertIntervalInPlace(bg.Pinned, pe.Interval);
+            bg.PinnedByGen.Add(pe);
+        }
+    }
+
+    /// <summary>
+    /// Computes free intervals inside <paramref name="bg"/> excluding BOTH Allocated AND Pinned ranges
+    /// (used by explicit DiscardFreeSpace so unsynced or reader-pinned ranges are never trimmed).
+    /// </summary>
+    public static List<ByteInterval> FreeSpaceIntervalsExcludingPinned(BlockGroupState bg)
+    {
+        ulong bgStart = bg.Item.Start;
+        ulong bgEnd = bg.Item.Start + bg.Item.Length;
+        List<ByteInterval> busy = bg.Pinned.Count == 0
+            ? bg.Allocated
+            : UnionIntervals(bg.Allocated, bg.Pinned);
+
+        var free = new List<ByteInterval>(busy.Count + 1);
+        ulong cur = bgStart;
+        foreach (var iv in busy)
+        {
+            if (iv.Start > cur)
+                free.Add(new ByteInterval(cur, iv.Start));
+            if (iv.End > cur)
+                cur = iv.End;
+        }
+        if (cur < bgEnd)
+            free.Add(new ByteInterval(cur, bgEnd));
+        return free;
+    }
+
+    /// <summary>
+    /// Intersects a candidate logical range [logicalStart, logicalStart + length) against the live
+    /// BlockGroupState's free space (excluding BOTH Allocated AND Pinned intervals).
+    /// Returns only sub-ranges that are provably unallocated AND unprotected by any pin.
+    /// Returns empty if the owning block group was removed or the range falls outside it.
+    /// </summary>
+    public List<ByteInterval> ClipRangeToFreeExcludingPinned(ulong logicalStart, ulong length)
+    {
+        var result = new List<ByteInterval>();
+        if (length == 0)
+            return result;
+
+        var bg = FindBg(logicalStart);
+        if (bg is null)
+            return result;
+
+        ulong bgEnd = bg.Item.Start + bg.Item.Length;
+        ulong rangeEnd = logicalStart <= ulong.MaxValue - length ? logicalStart + length : ulong.MaxValue;
+        if (rangeEnd > bgEnd)
+            rangeEnd = bgEnd;
+        if (rangeEnd <= logicalStart)
+            return result;
+
+        List<ByteInterval> busy = bg.Pinned.Count == 0
+            ? bg.Allocated
+            : UnionIntervals(bg.Allocated, bg.Pinned);
+
+        ulong cur = logicalStart;
+        // Binary search for first busy interval with End > cur.
+        int lo = 0, hi = busy.Count;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            if (busy[mid].End <= cur) lo = mid + 1;
+            else hi = mid;
+        }
+
+        for (int i = lo; i < busy.Count && cur < rangeEnd; i++)
+        {
+            var iv = busy[i];
+            if (iv.Start >= rangeEnd)
+                break;
+            if (iv.Start > cur)
+                result.Add(new ByteInterval(cur, iv.Start));
+            if (iv.End > cur)
+                cur = iv.End;
+        }
+        if (cur < rangeEnd)
+            result.Add(new ByteInterval(cur, rangeEnd));
+
+        return result;
+    }
+
+    public ulong TotalPinnedBytes()
+    {
+        ulong sum = 0;
+        foreach (var bg in Groups)
+        {
+            foreach (var iv in bg.Pinned)
+                sum += iv.End - iv.Start;
+        }
+        return sum;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public BlockGroupState? FindBg(ulong addr)
     {

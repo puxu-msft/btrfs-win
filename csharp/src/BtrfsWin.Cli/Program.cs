@@ -107,10 +107,10 @@ internal static class Program
         Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
         Console.Error.WriteLine("  verity enable <devices> <path> | verity measure <devices> <path>");
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
-        Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact <file.vhdx>");
+        Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
-        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
-        Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
+        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
 
@@ -967,6 +967,7 @@ internal static class Program
         bool enableLiveUpgrade = true;
         byte compression = BtrfsConstants.CompressNone;
         string profileName = string.Empty;
+        string postSbSyncName = string.Empty;
         string volName = string.Empty;
         string uncPrefix = string.Empty;
         string subvol = string.Empty;
@@ -1007,6 +1008,8 @@ internal static class Program
             else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp)) compression = BtrfsOptions.ParseCompression(comp);
             else if (TryFlagVal(args, ref i, "-profile", "--profile", out string prof))
                 profileName = BtrfsOptions.TuningProfileName(BtrfsOptions.ParseTuningProfile(prof));
+            else if (TryFlagVal(args, ref i, "-post-sb-sync", "--post-sb-sync", out string pss))
+                postSbSyncName = BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(pss));
             else if (TryFlagVal(args, ref i, "-volname", "--volname", out string v)) volName = v;
             else if (TryFlagVal(args, ref i, "-unc", "--unc", out string u)) uncPrefix = u;
             else if (TryFlagVal(args, ref i, "-subvol", "--subvol", out string sv)) subvol = sv;
@@ -1058,7 +1061,7 @@ internal static class Program
             return RunTakeoverStandby(takeoverPipe);
 
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
 
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
@@ -1099,6 +1102,7 @@ internal static class Program
             DirCaseCacheMaxDirs = dirCaseCacheMaxDirs,
             DirCaseCacheMaxEntries = dirCaseCacheMaxEntries,
             EventLog = eventLogPath,
+            PostSbSync = postSbSyncName,
         };
 
         var eventLog = BtrfsEventLog.TryCreate(eventLogPath);
@@ -1169,6 +1173,7 @@ internal static class Program
         w.WriteString("profile", BtrfsOptions.TuningProfileName(fs.Options.Profile));
         w.WriteString("compression", BtrfsOptions.CompressionName(fs.Options.Compression));
         w.WriteString("csum", Checksums.CsumTypeName(fs.Superblock.CsumType));
+        w.WriteString("post_sb_sync", BtrfsOptions.PostSbSyncModeName(fs.Options.PostSbSync));
         w.WriteNumber("dirty_mb", Math.Round(fs.Options.DirtyFlushThresholdBytes / (1024.0 * 1024.0), 2));
         w.WriteNumber("backpressure_mb", Math.Round(fs.EffectiveBackpressureBytes / (1024.0 * 1024.0), 2));
         long flushMs = fs.Options.BackgroundFlushInterval == Timeout.InfiniteTimeSpan
@@ -1219,11 +1224,22 @@ internal static class Program
                 }
                 else if (cmd == "OVERRIDES")
                 {
-                    string ovJson = tab >= 0
-                        ? System.Text.Encoding.UTF8.GetString(rawFrame, tab + 1, rawFrame.Length - tab - 1)
-                        : string.Empty;
-                    standbyOverrides = WinFspLiveUpgrade.DeserializeHandoffRequest(ovJson);
-                    WinFspLiveUpgrade.WriteFrame(pipe, "OK");
+                    try
+                    {
+                        string ovJson = tab >= 0
+                            ? System.Text.Encoding.UTF8.GetString(rawFrame, tab + 1, rawFrame.Length - tab - 1)
+                            : string.Empty;
+                        var parsed = WinFspLiveUpgrade.DeserializeHandoffRequest(ovJson);
+                        PostSbSyncMode resolvedMode = parsed.OverridePostSbSync is not null
+                            ? BtrfsOptions.ParsePostSbSyncModeStrict(parsed.OverridePostSbSync)
+                            : PostSbSyncMode.Always;
+                        standbyOverrides = parsed;
+                        WinFspLiveUpgrade.WriteFrame(pipe, $"OK\tpost_sb_sync={BtrfsOptions.PostSbSyncModeName(resolvedMode)}");
+                    }
+                    catch (Exception ovEx)
+                    {
+                        WinFspLiveUpgrade.WriteFrame(pipe, "ERR\t" + ovEx.Message);
+                    }
                 }
                 else if (cmd == "QUIT")
                 {
@@ -1486,6 +1502,9 @@ internal static class Program
 
                         if (cmd == "STATUS")
                         {
+                            PostSbSyncMode curPostSbSync;
+                            lock (engineLock)
+                                curPostSbSync = activeFs?.Options.PostSbSync ?? cfg.EffectivePostSbSync;
                             var st = new WinFspLiveUpgradeStatusResponse
                             {
                                 Pid = Environment.ProcessId,
@@ -1496,6 +1515,7 @@ internal static class Program
                                 OpenHandles = host.OpenHandleCount,
                                 WinFspServiceVersion = host.WinFspServiceVersion,
                                 DeviceSpec = cfg.DeviceSpec,
+                                PostSbSync = BtrfsOptions.PostSbSyncModeName(curPostSbSync),
                                 LastTakeover = takeoverTimings,
                             };
                             WinFspLiveUpgrade.WriteFrame(srv, "OK\t" + WinFspLiveUpgrade.SerializeStatus(st));
@@ -1571,16 +1591,60 @@ internal static class Program
             swDrain.Stop();
 
             var swFlush = Stopwatch.StartNew();
+            Exception? flushEx = null;
             lock (engineLock)
             {
-                if (!effectiveRo && activeFs is not null)
-                    activeFs.Flush();
-                activeFs?.Dispose();
-                activeFs = null;
-                activeDevs?.Dispose();
-                activeDevs = null;
+                try
+                {
+                    if (!effectiveRo && activeFs is not null)
+                        activeFs.Flush();
+                }
+                catch (Exception ex)
+                {
+                    flushEx = ex;
+                }
+
+                if (flushEx is null)
+                {
+                    activeFs?.Dispose();
+                    activeFs = null;
+                    activeDevs?.Dispose();
+                    activeDevs = null;
+                }
             }
             swFlush.Stop();
+
+            if (flushEx is not null)
+            {
+                // Flush durability barrier failed before closing engine: immediately resume dispatcher on the still-live
+                // engine, unpause metrics, tell standby to exit, and return structured rollback failure instead of leaving
+                // the mounted drive hung!
+                try
+                {
+                    if (activeFs is not null)
+                        host.ResumeAfterHandoffRollback(activeFs);
+                }
+                catch { }
+                Volatile.Write(ref metricsPaused, 0);
+                try
+                {
+                    using var qPipe = WinFspLiveUpgrade.ConnectControlPipeClient(req.TakeoverPipe, 3000);
+                    WinFspLiveUpgrade.WriteFrame(qPipe, "QUIT");
+                    _ = WinFspLiveUpgrade.ReadFrame(qPipe);
+                }
+                catch { }
+                swTotal.Stop();
+                return new WinFspLiveUpgradeHandoffResponse
+                {
+                    Succeeded = false,
+                    RolledBack = true,
+                    OldPid = Environment.ProcessId,
+                    DrainMs = swDrain.Elapsed.TotalMilliseconds,
+                    FlushCloseMs = swFlush.Elapsed.TotalMilliseconds,
+                    TotalMs = swTotal.Elapsed.TotalMilliseconds,
+                    Error = $"handoff flush failed (active mount resumed): {flushEx.Message}",
+                };
+            }
 
             var swTakeover = Stopwatch.StartNew();
             var swExport = Stopwatch.StartNew();
@@ -1828,6 +1892,7 @@ internal static class Program
         string? overrideVolName = null;
         byte? overrideCompression = null;
         string? overrideProfile = null;
+        string? overridePostSbSync = null;
         string? overrideMetricsFile = null;
         int? overrideMetricsInterval = null;
         string? overrideEventLog = null;
@@ -1864,6 +1929,8 @@ internal static class Program
                 overrideCompression = BtrfsOptions.ParseCompression(comp);
             else if (TryFlagVal(args, ref i, "-profile", "--profile", out string prof))
                 overrideProfile = BtrfsOptions.TuningProfileName(BtrfsOptions.ParseTuningProfile(prof));
+            else if (TryFlagVal(args, ref i, "-post-sb-sync", "--post-sb-sync", out string pss))
+                overridePostSbSync = BtrfsOptions.PostSbSyncModeName(BtrfsOptions.ParsePostSbSyncModeStrict(pss));
             else if (TryFlagVal(args, ref i, "-metrics-file", "--metrics-file", out string mf))
                 overrideMetricsFile = mf;
             else if (TryFlagVal(args, ref i, "-event-log", "--event-log", out string el))
@@ -1905,7 +1972,7 @@ internal static class Program
         if (string.IsNullOrWhiteSpace(pipeName))
         {
             if (string.IsNullOrWhiteSpace(mountPoint))
-                throw new ArgumentException("usage: upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]");
+                throw new ArgumentException("usage: upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]");
             pipeName = WinFspLiveUpgrade.DefaultControlPipeName(mountPoint);
         }
 
@@ -1944,6 +2011,10 @@ internal static class Program
         string takeoverPipe = $"btrfs-win-takeover-{Guid.NewGuid():N}";
         uint spawnedPid = WinFspLiveUpgrade.SpawnDetachedStandby(targetExe, $"mount --takeover-pipe {takeoverPipe}");
 
+        // Always resolve and transmit the effective post_sb_sync policy in OVERRIDES (whether explicitly
+        // overridden on CLI or inherited from the active mount's STATUS) for strict cross-language ACK verification.
+        string effectivePostSbSync = WinFspLiveUpgrade.ResolveEffectivePostSbSync(status.PostSbSync, overridePostSbSync);
+
         var req = new WinFspLiveUpgradeHandoffRequest
         {
             TakeoverPipe = takeoverPipe,
@@ -1951,6 +2022,7 @@ internal static class Program
             OverrideVolumeName = overrideVolName,
             OverrideCompression = overrideCompression,
             OverrideProfile = overrideProfile,
+            OverridePostSbSync = effectivePostSbSync,
             OverrideMetricsFile = overrideMetricsFile,
             OverrideMetricsIntervalSec = overrideMetricsInterval,
             OverrideEventLog = overrideEventLog,
@@ -1977,11 +2049,12 @@ internal static class Program
                 throw new IOException($"upgrade: standby handshake failed: {pingResp ?? "eof"}");
             standbyPid = uint.Parse(pingResp[3..], CultureInfo.InvariantCulture);
 
-            // Best-effort pre-delivery of overrides directly to the new standby so upgrading from an older active
-            // mount process still preserves newer profile/tuning/event-log flags.
+            // Pre-deliver overrides directly to the new standby and verify exact-value post_sb_sync ACK
+            // (OK\tpost_sb_sync=<always|on-flush>) before draining the active mount, while keeping PING pure-PID compatible.
             req.TargetPid = standbyPid;
             WinFspLiveUpgrade.WriteFrame(pingPipe, "OVERRIDES\t" + WinFspLiveUpgrade.SerializeHandoffRequest(req));
-            _ = WinFspLiveUpgrade.ReadFrame(pingPipe);
+            string? ovReply = WinFspLiveUpgrade.ReadFrame(pingPipe);
+            WinFspLiveUpgrade.ValidatePostSbSyncHandshake(effectivePostSbSync, ovReply, targetExe);
         }
         catch
         {
@@ -2144,7 +2217,7 @@ internal static class Program
     private static int CmdVhdx(string[] args)
     {
         if (args.Length < 1)
-            throw new ArgumentException("usage: vhdx <diff [-force] <parent.vhdx> <child.avhdx> | compact <file.vhdx>>");
+            throw new ArgumentException("usage: vhdx <diff [-force] <parent.vhdx> <child.avhdx> | compact [-vhdx-log] [-no-vhdx-log] <file.vhdx>>");
 
         string sub = args[0].Trim().ToLowerInvariant();
         string[] rest = args[1..];
@@ -2181,12 +2254,13 @@ internal static class Program
             }
             case "compact":
             {
-                bool vhdxLog = false;
+                bool vhdxLog = true;
                 var pos = new List<string>();
                 for (int i = 0; i < rest.Length; i++)
                 {
                     string a = rest[i];
                     if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
+                    else if (a is "-no-vhdx-log" or "--no-vhdx-log") vhdxLog = false;
                     else if (a == "--")
                     {
                         for (int j = i + 1; j < rest.Length; j++) pos.Add(rest[j]);
@@ -2198,7 +2272,7 @@ internal static class Program
                         pos.Add(a);
                 }
                 if (pos.Count != 1)
-                    throw new ArgumentException("usage: vhdx compact [-vhdx-log] <file.vhdx>");
+                    throw new ArgumentException("usage: vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx>");
 
                 var rep = VhdxBlockDevice.Compact(pos[0], new VhdxOpenOptions { EnableWriteLog = vhdxLog });
                 string sparseState = !rep.WasSparse ? "none" : (rep.SparseCleared ? "cleared" : "still_sparse");
