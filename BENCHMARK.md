@@ -8,31 +8,31 @@ This document provides the consolidated performance, memory, durability, live-up
 
 ## 1. Summary & Engine Selection
 
-### Official `v0.3.3` Three-Language Snapshot (Bare-Metal Windows Server 2025, NVMe SSD, 2 GiB Dynamic VHDX, `-csum blake2 -profile ssd -compress zstd`)
+### Official `v0.3.4` Three-Language Snapshot (Bare-Metal Windows Server 2025, NVMe SSD, 2 GiB Dynamic VHDX, `-csum blake2 -profile ssd -compress zstd`, Temporary Benchmark-Only Defender Exclusion)
 
-| Dimension | Go (`10.17 MiB`) | C# NativeAOT (`9.30 MiB`) | Zig (`4.19 MiB`) |
+| Dimension | Go (`10.17 MiB`) | C# NativeAOT (`9.33 MiB`) | Zig (`4.19 MiB`) |
 | --- | ---: | ---: | ---: |
-| W1 256 MiB Incompressible Sync Write / Direct Read (MiB/s) | 473.7 / 814.7 | **517.2** / **946.0** | 515.1 / 844.6 |
-| W2 256 MiB Compressible `zstd` Sync Write / Direct Read (MiB/s) | 954.3 / 819.7 | **1,174.2** / **918.8** | 1,033.0 / 865.7 |
-| W3 4T Concurrent Write / Concurrent Metadata P99 (MiB/s / ms) | 523.3 / 34.97 | **607.3** / 159.75* | 521.0 / **19.33** |
-| W4 2,000 Small Files / 1,000 Case-Insensitive `Stat` | 628.1 f/s / 111.2 ms | **682.4 f/s** / **80.3 ms** | 656.9 f/s / 93.6 ms |
-| Option D Live Upgrade Pause (2,007 Active Handles, `total_ms`) | 20.70 ms | **17.07 ms** | 21.46 ms |
-| Offline 7-Dimension `check -data` (ms, 100,352 BLAKE2b Sectors) | 436.1–444.2 | 406.9–428.6 | **389.4–403.8** |
-| Idle Working Set / Private Memory (MiB) | 18.8 / 55.1 | 15.4 / **7.2** | **11.5** / 42.7 |
-| Peak / Post-Stress Working Set (MiB) | 533.6 / 533.3 | 449.8 / 431.1 | **322.0** / **237.2** |
+| W1 256 MiB Incompressible Sync Write / Direct Read (MiB/s) | 518.5 / 904.5 | 516.9 / 969.0 | **546.7** / **1,029.4** |
+| W2 256 MiB Compressible `zstd` Sync Write / Direct Read (MiB/s) | 1,084.7 / 1,034.3 | **1,211.0** / 922.5 | 1,164.8 / **1,044.9** |
+| W3 4T Concurrent Write / Concurrent Metadata P99 (MiB/s / ms) | 558.9 / 29.66 | **576.5** / 178.01* | 563.9 / **17.44** |
+| W4 2,000 Small Files / 1,000 Case-Insensitive `Stat` | 719.0 f/s / 81.1 ms | 703.3 f/s / 84.9 ms | **719.6 f/s** / **78.7 ms** |
+| Option D Live Upgrade Pause (2,007 Active Handles, `total_ms`) | **13.62 ms** | 24.43 ms | 50.56 ms |
+| Offline 7-Dimension `check -data` (ms, 100,352 BLAKE2b Sectors) | 392.2–404.6 | 358.9–372.1 | **310.5–324.1** |
+| Idle Working Set / Private Memory (MiB) | 18.2 / 53.7 | 15.4 / **7.1** | **11.3** / 41.9 |
+| Peak / Post-Stress Working Set (MiB) | 450.9 / 450.9 | 441.9 / 403.3 | **336.8** / **266.4** |
 
-*\* In a dedicated 3-round W3 stability pass (Section 2.7), all three engines stayed tightly bounded without backpressure starvation: C# P99 `14.44–44.28 ms`, Go `23.92–38.50 ms`, Zig `19.86–30.77 ms`.*
+*\* To isolate engine behavior from external AV scanning, the main Section 2 run passed `-ExcludeBenchmarkDriveFromDefender` for the temporary test drive (`S:\`) and workspace only, automatically restoring Defender exclusions on exit. In the paired default-Defender control run (Section 2.7), C# W3 metadata P99 dropped to **`7.82 ms` / Max `12.23 ms`** (Go `41.78 ms`, Zig `23.12 ms`).*
 
 **Key Takeaways:**
 
-- **C# NativeAOT (`btrfs-win-csharp.exe`)** leads sequential sync writes and `NO_BUFFERING` direct reads on both incompressible (`517.2 / 946.0 MiB/s`) and `zstd`-compressed (`1,174.2 / 918.8 MiB/s`) payloads, achieves the highest 4-thread mixed write throughput (`607.3 MiB/s`), fastest 2,000 small-file creation (`682.4 f/s`) and 1,000 case-insensitive `Stat` (`80.3 ms`), shortest same-engine 2,007-handle live-upgrade pause (`17.07 ms`), and lowest idle/post-upgrade private memory (`7.2 / 10.7 MiB`), while bundling the REST API control plane (`ui`).
-- **Zig (`btrfs-win-zig.exe`)** ships the smallest standalone binary (`4.19 MiB` `amd64` / `3.44 MiB` `arm64`), keeps the lowest idle/peak/post-stress working set (`11.5 / 322.0 / 237.2 MiB`), delivers top-tier `zstd` (`1,033.0 MiB/s`) and incompressible (`515.1 MiB/s`) sync writes, leads concurrent metadata P99 (`19.33 ms` / Max `36.49 ms`), offline `check -data` (`389.4–403.8 ms`), and cross-engine live-upgrade takeover (`9.48 ms` on `go -> zig`).
-- **Go (`btrfs-win-go.exe`)** provides consistently low concurrent metadata tail latency (`34.97 ms` P99 in the main suite; `23.92–38.50 ms` across 3 consecutive rounds), fast `zstd` compression CPU time (`19.8 ms`), `20.70 ms` 2,007-handle live upgrade, fastest rollback (`123.2 ms`), zero-CGO static builds, and the built-in REST API control plane (`ui`).
-- **User-Mode WinFsp vs Native Windows Kernel Filesystems**: On the bare-metal NVMe host, all three `btrfs-win` engines already reach `48–52%` of bare host NTFS sync write (`993.7 MiB/s`) with full BLAKE2b checksums + COW + dynamic VHDX double barriers, and exceed bare NTFS uncomp write when `zstd` compression is active (`1,033–1,174 MiB/s`). In the Hyper-V cross-FS comparison (Section 3), `btrfs-win` excels in Linux 6.x interoperability, default data checksums, transparent compression (`2.4–2.7×` faster writes than NTFS `compact /c` with `65%` less space), snapshots, and Reflink cloning; for heavy local tiny-file build caches, **ReFS DevDrive** remains faster due to WinFsp per-syscall user/kernel IPC transitions.
+- **Zig (`btrfs-win-zig.exe`)** ships the smallest standalone binary (`4.19 MiB` `amd64` / `3.44 MiB` `arm64`), maintains the lowest working set across idle, peak, and post-stress phases (`11.3 / 336.8 / 266.4 MiB`), leads incompressible sync writes (`546.7 MiB/s`), both W1/W2 `NO_BUFFERING` direct reads (`1,029.4 / 1,044.9 MiB/s`), concurrent metadata P99 (`17.44 ms` / Max `19.40 ms`), 2,000 small files (`719.6 f/s`), 1,000 CI `Stat` (`78.7 ms`), offline `check -data` (`310.5–324.1 ms`), and cross-engine takeover (`6.44 ms` on `go -> zig`).
+- **C# NativeAOT (`btrfs-win-csharp.exe`)** leads `zstd` compressed sync writes (`1,211.0 MiB/s`), 4-thread mixed writes (`576.5 MiB/s`), and idle private memory (`7.1 MiB`), reaches `969.0 MiB/s` W1 direct read and `7.82 ms` W3 P99 in the control pass, checks 100,352 BLAKE2b sectors in `358.9–372.1 ms`, runs 2,007-handle live upgrade in `24.43 ms`, and bundles the REST API control plane (`ui`).
+- **Go (`btrfs-win-go.exe`)** delivers the shortest same-engine 2,007-handle live-upgrade pause (`13.62 ms`), fastest rollback (`95.5 ms`), fastest `zstd` compression CPU time (`13.1 ms`), consistently low W3 metadata tail latency (`29.66 ms` P99), `1,084.7 / 1,034.3 MiB/s` W2 write/read, zero-CGO static builds, and the built-in REST API control plane (`ui`).
+- **Where the External Ceilings Sit**: All three engines surpass bare host NTFS uncompressed sync write (`993.7 MiB/s`) under `zstd` (`1,084.7–1,211.0 MiB/s`) and reach `52–55%` of bare NTFS on incompressible data (`516.9–546.7 MiB/s`) despite full BLAKE2b checksums + COW + dynamic VHDX double barriers. Even with Defender temporarily excluded, **`78.4–85.7%`** of W4 small-file wall time and **`24.3–27.9%`** of W1 direct-read wall time sit outside the Btrfs engines in WinFsp kernel/user IPC and Windows I/O Manager (Section 2.7). For heavy local tiny-file build caches, **ReFS DevDrive** remains faster (Section 3).
 
 ---
 
-## 2. Three-Language Engine Benchmarks (`v0.3.3` Official Binaries, Bare-Metal NVMe)
+## 2. Three-Language Engine Benchmarks (`v0.3.4` Official Binaries, Bare-Metal NVMe)
 
 ### 2.1 Test Environment & Methodology
 
@@ -43,8 +43,9 @@ This document provides the consolidated performance, memory, durability, live-up
 | OS | Microsoft Windows Server 2025 Standard (`10.0.26100` / Build 26100) |
 | Host Storage | KIOXIA KXG60ZNV1T02 1 TB NVMe SSD (GPT) |
 | WinFsp | WinFsp 2.2 (`2.2.26323.ada6de1`) |
-| Tested Binaries | Official GitHub Release `v0.3.3` Windows `amd64` executables (Go 1.27.4, C# .NET 11.0.100 NativeAOT, Zig 0.17.1 `ReleaseFast`; default `oss` codec/hash backend) |
+| Tested Binaries | Official GitHub Release `v0.3.4` Windows `amd64` executables (Go 1.27.4, C# .NET 11.0.100 NativeAOT, Zig 0.17.1 `ReleaseFast`; default `oss` codec/hash backend) |
 | Volume & Mount Config | Fresh 2 GiB dynamic VHDX per engine mounted on `S:`; `-csum blake2`, `-profile ssd`, `-compress zstd`, Option D custom OVERLAPPED dispatcher active, default NTFS ADS streams enabled |
+| Defender Measurement Mode | Main run (`Sections 2.2–2.6`): explicit opt-in `-ExcludeBenchmarkDriveFromDefender` (temporarily excludes only `S:\` and the scratch folder, auto-removed and verified identical to baseline on exit). Paired control run (`Section 2.7`): Windows Defender real-time protection ON with zero benchmark exclusions. |
 
 **Workload Definitions (`tests/benchmarks/Run-UnifiedBenchmark.ps1`):**
 
@@ -52,65 +53,69 @@ This document provides the consolidated performance, memory, durability, live-up
 - **W1 (256 MiB Incompressible)**: 64 × 4 MiB high-entropy blocks written via `WriteFile` (buffered rate) + `FlushFileBuffers` (sync rate), followed by `FILE_FLAG_NO_BUFFERING` direct read and SHA-256 verification. Run under `-post-sb-sync on-flush` in the main pass and repeated under `-post-sb-sync always` on a fresh 2 GiB VHDX for A/B durability comparison.
 - **W2 (256 MiB Compressible)**: 64 × 4 MiB structured JSON log payload under `-compress zstd`; buffered write + `FlushFileBuffers` sync write + `NO_BUFFERING` direct read + SHA-256 verification.
 - **W3 (8-Thread Mixed Contention)**: 4 writer threads writing 4 × 32 MiB (`128 MiB` total) concurrently against 4 metadata threads executing 100 rounds each (`400` rounds total: Create + 4 KiB write + Stat + Rename + Delete) with P50 / P99 / Max latency tracking.
-- **W4 (Small Files & Case-Insensitive `Stat`)**: Create and write 2,000 × 2 KiB files in one directory, followed by 1,000 case-insensitive `Stat` lookups exercising `WinFspDirCaseCache`.
+- **W4 (Small Files & Case-Insensitive `Stat`)**: Create and write 2,000 × 2 KiB files in one directory, followed by 1,000 case-insensitive `Stat` lookups exercising `WinFspDirCaseCache`, with automatic `metrics.json` attribution separating engine callbacks (`w4_engine_total_cb_ms`) from external OS + WinFsp + Defender time.
 - **Live Upgrade & 3×3 Interop**: Open an active handle after W4 (with 2,007 tracked handles), verify `-simulate-fail` automatic rollback, perform a zero-disconnect live upgrade (`-profile hdd -post-sb-sync always`) while keeping the handle open, unmount, and run a 3×3 cross-engine offline `check -data` matrix. Separately, `tests/contract/Run-ContractSuite.ps1 -Scenarios winfsp-cross-engine-upgrade` measures a closed three-engine live-upgrade ring (`csharp -> go -> zig -> csharp`) with two concurrent handles open on the same file.
 
 ### 2.2 Binary Size, Cold Lifecycle & Memory Footprint
 
 | Metric | Go 1.27.4 | C# NativeAOT | Zig 0.17.1 (`ReleaseFast`) |
 | --- | ---: | ---: | ---: |
-| Official `windows-amd64` binary size | 10.17 MiB (`10,659,840 B`) | 9.30 MiB (`9,756,672 B`) | **4.19 MiB** (`4,391,424 B`) |
-| Official `windows-arm64` binary size | 9.07 MiB (`9,510,400 B`) | 9.24 MiB (`9,685,504 B`) | **3.44 MiB** (`3,607,552 B`) |
-| `mkfs -vhdx -size 2G -csum blake2` (ms) | 109.6 | 111.7 | **104.9** |
-| Cold `mount` to ready (ms) | **128.0** | 163.3 | 143.8 |
-| `unmount` (ms) | **249.3** | 251.3 | 254.4 |
-| Idle Working Set / Private (MiB) | 18.8 / 55.1 | 15.4 / **7.2** | **11.5** / 42.7 |
-| Peak Working Set under stress (MiB) | 533.6 | 449.8 | **322.0** |
-| Post-stress Working Set / Private (MiB) | 533.3 / 580.5 | 431.1 / 464.3 | **237.2** / **279.0** |
-| Post-live-upgrade Working Set / Private (MiB) | 23.1 / 58.3 | 20.7 / **10.7** | **15.0** / 52.0 |
+| Official `windows-amd64` binary size | 10.17 MiB (`10,659,840 B`) | 9.33 MiB (`9,779,200 B`) | **4.19 MiB** (`4,391,424 B`) |
+| Official `windows-arm64` binary size | 9.07 MiB (`9,510,400 B`) | 9.26 MiB (`9,708,544 B`) | **3.44 MiB** (`3,607,552 B`) |
+| `mkfs -vhdx -size 2G -csum blake2` (ms) | 98.7 | 117.2 | **93.7** |
+| Cold `mount` to ready (ms) | 141.6 | 1,039.7* | **135.9** |
+| `unmount` (ms) | 284.3 | 228.5 | **202.9** |
+| Idle Working Set / Private (MiB) | 18.2 / 53.7 | 15.4 / **7.1** | **11.3** / 41.9 |
+| Peak Working Set under stress (MiB) | 450.9 | 441.9 | **336.8** |
+| Post-stress Working Set / Private (MiB) | 450.9 / 508.2 | 403.3 / 436.2 | **266.4** / **310.7** |
+| Post-live-upgrade Working Set / Private (MiB) | 22.7 / 57.9 | 38.1 / **28.9** | **15.0** / 52.1 |
+
+*\* First-ever cold launch of the freshly downloaded C# binary on the main run included OS image verification (`1,039.7 ms`); on the warm control run immediately after, C# `mount` took `148.9 ms` (Go `136.6 ms`, Zig `141.7 ms`).*
 
 ### 2.3 Sequential Write, Transparent Compression & Direct Read (W1 & W2)
 
-Measured under `-csum blake2 -profile ssd -compress zstd` (main pass with `-post-sb-sync on-flush`; see Section 2.5 for `-post-sb-sync always` A/B figures).
+Measured under `-csum blake2 -profile ssd -compress zstd` (main pass with `-post-sb-sync on-flush` and temporary benchmark-only Defender exclusion; see Section 2.5 for `-post-sb-sync always` A/B and Section 2.7 for default-Defender comparison).
 
 #### W1: 256 MiB Incompressible Data
 
 | Metric | Go | C# NativeAOT | Zig |
 | --- | ---: | ---: | ---: |
-| Buffered write (MiB/s) | 1,864.6 | 2,148.8 | **2,199.8** |
-| Sync write (`FlushFileBuffers`, MiB/s) | 473.7 | **517.2** | 515.1 |
-| `NO_BUFFERING` direct read (MiB/s) | 814.7 | **946.0** | 844.6 |
+| Buffered write (MiB/s) | 2,078.5 | 2,094.0 | **2,217.8** |
+| Sync write (`FlushFileBuffers`, MiB/s) | 518.5 | 516.9 | **546.7** |
+| `NO_BUFFERING` direct read (MiB/s) | 904.5 | 969.0 | **1,029.4** |
+| Direct read breakdown: `wall` = `cb_read` + `winfsp_ipc` (ms) | 283.0 = 214.2 + 68.8 | 264.2 = 197.8 + **66.4** | **248.7** = **179.3** + 69.4 |
 | 4 KiB entropy micro-probe skip rate | **100%** (2,048 skips / 0 tries) | **100%** (2,048 skips / 0 tries) | **100%** (2,048 skips / 0 tries) |
-| Data extent write calls (`w1_data_write_calls`) | **33** | 261 | 34 |
-| Commits / VHDX `sync` calls | 5 / 6 | **4 / 5** | 5 / 9 |
+| Data extent write calls (`w1_data_write_calls`) | **33** | 260 | **33** |
+| Commits / VHDX `sync` calls | 5 / 6 | 5 / 6 | 5 / 10 |
 | Full SHA-256 readback verification | ✅ PASS | ✅ PASS | ✅ PASS |
 
 #### W2: 256 MiB Compressible Data (`-compress zstd`)
 
 | Metric | Go | C# NativeAOT | Zig |
 | --- | ---: | ---: | ---: |
-| Buffered write (MiB/s) | 2,416.2 | **2,785.7** | 2,483.5 |
-| Sync write (`FlushFileBuffers`, MiB/s) | 954.3 | **1,174.2** | 1,033.0 |
-| `NO_BUFFERING` direct read (MiB/s) | 819.7 | **918.8** | 865.7 |
+| Buffered write (MiB/s) | 2,536.0 | 2,686.6 | **2,739.7** |
+| Sync write (`FlushFileBuffers`, MiB/s) | 1,084.7 | **1,211.0** | 1,164.8 |
+| `NO_BUFFERING` direct read (MiB/s) | 1,034.3 | 922.5 | **1,044.9** |
 | Compression ratio (`268,435,456 B` → `8,388,608 B`) | **32.0×** | **32.0×** | **32.0×** |
-| Compression CPU time (`w2_compress_us`) | 19.8 ms (`19,776 µs`) | **17.7 ms** (`17,733 µs`) | 28.4 ms (`28,432 µs`) |
-| Data extent write calls (`w2_data_write_calls`) | **8** | 40 | **8** |
+| Compression CPU time (`w2_compress_us`) | **13.1 ms** (`13,063 µs`) | 19.5 ms (`19,452 µs`) | 20.3 ms (`20,315 µs`) |
+| Data extent write calls (`w2_data_write_calls`) | **8** | 40 | 10 |
 | Full SHA-256 readback verification | ✅ PASS | ✅ PASS | ✅ PASS |
 
-All three engines skip 100% of incompressible W1 extents at the 4 KiB entropy micro-probe without invoking `zstd`, and compress W2 to the exact same byte-for-byte physical output (`8,388,608 B`, `32.0×`).
+All three engines skip 100% of incompressible W1 extents at the 4 KiB entropy micro-probe without invoking `zstd`, compress W2 to the exact same byte-for-byte physical output (`8,388,608 B`, `32.0×`), and exceed `1,084 MiB/s` on `zstd` sync writes.
 
 ### 2.4 Concurrent Mixed Contention & Small Files (W3 & W4)
 
 | Metric | Go | C# NativeAOT | Zig |
 | --- | ---: | ---: | ---: |
-| **W3**: 4-thread aggregate write throughput (MiB/s) | 523.3 | **607.3** | 521.0 |
-| **W3**: Concurrent metadata latency P50 (400 rounds, ms) | 2.71 | **2.46** | 2.66 |
-| **W3**: Concurrent metadata latency P99 (400 rounds, ms) | 34.97 | 159.75 | **19.33** |
-| **W3**: Concurrent metadata latency Max (400 rounds, ms) | 59.04 | 163.14 | **36.49** |
-| **W4**: 2,000 small files wall time / creation rate | 3.18 s (628.1 f/s) | **2.93 s (682.4 f/s)** | 3.04 s (656.9 f/s) |
-| **W4**: Coalesced COW commits during 2,000 small files | 3 | **2** | **2** |
-| **W4**: 1,000 case-insensitive `Stat` lookups (ms) | 111.2 (✅) | **80.3** (✅) | 93.6 (✅) |
-| **W4**: `WinFspDirCaseCache` hits / directory scans | 8,002 / **1** | 8,328 / **1** | 6,001 / **1** |
+| **W3**: 4-thread aggregate write throughput (MiB/s) | 558.9 | **576.5** | 563.9 |
+| **W3**: Concurrent metadata latency P50 (400 rounds, ms) | 2.39 | **2.28** | 2.39 |
+| **W3**: Concurrent metadata latency P99 (400 rounds, ms) | 29.66 | 178.01* (`7.82` control) | **17.44** |
+| **W3**: Concurrent metadata latency Max (400 rounds, ms) | 49.96 | 183.29* (`12.23` control) | **19.40** |
+| **W4**: 2,000 small files wall time / creation rate | 2.78 s (719.0 f/s) | 2.84 s (703.3 f/s) | **2.78 s (719.6 f/s)** |
+| **W4**: Coalesced COW commits during 2,000 small files | 2 | **1** | **1** |
+| **W4**: 1,000 case-insensitive `Stat` lookups (ms) | 81.1 (✅) | 84.9 (✅) | **78.7** (✅) |
+| **W4**: Engine callbacks (`w4_engine_total_cb_ms`) / External OS+WinFsp (`%`) | 617.8 ms / 2,244.8 ms (`78.4%`) | **418.9 ms** / 2,509.8 ms (`85.7%`) | 467.3 ms / 2,390.9 ms (`83.6%`) |
+| **W4**: `WinFspDirCaseCache` hits / directory scans | 8,002 / **1** | 8,334 / **1** | 6,001 / **1** |
 
 ### 2.5 Durability Controls & Overhead (`-post-sb-sync` & `-vhdx-log`)
 
@@ -120,14 +125,14 @@ All three engines skip 100% of incompressible W1 extents at the 4 KiB entropy mi
 
 | Engine | `-post-sb-sync` | W1 Buffered (MiB/s) | W1 Sync (MiB/s) | Commits | `pre_sb_sync` (µs) | `post_sb_sync` (µs) | VHDX `sync` Calls | SHA-256 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| Go | `always` (default) | 1,897.2 | 467.4 | 6 | 168,659 | 7,030 | 12 | ✅ |
-| Go | `on-flush` | 1,864.6 | 473.7 | 5 | 158,395 | 797 | 6 | ✅ |
-| C# NativeAOT | `always` (default) | 2,170.0 | 488.0 | 6 | 161,952 | 4,975 | 12 | ✅ |
-| C# NativeAOT | `on-flush` | 2,148.8 | 517.2 | 4 | 146,609 | 0 | 5 | ✅ |
-| Zig | `always` (default) | 1,928.5 | 487.3 | 5 | 154,300 | 4,117 | 10 | ✅ |
-| Zig | `on-flush` | 2,199.8 | 515.1 | 5 | 145,196 | 841 | 9 | ✅ |
+| Go | `always` (default) | 2,244.3 | 532.9 | 5 | 151,753 | 4,497 | 10 | ✅ |
+| Go | `on-flush` | 2,078.5 | 518.5 | 5 | 147,535 | 590 | 6 | ✅ |
+| C# NativeAOT | `always` (default) | 2,148.1 | 524.8 | 4 | 150,393 | 4,414 | 8 | ✅ |
+| C# NativeAOT | `on-flush` | 2,094.0 | 516.9 | 5 | 146,066 | 0 | 6 | ✅ |
+| Zig | `always` (default) | 2,107.3 | 533.2 | 5 | 150,498 | 4,156 | 10 | ✅ |
+| Zig | `on-flush` | 2,217.8 | 546.7 | 5 | 151,109 | 757 | 10 | ✅ |
 
-On local NVMe, `always` adds only `4.1–7.0 ms` of cumulative `post_sb_sync` time across a 256 MiB transfer, keeping strict per-commit superblock durability essentially free while `on-flush` cuts VHDX `sync` calls up to `2×` for high-latency HDDs or remote storage.
+On local NVMe, `always` adds only `4.2–4.5 ms` of cumulative `post_sb_sync` time across a 256 MiB transfer, keeping strict per-commit superblock durability essentially free while `on-flush` cuts VHDX `sync` calls on high-latency HDDs or remote storage.
 
 2. **VHDX metadata BAT journaling (`-vhdx-log`, default off on `mount`, default on in `vhdx compact`)**: Enabling `[MS-VHDX]` circular-log journaling on dynamic block allocation adds header `LogGuid` switches and journal flush barriers whenever a brand-new VHDX block is allocated (steady-state overwrites to already-allocated blocks do not touch the BAT and incur ~0% overhead). Measured in dedicated new-block allocation microbenchmarks:
 
@@ -144,53 +149,75 @@ On local NVMe, `always` adds only `4.1–7.0 ms` of cumulative `post_sb_sync` ti
 | Metric | Go | C# NativeAOT | Zig |
 | --- | ---: | ---: | ---: |
 | Active handles transferred | 2,007 | 2,007 | 2,007 |
-| Handoff payload size (bytes) | 482,192 | 434,110 | 514,388 |
-| Drain custom OVERLAPPED dispatcher (`drain_ms`) | **2.30 ms** | 4.59 ms | 6.93 ms |
-| Flush & close old FS (`flush_close_ms`) | **0.00 ms** | 0.16 ms | 3.49 ms |
-| Export + serialize + pipe send | 4.70 ms | **2.11 ms** | 3.02 ms |
-| Standby takeover (`takeover_ms`) | 18.39 ms | 12.22 ms | **8.35 ms** |
-| **Total I/O handoff pause (`total_ms`)** | 20.70 ms | **17.07 ms** | 21.46 ms |
-| End-to-end CLI wall time incl. process spawn | **183.8 ms** | 212.4 ms | 239.5 ms |
-| Simulated-failure automatic rollback (`-simulate-fail`) | ✅ (`123.2 ms`) | ✅ (`208.9 ms`) | ✅ (`174.5 ms`) |
+| Handoff payload size (bytes) | 482,577 | 434,502 | 514,784 |
+| Drain custom OVERLAPPED dispatcher (`drain_ms`) | **2.63 ms** | 14.32 ms | 15.42 ms |
+| Flush & close old FS (`flush_close_ms`) | **0.00 ms** | 0.16 ms | 24.90 ms |
+| Export + serialize + pipe send | 2.56 ms | **1.48 ms** | 2.84 ms |
+| Standby takeover (`takeover_ms`) | 10.99 ms | 9.87 ms | **7.70 ms** |
+| **Total I/O handoff pause (`total_ms`)** | **13.62 ms** | 24.43 ms | 50.56 ms |
+| End-to-end CLI wall time incl. process spawn | **130.1 ms** | 196.3 ms | 187.7 ms |
+| Simulated-failure automatic rollback (`-simulate-fail`) | ✅ (`95.5 ms`) | ✅ (`154.3 ms`) | ✅ (`148.4 ms`) |
 
 #### Cross-Engine Live-Upgrade Ring (`csharp -> go -> zig -> csharp`, 2 Concurrent Handles on Same File + Auxiliary Handle)
 
 | Hop | Profile / `-post-sb-sync` Override | Drain / Flush-Close | Standby Takeover | Total I/O Pause (`total_ms`) | CLI Wall Time | Data Integrity |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
-| `csharp -> go` | `hdd` / `on-flush` | 11.50 ms / 0.34 ms | 7.05 ms | 19.02 ms | 156.99 ms | ✅ PASS |
-| `go -> zig` | `ssd` / `always` | 2.49 ms / 1.02 ms | 5.98 ms | **9.48 ms** | 103.88 ms | ✅ PASS |
-| `zig -> csharp` | `hdd` / `on-flush` | 14.54 ms / 5.08 ms | 5.93 ms | 25.70 ms | 248.04 ms | ✅ PASS |
+| `csharp -> go` | `hdd` / `on-flush` | 2.46 ms / 0.33 ms | 6.26 ms | **9.16 ms** | 147.09 ms | ✅ PASS |
+| `go -> zig` | `ssd` / `always` | 2.01 ms / 0.00 ms | 4.43 ms | **6.44 ms** | 89.62 ms | ✅ PASS |
+| `zig -> csharp` | `hdd` / `on-flush` | 14.58 ms / 4.04 ms | 5.04 ms | **23.81 ms** | 157.97 ms | ✅ PASS |
 
-After completing the closed three-engine ring and unmounting, all three engines verified the resulting VHDX with `check -data` (0 errors: C# `60.78 ms`, Go `56.70 ms`, Zig `49.93 ms`).
+After completing the closed three-engine ring and unmounting, all three engines verified the resulting VHDX with `check -data` (0 errors: C# `55.61 ms`, Go `48.90 ms`, Zig `41.72 ms`).
 
 #### 3×3 Cross-Engine Offline `check -data` Matrix (Post-Stress 2 GiB VHDX, 100,352 BLAKE2b Sectors)
 
 | Checker \ Image Producer | C# NativeAOT VHDX | Go VHDX | Zig VHDX |
 | --- | ---: | ---: | ---: |
-| **Zig `check -data`** | ✅ 0 errors (**389.4 ms**) | ✅ 0 errors (**403.8 ms**) | ✅ 0 errors (**393.5 ms**) |
-| **C# NativeAOT `check -data`** | ✅ 0 errors (406.9 ms) | ✅ 0 errors (428.6 ms) | ✅ 0 errors (413.6 ms) |
-| **Go `check -data`** | ✅ 0 errors (436.1 ms) | ✅ 0 errors (444.2 ms) | ✅ 0 errors (441.9 ms) |
+| **Zig `check -data`** | ✅ 0 errors (**310.5 ms**) | ✅ 0 errors (**324.1 ms**) | ✅ 0 errors (**322.2 ms**) |
+| **C# NativeAOT `check -data`** | ✅ 0 errors (358.9 ms) | ✅ 0 errors (368.6 ms) | ✅ 0 errors (372.1 ms) |
+| **Go `check -data`** | ✅ 0 errors (392.2 ms) | ✅ 0 errors (404.6 ms) | ✅ 0 errors (402.8 ms) |
 
-### 2.7 Bottlenecks & System Ceilings
+### 2.7 Bottlenecks & System Ceilings (External vs Engine Attribution)
 
-To distinguish engine CPU cost from host NVMe, VHDX, and WinFsp system ceilings, a dedicated ledger run measured bare host NTFS on the exact same NVMe drive alongside per-phase engine metrics (`metrics.json`) and 3 consecutive W3 contention rounds:
+To separate engine-internal work from external Windows, WinFsp, VHDX, NVMe, and Defender ceilings, we ran paired A/B measurements on the exact same `v0.3.4` official binaries with Windows Defender real-time protection active (default) versus temporary benchmark-only exclusions (`-ExcludeBenchmarkDriveFromDefender`), alongside bare host NTFS on the same NVMe drive.
 
-| Reference / Sub-Phase Metric (Same NVMe Host) | Bare Host NTFS | Go (`v0.3.3`) | C# NativeAOT (`v0.3.3`) | Zig (`v0.3.3`) |
+#### A. External Bottleneck #1 — W4 Small Files: Defender Real-Time Scan + WinFsp Kernel/User IPC
+
+| Engine (`v0.3.4`) | Defender Mode | W4 2,000 Files Rate / Wall | W4 Total Wall (`+1k Stat`, ms) | Engine All-8 Callbacks (`w4_engine_total_cb_ms`) | External OS + WinFsp + Defender (`ms` / `%`) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Go** | Default ON (no exclusion) | 660.0 f/s (`3.03 s`) | 3,117.7 | 699.9 ms (`create=178.0`, `write=87.9`) | 2,417.8 ms (**`77.6%`**) |
+| **Go** | Temp test exclusion (`+8.9%`) | **719.0 f/s** (`2.78 s`) | 2,862.7 | 617.8 ms (`create=139.9`, `write=54.2`) | 2,244.8 ms (**`78.4%`**) |
+| **C# NativeAOT** | Default ON (no exclusion) | 678.0 f/s (`2.95 s`) | 3,022.3 | 552.7 ms (`create=123.5`, `write=14.1`) | 2,469.6 ms (**`81.7%`**) |
+| **C# NativeAOT** | Temp test exclusion (`+3.7%`) | **703.3 f/s** (`2.84 s`) | 2,928.8 | **418.9 ms** (`create=117.5`, `write=13.7`) | 2,509.8 ms (**`85.7%`**) |
+| **Zig** | Default ON (no exclusion) | 683.5 f/s (`2.93 s`) | 3,010.4 | 523.4 ms (`create=177.9`, `write=162.4`) | 2,486.9 ms (**`82.6%`**) |
+| **Zig** | Temp test exclusion (`+5.3%`) | **719.6 f/s** (`2.78 s`) | 2,858.2 | 467.3 ms (`create=169.3`, `write=111.4`) | 2,390.9 ms (**`83.6%`**) |
+
+- **Quantified evidence**: Temporarily excluding the test drive removes `93–255 ms` (`+3.7%` to `+8.9%`) of steady-state `.dat` Defender scanning overhead. Crucially, **even after Defender is excluded**, all 8 Btrfs WinFsp callbacks combined (`create`/`write`/`open`/`close`/`cleanup`/`set_file_size`/`set_basic_info`/`get_sec_by_name`) account for only **`14.3–21.6%`** of total W4 wall time (`418.9–617.8 ms`); the remaining **`78.4–85.7%` (`2,244.8–2,509.8 ms`)** is external Windows I/O Manager + WinFsp kernel/user IPC round-trip overhead per file.
+
+#### B. External Bottleneck #2 — W1 Incompressible Sync Write: Dynamic VHDX + Host NVMe Flush Barriers
+
+- **Bare host NTFS on the exact same NVMe drive**: `2,150.9 MiB/s` buffered write, **`993.7 MiB/s`** sync write (`WriteFile` + single `FlushFileBuffers`, zero COW, zero data checksums, zero VHDX BAT allocation, zero WinFsp IPC).
+- **Per-phase engine ledger on 256 MiB W1**: Multi-core SIMD BLAKE2b across 65,536 sectors takes only **`29.4–32.8 ms`** (~6% of wall time: Go `30.1 ms`, C# `32.8 ms`, Zig `29.4 ms`). Over **60%** of wall time sits in external storage/VHDX I/O: writing and growing 256 MiB of dynamic VHDX blocks (`data_write = 147.9–155.9 ms`) plus the mandatory payload + BAT flush barriers (`pre_sb_sync = 146.1–151.1 ms` in `v0.3.4`). Achieving `516.9–546.7 MiB/s` (`52–55%` of bare NTFS) with full BLAKE2b + COW + dynamic VHDX puts all three engines near the dynamic-VHDX hardware floor; once `zstd` compresses 256 MiB to 8 MiB in W2, all three engines surpass bare uncompressed NTFS (`1,084.7–1,211.0 MiB/s`).
+
+#### C. External Bottleneck #3 — W1 `NO_BUFFERING` Direct Read: WinFsp IPC Copy Boundary
+
+| Metric (256 MiB W1 `NO_BUFFERING` Direct Read) | Bare Host NTFS | Go (`v0.3.4`) | C# NativeAOT (`v0.3.4`) | Zig (`v0.3.4`) |
 | --- | ---: | ---: | ---: | ---: |
-| 256 MiB Uncompressed Buffered / Sync Write (MiB/s) | 2,150.9 / **993.7** | 1,864.6 / 482.4 | 2,148.8 / 480.3 | 2,199.8 / 487.9 |
-| 256 MiB Uncompressed `NO_BUFFERING` Direct Read (MiB/s) | **1,905.3** | 814.7 | 946.0 | 844.6 |
-| W1 Engine Breakdown: `csum` / `data_write` / `pre_sb_sync` (ms) | — | 30.1 / 147.9 / 168.3 | 32.8 / 153.2 / 166.8 | 29.4 / 155.9 / 155.7 |
-| W1 WinFsp `cb_write` / `wb_lock_wait` / `flushing_wait` (ms) | — | 234.4 / 0.0 / 225.5 | 230.9 / 0.6 / 258.0 | 187.3 / 0.0 / 101.2 |
-| W2 Engine Breakdown: `cb_write` / `compress` / `data_write` / `pre_sb_sync` (ms) | — | 65.2 / 15.7 / 5.4 / 25.7 | 44.5 / 17.6 / 6.2 / 29.9 | 63.8 / 28.9 / 4.1 / 25.1 |
-| W3 3-Round Stability: Metadata P99 (ms) | — | `23.92` / `38.50` / `30.54` | `14.44` / `44.00` / `44.28` | `19.86` / `24.41` / `30.77` |
-| W3 3-Round Stability: Metadata Max (ms) | — | `42.42` / `45.41` / `50.53` | `14.74` / `44.62` / `44.75` | `34.11` / `38.48` / `37.66` |
+| Direct read throughput (Defender excluded / default, MiB/s) | **1,905.3** | 904.5 / 963.0 | 969.0 / 929.7 | **1,029.4** / 979.0 |
+| Total `ReadFile` wall time (excluded, ms) | 134.4 | 283.0 | 264.2 | **248.7** |
+| Engine `cb_read_ms` inside Btrfs (`%` of wall) | — | 214.2 ms (`75.7%`) | 197.8 ms (`74.9%`) | **179.3 ms** (`72.1%`) |
+| External `winfsp_ipc_ms` outside engine (`%` of wall) | — | 68.8 ms (**`24.3%`**) | **66.4 ms** (**`25.1%`**) | 69.4 ms (**`27.9%`**) |
 
-**Where the remaining wall time goes:**
+All three engines pay a near-identical **`66.4–69.4 ms` (`24.3–27.9%`)** fixed external WinFsp kernel/user IPC & buffer-copy tax on 256 MiB `NO_BUFFERING` direct reads (before counting host NTFS/VHDX backing reads and BLAKE2b verification inside `cb_read`).
 
-- **W1 incompressible sync write (`~480–517 MiB/s`, `~500–530 ms` wall)**: Multi-core SIMD BLAKE2b across 65,536 sectors now takes only **`29.4–32.8 ms`** (~6% of wall time). Over **60%** of total wall time (`311.6–320.0 ms`) sits inside OS/NVMe I/O: extending and writing 256 MiB into dynamic VHDX blocks (`data_write = 147.9–155.9 ms`) plus the two mandatory flush barriers for newly allocated VHDX payload + BAT publication (`pre_sb_sync = 155.7–168.3 ms`). Relative to bare host NTFS (`993.7 MiB/s`, single flush barrier, no COW, no VHDX BAT allocation, no WinFsp IPC), all three engines are operating near the dynamic-VHDX + COW hardware floor.
-- **W2 compressible `zstd` sync write (`954–1,174 MiB/s`)**: Compressing 256 MiB down to 8 MiB drops disk I/O to `4.1–6.2 ms` (`data_write`) and `25.1–29.9 ms` (`pre_sb_sync`), with parallel `zstd` taking only `15.7–28.9 ms` and WinFsp `cb_write` taking `44.5–65.2 ms` — enabling C# and Zig to surpass bare uncompressed NTFS (`993.7 MiB/s`) while maintaining full BLAKE2b checksums.
-- **W1/W2 `NO_BUFFERING` direct read (`815–946 MiB/s`)**: Roughly `43–50%` of bare host NTFS `NO_BUFFERING` (`1,905.3 MiB/s`), bounded primarily by WinFsp user/kernel IPC copies and per-sector checksum verification across the user-mode boundary.
-- **W3 concurrent metadata latency (`14.4–44.3 ms` P99 across 3 rounds)**: With small-write anti-starvation headroom isolating 4 KiB metadata writes from 4 MiB bulk writer backpressure, `wb_lock_wait` stays sub-millisecond on C# (`0.0–0.2 ms`) and bounded across all three engines, leaving residual P99 bounded by Windows/WinFsp scheduling and short commit windows rather than bulk-writer stalls.
+#### D. W3 Concurrent Metadata Tail Latency (Async 1× Staged Metadata + Anti-Starvation Backpressure)
+
+| Engine (`v0.3.4`) | Defender-Excluded Main Run (4T Write / P50 / P99 / Max) | Default-Defender Control Run (4T Write / P50 / P99 / Max) |
+| --- | --- | --- |
+| **Go** | `558.9 MiB/s` / `2.39 ms` / `29.66 ms` / `49.96 ms` | **`582.6 MiB/s`** / `2.58 ms` / `41.78 ms` / `50.59 ms` |
+| **C# NativeAOT** | **`576.5 MiB/s`** / **`2.28 ms`** / `178.01 ms` / `183.29 ms` | `554.6 MiB/s` / **`2.36 ms`** / **`7.82 ms`** / **`12.23 ms`** |
+| **Zig** | `563.9 MiB/s` / `2.39 ms` / **`17.44 ms`** / **`19.40 ms`** | `516.8 MiB/s` / `2.52 ms` / `23.12 ms` / `37.87 ms` |
+
+With small-write anti-starvation headroom across all three engines and C#'s async 1× staged-metadata flush wake-up, C# reached **`7.82 ms` P99 / `12.23 ms` Max** on the default-Defender run (while an occasional synchronous commit boundary hit `178.01 ms` in the main pass), Zig held **`17.44–23.12 ms` P99**, and Go held **`29.66–41.78 ms` P99**.
 
 ---
 
@@ -288,24 +315,33 @@ Opt-in exclusions remove **4.1–5.2×** cold-boot scan spikes during initial bi
 All commands run from the repository root on Windows (never target a production drive):
 
 ```powershell
-# 1. Unified 3-language host benchmark (256 MiB W1/W2, W3 8T mixed, W4 2k small files, -post-sb-sync A/B, Option D live upgrade, 3x3 check -data)
+# 1. Unified 3-language host benchmark (default Defender policy; add -ExcludeBenchmarkDriveFromDefender in an elevated shell to temporarily exclude only the test drive & scratch dir with automatic cleanup)
 .\tests\benchmarks\Run-UnifiedBenchmark.ps1 `
   -Engines @(
-    "csharp=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-csharp-windows-amd64.exe",
-    "go=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-go-windows-amd64.exe",
-    "zig=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-zig-windows-amd64.exe"
+    "csharp=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-csharp-windows-amd64.exe",
+    "go=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-go-windows-amd64.exe",
+    "zig=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-zig-windows-amd64.exe"
   ) `
-  -JsonOut .\bench_v033.json
+  -JsonOut .\bench_v034.json
+
+# Optional (elevated PowerShell): opt-in temporary Defender exclusion for test drive + scratch dir (auto-removed in finally)
+.\tests\benchmarks\Run-UnifiedBenchmark.ps1 -ExcludeBenchmarkDriveFromDefender `
+  -Engines @(
+    "csharp=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-csharp-windows-amd64.exe",
+    "go=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-go-windows-amd64.exe",
+    "zig=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-zig-windows-amd64.exe"
+  ) `
+  -JsonOut .\bench_v034_excl.json
 
 # 2. Full 7-scenario contract suite (including same-engine & 3-engine cross-engine live-upgrade rings)
 .\tests\contract\Run-ContractSuite.ps1 `
   -RequireWinFsp `
   -Engines @(
-    "csharp=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-csharp-windows-amd64.exe",
-    "go=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-go-windows-amd64.exe",
-    "zig=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-zig-windows-amd64.exe"
+    "csharp=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-csharp-windows-amd64.exe",
+    "go=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-go-windows-amd64.exe",
+    "zig=C:\opt\btrfs-win\releases\v0.3.4\btrfs-win-zig-windows-amd64.exe"
   ) `
-  -JsonOut .\contract_v033.json
+  -JsonOut .\contract_v034.json
 
 # 3. 10-target Hyper-V cross-filesystem benchmark (btrfs-win vs NTFS / ReFS / ReFS Integrity / ReFS DevDrive)
 .\tests\bench_fs_compare.ps1
