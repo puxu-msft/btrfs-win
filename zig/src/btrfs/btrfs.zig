@@ -5,6 +5,7 @@ pub const cpu_features = @import("cpu_features.zig");
 pub const simd_bytes = @import("simd_bytes.zig");
 pub const zstd_encode = @import("zstd_encode.zig");
 pub const compress = @import("compress.zig");
+pub const worker_pool = @import("worker_pool.zig");
 pub const ondisk = @import("ondisk.zig");
 pub const extent_ondisk = @import("extent_ondisk.zig");
 pub const chunk = @import("chunk.zig");
@@ -78,6 +79,7 @@ test {
     _ = simd_bytes;
     _ = zstd_encode;
     _ = compress;
+    _ = worker_pool;
     _ = chunk;
     _ = cache;
     _ = staged_map;

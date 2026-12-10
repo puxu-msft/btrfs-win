@@ -147,7 +147,7 @@ pub const CondVar = if (builtin.os.tag == .windows) struct {
     pub fn broadcast(self: *CondVar) void {
         _ = self.seq.fetchAdd(1, .release);
         if (comptime builtin.os.tag == .linux) {
-            _ = std.os.linux.futex_3arg(&self.seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(u32));
+            _ = std.os.linux.futex_3arg(&self.seq.raw, .{ .cmd = .WAKE, .private = true }, std.math.maxInt(i32));
         }
     }
 };

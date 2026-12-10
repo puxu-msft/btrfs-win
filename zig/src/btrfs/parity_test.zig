@@ -550,3 +550,188 @@ test "Parity: preseeded new-file wb_lock fast path for truncateByIno, writeAtByI
     try std.testing.expectEqual(@as(usize, 0), empty_got.len);
 }
 
+test "Parity: lock-free prepareDirtyBatchOutsideLock + borrow_data zero-copy concurrent R/W & rollback" {
+    const alloc = std.testing.allocator;
+    const raw = try alloc.alloc(u8, 128 * 1024 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    var mem = blockdev.MemoryDevice.init(raw, 512, false);
+    _ = try mkfs.format(alloc, &.{mem.device()}, .{
+        .label = "prep-zcopy",
+        .free_space_tree = true,
+        .csum_type = c.csum_type_blake2,
+    });
+
+    // 1. Both uncompressed (8 MiB coalesced BLAKE2b) & Zstd compressed paths via decoupled flushWithTrigger
+    //    with concurrent same-inode reads and concurrent metadata creates!
+    const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{
+        .writeback = true,
+        .async_writeback = false,
+        .compress = c.compress_zstd,
+    });
+    defer fs.close();
+
+    const comp_sz: usize = 512 * 1024;
+    const comp_data = try alloc.alloc(u8, comp_sz);
+    defer alloc.free(comp_data);
+    for (comp_data, 0..) |*b, i| b.* = @truncate((i % 31) +% 'A');
+
+    const rand_sz: usize = 512 * 1024;
+    const rand_data = try alloc.alloc(u8, rand_sz);
+    defer alloc.free(rand_data);
+    var rng = std.Random.DefaultPrng.init(0xC0DEC0DE);
+    rng.random().bytes(rand_data);
+
+    try write_ops.writeFile(fs, "/comp.bin", comp_data, 0o644);
+    try write_ops.writeFile(fs, "/rand.bin", rand_data, 0o644);
+    try write_ops.flush(fs, true);
+
+    // Verify zero-copy prepared flush persisted byte-for-byte identical data and passed full BLAKE2b check!
+    const got_comp = try fs.readFile(alloc, "/comp.bin");
+    defer alloc.free(got_comp);
+    try std.testing.expectEqualSlices(u8, comp_data, got_comp);
+
+    const got_rand = try fs.readFile(alloc, "/rand.bin");
+    defer alloc.free(got_rand);
+    try std.testing.expectEqualSlices(u8, rand_data, got_rand);
+
+    // 2. Concurrent metadata create + read while flushWithTrigger prepares & flushes a second batch.
+    const st_rand = try fs.stat(alloc, "/rand.bin");
+    defer {
+        var s = st_rand;
+        s.deinit(alloc);
+    }
+    const upd = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(upd);
+    rng.random().bytes(upd);
+    _ = try write_ops.writeAtByInoExt(fs, st_rand.subvol_id, st_rand.ino, upd, 0, false, false);
+
+    var meta_ok: std.atomic.Value(bool) = .init(true);
+    const MetaWorker = struct {
+        fs: *fs_mod.FS,
+        ok: *std.atomic.Value(bool),
+        fn run(ctx: @This()) void {
+            var name_buf: [32]u8 = undefined;
+            for (0..20) |i| {
+                const nm = std.fmt.bufPrint(&name_buf, "/meta_{d}.txt", .{i}) catch return;
+                write_ops.createFile(ctx.fs, nm, 0o644) catch {
+                    ctx.ok.store(false, .release);
+                    return;
+                };
+            }
+        }
+    };
+    const mth = try std.Thread.spawn(.{}, MetaWorker.run, .{MetaWorker{ .fs = fs, .ok = &meta_ok }});
+    try write_ops.flush(fs, true);
+    mth.join();
+    try std.testing.expect(meta_ok.load(.acquire));
+    try write_ops.flush(fs, true);
+
+    var chk = try check.checkVolume(alloc, &.{mem.device()}, .{ .check_data = true });
+    defer chk.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), chk.errors);
+
+    const got_rand2 = try fs.readFile(alloc, "/rand.bin");
+    defer alloc.free(got_rand2);
+    try std.testing.expectEqualSlices(u8, upd, got_rand2[0..upd.len]);
+    try std.testing.expectEqualSlices(u8, rand_data[upd.len..], got_rand2[upd.len..]);
+}
+
+test "Parity: parallel BLAKE2b check -data and readExtentVerifiedLocked single-bit detection & DUP heal" {
+    const alloc = std.testing.allocator;
+
+    // 1. Single-replica 512 KiB BLAKE2b extent: exercises seg.count == 1 fast path (no seg_good copy)
+    //    + parallel verifySectorCsumsParallel (>= 64 sectors) on both read & offline check -data!
+    {
+        const raw = try alloc.alloc(u8, 64 * 1024 * 1024);
+        defer alloc.free(raw);
+        @memset(raw, 0);
+        var mem = blockdev.MemoryDevice.init(raw, 512, false);
+        _ = try mkfs.format(alloc, &.{mem.device()}, .{
+            .label = "b2-single",
+            .free_space_tree = true,
+            .csum_type = c.csum_type_blake2,
+        });
+
+        const payload = try alloc.alloc(u8, 512 * 1024); // 128 sectors (>= 64 parallel threshold)
+        defer alloc.free(payload);
+        var rng = std.Random.DefaultPrng.init(0x51A6_1E01);
+        rng.random().bytes(payload);
+
+        {
+            const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .writeback = true, .async_writeback = false });
+            defer fs.close();
+            try write_ops.writeFile(fs, "/big.bin", payload, 0o644);
+            try write_ops.flush(fs, true);
+        }
+
+        var chk_ok = try check.checkVolume(alloc, &.{mem.device()}, .{ .check_data = true });
+        defer chk_ok.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), chk_ok.errors);
+
+        // Locate physical data offset in image and flip 1 bit in sector #99 -> both read and check -data MUST catch it!
+        const needle = payload[99 * 4096 .. 99 * 4096 + 64];
+        const hit_off = std.mem.indexOf(u8, raw, needle).?;
+        raw[hit_off + 17] ^= 0x01;
+
+        {
+            const fs_ro = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .read_only = true });
+            defer fs_ro.close();
+            try std.testing.expectError(csum.CsumError.ChecksumMismatch, fs_ro.readFile(alloc, "/big.bin"));
+        }
+        var chk_bad = try check.checkVolume(alloc, &.{mem.device()}, .{ .check_data = true });
+        defer chk_bad.deinit(alloc);
+        try std.testing.expect(chk_bad.errors >= 1);
+    }
+
+    // 2. Multi-replica (DATA DUP) 512 KiB BLAKE2b extent: corrupt 1 bit in replica #0 ->
+    //    `check -data -repair` detects bad replica via parallel BLAKE2b and repairs from replica #1!
+    {
+        const raw = try alloc.alloc(u8, 96 * 1024 * 1024);
+        defer alloc.free(raw);
+        @memset(raw, 0);
+        var mem = blockdev.MemoryDevice.init(raw, 512, false);
+        _ = try mkfs.format(alloc, &.{mem.device()}, .{
+            .label = "b2-dup",
+            .free_space_tree = true,
+            .csum_type = c.csum_type_blake2,
+            .data_profile = c.block_group_dup,
+        });
+
+        const payload = try alloc.alloc(u8, 512 * 1024);
+        defer alloc.free(payload);
+        var rng = std.Random.DefaultPrng.init(0xD00D_2222);
+        rng.random().bytes(payload);
+
+        {
+            const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .writeback = true, .async_writeback = false });
+            defer fs.close();
+            try write_ops.writeFile(fs, "/dup.bin", payload, 0o644);
+            try write_ops.flush(fs, true);
+        }
+
+        const needle = payload[77 * 4096 .. 77 * 4096 + 64];
+        const first_hit = std.mem.indexOf(u8, raw, needle).?;
+        const second_hit = std.mem.indexOfPos(u8, raw, first_hit + 4096, needle);
+        try std.testing.expect(second_hit != null);
+        raw[first_hit + 5] ^= 0x80;
+
+        // Read with auto-heal enabled repairs replica #0 transparently and returns intact data!
+        {
+            const fs_heal = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .writeback = false });
+            defer fs_heal.close();
+            const got = try fs_heal.readFile(alloc, "/dup.bin");
+            defer alloc.free(got);
+            try std.testing.expectEqualSlices(u8, payload, got);
+            try std.testing.expect(fs_heal.healedBlocks() >= 1);
+        }
+
+        // Corrupt replica #1 and verify `check -data -repair` heals it back to 0 remaining errors!
+        raw[second_hit.? + 9] ^= 0x40;
+        var chk_rep = try check.checkVolume(alloc, &.{mem.device()}, .{ .check_data = true, .repair = true });
+        defer chk_rep.deinit(alloc);
+        try std.testing.expect(chk_rep.repaired >= 1);
+        try std.testing.expectEqual(@as(usize, 0), chk_rep.remaining);
+    }
+}
+

@@ -2,10 +2,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("constants.zig");
 const cpu_features = @import("cpu_features.zig");
+const worker_pool = @import("worker_pool.zig");
 pub const hash_backend = @import("backend_options").hash_backend;
 
 extern fn XXH64([*]const u8, usize, u64) u64;
 extern fn btrfs_sha256_pages_avx2(*const [8][4096]u8, *[8][32]u8) void;
+extern fn btrfs_blake2b_pages_avx2(*const [4][4096]u8, *[4][32]u8) void;
 
 const HashBackend = switch (hash_backend) {
     .builtin => std.hash.XxHash64,
@@ -35,6 +37,117 @@ pub fn sha256Pages(pages: []const [4096]u8, output: [][32]u8) void {
 
 pub fn sha256PagesScalar(pages: []const [4096]u8, output: [][32]u8) void {
     for (pages, output) |*page, *digest| std.crypto.hash.sha2.Sha256.hash(page, digest, .{});
+}
+
+const blake2b_iv = [8]u64{
+    0x6a09e667f3bcc908,
+    0xbb67ae8584caa73b,
+    0x3c6ef372fe94f82b,
+    0xa54ff53a5f1d36f1,
+    0x510e527fade682d1,
+    0x9b05688c2b3e6c1f,
+    0x1f83d9abfb41bd6b,
+    0x5be0cd19137e2179,
+};
+
+const blake2b_sigma = [12][16]u8{
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+    .{ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+    .{ 11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4 },
+    .{ 7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8 },
+    .{ 9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13 },
+    .{ 2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9 },
+    .{ 12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11 },
+    .{ 13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10 },
+    .{ 6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5 },
+    .{ 10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0 },
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+    .{ 14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3 },
+};
+
+/// 2-lane portable SIMD BLAKE2b-256 (native 128-bit NEON on aarch64, SSE2 fallback on x86_64).
+fn blake2bPagesSimd2(pages: *const [2][4096]u8, output: *[2][32]u8) void {
+    const V2 = @Vector(2, u64);
+    const W2 = @Vector(2, u6);
+    const Ops = struct {
+        inline fn rotr(v: V2, comptime bits: u6) V2 {
+            return (v >> @as(W2, @splat(bits))) | (v << @as(W2, @splat(0 -% bits)));
+        }
+        inline fn gMix(v: *[16]V2, comptime a: usize, comptime b: usize, comptime cc: usize, comptime d: usize, x: V2, y: V2) void {
+            v[a] = v[a] +% v[b] +% x;
+            v[d] = rotr(v[d] ^ v[a], 32);
+            v[cc] = v[cc] +% v[d];
+            v[b] = rotr(v[b] ^ v[cc], 24);
+            v[a] = v[a] +% v[b] +% y;
+            v[d] = rotr(v[d] ^ v[a], 16);
+            v[cc] = v[cc] +% v[d];
+            v[b] = rotr(v[b] ^ v[cc], 63);
+        }
+    };
+
+    var h: [8]V2 = undefined;
+    h[0] = @splat(blake2b_iv[0] ^ 0x01010020);
+    inline for (1..8) |i| h[i] = @splat(blake2b_iv[i]);
+
+    var m: [16]V2 = undefined;
+    for (0..32) |blk_idx| {
+        const base = blk_idx * 128;
+        inline for (0..16) |w| {
+            const off = base + w * 8;
+            m[w] = .{
+                std.mem.readInt(u64, pages[0][off..][0..8], .little),
+                std.mem.readInt(u64, pages[1][off..][0..8], .little),
+            };
+        }
+        var v: [16]V2 = undefined;
+        inline for (0..8) |i| v[i] = h[i];
+        inline for (0..8) |i| v[8 + i] = @splat(blake2b_iv[i]);
+        v[12] ^= @as(V2, @splat(@as(u64, blk_idx + 1) * 128));
+        if (blk_idx == 31) v[14] = ~v[14];
+
+        inline for (0..12) |r| {
+            const s = blake2b_sigma[r];
+            Ops.gMix(&v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            Ops.gMix(&v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            Ops.gMix(&v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            Ops.gMix(&v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+
+            Ops.gMix(&v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            Ops.gMix(&v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            Ops.gMix(&v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            Ops.gMix(&v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+
+        inline for (0..8) |i| h[i] ^= v[i] ^ v[i + 8];
+    }
+
+    inline for (0..2) |lane| {
+        const digest = &output[lane];
+        inline for (0..4) |w| {
+            std.mem.writeInt(u64, digest[w * 8 ..][0..8], h[w][lane], .little);
+        }
+    }
+}
+
+/// Multi-sector SIMD BLAKE2b-256: 4-lane AVX2 on x86_64, 2-lane NEON/SSE2 on aarch64 & non-AVX2, scalar tail.
+pub fn blake2bPages(pages: []const [4096]u8, output: [][32]u8) void {
+    std.debug.assert(pages.len == output.len);
+    var i: usize = 0;
+    if (comptime builtin.cpu.arch == .x86_64) {
+        if (pages.len >= 4 and cpu_features.get().avx2) {
+            while (i + 4 <= pages.len) : (i += 4) {
+                btrfs_blake2b_pages_avx2(pages[i..][0..4], output[i..][0..4]);
+            }
+        }
+    }
+    while (i + 2 <= pages.len) : (i += 2) {
+        blake2bPagesSimd2(pages[i..][0..2], output[i..][0..2]);
+    }
+    blake2bPagesScalar(pages[i..], output[i..]);
+}
+
+pub fn blake2bPagesScalar(pages: []const [4096]u8, output: [][32]u8) void {
+    for (pages, output) |*page, *digest| std.crypto.hash.blake2.Blake2b256.hash(page, digest, .{});
 }
 
 const SwCrc32c = std.hash.crc.@"CRC-32/ISCSI";
@@ -421,73 +534,155 @@ pub fn computeSectorCsums(csum_type: u16, aligned_data: []const u8, sector_size:
             }
         },
         c.csum_type_blake2 => {
-            for (0..num_sectors) |i| {
-                std.crypto.hash.blake2.Blake2b256.hash(aligned_data[i * sector_size .. (i + 1) * sector_size], out[i * 32 ..][0..32], .{});
+            if (sector_size == 4096) {
+                const pages: [*]const [4096]u8 = @ptrCast(aligned_data.ptr);
+                const hashes: [*][32]u8 = @ptrCast(out.ptr);
+                blake2bPages(pages[0..num_sectors], hashes[0..num_sectors]);
+            } else {
+                for (0..num_sectors) |i| {
+                    std.crypto.hash.blake2.Blake2b256.hash(aligned_data[i * sector_size .. (i + 1) * sector_size], out[i * 32 ..][0..32], .{});
+                }
             }
         },
         else => return CsumError.UnsupportedCsumType,
     }
 }
 
-/// Multi-core parallel sector checksum computation (zero heap allocation, stack thread pool up to 8 cores).
-/// Scales BLAKE2b / SHA256 / CRC32C / XXHash64 across CPU cores for large coalesced data extents.
+/// Multi-core parallel sector checksum computation backed by the resident worker pool (zero thread spawn overhead).
 pub fn computeSectorCsumsParallel(csum_type: u16, aligned_data: []const u8, sector_size: usize, out: []u8) CsumError!void {
     const csum_sz = try csumSize(csum_type);
     const num_sectors = aligned_data.len / sector_size;
     if (num_sectors == 0) return;
 
     const min_parallel_bytes: usize = switch (csum_type) {
-        c.csum_type_blake2, c.csum_type_sha256 => 256 * 1024,
-        else => 32 * 1024 * 1024,
+        c.csum_type_blake2, c.csum_type_sha256 => 128 * 1024,
+        else => 8 * 1024 * 1024,
     };
-    const cpu_cnt = std.Thread.getCpuCount() catch 1;
-    if (cpu_cnt <= 1 or aligned_data.len < min_parallel_bytes or num_sectors < 32) {
+    if (aligned_data.len < min_parallel_bytes or num_sectors < 32) {
         return computeSectorCsums(csum_type, aligned_data, sector_size, out);
     }
-
-    const max_workers: usize = @min(@min(cpu_cnt, @as(usize, 8)), (num_sectors + 15) / 16);
-    if (max_workers <= 1) return computeSectorCsums(csum_type, aligned_data, sector_size, out);
 
     const WorkerCtx = struct {
         csum_type: u16,
         data: []const u8,
         out: []u8,
         sector_size: usize,
-        fn run(ctx: @This()) void {
-            computeSectorCsums(ctx.csum_type, ctx.data, ctx.sector_size, ctx.out) catch {};
+        csum_sz: usize,
+        fn run(ctx: @This(), _: usize, s_start: usize, s_end: usize) void {
+            computeSectorCsums(
+                ctx.csum_type,
+                ctx.data[s_start * ctx.sector_size .. s_end * ctx.sector_size],
+                ctx.sector_size,
+                ctx.out[s_start * ctx.csum_sz .. s_end * ctx.csum_sz],
+            ) catch {};
         }
     };
+    const min_per_worker: usize = if (csum_type == c.csum_type_blake2 or csum_type == c.csum_type_sha256) 16 else 256;
+    worker_pool.parallelFor(num_sectors, min_per_worker, WorkerCtx{
+        .csum_type = csum_type,
+        .data = aligned_data,
+        .out = out,
+        .sector_size = sector_size,
+        .csum_sz = csum_sz,
+    }, WorkerCtx.run);
+}
 
-    var threads: [8]?std.Thread = @splat(null);
-    const sectors_per_worker = (num_sectors + max_workers - 1) / max_workers;
-    var spawned: usize = 0;
+/// Zero-allocation single-thread vectorized sector checksum verification.
+pub fn verifySectorCsums(csum_type: u16, aligned_data: []const u8, sector_size: usize, expected: []const u8) CsumError!void {
+    const csum_sz = try csumSize(csum_type);
+    if (sector_size == 0 or (aligned_data.len % sector_size) != 0) return CsumError.ChecksumMismatch;
+    const num_sectors = aligned_data.len / sector_size;
+    if (expected.len < num_sectors * csum_sz) return CsumError.ChecksumMismatch;
+    if (num_sectors == 0) return;
 
-    // Run workers 1..max_workers-1 on threads and chunk 0 on the calling thread.
-    var w_idx: usize = 1;
-    while (w_idx < max_workers) : (w_idx += 1) {
-        const s_start = w_idx * sectors_per_worker;
-        if (s_start >= num_sectors) break;
-        const s_end = @min(num_sectors, s_start + sectors_per_worker);
-        const wctx: WorkerCtx = .{
-            .csum_type = csum_type,
-            .data = aligned_data[s_start * sector_size .. s_end * sector_size],
-            .out = out[s_start * csum_sz .. s_end * csum_sz],
-            .sector_size = sector_size,
-        };
-        if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, WorkerCtx.run, .{wctx})) |t| {
-            threads[spawned] = t;
-            spawned += 1;
-        } else |_| {
-            try computeSectorCsums(csum_type, wctx.data, sector_size, wctx.out);
+    if (sector_size == 4096) {
+        if (csum_type == c.csum_type_blake2) {
+            const pages: [*]const [4096]u8 = @ptrCast(aligned_data.ptr);
+            var hashes: [16][32]u8 = undefined;
+            var i: usize = 0;
+            while (i < num_sectors) {
+                const batch: usize = @min(num_sectors - i, 16);
+                blake2bPages(pages[i..][0..batch], hashes[0..batch]);
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(hashes[0..batch]), expected[i * 32 ..][0 .. batch * 32])) {
+                    return CsumError.ChecksumMismatch;
+                }
+                i += batch;
+            }
+            return;
+        }
+        if (csum_type == c.csum_type_sha256) {
+            const pages: [*]const [4096]u8 = @ptrCast(aligned_data.ptr);
+            var hashes: [16][32]u8 = undefined;
+            var i: usize = 0;
+            while (i < num_sectors) {
+                const batch: usize = @min(num_sectors - i, 16);
+                sha256Pages(pages[i..][0..batch], hashes[0..batch]);
+                if (!std.mem.eql(u8, std.mem.sliceAsBytes(hashes[0..batch]), expected[i * 32 ..][0 .. batch * 32])) {
+                    return CsumError.ChecksumMismatch;
+                }
+                i += batch;
+            }
+            return;
         }
     }
 
-    const s0_end = @min(num_sectors, sectors_per_worker);
-    try computeSectorCsums(csum_type, aligned_data[0 .. s0_end * sector_size], sector_size, out[0 .. s0_end * csum_sz]);
-
-    for (threads[0..spawned]) |t_opt| {
-        if (t_opt) |t| t.join();
+    for (0..num_sectors) |i| {
+        try verifyCsum(
+            csum_type,
+            aligned_data[i * sector_size .. (i + 1) * sector_size],
+            expected[i * csum_sz .. (i + 1) * csum_sz],
+        );
     }
+}
+
+/// Multi-core parallel sector checksum verification (zero heap allocation, early-aborts on first mismatch).
+pub fn verifySectorCsumsParallel(csum_type: u16, aligned_data: []const u8, sector_size: usize, expected: []const u8) CsumError!void {
+    const csum_sz = try csumSize(csum_type);
+    if (sector_size == 0 or (aligned_data.len % sector_size) != 0) return CsumError.ChecksumMismatch;
+    const num_sectors = aligned_data.len / sector_size;
+    if (expected.len < num_sectors * csum_sz) return CsumError.ChecksumMismatch;
+    if (num_sectors == 0) return;
+
+    const min_parallel_sectors: usize = switch (csum_type) {
+        c.csum_type_blake2, c.csum_type_sha256 => 64,
+        else => 512,
+    };
+    if (num_sectors < min_parallel_sectors) {
+        return verifySectorCsums(csum_type, aligned_data, sector_size, expected);
+    }
+
+    var mismatch: std.atomic.Value(bool) = .init(false);
+    const ValWorker = struct {
+        csum_type: u16,
+        data: []const u8,
+        expected: []const u8,
+        sector_size: usize,
+        csum_sz: usize,
+        mismatch: *std.atomic.Value(bool),
+
+        fn run(ctx: @This(), _: usize, s_start: usize, s_end: usize) void {
+            if (ctx.mismatch.load(.acquire)) return;
+            verifySectorCsums(
+                ctx.csum_type,
+                ctx.data[s_start * ctx.sector_size .. s_end * ctx.sector_size],
+                ctx.sector_size,
+                ctx.expected[s_start * ctx.csum_sz .. s_end * ctx.csum_sz],
+            ) catch {
+                ctx.mismatch.store(true, .release);
+            };
+        }
+    };
+    const min_per_worker: usize = if (csum_type == c.csum_type_blake2 or csum_type == c.csum_type_sha256) 16 else 128;
+    worker_pool.parallelFor(num_sectors, min_per_worker, ValWorker{
+        .csum_type = csum_type,
+        .data = aligned_data,
+        .expected = expected,
+        .sector_size = sector_size,
+        .csum_sz = csum_sz,
+        .mismatch = &mismatch,
+    }, ValWorker.run);
+
+    if (mismatch.load(.acquire)) return CsumError.ChecksumMismatch;
 }
 
 test "csum algorithms, hardware SSE4.2 vs software parity, and nameHash" {
@@ -542,4 +737,52 @@ test "4 KiB SHA-256 batch matches independent hashes, including the partial batc
         std.crypto.hash.sha2.Sha256.hash(page, &want, .{});
         try std.testing.expectEqual(want, digest);
     }
+}
+
+test "4 KiB BLAKE2b-256 SIMD batch (AVX2 4-lane + portable 2-lane) & parallel verification" {
+    const alloc = std.testing.allocator;
+    const num_pages: usize = 79;
+    const raw = try alloc.alloc(u8, num_pages * 4096);
+    defer alloc.free(raw);
+    const pages: [*][4096]u8 = @ptrCast(raw.ptr);
+    @memset(&pages[0], 0x00);
+    @memset(&pages[1], 0xFF);
+    for (2..num_pages) |i| {
+        var rng = std.Random.DefaultPrng.init(0xB2B2_0000 + i);
+        rng.random().bytes(&pages[i]);
+    }
+
+    // 1. Exact byte-for-byte parity across every prefix length 1..19 (covers 4-lane AVX2, 2-lane SIMD, and scalar tail).
+    var got_prefix: [19][32]u8 = undefined;
+    var exp_prefix: [19][32]u8 = undefined;
+    for (0..19) |i| std.crypto.hash.blake2.Blake2b256.hash(&pages[i], &exp_prefix[i], .{});
+    for (1..20) |cnt| {
+        @memset(std.mem.sliceAsBytes(got_prefix[0..cnt]), 0xCC);
+        blake2bPages(pages[0..cnt], got_prefix[0..cnt]);
+        for (0..cnt) |k| {
+            try std.testing.expectEqualSlices(u8, &exp_prefix[k], &got_prefix[k]);
+        }
+    }
+
+    // 2. Parallel compute + parallel verify across 79 sectors + single-bit corruption detection.
+    const csums = try alloc.alloc(u8, num_pages * 32);
+    defer alloc.free(csums);
+    try computeSectorCsumsParallel(c.csum_type_blake2, raw, 4096, csums);
+    for (0..num_pages) |i| {
+        var expected: [32]u8 = undefined;
+        std.crypto.hash.blake2.Blake2b256.hash(&pages[i], &expected, .{});
+        try std.testing.expectEqualSlices(u8, &expected, csums[i * 32 ..][0..32]);
+    }
+    try verifySectorCsumsParallel(c.csum_type_blake2, raw, 4096, csums);
+
+    raw[raw.len - 17] ^= 0x01;
+    try std.testing.expectError(CsumError.ChecksumMismatch, verifySectorCsumsParallel(c.csum_type_blake2, raw, 4096, csums));
+    raw[raw.len - 17] ^= 0x01;
+    try verifySectorCsumsParallel(c.csum_type_blake2, raw, 4096, csums);
+
+    // 3. Reject non-sector-multiple tails, zero sector size, and truncated expected checksum slices!
+    try std.testing.expectError(CsumError.ChecksumMismatch, verifySectorCsumsParallel(c.csum_type_blake2, raw[0 .. 64 * 4096 + 1], 4096, csums));
+    try std.testing.expectError(CsumError.ChecksumMismatch, verifySectorCsumsParallel(c.csum_type_blake2, raw[0..1], 4096, csums));
+    try std.testing.expectError(CsumError.ChecksumMismatch, verifySectorCsumsParallel(c.csum_type_blake2, raw, 0, csums));
+    try std.testing.expectError(CsumError.ChecksumMismatch, verifySectorCsumsParallel(c.csum_type_blake2, raw, 4096, csums[0 .. csums.len - 1]));
 }

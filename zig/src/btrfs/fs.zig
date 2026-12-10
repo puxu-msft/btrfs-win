@@ -519,6 +519,9 @@ pub const FS = struct {
     in_flight_nodes: staged_map_mod.StagedNodeMap = staged_map_mod.StagedNodeMap.empty(),
     has_in_flight_nodes_atomic: std.atomic.Value(bool) = .init(false),
     in_flight_commit_active: std.atomic.Value(bool) = .init(false),
+    // True while `flushWithTrigger` owns `commit_lock` and has swapped `dirty_files -> flushing_files`
+    // (including lock-free Phase-1 compression/csum precomputation before acquiring `fs.lock`).
+    wb_flush_in_progress: std.atomic.Value(bool) = .init(false),
 
     // O(1) case-insensitive directory name cache (eliminates O(N^2) dir scans on create/lookup).
     dir_case_lock: blockdev.RwLock = .{},
@@ -2950,19 +2953,16 @@ pub const FS = struct {
             expected: []const u8,
 
             fn validate(ctx: @This(), rel_off: usize, candidate: []const u8) anyerror!void {
-                var off: usize = 0;
-                if (ctx.csum_type == c.csum_type_sha256 and ctx.sector_size == 4096 and
-                    rel_off % 4096 == 0 and candidate.len >= 8 * 4096 and @import("cpu_features.zig").get().avx2)
-                {
-                    const pages: [*]const [4096]u8 = @ptrCast(candidate.ptr);
-                    var hashes: [8][32]u8 = undefined;
-                    while (candidate.len - off >= 8 * 4096) : (off += 8 * 4096) {
-                        const start = (rel_off + off) / 4096 * 32;
-                        csum.sha256Pages(pages[off / 4096 ..][0..8], &hashes);
-                        if (!std.mem.eql(u8, std.mem.asBytes(&hashes), ctx.expected[start..][0 .. 8 * 32]))
-                            return csum.CsumError.ChecksumMismatch;
-                    }
+                if (rel_off % ctx.sector_size == 0 and candidate.len % ctx.sector_size == 0) {
+                    const start_sec = rel_off / ctx.sector_size;
+                    return csum.verifySectorCsumsParallel(
+                        ctx.csum_type,
+                        candidate,
+                        ctx.sector_size,
+                        ctx.expected[start_sec * ctx.csum_sz ..],
+                    );
                 }
+                var off: usize = 0;
                 while (off < candidate.len) : (off += ctx.sector_size) {
                     const sec_idx = (rel_off + off) / ctx.sector_size;
                     const exp = ctx.expected[sec_idx * ctx.csum_sz .. (sec_idx + 1) * ctx.csum_sz];

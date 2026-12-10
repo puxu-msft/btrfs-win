@@ -46,6 +46,15 @@ pub fn build(b: *std.Build) void {
             }),
             .use_llvm = true,
         }));
+        lib_mod.addObject(b.addObject(.{
+            .name = "btrfs-blake2b-avx2",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/btrfs/blake2b_avx2.zig"),
+                .target = isaTarget(b, target, &.{.avx2}),
+                .optimize = optimize,
+            }),
+            .use_llvm = true,
+        }));
     }
 
     const exe = b.addExecutable(.{

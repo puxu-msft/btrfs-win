@@ -15,6 +15,7 @@ const CowTree = cow_mod.CowTree;
 const quota = @import("quota.zig");
 const metrics = @import("metrics.zig");
 const staged_map_mod = @import("staged_map.zig");
+const worker_pool = @import("worker_pool.zig");
 
 pub const DelayedRefKind = enum(u8) {
     tree_alloc,
@@ -576,10 +577,20 @@ pub const Tx = struct {
     /// Allocates a new DATA extent (writes data directly or defers to `pending_data_io` for coalesced lock-free
     /// Phase-3 writes, queues CSUM_TREE and RAID_STRIPE_TREE) WITHOUT adding an EXTENT_DATA_REF.
     pub fn allocDataExtentNoRef(self: *Tx, data: []const u8, with_csum: bool) !u64 {
-        return self.allocDataExtentNoRefExt(data, with_csum, false);
+        return self.allocDataExtentNoRefPrepared(data, null, with_csum, false);
     }
 
     pub fn allocDataExtentNoRefExt(self: *Tx, data: []const u8, with_csum: bool, borrow_data: bool) !u64 {
+        return self.allocDataExtentNoRefPrepared(data, null, with_csum, borrow_data);
+    }
+
+    pub fn allocDataExtentNoRefPrepared(
+        self: *Tx,
+        data: []const u8,
+        precomputed_csums: ?[]const u8,
+        with_csum: bool,
+        borrow_data: bool,
+    ) !u64 {
         const sector_size: u64 = self.fs.sb.sectorsize;
         const length = alloc_mod.alignUp(data.len, sector_size);
         const addr = try self.allocDataRange(length);
@@ -598,15 +609,21 @@ pub const Tx = struct {
         };
 
         if (with_csum) {
-            const ct0 = metrics.monotonicNs();
             const csum_sz = try csum.csumSize(self.fs.sb.csum_type);
             const num_sectors: usize = @intCast(length / sector_size);
-            const csums = try self.allocator.alloc(u8, num_sectors * csum_sz);
-            try csum.computeSectorCsumsParallel(self.fs.sb.csum_type, write_slice, @intCast(sector_size), csums);
-            const cdt = metrics.elapsedNs(ct0);
-            _ = self.fs.metrics.csum_ns.fetchAdd(cdt, .monotonic);
-            _ = self.fs.metrics.csum_bytes.fetchAdd(write_slice.len, .monotonic);
-            try self.csum_writes.append(self.allocator, .{ .logical = addr, .csums = csums });
+            const need_csum_bytes = num_sectors * csum_sz;
+            if (precomputed_csums != null and data.len == length and precomputed_csums.?.len == need_csum_bytes) {
+                const csums = try self.allocator.dupe(u8, precomputed_csums.?);
+                try self.csum_writes.append(self.allocator, .{ .logical = addr, .csums = csums });
+            } else {
+                const ct0 = metrics.monotonicNs();
+                const csums = try self.allocator.alloc(u8, need_csum_bytes);
+                try csum.computeSectorCsumsParallel(self.fs.sb.csum_type, write_slice, @intCast(sector_size), csums);
+                const cdt = metrics.elapsedNs(ct0);
+                _ = self.fs.metrics.csum_ns.fetchAdd(cdt, .monotonic);
+                _ = self.fs.metrics.csum_bytes.fetchAdd(write_slice.len, .monotonic);
+                try self.csum_writes.append(self.allocator, .{ .logical = addr, .csums = csums });
+            }
         }
 
         if (self.defer_data_io) {
@@ -624,14 +641,27 @@ pub const Tx = struct {
     }
 
     pub fn allocDataExtent(self: *Tx, data: []const u8, owner: u64, ino: u64, orig_offset: u64, with_csum: bool) !u64 {
-        return self.allocDataExtentExt(data, owner, ino, orig_offset, with_csum, false);
+        return self.allocDataExtentPrepared(data, null, owner, ino, orig_offset, with_csum, false);
     }
 
     pub fn allocDataExtentExt(self: *Tx, data: []const u8, owner: u64, ino: u64, orig_offset: u64, with_csum: bool, borrow_data: bool) !u64 {
+        return self.allocDataExtentPrepared(data, null, owner, ino, orig_offset, with_csum, borrow_data);
+    }
+
+    pub fn allocDataExtentPrepared(
+        self: *Tx,
+        data: []const u8,
+        precomputed_csums: ?[]const u8,
+        owner: u64,
+        ino: u64,
+        orig_offset: u64,
+        with_csum: bool,
+        borrow_data: bool,
+    ) !u64 {
         const sector_size: u64 = self.fs.sb.sectorsize;
         const length = alloc_mod.alignUp(data.len, sector_size);
         try quota.checkQuotaLimitLocked(self.fs, self, owner, length);
-        const addr = try self.allocDataExtentNoRefExt(data, with_csum, borrow_data);
+        const addr = try self.allocDataExtentNoRefPrepared(data, precomputed_csums, with_csum, borrow_data);
         if (self.fs.simple_quota_enabled and quota.isSubvolOwner(owner)) {
             const gop = try self.pending_quota_alloc.getOrPut(self.allocator, owner);
             if (!gop.found_existing) gop.value_ptr.* = 0;
@@ -688,6 +718,11 @@ pub const Tx = struct {
     pub fn queueRawDataWrite(self: *Tx, logical: u64, data: []const u8) !void {
         const dup = try self.allocator.dupe(u8, data);
         try self.pending_data_io.append(self.allocator, .{ .logical = logical, .data = dup });
+    }
+
+    /// Queues a zero-copy borrowed data slice whose backing storage is guaranteed to outlive Phase-3 `flushPendingDataIO()`.
+    pub fn queueBorrowedDataWrite(self: *Tx, logical: u64, data: []const u8) !void {
+        try self.pending_data_io.append(self.allocator, .{ .logical = logical, .data = data });
     }
 
     pub fn queueRawCsumWrite(self: *Tx, logical: u64, csums: []const u8) !void {
@@ -2160,13 +2195,7 @@ pub const Tx = struct {
                 }
             }
 
-            const cpu_cnt = std.Thread.getCpuCount() catch 1;
-            const max_workers: usize = if (dirty_count >= 8 and cpu_cnt > 1)
-                @min(@min(cpu_cnt, @as(usize, 8)), (dirty_count + 3) / 4)
-            else
-                1;
-
-            if (max_workers <= 1) {
+            if (dirty_count < 8) {
                 for (sorted, 0..) |sd, i| {
                     blks[i] = try btree.marshalToBlockNode(self.fs.allocator, sd.node, node_size, csum_type);
                 }
@@ -2177,12 +2206,10 @@ pub const Tx = struct {
                     blks: []?*btree.BlockNode,
                     node_size: usize,
                     csum_type: u16,
-                    start: usize,
-                    end: usize,
                     err_flag: *std.atomic.Value(bool),
 
-                    fn run(ctx: @This()) void {
-                        for (ctx.start..ctx.end) |i| {
+                    fn run(ctx: @This(), _: usize, start: usize, end: usize) void {
+                        for (start..end) |i| {
                             ctx.blks[i] = btree.marshalToBlockNode(ctx.alloc, ctx.sorted[i].node, ctx.node_size, ctx.csum_type) catch {
                                 ctx.err_flag.store(true, .release);
                                 return;
@@ -2191,46 +2218,14 @@ pub const Tx = struct {
                     }
                 };
                 var err_flag: std.atomic.Value(bool) = .init(false);
-                var threads: [8]?std.Thread = @splat(null);
-                var spawned: usize = 0;
-                const chunk_n = (dirty_count + max_workers - 1) / max_workers;
-
-                var w_i: usize = 1;
-                while (w_i < max_workers) : (w_i += 1) {
-                    const s_idx = w_i * chunk_n;
-                    if (s_idx >= dirty_count) break;
-                    const e_idx = @min(dirty_count, s_idx + chunk_n);
-                    const mctx: MarshalCtx = .{
-                        .alloc = self.fs.allocator,
-                        .sorted = sorted,
-                        .blks = blks,
-                        .node_size = node_size,
-                        .csum_type = csum_type,
-                        .start = s_idx,
-                        .end = e_idx,
-                        .err_flag = &err_flag,
-                    };
-                    if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, MarshalCtx.run, .{mctx})) |t| {
-                        threads[spawned] = t;
-                        spawned += 1;
-                    } else |_| {
-                        MarshalCtx.run(mctx);
-                    }
-                }
-                const e0 = @min(dirty_count, chunk_n);
-                MarshalCtx.run(.{
+                worker_pool.parallelFor(dirty_count, 4, MarshalCtx{
                     .alloc = self.fs.allocator,
                     .sorted = sorted,
                     .blks = blks,
                     .node_size = node_size,
                     .csum_type = csum_type,
-                    .start = 0,
-                    .end = e0,
                     .err_flag = &err_flag,
-                });
-                for (threads[0..spawned]) |t_opt| {
-                    if (t_opt) |t| t.join();
-                }
+                }, MarshalCtx.run);
                 if (err_flag.load(.acquire)) return error.OutOfMemory;
             }
 

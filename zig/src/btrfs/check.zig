@@ -168,6 +168,16 @@ fn validateDataSegmentCsums(
     expected_csums: []const u8,
     rel_off: usize,
 ) bool {
+    if (rel_off % sector_size == 0 and raw.len % sector_size == 0) {
+        const start_sec = rel_off / sector_size;
+        csum.verifySectorCsumsParallel(
+            csum_type,
+            raw,
+            sector_size,
+            expected_csums[start_sec * csum_sz ..],
+        ) catch return false;
+        return true;
+    }
     var off: usize = 0;
     while (off < raw.len) : (off += sector_size) {
         const sec_idx = (rel_off + off) / sector_size;
@@ -1978,6 +1988,13 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
     // Dimension 6: CSUM_TREE coverage & optional `-data` full-sector replica check/heal
     // =========================================================================
     var data_repaired_any = false;
+    var seg_raw_buf: std.ArrayList(u8) = .empty;
+    defer seg_raw_buf.deinit(allocator);
+    var seg_good_buf: std.ArrayList(u8) = .empty;
+    defer seg_good_buf.deinit(allocator);
+    var expected_csums_buf: std.ArrayList(u8) = .empty;
+    defer expected_csums_buf.deinit(allocator);
+
     for (ext_list.items) |er| {
         if ((er.flags & c.extent_flag_data) == 0) continue;
         const dr_ptr = actual_data_refs.getPtr(.{ .bytenr = er.bytenr, .length = er.length });
@@ -2001,8 +2018,8 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
             const span_len = span.end - span.start;
             if (span_len == 0) continue;
             const num_sectors: usize = @intCast((span_len + sector_size - 1) / sector_size);
-            const expected_csums = try allocator.alloc(u8, num_sectors * csum_sz);
-            defer allocator.free(expected_csums);
+            try expected_csums_buf.resize(allocator, num_sectors * csum_sz);
+            const expected_csums = expected_csums_buf.items;
 
             var has_full_csum = false;
             var csum_lookup_err = false;
@@ -2049,10 +2066,28 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 const seg_len: usize = @intCast(seg.length);
                 if (seg_len == 0) break;
 
-                const seg_raw = try allocator.alloc(u8, seg_len);
-                defer allocator.free(seg_raw);
-                const seg_good = try allocator.alloc(u8, seg_len);
-                defer allocator.free(seg_good);
+                try seg_raw_buf.resize(allocator, seg_len);
+                const seg_raw = seg_raw_buf.items;
+
+                // Single-replica fast path: skip seg_good allocation and full-segment @memcpy entirely!
+                if (seg.count == 1) {
+                    const copy = seg.slice()[0];
+                    const dev = pool.get(copy.devid);
+                    const ok_read = if (dev) |d| (if (d.readAt(seg_raw, copy.offset)) |_| true else |_| false) else false;
+                    const ok_csum = ok_read and (!has_full_csum or validateDataSegmentCsums(seg_raw, csum_type, sector_size, csum_sz, expected_csums, pos));
+                    if (!ok_csum) {
+                        try report.record(allocator, 6, false, "DATA extent 0x{x} (+0x{x}, len={d}) checksum/read failure across 1 replica(s)", .{
+                            span.start,
+                            pos,
+                            seg_len,
+                        });
+                    }
+                    pos += seg_len;
+                    continue;
+                }
+
+                try seg_good_buf.resize(allocator, seg_len);
+                const seg_good = seg_good_buf.items;
 
                 var bad_mask: u8 = 0;
                 var has_good = false;

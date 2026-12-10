@@ -15,6 +15,7 @@ const wb = @import("writeback.zig");
 const staged_map_mod = @import("staged_map.zig");
 const quota = @import("quota.zig");
 const metrics = @import("metrics.zig");
+const worker_pool = @import("worker_pool.zig");
 
 const default_file_mode: u32 = c.mode_reg | 0o644;
 const default_dir_mode: u32 = c.mode_dir | 0o755;
@@ -27,10 +28,79 @@ inline fn maxDirtyFilesLimit(fs: *const FS) usize {
 pub const WriteOpts = struct {
     compress: ?u8 = null, // null => use fs.default_compress
     nocow: bool = false,
+    /// True ONLY when `data` lives in `flushing_files` and is guaranteed to outlive Phase-3 `flushPendingDataIO()`.
+    borrow_aligned_data: bool = false,
+    /// Optional lock-free precomputed compression/checksum batch for this exact sector-aligned run.
+    prepared_run: ?*const PreparedRun = null,
+};
+
+const PreparedChunk = struct {
+    buf_off: usize = 0,
+    file_off: u64 = 0,
+    uncomp_len: usize = 0,
+    is_zero: bool = false,
+    heuristic_skipped: bool = false,
+    compress_failed: bool = false,
+    is_compressed: bool = false,
+    comp_buf: ?[]u8 = null,
+    comp_disk_len: usize = 0,
+    csums: ?[]u8 = null,
+    logical_addr: u64 = 0,
+    incomp_seg_idx: ?usize = null,
+};
+
+const PreparedUncompSeg = struct {
+    buf_off: usize,
+    file_off: u64,
+    len: usize,
+    is_zero: bool,
+    csums: ?[]u8 = null,
+};
+
+const PreparedRunKey = struct {
+    subvol_id: u64,
+    ino: u64,
+    run_idx: usize,
+};
+
+const PreparedRun = struct {
+    comp_algo: u8,
+    with_csum: bool,
+    is_nocow: bool,
+    uncomp_segs: []PreparedUncompSeg = &.{},
+    comp_chunks: []PreparedChunk = &.{},
+    incomp_segs: []PreparedUncompSeg = &.{},
+
+    fn deinit(self: *PreparedRun, alloc: std.mem.Allocator) void {
+        for (self.uncomp_segs) |s| {
+            if (s.csums) |cs| alloc.free(cs);
+        }
+        if (self.uncomp_segs.len > 0) alloc.free(self.uncomp_segs);
+        for (self.comp_chunks) |ch| {
+            if (ch.comp_buf) |b| alloc.free(b);
+            if (ch.csums) |cs| alloc.free(cs);
+        }
+        if (self.comp_chunks.len > 0) alloc.free(self.comp_chunks);
+        for (self.incomp_segs) |s| {
+            if (s.csums) |cs| alloc.free(cs);
+        }
+        if (self.incomp_segs.len > 0) alloc.free(self.incomp_segs);
+        self.* = .{ .comp_algo = 0, .with_csum = false, .is_nocow = false };
+    }
+};
+
+const PreparedBatch = struct {
+    runs: std.AutoHashMapUnmanaged(PreparedRunKey, PreparedRun) = .empty,
+
+    fn deinit(self: *PreparedBatch, alloc: std.mem.Allocator) void {
+        var it = self.runs.valueIterator();
+        while (it.next()) |r| r.deinit(alloc);
+        self.runs.deinit(alloc);
+    }
 };
 
 fn waitForInFlightCommitLocked(fs: *FS) void {
-    while (fs.in_flight_commit_active.load(.acquire)) {
+    while (fs.in_flight_commit_active.load(.acquire) or fs.wb_flush_in_progress.load(.acquire)) {
         fs.lock.unlockExclusive();
         fs.commit_lock.lockExclusive();
         fs.commit_lock.unlockExclusive();
@@ -328,9 +398,139 @@ pub fn flush(fs: *FS, do_sync: bool) !void {
 pub fn flushWithTrigger(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigger) !void {
     fs.commit_lock.lockExclusive();
     defer fs.commit_lock.unlockExclusive();
+
+    // Phase 0 (microsecond fs.lock -> wb_lock): serialize against any active `flushLockedWithTrigger`
+    // before claiming `flushing_files` and publishing `wb_flush_in_progress`, then release `fs.lock`
+    // immediately so Phase-1 parallel compression & SIMD checksums run completely outside `fs.lock`!
+    var batch_bytes: usize = 0;
+    var batch_files: usize = 0;
+    var swapped_dirty = false;
+    var default_comp: u8 = c.compress_none;
+    var max_inline: u64 = 0;
+    var has_staged_at_swap = false;
+    {
+        fs.lock.lockExclusive();
+        defer fs.lock.unlockExclusive();
+
+        try fs.checkStickyErrorLocked();
+        if (fs.isReadOnlyAtomic()) return;
+
+        has_staged_at_swap = fs.staged_tx != null;
+        default_comp = fs.default_compress;
+        max_inline = fs.maxInlineSize();
+
+        const w_t0 = metrics.monotonicNs();
+        fs.wb_lock.lockExclusive();
+        const w_dt = metrics.elapsedNs(w_t0);
+        if (w_dt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(w_dt, .monotonic);
+        defer fs.wb_lock.unlockExclusive();
+
+        if (fs.dirty_files.count() > 0 and !has_staged_at_swap) {
+            var any_non_pristine = false;
+            var pit = fs.dirty_files.valueIterator();
+            while (pit.next()) |df| {
+                if (!df.isPristine()) {
+                    any_non_pristine = true;
+                    break;
+                }
+            }
+            if (!any_non_pristine) {
+                var pit2 = fs.dirty_files.valueIterator();
+                while (pit2.next()) |df| df.deinit(fs.allocator);
+                fs.dirty_files.clearRetainingCapacity();
+                fs.dirty_count_atomic.store(0, .release);
+                fs.dirty_since_ms.store(0, .release);
+            }
+        }
+
+        if (fs.dirty_files.count() == 0 and !has_staged_at_swap) {
+            if (do_sync) {
+                fs.syncAllDevices() catch |err| {
+                    fs.recordWriteErrorLocked(err);
+                    return err;
+                };
+                if (fs.space) |sp| sp.onDevicesSynced();
+            }
+            return;
+        }
+
+        if (fs.dirty_files.count() > 0) {
+            std.debug.assert(fs.flushing_files.count() == 0);
+            std.mem.swap(std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile), &fs.dirty_files, &fs.flushing_files);
+            batch_bytes = fs.dirty_bytes_total;
+            batch_files = fs.flushing_files.count();
+            fs.flushing_bytes_total = batch_bytes;
+            fs.flushing_bytes_atomic.store(batch_bytes, .release);
+            fs.flushing_count_atomic.store(batch_files, .release);
+            fs.flushing_active = true;
+            fs.dirty_bytes_total = 0;
+            fs.dirty_bytes_atomic.store(0, .release);
+            fs.dirty_count_atomic.store(0, .release);
+            swapped_dirty = true;
+        }
+        fs.dirty_since_ms.store(0, .release);
+        fs.wb_flush_in_progress.store(true, .release);
+    }
+    defer fs.wb_flush_in_progress.store(false, .release);
+
+    // Phase 1 (COMPLETELY OUTSIDE fs.lock!): run parallel 4 KiB entropy micro-probe, Zstd/Zlib/LZO
+    // compression (reusing resident worker ZSTD_CCtx), and parallel SIMD sector checksums!
+    var prepared: PreparedBatch = .{};
+    defer prepared.deinit(fs.allocator);
+
+    if (swapped_dirty) {
+        prepareDirtyBatchOutsideLock(fs, &prepared, default_comp, max_inline) catch |err| {
+            fs.lock.lockExclusive();
+            defer fs.lock.unlockExclusive();
+            rollbackFlushingFilesOnError(fs, swapped_dirty, err);
+            return err;
+        };
+    }
+
+    // Phase 2..4: reacquire fs.lock for short B-tree registration & convergence, then release fs.lock
+    // for Phase-3 disk I/O + barriers inside `commitDecoupled`, keeping `flushing_files` & `prepared`
+    // alive until the entire commit finishes!
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
-    try flushLockedWithTriggerEx(fs, do_sync, trigger, true);
+
+    if (fs.hasStickyErrorAtomic()) |err| {
+        rollbackFlushingFilesOnError(fs, swapped_dirty, err);
+        return err;
+    }
+    if (fs.isReadOnlyAtomic()) {
+        if (swapped_dirty) rollbackFlushingFilesOnError(fs, swapped_dirty, fs_mod.FsError.ReadOnlyFs);
+        return;
+    }
+
+    if (!swapped_dirty and fs.staged_tx == null) {
+        if (do_sync) {
+            fs.syncAllDevices() catch |err| {
+                fs.recordWriteErrorLocked(err);
+                return err;
+            };
+            if (fs.space) |sp| sp.onDevicesSynced();
+        }
+        return;
+    }
+
+    fs.metrics.recordTrigger(trigger);
+    _ = fs.metrics.batch_bytes_total.fetchAdd(batch_bytes, .monotonic);
+    _ = fs.metrics.batch_files_total.fetchAdd(batch_files, .monotonic);
+
+    flushFlushingMapInnerLocked(
+        fs,
+        do_sync,
+        trigger,
+        batch_bytes,
+        batch_files,
+        true,
+        if (swapped_dirty) &prepared else null,
+    ) catch |err| {
+        rollbackFlushingFilesOnError(fs, swapped_dirty, err);
+        return err;
+    };
+
+    finalizeFlushingFilesOnSuccess(fs, swapped_dirty);
 }
 
 pub fn flushLocked(fs: *FS, do_sync: bool) !void {
@@ -342,14 +542,279 @@ pub fn flushLockedWithTrigger(fs: *FS, do_sync: bool, trigger: metrics.Writeback
     return flushLockedWithTriggerEx(fs, do_sync, trigger, false);
 }
 
+fn prepareDirtyBatchOutsideLock(
+    fs: *FS,
+    batch: *PreparedBatch,
+    default_compress: u8,
+    max_inline: u64,
+) !void {
+    const sector_size: u64 = fs.sb.sectorsize;
+    const ss_usize: usize = @intCast(sector_size);
+    const csum_type = fs.sb.csum_type;
+    const csum_sz = try csum.csumSize(csum_type);
+    const max_ext_usize: usize = @intCast(max_data_extent);
+
+    var fit = fs.flushing_files.iterator();
+    while (fit.next()) |entry| {
+        const fk = entry.key_ptr.*;
+        const df = entry.value_ptr;
+        if (df.isPristine() or df.runs.items.len == 0) continue;
+        if (df.virtual_size <= max_inline) continue;
+
+        const base_flags: u64 = if (df.has_base_inode) df.base_inode.flags else 0;
+        if ((base_flags & c.inode_ro_verity) != 0) continue;
+
+        const is_nocow = (base_flags & c.inode_nodatacow) != 0;
+        const is_nodatasum = (base_flags & c.inode_nodatasum) != 0;
+        const with_csum = !is_nodatasum;
+        const comp_algo: u8 = if ((base_flags & (c.inode_nocompress | c.inode_nodatacow)) != 0)
+            c.compress_none
+        else
+            default_compress;
+
+        for (df.runs.items, 0..) |run, run_idx| {
+            const data = run.data.items;
+            if (data.len < ss_usize) continue;
+            if ((run.offset % sector_size) != 0 or (data.len % ss_usize) != 0) continue;
+
+            var pr: PreparedRun = .{
+                .comp_algo = comp_algo,
+                .with_csum = with_csum,
+                .is_nocow = is_nocow,
+            };
+            errdefer pr.deinit(fs.allocator);
+
+            if (comp_algo == c.compress_none) {
+                const num_segs = (data.len + max_ext_usize - 1) / max_ext_usize;
+                const segs = try fs.allocator.alloc(PreparedUncompSeg, num_segs);
+                for (segs) |*s| s.* = .{ .buf_off = 0, .file_off = 0, .len = 0, .is_zero = false, .csums = null };
+                pr.uncomp_segs = segs;
+
+                var pos: usize = 0;
+                var seg_i: usize = 0;
+                while (pos < data.len) : (seg_i += 1) {
+                    const seg_len = @min(max_ext_usize, data.len - pos);
+                    const slice = data[pos .. pos + seg_len];
+                    const is_zero = !is_nocow and @import("simd_bytes.zig").allZero(slice);
+                    var cs_opt: ?[]u8 = null;
+                    if (!is_zero and with_csum) {
+                        const ct0 = metrics.monotonicNs();
+                        const cs_buf = try fs.allocator.alloc(u8, (seg_len / ss_usize) * csum_sz);
+                        errdefer fs.allocator.free(cs_buf);
+                        try csum.computeSectorCsumsParallel(csum_type, slice, ss_usize, cs_buf);
+                        const cdt = metrics.elapsedNs(ct0);
+                        _ = fs.metrics.csum_ns.fetchAdd(cdt, .monotonic);
+                        _ = fs.metrics.csum_bytes.fetchAdd(seg_len, .monotonic);
+                        cs_opt = cs_buf;
+                    }
+                    segs[seg_i] = .{
+                        .buf_off = pos,
+                        .file_off = run.offset + @as(u64, pos),
+                        .len = seg_len,
+                        .is_zero = is_zero,
+                        .csums = cs_opt,
+                    };
+                    pos += seg_len;
+                }
+            } else {
+                const step: usize = compress.max_compressed_extent_bytes;
+                const num_chunks = (data.len + step - 1) / step;
+                const chunks = try fs.allocator.alloc(PreparedChunk, num_chunks);
+                for (chunks) |*ch| ch.* = .{};
+                pr.comp_chunks = chunks;
+
+                runParallelCompressChunks(
+                    fs,
+                    data,
+                    run.offset,
+                    chunks,
+                    comp_algo,
+                    ss_usize,
+                    csum_type,
+                    csum_sz,
+                    with_csum,
+                    is_nocow,
+                );
+
+                // Count and precompute parallel checksums for merged incompressible runs (up to 8 MiB each).
+                var incomp_count: usize = 0;
+                var ci: usize = 0;
+                while (ci < num_chunks) {
+                    if (chunks[ci].is_zero or chunks[ci].is_compressed) {
+                        ci += 1;
+                        continue;
+                    }
+                    var rlen = chunks[ci].uncomp_len;
+                    var nj = ci + 1;
+                    while (nj < num_chunks and !chunks[nj].is_compressed and !chunks[nj].is_zero and
+                        rlen + chunks[nj].uncomp_len <= max_ext_usize)
+                    {
+                        rlen += chunks[nj].uncomp_len;
+                        nj += 1;
+                    }
+                    incomp_count += 1;
+                    ci = nj;
+                }
+
+                if (incomp_count > 0) {
+                    const isegs = try fs.allocator.alloc(PreparedUncompSeg, incomp_count);
+                    for (isegs) |*s| s.* = .{ .buf_off = 0, .file_off = 0, .len = 0, .is_zero = false, .csums = null };
+                    pr.incomp_segs = isegs;
+
+                    var s_idx: usize = 0;
+                    ci = 0;
+                    while (ci < num_chunks) {
+                        if (chunks[ci].is_zero or chunks[ci].is_compressed) {
+                            ci += 1;
+                            continue;
+                        }
+                        const run_buf_off = chunks[ci].buf_off;
+                        const run_file_off = chunks[ci].file_off;
+                        var rlen = chunks[ci].uncomp_len;
+                        var nj = ci + 1;
+                        while (nj < num_chunks and !chunks[nj].is_compressed and !chunks[nj].is_zero and
+                            rlen + chunks[nj].uncomp_len <= max_ext_usize)
+                        {
+                            rlen += chunks[nj].uncomp_len;
+                            nj += 1;
+                        }
+                        var cs_opt: ?[]u8 = null;
+                        if (with_csum) {
+                            const ct0 = metrics.monotonicNs();
+                            const cs_buf = try fs.allocator.alloc(u8, (rlen / ss_usize) * csum_sz);
+                            errdefer fs.allocator.free(cs_buf);
+                            try csum.computeSectorCsumsParallel(csum_type, data[run_buf_off .. run_buf_off + rlen], ss_usize, cs_buf);
+                            const cdt = metrics.elapsedNs(ct0);
+                            _ = fs.metrics.csum_ns.fetchAdd(cdt, .monotonic);
+                            _ = fs.metrics.csum_bytes.fetchAdd(rlen, .monotonic);
+                            cs_opt = cs_buf;
+                        }
+                        chunks[ci].incomp_seg_idx = s_idx;
+                        isegs[s_idx] = .{
+                            .buf_off = run_buf_off,
+                            .file_off = run_file_off,
+                            .len = rlen,
+                            .is_zero = false,
+                            .csums = cs_opt,
+                        };
+                        s_idx += 1;
+                        ci = nj;
+                    }
+                }
+            }
+
+            try batch.runs.put(fs.allocator, .{ .subvol_id = fk.subvol_id, .ino = fk.ino, .run_idx = run_idx }, pr);
+        }
+    }
+}
+
+fn rollbackFlushingFilesOnError(fs: *FS, swapped_dirty: bool, err: anyerror) void {
+    // Publish sticky error FIRST (atomically!) BEFORE waking any waiting writers so woken threads
+    // immediately observe the failure instead of admitting new writes!
+    fs.recordWriteErrorLocked(err);
+
+    if (swapped_dirty) {
+        // Zero-loss rollback: preserve every acknowledged byte in flushing_files UNDER newer dirty_files!
+        fs.wb_lock.lockExclusive();
+        if (fs.dirty_files.count() == 0) {
+            // Fast zero-allocation infallible swap when no concurrent writes raced with the failed flush.
+            std.mem.swap(std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile), &fs.dirty_files, &fs.flushing_files);
+            fs.dirty_bytes_total = fs.flushing_bytes_total;
+            fs.dirty_bytes_atomic.store(fs.dirty_bytes_total, .release);
+            fs.dirty_count_atomic.store(fs.dirty_files.count(), .release);
+            fs.flushing_bytes_total = 0;
+            fs.flushing_bytes_atomic.store(0, .release);
+            fs.flushing_count_atomic.store(0, .release);
+            fs.flushing_active = false;
+        } else {
+            const MergedItem = struct { key: wb.FileKey, df: wb.DirtyFile };
+            var merged_list: std.ArrayList(MergedItem) = .empty;
+            var rollback_ok = true;
+
+            fs.dirty_files.ensureUnusedCapacity(fs.allocator, fs.flushing_files.count()) catch {
+                rollback_ok = false;
+            };
+            if (rollback_ok) {
+                var fit = fs.flushing_files.iterator();
+                while (fit.next()) |entry| {
+                    const fk = entry.key_ptr.*;
+                    if (fs.dirty_files.getPtr(fk)) |new_df| {
+                        const combined = new_df.buildMergedOlderUnderSelf(fs.allocator, entry.value_ptr) catch {
+                            rollback_ok = false;
+                            break;
+                        };
+                        merged_list.append(fs.allocator, .{ .key = fk, .df = combined }) catch {
+                            var c_drop = combined;
+                            c_drop.deinit(fs.allocator);
+                            rollback_ok = false;
+                            break;
+                        };
+                    }
+                }
+            }
+
+            if (rollback_ok) {
+                for (merged_list.items) |mi| {
+                    const existing = fs.dirty_files.getPtr(mi.key).?;
+                    const old_b = existing.buffered_bytes;
+                    existing.deinit(fs.allocator);
+                    existing.* = mi.df;
+                    const delta: isize = @as(isize, @intCast(mi.df.buffered_bytes)) - @as(isize, @intCast(old_b));
+                    fs.applyDirtyDeltaWbLocked(delta);
+                    if (fs.flushing_files.fetchRemove(mi.key)) |old_kv| {
+                        var old_fl = old_kv.value;
+                        old_fl.deinit(fs.allocator);
+                    }
+                }
+                merged_list.deinit(fs.allocator);
+
+                var fit2 = fs.flushing_files.iterator();
+                while (fit2.next()) |entry| {
+                    const b = entry.value_ptr.buffered_bytes;
+                    fs.dirty_files.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
+                    fs.applyDirtyDeltaWbLocked(@intCast(b));
+                }
+                fs.flushing_files.clearRetainingCapacity();
+                fs.flushing_bytes_total = 0;
+                fs.flushing_bytes_atomic.store(0, .release);
+                fs.flushing_count_atomic.store(0, .release);
+                fs.flushing_active = false;
+            } else {
+                for (merged_list.items) |*mi| mi.df.deinit(fs.allocator);
+                merged_list.deinit(fs.allocator);
+                fs.setForcedReadOnlyFmt("writeback rollback OOM; preserving dirty & flushing layers", .{});
+                fs.flushing_active = false;
+            }
+        }
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+    } else {
+        fs.wb_lock.lockExclusive();
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+    }
+}
+
+fn finalizeFlushingFilesOnSuccess(fs: *FS, swapped_dirty: bool) void {
+    if (!swapped_dirty) return;
+    fs.wb_lock.lockExclusive();
+    var fit = fs.flushing_files.valueIterator();
+    while (fit.next()) |df| df.deinit(fs.allocator);
+    fs.flushing_files.clearRetainingCapacity();
+    fs.flushing_bytes_total = 0;
+    fs.flushing_bytes_atomic.store(0, .release);
+    fs.flushing_count_atomic.store(0, .release);
+    fs.flushing_active = false;
+    fs.wb_cond.broadcast();
+    fs.wb_lock.unlockExclusive();
+}
+
 fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigger, decouple_fs_lock: bool) !void {
     try fs.checkStickyErrorLocked();
     if (fs.isReadOnlyAtomic()) return;
 
     const has_staged = fs.staged_tx != null;
 
-    // Atomically swap dirty_files -> flushing_files under wb_lock, then release wb_lock so writers
-    // (including writes to the SAME inode!) can keep buffering concurrently while disk I/O runs!
     var batch_bytes: usize = 0;
     var batch_files: usize = 0;
     var swapped_dirty = false;
@@ -410,113 +875,12 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
     _ = fs.metrics.batch_bytes_total.fetchAdd(batch_bytes, .monotonic);
     _ = fs.metrics.batch_files_total.fetchAdd(batch_files, .monotonic);
 
-    flushFlushingMapInnerLocked(fs, do_sync, trigger, batch_bytes, batch_files, decouple_fs_lock) catch |err| {
-        // Publish sticky error FIRST (atomically!) BEFORE waking any waiting writers so woken threads
-        // immediately observe the failure instead of admitting new writes!
-        fs.recordWriteErrorLocked(err);
-
-        if (swapped_dirty) {
-            // Zero-loss rollback: preserve every acknowledged byte in flushing_files UNDER newer dirty_files!
-            fs.wb_lock.lockExclusive();
-            if (fs.dirty_files.count() == 0) {
-                // Fast zero-allocation infallible swap when no concurrent writes raced with the failed flush.
-                std.mem.swap(std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile), &fs.dirty_files, &fs.flushing_files);
-                fs.dirty_bytes_total = fs.flushing_bytes_total;
-                fs.dirty_bytes_atomic.store(fs.dirty_bytes_total, .release);
-                fs.dirty_count_atomic.store(fs.dirty_files.count(), .release);
-                fs.flushing_bytes_total = 0;
-                fs.flushing_bytes_atomic.store(0, .release);
-                fs.flushing_count_atomic.store(0, .release);
-                fs.flushing_active = false;
-            } else {
-                // Non-destructive two-phase rollback: build all merged DirtyFiles and reserve map capacity
-                // BEFORE mutating or freeing anything. On OOM, keep BOTH dirty_files and flushing_files
-                // intact (reads overlay dirty > flushing > disk) and latch forced RO so ZERO data is lost!
-                const MergedItem = struct { key: wb.FileKey, df: wb.DirtyFile };
-                var merged_list: std.ArrayList(MergedItem) = .empty;
-                var rollback_ok = true;
-
-                fs.dirty_files.ensureUnusedCapacity(fs.allocator, fs.flushing_files.count()) catch {
-                    rollback_ok = false;
-                };
-                if (rollback_ok) {
-                    var fit = fs.flushing_files.iterator();
-                    while (fit.next()) |entry| {
-                        const fk = entry.key_ptr.*;
-                        if (fs.dirty_files.getPtr(fk)) |new_df| {
-                            const combined = new_df.buildMergedOlderUnderSelf(fs.allocator, entry.value_ptr) catch {
-                                rollback_ok = false;
-                                break;
-                            };
-                            merged_list.append(fs.allocator, .{ .key = fk, .df = combined }) catch {
-                                var c_drop = combined;
-                                c_drop.deinit(fs.allocator);
-                                rollback_ok = false;
-                                break;
-                            };
-                        }
-                    }
-                }
-
-                if (rollback_ok) {
-                    // Infallible commit of prepared rollback state!
-                    for (merged_list.items) |mi| {
-                        const existing = fs.dirty_files.getPtr(mi.key).?;
-                        const old_b = existing.buffered_bytes;
-                        existing.deinit(fs.allocator);
-                        existing.* = mi.df;
-                        const delta: isize = @as(isize, @intCast(mi.df.buffered_bytes)) - @as(isize, @intCast(old_b));
-                        fs.applyDirtyDeltaWbLocked(delta);
-                        if (fs.flushing_files.fetchRemove(mi.key)) |old_kv| {
-                            var old_fl = old_kv.value;
-                            old_fl.deinit(fs.allocator);
-                        }
-                    }
-                    merged_list.deinit(fs.allocator);
-
-                    var fit2 = fs.flushing_files.iterator();
-                    while (fit2.next()) |entry| {
-                        const b = entry.value_ptr.buffered_bytes;
-                        fs.dirty_files.putAssumeCapacity(entry.key_ptr.*, entry.value_ptr.*);
-                        fs.applyDirtyDeltaWbLocked(@intCast(b));
-                    }
-                    fs.flushing_files.clearRetainingCapacity();
-                    fs.flushing_bytes_total = 0;
-                    fs.flushing_bytes_atomic.store(0, .release);
-                    fs.flushing_count_atomic.store(0, .release);
-                    fs.flushing_active = false;
-                } else {
-                    for (merged_list.items) |*mi| mi.df.deinit(fs.allocator);
-                    merged_list.deinit(fs.allocator);
-                    // Preserve BOTH layers intact; forced RO + sticky error prevent any further mutations.
-                    fs.setForcedReadOnlyFmt("writeback rollback OOM; preserving dirty & flushing layers", .{});
-                    fs.flushing_active = false;
-                }
-            }
-            fs.wb_cond.broadcast();
-            fs.wb_lock.unlockExclusive();
-        } else {
-            fs.wb_lock.lockExclusive();
-            fs.wb_cond.broadcast();
-            fs.wb_lock.unlockExclusive();
-        }
-
+    flushFlushingMapInnerLocked(fs, do_sync, trigger, batch_bytes, batch_files, decouple_fs_lock, null) catch |err| {
+        rollbackFlushingFilesOnError(fs, swapped_dirty, err);
         return err;
     };
 
-    // Commit succeeded: free flushing_files and wake any backpressured writers!
-    if (swapped_dirty) {
-        fs.wb_lock.lockExclusive();
-        var fit = fs.flushing_files.valueIterator();
-        while (fit.next()) |df| df.deinit(fs.allocator);
-        fs.flushing_files.clearRetainingCapacity();
-        fs.flushing_bytes_total = 0;
-        fs.flushing_bytes_atomic.store(0, .release);
-        fs.flushing_count_atomic.store(0, .release);
-        fs.flushing_active = false;
-        fs.wb_cond.broadcast();
-        fs.wb_lock.unlockExclusive();
-    }
+    finalizeFlushingFilesOnSuccess(fs, swapped_dirty);
 }
 
 fn flushFlushingMapInnerLocked(
@@ -526,6 +890,7 @@ fn flushFlushingMapInnerLocked(
     batch_bytes: usize,
     batch_files: usize,
     decouple_fs_lock: bool,
+    prepared_batch: ?*const PreparedBatch,
 ) !void {
     var keys: std.ArrayList(wb.FileKey) = .empty;
     defer keys.deinit(fs.allocator);
@@ -546,8 +911,6 @@ fn flushFlushingMapInnerLocked(
     const t = if (fs.staged_tx) |stx| stx else try Tx.begin(fs);
     defer {
         if (using_staged and !t.commit_state.isPublished()) {
-            // Staged tx failed during commit: detach tx pointer so it is never reused in a half-converged state.
-            // Keep staged_nodes/staged_subvols read-only if acknowledged ops existed so readers remain consistent!
             if (had_staged_ops > 0) {
                 fs.setForcedReadOnlyFmt("staged metadata commit failed at gen {d}", .{t.gen});
                 fs.staged_tx = null;
@@ -569,7 +932,6 @@ fn flushFlushingMapInnerLocked(
         if (df.isPristine()) continue;
         const fs_tree = try t.tree(df.subvol_id);
 
-        // Defensive check in case inode was deleted before flush ran.
         const in_hit = (try fs_tree.get(.{ .objectid = df.ino, .key_type = c.inode_item_key, .offset = 0 })) orelse continue;
         in_hit.deinit();
 
@@ -577,9 +939,16 @@ fn flushFlushingMapInnerLocked(
             try truncateInodeTx(t, df.subvol_id, fs_tree, df.ino, df.min_disk_size, now);
         }
 
-        for (df.runs.items) |run| {
+        for (df.runs.items, 0..) |run, run_idx| {
             if (run.data.items.len == 0) continue;
-            try writeInodeDataTx(t, df.subvol_id, fs_tree, df.ino, run.data.items, run.offset, now);
+            const prep_run = if (prepared_batch) |pb|
+                pb.runs.getPtr(.{ .subvol_id = fk.subvol_id, .ino = fk.ino, .run_idx = run_idx })
+            else
+                null;
+            try writeInodeDataTxWithOpts(t, df.subvol_id, fs_tree, df.ino, run.data.items, run.offset, now, .{
+                .borrow_aligned_data = decouple_fs_lock,
+                .prepared_run = prep_run,
+            });
         }
 
         var cur_inode = try getInodeTx(fs_tree, df.ino);
@@ -4231,98 +4600,19 @@ fn trimOverlappingExtentsTx(
     return delta;
 }
 
-/// Emits regular (uncompressed or parallel-compressed) extents for sector-aligned `win_slice` at `win_start`.
-/// Returns exact bytes added to `inode.nbytes` (excluding sparse zero skips).
-/// - Uncompressed: up to 8 MiB extents with parallel sector checksums.
-/// - Compressed: runs 4 KiB entropy micro-probe + multi-core parallel compression (reusing per-thread `ZSTD_CCtx`!)
-///   + merges consecutive incompressible 128 KiB chunks into up to 8 MiB contiguous uncompressed extents
-///   + coalesces adjacent compressed extent disk writes up to 4 MiB!
-fn emitRegularExtentsTx(
-    t: *Tx,
-    subvol_id: u64,
-    ct: *CowTree,
-    ino: u64,
+fn runParallelCompressChunks(
+    fs: *FS,
     win_slice: []const u8,
     win_start: u64,
+    chunks: []PreparedChunk,
+    comp_algo: u8,
+    sector_size: usize,
+    csum_type: u16,
+    csum_sz: usize,
     with_csum: bool,
     is_nocow: bool,
-    comp_algo: u8,
-) !u64 {
-    const sector_size: u64 = t.fs.sb.sectorsize;
-    const ss_usize: usize = @intCast(sector_size);
-    const win_len: u64 = win_slice.len;
-    var added_nbytes: u64 = 0;
-
-    if (comp_algo == c.compress_none) {
-        var pos: u64 = 0;
-        while (pos < win_len) {
-            var chunk_len: u64 = @min(max_data_extent, win_len - pos);
-            const file_off = win_start + pos;
-            const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
-            if (!is_nocow and @import("simd_bytes.zig").allZero(plain_slice)) {
-                pos += chunk_len;
-                continue;
-            }
-            var addr: u64 = 0;
-            while (true) {
-                addr = t.allocDataExtent(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum) catch |err| {
-                    if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
-                        chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
-                        continue;
-                    }
-                    return err;
-                };
-                break;
-            }
-            const fe: ondisk.FileExtent = .{
-                .file_offset = file_off,
-                .generation = t.gen,
-                .ram_bytes = chunk_len,
-                .compression = c.compress_none,
-                .extent_type = c.file_extent_reg,
-                .disk_bytenr = addr,
-                .disk_num_bytes = chunk_len,
-                .offset = 0,
-                .num_bytes = chunk_len,
-            };
-            const feb = try fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
-            added_nbytes += chunk_len;
-            pos += chunk_len;
-        }
-        return added_nbytes;
-    }
-
-    // Parallel compressed pipeline over <= 128 KiB chunks.
+) void {
     const step: usize = compress.max_compressed_extent_bytes;
-    const num_chunks: usize = (win_slice.len + step - 1) / step;
-    const csum_type = t.fs.sb.csum_type;
-    const csum_sz: usize = if (with_csum) try csum.csumSize(csum_type) else 0;
-
-    const PreparedChunk = struct {
-        buf_off: usize = 0,
-        file_off: u64 = 0,
-        uncomp_len: usize = 0,
-        is_zero: bool = false,
-        heuristic_skipped: bool = false,
-        compress_failed: bool = false,
-        is_compressed: bool = false,
-        comp_buf: ?[]u8 = null,
-        comp_disk_len: usize = 0,
-        csums: ?[]u8 = null,
-        logical_addr: u64 = 0,
-    };
-
-    const chunks = try t.fs.allocator.alloc(PreparedChunk, num_chunks);
-    for (chunks) |*ch| ch.* = .{};
-    defer {
-        for (chunks) |*ch| {
-            if (ch.comp_buf) |b| t.fs.allocator.free(b);
-            if (ch.csums) |cs| t.fs.allocator.free(cs);
-        }
-        t.fs.allocator.free(chunks);
-    }
-
     const WorkerCtx = struct {
         backing_alloc: std.mem.Allocator,
         win_slice: []const u8,
@@ -4334,14 +4624,16 @@ fn emitRegularExtentsTx(
         csum_sz: usize,
         with_csum: bool,
         is_nocow: bool,
-        start_idx: usize,
-        end_idx: usize,
 
-        fn run(ctx: @This()) void {
-            var comp_ctx = compress.ThreadCompressCtx.init();
-            defer comp_ctx.deinit();
+        fn run(ctx: @This(), worker_slot: usize, start_idx: usize, end_idx: usize) void {
+            var fallback_ctx: ?compress.ThreadCompressCtx = null;
+            defer if (fallback_ctx) |*fc| fc.deinit();
+            const comp_ctx: *compress.ThreadCompressCtx = worker_pool.compressCtxForSlot(worker_slot) orelse blk: {
+                fallback_ctx = compress.ThreadCompressCtx.init();
+                break :blk &fallback_ctx.?;
+            };
 
-            for (ctx.start_idx..ctx.end_idx) |i| {
+            for (start_idx..end_idx) |i| {
                 const rel_off = i * step;
                 const chunk_len = @min(step, ctx.win_slice.len - rel_off);
                 var ch = &ctx.chunks[i];
@@ -4365,7 +4657,7 @@ fn emitRegularExtentsTx(
                     ch.compress_failed = true;
                     continue;
                 };
-                if (compress.tryCompressExtentInto(&comp_ctx, ctx.backing_alloc, ctx.algo, src, ctx.sector_size, comp_buf)) |disk_len| {
+                if (compress.tryCompressExtentInto(comp_ctx, ctx.backing_alloc, ctx.algo, src, ctx.sector_size, comp_buf)) |disk_len| {
                     ch.is_compressed = true;
                     ch.comp_buf = comp_buf;
                     ch.comp_disk_len = disk_len;
@@ -4396,75 +4688,18 @@ fn emitRegularExtentsTx(
     };
 
     const prep_t0 = metrics.monotonicNs();
-    const cpu_cnt = std.Thread.getCpuCount() catch 1;
-    const max_workers: usize = if (num_chunks > 1 and cpu_cnt > 1)
-        @min(@min(cpu_cnt, @as(usize, 8)), num_chunks)
-    else
-        1;
-
-    if (max_workers <= 1) {
-        WorkerCtx.run(.{
-            .backing_alloc = t.fs.allocator,
-            .win_slice = win_slice,
-            .win_start = win_start,
-            .chunks = chunks,
-            .algo = comp_algo,
-            .sector_size = ss_usize,
-            .csum_type = csum_type,
-            .csum_sz = csum_sz,
-            .with_csum = with_csum,
-            .is_nocow = is_nocow,
-            .start_idx = 0,
-            .end_idx = num_chunks,
-        });
-    } else {
-        var threads: [8]?std.Thread = @splat(null);
-        var spawned: usize = 0;
-        const per_worker = (num_chunks + max_workers - 1) / max_workers;
-        var w_i: usize = 1;
-        while (w_i < max_workers) : (w_i += 1) {
-            const s_idx = w_i * per_worker;
-            if (s_idx >= num_chunks) break;
-            const e_idx = @min(num_chunks, s_idx + per_worker);
-            const wctx: WorkerCtx = .{
-                .backing_alloc = t.fs.allocator,
-                .win_slice = win_slice,
-                .win_start = win_start,
-                .chunks = chunks,
-                .algo = comp_algo,
-                .sector_size = ss_usize,
-                .csum_type = csum_type,
-                .csum_sz = csum_sz,
-                .with_csum = with_csum,
-                .is_nocow = is_nocow,
-                .start_idx = s_idx,
-                .end_idx = e_idx,
-            };
-            if (std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, WorkerCtx.run, .{wctx})) |th| {
-                threads[spawned] = th;
-                spawned += 1;
-            } else |_| {
-                WorkerCtx.run(wctx);
-            }
-        }
-        WorkerCtx.run(.{
-            .backing_alloc = t.fs.allocator,
-            .win_slice = win_slice,
-            .win_start = win_start,
-            .chunks = chunks,
-            .algo = comp_algo,
-            .sector_size = ss_usize,
-            .csum_type = csum_type,
-            .csum_sz = csum_sz,
-            .with_csum = with_csum,
-            .is_nocow = is_nocow,
-            .start_idx = 0,
-            .end_idx = @min(num_chunks, per_worker),
-        });
-        for (threads[0..spawned]) |th_opt| {
-            if (th_opt) |th| th.join();
-        }
-    }
+    worker_pool.parallelFor(chunks.len, 1, WorkerCtx{
+        .backing_alloc = fs.allocator,
+        .win_slice = win_slice,
+        .win_start = win_start,
+        .chunks = chunks,
+        .algo = comp_algo,
+        .sector_size = sector_size,
+        .csum_type = csum_type,
+        .csum_sz = csum_sz,
+        .with_csum = with_csum,
+        .is_nocow = is_nocow,
+    }, WorkerCtx.run);
     const prep_ns = metrics.elapsedNs(prep_t0);
 
     var attempts: u64 = 0;
@@ -4489,14 +4724,235 @@ fn emitRegularExtentsTx(
             in_bytes += ch.uncomp_len;
         }
     }
-    if (prep_ns > 0) _ = t.fs.metrics.compress_ns.fetchAdd(prep_ns, .monotonic);
-    if (attempts > 0) _ = t.fs.metrics.compress_attempts.fetchAdd(attempts, .monotonic);
-    if (hits > 0) _ = t.fs.metrics.compress_hits.fetchAdd(hits, .monotonic);
-    if (misses > 0) _ = t.fs.metrics.compress_misses.fetchAdd(misses, .monotonic);
-    if (skips > 0) _ = t.fs.metrics.compress_heuristic_skips.fetchAdd(skips, .monotonic);
-    if (in_bytes > 0) _ = t.fs.metrics.compress_in_bytes.fetchAdd(in_bytes, .monotonic);
-    if (out_bytes > 0) _ = t.fs.metrics.compress_out_bytes.fetchAdd(out_bytes, .monotonic);
-    if (comp_csum_bytes > 0) _ = t.fs.metrics.csum_bytes.fetchAdd(comp_csum_bytes, .monotonic);
+    if (prep_ns > 0) _ = fs.metrics.compress_ns.fetchAdd(prep_ns, .monotonic);
+    if (attempts > 0) _ = fs.metrics.compress_attempts.fetchAdd(attempts, .monotonic);
+    if (hits > 0) _ = fs.metrics.compress_hits.fetchAdd(hits, .monotonic);
+    if (misses > 0) _ = fs.metrics.compress_misses.fetchAdd(misses, .monotonic);
+    if (skips > 0) _ = fs.metrics.compress_heuristic_skips.fetchAdd(skips, .monotonic);
+    if (in_bytes > 0) _ = fs.metrics.compress_in_bytes.fetchAdd(in_bytes, .monotonic);
+    if (out_bytes > 0) _ = fs.metrics.compress_out_bytes.fetchAdd(out_bytes, .monotonic);
+    if (comp_csum_bytes > 0) _ = fs.metrics.csum_bytes.fetchAdd(comp_csum_bytes, .monotonic);
+}
+
+fn emitPreparedUncompSegTx(
+    t: *Tx,
+    subvol_id: u64,
+    ct: *CowTree,
+    ino: u64,
+    win_slice: []const u8,
+    seg: PreparedUncompSeg,
+    with_csum: bool,
+    is_nocow: bool,
+    borrow_data: bool,
+    csum_sz: usize,
+) !u64 {
+    if (seg.is_zero) return 0;
+    const sector_size: u64 = t.fs.sb.sectorsize;
+    const ss_usize: usize = @intCast(sector_size);
+    var added_nbytes: u64 = 0;
+    var sub_pos: usize = 0;
+    while (sub_pos < seg.len) {
+        if (sub_pos > 0 and !is_nocow and
+            @import("simd_bytes.zig").allZero(win_slice[seg.buf_off + sub_pos .. seg.buf_off + seg.len]))
+        {
+            // Preserve sparse zero tail after a NoSpace split (matches ordinary emitter semantics).
+            break;
+        }
+        var take: u64 = seg.len - sub_pos;
+        const f_off = seg.file_off + sub_pos;
+        var addr: u64 = 0;
+        while (true) {
+            const take_usize: usize = @intCast(take);
+            const slice = win_slice[seg.buf_off + sub_pos .. seg.buf_off + sub_pos + take_usize];
+            const cs_sub: ?[]const u8 = if (seg.csums) |all_cs|
+                all_cs[(sub_pos / ss_usize) * csum_sz .. ((sub_pos + take_usize) / ss_usize) * csum_sz]
+            else
+                null;
+            addr = t.allocDataExtentPrepared(slice, cs_sub, subvol_id, ino, f_off, with_csum, borrow_data) catch |err| {
+                if (err == fs_mod.FsError.NoSpace and take > sector_size) {
+                    take = alloc_mod.alignUp(take / 2, sector_size);
+                    continue;
+                }
+                return err;
+            };
+            break;
+        }
+        const fe: ondisk.FileExtent = .{
+            .file_offset = f_off,
+            .generation = t.gen,
+            .ram_bytes = take,
+            .compression = c.compress_none,
+            .extent_type = c.file_extent_reg,
+            .disk_bytenr = addr,
+            .disk_num_bytes = take,
+            .offset = 0,
+            .num_bytes = take,
+        };
+        const feb = try fe.marshal(t.allocator);
+        try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = f_off }, feb);
+        added_nbytes += take;
+        sub_pos += @intCast(take);
+    }
+    return added_nbytes;
+}
+
+/// Fast-path emission consuming lock-free precomputed compression & checksums with zero-copy `borrow_data = true`.
+fn emitPreparedRegularExtentsTx(
+    t: *Tx,
+    subvol_id: u64,
+    ct: *CowTree,
+    ino: u64,
+    win_slice: []const u8,
+    prep: *const PreparedRun,
+    borrow_data: bool,
+) !u64 {
+    const csum_sz: usize = if (prep.with_csum) try csum.csumSize(t.fs.sb.csum_type) else 0;
+    var added_nbytes: u64 = 0;
+
+    if (prep.comp_algo == c.compress_none) {
+        for (prep.uncomp_segs) |seg| {
+            added_nbytes += try emitPreparedUncompSegTx(t, subvol_id, ct, ino, win_slice, seg, prep.with_csum, prep.is_nocow, borrow_data, csum_sz);
+        }
+        return added_nbytes;
+    }
+
+    const chunks = prep.comp_chunks;
+    const max_ext_usize: usize = @intCast(max_data_extent);
+    var idx: usize = 0;
+    while (idx < chunks.len) {
+        const ch = chunks[idx];
+        if (ch.is_zero) {
+            idx += 1;
+            continue;
+        }
+        if (!ch.is_compressed) {
+            const seg = prep.incomp_segs[ch.incomp_seg_idx.?];
+            added_nbytes += try emitPreparedUncompSegTx(t, subvol_id, ct, ino, win_slice, seg, prep.with_csum, prep.is_nocow, borrow_data, csum_sz);
+            var rlen = ch.uncomp_len;
+            var next_idx = idx + 1;
+            while (next_idx < chunks.len and !chunks[next_idx].is_compressed and !chunks[next_idx].is_zero and
+                rlen + chunks[next_idx].uncomp_len <= max_ext_usize)
+            {
+                rlen += chunks[next_idx].uncomp_len;
+                next_idx += 1;
+            }
+            idx = next_idx;
+            continue;
+        }
+
+        const arena_csums: ?[]u8 = if (ch.csums) |cs| try t.allocator.dupe(u8, cs) else null;
+        const addr = try t.registerPreparedCompressedExtent(ch.comp_disk_len, prep.comp_algo, arena_csums, subvol_id, ino, ch.file_off);
+        const fe: ondisk.FileExtent = .{
+            .file_offset = ch.file_off,
+            .generation = t.gen,
+            .ram_bytes = ch.uncomp_len,
+            .compression = prep.comp_algo,
+            .extent_type = c.file_extent_reg,
+            .disk_bytenr = addr,
+            .disk_num_bytes = ch.comp_disk_len,
+            .offset = 0,
+            .num_bytes = ch.uncomp_len,
+        };
+        const feb = try fe.marshal(t.allocator);
+        try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = ch.file_off }, feb);
+        if (t.defer_data_io) {
+            try t.queueBorrowedDataWrite(addr, ch.comp_buf.?[0..ch.comp_disk_len]);
+        } else {
+            try t.writeDataLogicalWithMetrics(addr, ch.comp_buf.?[0..ch.comp_disk_len]);
+        }
+        added_nbytes += ch.uncomp_len;
+        idx += 1;
+    }
+
+    return added_nbytes;
+}
+
+/// Emits regular (uncompressed or parallel-compressed) extents for sector-aligned `win_slice` at `win_start`.
+fn emitRegularExtentsTx(
+    t: *Tx,
+    subvol_id: u64,
+    ct: *CowTree,
+    ino: u64,
+    win_slice: []const u8,
+    win_start: u64,
+    with_csum: bool,
+    is_nocow: bool,
+    comp_algo: u8,
+    borrow_data: bool,
+) !u64 {
+    const sector_size: u64 = t.fs.sb.sectorsize;
+    const ss_usize: usize = @intCast(sector_size);
+    const win_len: u64 = win_slice.len;
+    var added_nbytes: u64 = 0;
+
+    if (comp_algo == c.compress_none) {
+        var pos: u64 = 0;
+        while (pos < win_len) {
+            var chunk_len: u64 = @min(max_data_extent, win_len - pos);
+            const file_off = win_start + pos;
+            const plain_slice = win_slice[@intCast(pos) .. @intCast(pos + chunk_len)];
+            if (!is_nocow and @import("simd_bytes.zig").allZero(plain_slice)) {
+                pos += chunk_len;
+                continue;
+            }
+            var addr: u64 = 0;
+            while (true) {
+                addr = t.allocDataExtentExt(win_slice[@intCast(pos) .. @intCast(pos + chunk_len)], subvol_id, ino, file_off, with_csum, borrow_data) catch |err| {
+                    if (err == fs_mod.FsError.NoSpace and chunk_len > sector_size) {
+                        chunk_len = alloc_mod.alignUp(chunk_len / 2, sector_size);
+                        continue;
+                    }
+                    return err;
+                };
+                break;
+            }
+            const fe: ondisk.FileExtent = .{
+                .file_offset = file_off,
+                .generation = t.gen,
+                .ram_bytes = chunk_len,
+                .compression = c.compress_none,
+                .extent_type = c.file_extent_reg,
+                .disk_bytenr = addr,
+                .disk_num_bytes = chunk_len,
+                .offset = 0,
+                .num_bytes = chunk_len,
+            };
+            const feb = try fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = file_off }, feb);
+            added_nbytes += chunk_len;
+            pos += chunk_len;
+        }
+        return added_nbytes;
+    }
+
+    // Parallel compressed pipeline over <= 128 KiB chunks backed by resident worker pool + reusable ZSTD_CCtx.
+    const step: usize = compress.max_compressed_extent_bytes;
+    const num_chunks: usize = (win_slice.len + step - 1) / step;
+    const csum_type = t.fs.sb.csum_type;
+    const csum_sz: usize = if (with_csum) try csum.csumSize(csum_type) else 0;
+
+    const chunks = try t.fs.allocator.alloc(PreparedChunk, num_chunks);
+    for (chunks) |*ch| ch.* = .{};
+    defer {
+        for (chunks) |*ch| {
+            if (ch.comp_buf) |b| t.fs.allocator.free(b);
+            if (ch.csums) |cs| t.fs.allocator.free(cs);
+        }
+        t.fs.allocator.free(chunks);
+    }
+
+    runParallelCompressChunks(
+        t.fs,
+        win_slice,
+        win_start,
+        chunks,
+        comp_algo,
+        ss_usize,
+        csum_type,
+        csum_sz,
+        with_csum,
+        is_nocow,
+    );
 
     // Emit extents: coalesce consecutive incompressible chunks up to 8 MiB; coalesce adjacent compressed writes up to 4 MiB!
     const max_ext_usize: usize = @intCast(max_data_extent);
@@ -4518,14 +4974,13 @@ fn emitRegularExtentsTx(
                 next_idx += 1;
             }
 
-            // Subdivide gracefully if fragmented free space prevents allocating the whole run at once.
             var sub_pos: usize = 0;
             while (sub_pos < run_len) {
                 var take: u64 = run_len - sub_pos;
                 const f_off = run_file_off + sub_pos;
                 var addr: u64 = 0;
                 while (true) {
-                    addr = t.allocDataExtent(win_slice[run_buf_off + sub_pos .. run_buf_off + sub_pos + @as(usize, @intCast(take))], subvol_id, ino, f_off, with_csum) catch |err| {
+                    addr = t.allocDataExtentExt(win_slice[run_buf_off + sub_pos .. run_buf_off + sub_pos + @as(usize, @intCast(take))], subvol_id, ino, f_off, with_csum, borrow_data) catch |err| {
                         if (err == fs_mod.FsError.NoSpace and take > sector_size) {
                             take = alloc_mod.alignUp(take / 2, sector_size);
                             continue;
@@ -4801,8 +5256,15 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         cur_nbytes = applyNBytesDelta(cur_nbytes, trim_delta);
     }
 
-    // Emit new extents (parallel compression + 4 KiB micro-probe + 8 MiB coalescing) and update nbytes incrementally!
-    const added_nbytes = try emitRegularExtentsTx(t, subvol_id, ct, ino, win_slice, win_start, !is_nodatasum, is_nocow, comp_algo);
+    // Emit new extents (consume lock-free precomputed batch when valid, or fall back to resident-pool online compute).
+    const can_borrow = t.defer_data_io and opts.borrow_aligned_data and aligned_write;
+    const added_nbytes: u64 = if (aligned_write and opts.prepared_run != null and
+        opts.prepared_run.?.comp_algo == comp_algo and
+        opts.prepared_run.?.with_csum == !is_nodatasum and
+        opts.prepared_run.?.is_nocow == is_nocow)
+        try emitPreparedRegularExtentsTx(t, subvol_id, ct, ino, win_slice, opts.prepared_run.?, can_borrow)
+    else
+        try emitRegularExtentsTx(t, subvol_id, ct, ino, win_slice, win_start, !is_nodatasum, is_nocow, comp_algo, can_borrow);
     cur_nbytes += added_nbytes;
 
     inode.size = new_size;

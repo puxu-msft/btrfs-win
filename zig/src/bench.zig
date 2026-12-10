@@ -151,7 +151,12 @@ fn benchBackends(alloc: std.mem.Allocator, out: *Io.Writer) !void {
 
     var output: [8][32]u8 = undefined;
     const pages: *const [8][4096]u8 = @ptrCast(payload[0 .. 8 * 4096]);
-    inline for (.{ .{ "SHA-256 dispatch", csum.sha256Pages }, .{ "SHA-256 std scalar", csum.sha256PagesScalar } }) |entry| {
+    inline for (.{
+        .{ "SHA-256 dispatch", csum.sha256Pages },
+        .{ "SHA-256 std scalar", csum.sha256PagesScalar },
+        .{ "BLAKE2b dispatch", csum.blake2bPages },
+        .{ "BLAKE2b std scalar", csum.blake2bPagesScalar },
+    }) |entry| {
         const n = 12_000;
         const begin = Timer.begin();
         for (0..n) |_| {

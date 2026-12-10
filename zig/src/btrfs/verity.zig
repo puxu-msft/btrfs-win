@@ -269,11 +269,20 @@ fn buildMerkleFromLeafDigests(allocator: std.mem.Allocator, initial_digests: [][
 /// writes `VERITY_DESC_ITEM (36)` / `VERITY_MERKLE_ITEM (37)`, sets `InodeROVerity` & `CompatROVerity`,
 /// and returns `"sha256:<64-hex>"`.
 pub fn enableVerity(fs: *FS, p: []const u8) !DigestString {
+    // Hold commit_lock -> fs.lock and close fast-path writeback admission so no concurrent buffered
+    // write or decoupled flush can race with Merkle tree computation and sealing!
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
+    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .acq_rel);
+
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (fs.dirty_files.count() > 0) try write.flushLocked(fs, false);
+    if (fs.dirty_count_atomic.load(.acquire) > 0 or fs.flushing_count_atomic.load(.acquire) > 0 or fs.staged_tx != null) {
+        try write.flushLocked(fs, false);
+    }
 
     var r = try fs.resolvePathLocked(fs.allocator, fs.default_subvol, p);
     defer r.deinit(fs.allocator);
