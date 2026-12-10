@@ -23,11 +23,15 @@ const (
 	fspFsctlTransactCode uint32 = 0x00092150
 	fspIoctlTransactCode uint32 = 0xC6572150
 
-	transactReqSizeMax    = 16*1024 - 64
-	transactRspSizeMax    = 16 * 1024
-	transactRspHeaderSize = 128 // sizeof(FSP_FSCTL_TRANSACT_RSP) on x64
-	transactKindCount     = 22
-	statusPending         = uint32(0x00000103)
+	transactReqSizeMax      = 16*1024 - 64
+	transactRspSizeMax      = 16 * 1024
+	transactRspHeaderSize   = 128 // sizeof(FSP_FSCTL_TRANSACT_RSP) on x64
+	transactKindCount       = 22
+	transactKindRead        = uint32(5)
+	transactKindWrite       = uint32(6)
+	transactKindFlushBuffers = uint32(11)
+	transactFlushReqMinSize = uint32(32) // 16B header + UserContext(8B) + UserContext2(8B)
+	statusPending           = uint32(0x00000103)
 
 	memCommit  = 0x00001000
 	memReserve = 0x00002000
@@ -74,6 +78,31 @@ type fspTransactReqHeader struct {
 	Size    uint16
 	Kind    uint32
 	Hint    uint64
+}
+
+// fspTransactFlushReq matches the leading 32 bytes of FSP_FSCTL_TRANSACT_REQ for
+// FspFsctlTransactFlushBuffersKind (header + Req.FlushBuffers.{UserContext, UserContext2}).
+type fspTransactFlushReq struct {
+	Header       fspTransactReqHeader
+	UserContext  uint64
+	UserContext2 uint64
+}
+
+// shouldBypassOpGuard reports whether kind can execute fs.Operations[kind] directly without
+// acquiring WinFsp's OpGuardLock via FspFileSystemOpEnter/OpLeave:
+//   - Read (5) and Write (6) operate on immutable handle identities with internal btrfs.FS locking.
+//   - Handle-based FlushBuffers (11) with (UserContext != 0 || UserContext2 != 0) bypasses
+//     OpGuardLock so concurrent exclusive Rename (File.Move) calls never stall behind disk flushes.
+//   - Volume-level FlushBuffers (UserContext == 0 && UserContext2 == 0) retains OpEnter/OpLeave.
+func shouldBypassOpGuard(kind uint32, reqBytes uint32, userCtx, userCtx2 uint64) bool {
+	switch kind {
+	case transactKindRead, transactKindWrite:
+		return true
+	case transactKindFlushBuffers:
+		return reqBytes >= transactFlushReqMinSize && (userCtx != 0 || userCtx2 != 0)
+	default:
+		return false
+	}
 }
 
 type fspTransactRspHeader struct {
@@ -253,6 +282,8 @@ func (h *Host) customOverlappedDispatcherLoop(readyWG *sync.WaitGroup) {
 	ioctlCode := api.transactControlCode
 	opEnter := fs.EnterOperation
 	opLeave := fs.LeaveOperation
+	canBypassBuiltInFineGuard := fs.OpGuardStrategy == OpGuardStrategyFine &&
+		opEnter == api.opEnter && opLeave == api.opLeave
 
 	reqHdr := cPtr[fspTransactReqHeader](reqBuf)
 	rspHdr := cPtr[fspTransactRspHeader](rspBuf)
@@ -297,13 +328,24 @@ func (h *Host) customOverlappedDispatcherLoop(readyWG *sync.WaitGroup) {
 		rspHdr.Hint = reqHdr.Hint
 
 		if kind < transactKindCount && fs.Operations[kind] != 0 {
-			enterR1, _, _ := syscall.SyscallN(opEnter, fsPtr, reqBuf, rspBuf)
-			enterSt := uint32(enterR1)
-			rspHdr.IoStatusStatus = enterSt
-			if int32(enterSt) >= 0 {
+			var userCtx, userCtx2 uint64
+			if kind == transactKindFlushBuffers && reqBytes >= transactFlushReqMinSize {
+				flushReq := cPtr[fspTransactFlushReq](reqBuf)
+				userCtx = flushReq.UserContext
+				userCtx2 = flushReq.UserContext2
+			}
+			if canBypassBuiltInFineGuard && shouldBypassOpGuard(kind, reqBytes, userCtx, userCtx2) {
 				opR1, _, _ := syscall.SyscallN(fs.Operations[kind], fsPtr, reqBuf, rspBuf)
 				rspHdr.IoStatusStatus = uint32(opR1)
-				_, _, _ = syscall.SyscallN(opLeave, fsPtr, reqBuf, rspBuf)
+			} else {
+				enterR1, _, _ := syscall.SyscallN(opEnter, fsPtr, reqBuf, rspBuf)
+				enterSt := uint32(enterR1)
+				rspHdr.IoStatusStatus = enterSt
+				if int32(enterSt) >= 0 {
+					opR1, _, _ := syscall.SyscallN(fs.Operations[kind], fsPtr, reqBuf, rspBuf)
+					rspHdr.IoStatusStatus = uint32(opR1)
+					_, _, _ = syscall.SyscallN(opLeave, fsPtr, reqBuf, rspBuf)
+				}
 			}
 		} else {
 			rspHdr.IoStatusStatus = StatusInvalidDeviceRequest
@@ -330,11 +372,7 @@ func (h *Host) customOverlappedDispatcherLoop(readyWG *sync.WaitGroup) {
 	}
 
 	if unexpectedExit && !h.customDraining.Load() && !h.handedOff.Load() {
-		select {
-		case <-h.stoppedCh:
-		default:
-			close(h.stoppedCh)
-		}
+		h.signalStopped()
 	}
 }
 
@@ -662,11 +700,7 @@ func (h *Host) CompleteHandoffAndDetach() {
 		}
 		h.fsPtr = 0
 	}
-	select {
-	case <-h.stoppedCh:
-	default:
-		close(h.stoppedCh)
-	}
+	h.signalStopped()
 }
 
 // AttachForLiveTakeover attaches a standby process to an already-mounted WinFsp kernel volume

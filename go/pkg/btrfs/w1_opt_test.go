@@ -2047,6 +2047,93 @@ func TestDirtySegDirect8MiBPoolPromotion(t *testing.T) {
 	dfPostSwap.release()
 }
 
+// TestReadPathBreakdownMetricsRecordedAndSerialized verifies that verified reads populate
+// ReadCsumLookupNs, ReadDevIoNs, and ReadVerifyNs deterministically and serialize them into
+// metrics.json with exact ns -> us conversion under "read" and "winfsp".
+func TestReadPathBreakdownMetricsRecordedAndSerialized(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncAlways,
+		Compression:     CompressNone,
+		FlushIntervalMs: -1,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	const sz = 2 * 1024 * 1024
+	data := make([]byte, sz)
+	if _, err := rand.Read(data); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := fs.CreateFileReturnInfo("/read_metrics.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "read_metrics.bin", data, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject a tiny 1 ms ReadAt delay on cold nodeCache so both lookupDataCsumsInto (CSUM_TREE read)
+	// and data ReadAt deterministically exceed Windows' monotonic clock granularity without flakiness.
+	fs.nodeCache.Clear()
+	fs.Metrics().ReadCsumLookupNs.Store(0)
+	fs.Metrics().ReadDevIoNs.Store(0)
+	fs.Metrics().ReadVerifyNs.Store(0)
+	cdev.readDelayNs.Store(int64(time.Millisecond))
+	buf := make([]byte, sz)
+	n, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, 0)
+	cdev.readDelayNs.Store(0)
+	if err != nil || n != sz {
+		t.Fatalf("ReadAtByIno failed: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(buf, data) {
+		t.Fatal("readback mismatch")
+	}
+	if fs.Metrics().ReadCsumLookupNs.Load() <= 0 || fs.Metrics().ReadDevIoNs.Load() <= 0 {
+		t.Fatalf("expected csum lookup and dev io timers > 0, got csum=%d io=%d",
+			fs.Metrics().ReadCsumLookupNs.Load(), fs.Metrics().ReadDevIoNs.Load())
+	}
+	// Repeat fast in-memory reads if needed so ReadVerifyNs exceeds a single clock tick.
+	for i := 0; i < 64 && fs.Metrics().ReadVerifyNs.Load() == 0; i++ {
+		if _, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fs.Metrics().ReadVerifyNs.Load() <= 0 {
+		t.Fatalf("expected ReadVerifyNs > 0, got %d", fs.Metrics().ReadVerifyNs.Load())
+	}
+
+	// Verify exact ns -> us JSON serialization using deterministic seeded durations.
+	fs.Metrics().ReadCsumLookupNs.Store(123456)
+	fs.Metrics().ReadDevIoNs.Store(789123)
+	fs.Metrics().ReadVerifyNs.Store(456789)
+	wf := &WinFspMetrics{}
+	wf.GetFileInfoCalls.Add(3)
+	wf.GetFileInfoNs.Add(45000)
+	wf.GetSecurityCalls.Add(2)
+	wf.GetSecurityNs.Add(12000)
+	rawJSON, err := SerializeMetricsSnapshotJSON(fs, fs.DeviceSet(), wf, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		t.Fatal(err)
+	}
+	rd := doc["read"].(map[string]any)
+	if int64(rd["read_csum_lookup_us"].(float64)) != 123 ||
+		int64(rd["read_dev_io_us"].(float64)) != 789 ||
+		int64(rd["read_verify_us"].(float64)) != 456 {
+		t.Fatalf("unexpected read breakdown JSON conversion: %+v", rd)
+	}
+	wfm := doc["winfsp"].(map[string]any)
+	if int64(wfm["cb_get_file_info_calls"].(float64)) != 3 || int64(wfm["cb_get_file_info_us"].(float64)) != 45 ||
+		int64(wfm["cb_get_security_calls"].(float64)) != 2 || int64(wfm["cb_get_security_us"].(float64)) != 12 {
+		t.Fatalf("unexpected winfsp get_file_info/get_security metrics: %+v", wfm)
+	}
+}
+
 
 
 

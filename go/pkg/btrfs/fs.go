@@ -2363,7 +2363,12 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 	sectorSize := uint64(fs.sb.SectorSize)
 	csumRoot := fs.liveCsumRootLocked()
 	if !verifyCsum || csumRoot == 0 {
-		return ReadSegmentsWhole(fs.devices, segs, buf, nil, false)
+		ioT0 := time.Now()
+		err := ReadSegmentsWhole(fs.devices, segs, buf, nil, false)
+		if fs.metrics != nil {
+			fs.metrics.ReadDevIoNs.Add(time.Since(ioT0).Nanoseconds())
+		}
+		return err
 	}
 	csumSz, err := CsumSize(fs.sb.CsumType)
 	if err != nil {
@@ -2377,7 +2382,12 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 	} else {
 		expectedCsums = make([]byte, numSectors*csumSz)
 	}
-	if err := fs.lookupDataCsumsInto(csumRoot, logical, numSectors, csumSz, expectedCsums); err != nil {
+	csumT0 := time.Now()
+	err = fs.lookupDataCsumsInto(csumRoot, logical, numSectors, csumSz, expectedCsums)
+	if fs.metrics != nil {
+		fs.metrics.ReadCsumLookupNs.Add(time.Since(csumT0).Nanoseconds())
+	}
+	if err != nil {
 		return err
 	}
 	heal := !fs.readOnly && !fs.suppressSelfHeal
@@ -2402,12 +2412,22 @@ func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []by
 				lastErr = err
 				continue
 			}
-			if _, err := dev.ReadAt(dst, tgt.Offset); err != nil {
+			ioT0 := time.Now()
+			_, err = dev.ReadAt(dst, tgt.Offset)
+			if fs.metrics != nil {
+				fs.metrics.ReadDevIoNs.Add(time.Since(ioT0).Nanoseconds())
+			}
+			if err != nil {
 				lastErr = err
 				badTargets = append(badTargets, tgt)
 				continue
 			}
-			if err := verifySlice(seg.BufOff, dst); err != nil {
+			verT0 := time.Now()
+			err = verifySlice(seg.BufOff, dst)
+			if fs.metrics != nil {
+				fs.metrics.ReadVerifyNs.Add(time.Since(verT0).Nanoseconds())
+			}
+			if err != nil {
 				lastErr = err
 				badTargets = append(badTargets, tgt)
 				continue
@@ -2444,11 +2464,21 @@ func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []by
 					if err != nil {
 						continue
 					}
-					if _, err := dev.ReadAt(secBuf[:sLen], tgt.Offset+int64(off)); err != nil {
+					ioT0 := time.Now()
+					_, err = dev.ReadAt(secBuf[:sLen], tgt.Offset+int64(off))
+					if fs.metrics != nil {
+						fs.metrics.ReadDevIoNs.Add(time.Since(ioT0).Nanoseconds())
+					}
+					if err != nil {
 						badSecTargets = append(badSecTargets, PhysTarget{DevID: tgt.DevID, Offset: tgt.Offset + int64(off)})
 						continue
 					}
-					if err := VerifyCsum(fs.sb.CsumType, secBuf[:sLen], exp); err != nil {
+					verT0 := time.Now()
+					err = VerifyCsum(fs.sb.CsumType, secBuf[:sLen], exp)
+					if fs.metrics != nil {
+						fs.metrics.ReadVerifyNs.Add(time.Since(verT0).Nanoseconds())
+					}
+					if err != nil {
 						badSecTargets = append(badSecTargets, PhysTarget{DevID: tgt.DevID, Offset: tgt.Offset + int64(off)})
 						continue
 					}

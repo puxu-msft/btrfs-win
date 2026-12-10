@@ -98,6 +98,11 @@ type Metrics struct {
 	PostSbSyncNs      atomic.Int64
 	PostSbSyncSkipped atomic.Int64
 
+	// Read-path sub-stage timings (nanoseconds, zero-allocation)
+	ReadCsumLookupNs atomic.Int64
+	ReadDevIoNs      atomic.Int64
+	ReadVerifyNs     atomic.Int64
+
 	// Latency histograms (zero-allocation fixed buckets + CAS max)
 	CommitTotalLatency blockdev.LatencyHistogram
 	PreSbSyncLatency   blockdev.LatencyHistogram
@@ -162,9 +167,13 @@ type WinFspMetrics struct {
 	CleanupNs                atomic.Int64
 	ReadDirCalls             atomic.Int64
 	ReadDirNs                atomic.Int64
-	GetSecByNameCalls        atomic.Int64
-	GetSecByNameNs           atomic.Int64
-	SetBasicInfoCalls        atomic.Int64
+	GetSecByNameCalls         atomic.Int64
+	GetSecByNameNs            atomic.Int64
+	GetFileInfoCalls          atomic.Int64
+	GetFileInfoNs             atomic.Int64
+	GetSecurityCalls          atomic.Int64
+	GetSecurityNs             atomic.Int64
+	SetBasicInfoCalls         atomic.Int64
 	SetBasicInfoNs           atomic.Int64
 	RenameCalls              atomic.Int64
 	RenameNs                 atomic.Int64
@@ -343,6 +352,10 @@ func SerializeMetricsSnapshotJSON(
 			"cb_read_dir_us":                      winFsp.ReadDirNs.Load() / 1000,
 			"cb_get_sec_by_name_calls":            winFsp.GetSecByNameCalls.Load(),
 			"cb_get_sec_by_name_us":               winFsp.GetSecByNameNs.Load() / 1000,
+			"cb_get_file_info_calls":              winFsp.GetFileInfoCalls.Load(),
+			"cb_get_file_info_us":                 winFsp.GetFileInfoNs.Load() / 1000,
+			"cb_get_security_calls":               winFsp.GetSecurityCalls.Load(),
+			"cb_get_security_us":                  winFsp.GetSecurityNs.Load() / 1000,
 			"cb_set_basic_info_calls":             winFsp.SetBasicInfoCalls.Load(),
 			"cb_set_basic_info_us":                winFsp.SetBasicInfoNs.Load() / 1000,
 			"cb_rename_calls":                     winFsp.RenameCalls.Load(),
@@ -417,6 +430,12 @@ func SerializeMetricsSnapshotJSON(
 		"pending_pin_bytes":          pendingPinBytes,
 		"commit_total_latency":       m.CommitTotalLatency.Snapshot(),
 		"pre_sb_sync_latency":        m.PreSbSyncLatency.Snapshot(),
+	}
+
+	root["read"] = map[string]any{
+		"read_csum_lookup_us": m.ReadCsumLookupNs.Load() / 1000,
+		"read_dev_io_us":      m.ReadDevIoNs.Load() / 1000,
+		"read_verify_us":      m.ReadVerifyNs.Load() / 1000,
 	}
 
 	ds := devices

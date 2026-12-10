@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 	"github.com/puxu/btrfs-win/go/pkg/vhdx"
@@ -41,6 +42,7 @@ type crashSimDevice struct {
 	syncGateMu    sync.Mutex
 	syncEnteredCh chan struct{} // optional test hook: closed once when Sync() enters
 	syncReleaseCh chan struct{} // optional test hook: Sync() waits until closed
+	readDelayNs   atomic.Int64  // optional deterministic delay per ReadAt (0 in normal tests)
 }
 
 func newCrashSimDevice(sizeBytes int64) *crashSimDevice {
@@ -74,6 +76,9 @@ func (d *crashSimDevice) ClearFailWriteRange() {
 }
 
 func (d *crashSimDevice) ReadAt(p []byte, off int64) (int, error) {
+	if delay := d.readDelayNs.Load(); delay > 0 {
+		time.Sleep(time.Duration(delay))
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if off < 0 || off+int64(len(p)) > int64(len(d.pageCache)) {

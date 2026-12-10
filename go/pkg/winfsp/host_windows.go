@@ -353,9 +353,18 @@ type Host struct {
 	handles    map[uintptr]*openHandle
 	nodesByIno map[nodeKey]*openHandle
 
-	stopOnce  sync.Once
-	stopErr   error
-	stoppedCh chan struct{}
+	stopOnce    sync.Once
+	stopErr     error
+	stoppedOnce sync.Once
+	stoppedCh   chan struct{}
+}
+
+func (h *Host) signalStopped() {
+	h.stoppedOnce.Do(func() {
+		if h.stoppedCh != nil {
+			close(h.stoppedCh)
+		}
+	})
 }
 
 // Metrics returns the zero-allocation WinFsp callback metrics struct.
@@ -830,11 +839,7 @@ func (h *Host) Stop() error {
 			}
 		}
 		h.stopErr = firstErr
-		select {
-		case <-h.stoppedCh:
-		default:
-			close(h.stoppedCh)
-		}
+		h.signalStopped()
 	})
 	return h.stopErr
 }
@@ -1892,6 +1897,11 @@ func cbGetFileInfo(fsPtr, fileCtx, fileInfoPtr uintptr) uintptr {
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
+	t0 := time.Now()
+	defer func() {
+		h.metrics.GetFileInfoCalls.Add(1)
+		h.metrics.GetFileInfoNs.Add(time.Since(t0).Nanoseconds())
+	}()
 	oh, ok := h.getHandle(fileCtx)
 	if !ok {
 		return uintptr(StatusInvalidParameter)
@@ -2193,6 +2203,11 @@ func cbGetSecurity(fsPtr, fileCtx, secDescPtr, pSecDescSizePtr uintptr) uintptr 
 	if h == nil {
 		return uintptr(StatusInvalidParameter)
 	}
+	t0 := time.Now()
+	defer func() {
+		h.metrics.GetSecurityCalls.Add(1)
+		h.metrics.GetSecurityNs.Add(time.Since(t0).Nanoseconds())
+	}()
 	oh, ok := h.getHandle(fileCtx)
 	if !ok {
 		return uintptr(StatusInvalidParameter)
@@ -2894,11 +2909,7 @@ func (h *Host) resolveRemoteFileHandlePathChecked(callerPID uint32, remoteHandle
 func cbDispatcherStopped(fsPtr, normally uintptr) uintptr {
 	h := lookupHost(fsPtr)
 	if h != nil {
-		select {
-		case <-h.stoppedCh:
-		default:
-			close(h.stoppedCh)
-		}
+		h.signalStopped()
 	}
 	return 0
 }
