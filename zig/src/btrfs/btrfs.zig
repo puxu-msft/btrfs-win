@@ -94,5 +94,6 @@ test {
     _ = @import("phase8_test.zig");
     _ = @import("phase9_test.zig");
     _ = @import("crash_sim.zig");
+    _ = @import("crash_matrix_test.zig");
     _ = @import("parity_test.zig");
 }

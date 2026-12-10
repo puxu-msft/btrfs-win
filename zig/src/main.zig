@@ -223,12 +223,8 @@ const OpenedVolume = struct {
         opts: btrfs.OpenOptions,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) !OpenedVolume {
-        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(allocator, io, spec, scan_dir, read_only, vhdx_opts, g_cli_part_num);
-        errdefer dev_set.close();
-        var eff_opts = opts;
-        if (eff_opts.vhdx_open_ns == 0) eff_opts.vhdx_open_ns = dev_set.open_duration_ns;
-        const fs = try btrfs.FS.openMulti(allocator, dev_set.devices(), eff_opts);
-        return .{ .dev_set = dev_set, .fs = fs };
+        const v = try winfsp.OpenedVolume.openWithVhdx(allocator, io, spec, scan_dir, read_only, opts, vhdx_opts, g_cli_part_num);
+        return .{ .dev_set = v.dev_set, .fs = v.fs };
     }
 
     fn close(self: *OpenedVolume) void {
@@ -1619,69 +1615,6 @@ fn takeFlagValue(args: []const []const u8, idx: *usize, name: []const u8) !?[]co
     return null;
 }
 
-fn writeMetricsSnapshotBestEffort(
-    allocator: std.mem.Allocator,
-    path: []const u8,
-    fs: *btrfs.FS,
-    dev_set: *const blockdev.OpenedDeviceSet,
-    winfsp_metrics: ?*const btrfs.metrics.WinFspMetrics,
-    file_info_timeout_ms: ?u32,
-    dir_case_cache_max_dirs: usize,
-    dir_case_cache_max_entries: usize,
-    live_upgrade_active: bool,
-    enable_streams: bool,
-) void {
-    if (path.len == 0) return;
-    const vhdx_agg = dev_set.aggregateVhdxMetrics();
-    const snap_in = fs.buildMetricsSnapshotInput(
-        dev_set.open_duration_ns,
-        if (vhdx_agg.devices > 0) vhdx_agg else null,
-        winfsp_metrics,
-        file_info_timeout_ms,
-        dir_case_cache_max_dirs,
-        dir_case_cache_max_entries,
-        live_upgrade_active,
-        enable_streams,
-    );
-    const json = btrfs.metrics.serializeMetricsSnapshotJson(allocator, snap_in) catch return;
-    defer allocator.free(json);
-    btrfs.metrics.writeFileAtomic(allocator, path, json) catch {};
-}
-
-fn formatMountConfigSummaryJson(
-    allocator: std.mem.Allocator,
-    fs: *btrfs.FS,
-    file_info_timeout_ms: u32,
-    live_upgrade_active: bool,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    errdefer out.deinit();
-    const w = &out.writer;
-    const sb = fs.superblock();
-    const dirty_mb = @as(f64, @floatFromInt(fs.dirty_threshold_bytes)) / (1024.0 * 1024.0);
-    const bp_mb = @as(f64, @floatFromInt(fs.dirty_backpressure_bytes)) / (1024.0 * 1024.0);
-    const flush_ms: i64 = if (fs.writeback_enabled and fs.flush_interval_ms > 0) @intCast(fs.flush_interval_ms) else -1;
-    try w.writeAll("\"profile\":");
-    try btrfs.metrics.writeJsonEscaped(w, fs.profile.name());
-    try w.writeAll(",\"post_sb_sync\":");
-    try btrfs.metrics.writeJsonEscaped(w, fs.post_sb_sync.name());
-    try w.writeAll(",\"compression\":");
-    try btrfs.metrics.writeJsonEscaped(w, btrfs.compress.compressAlgoName(fs.default_compress));
-    try w.writeAll(",\"csum\":");
-    try btrfs.metrics.writeJsonEscaped(w, btrfs.csum.csumTypeName(sb.csum_type));
-    try w.print(
-        ",\"dirty_mb\":{d:.2},\"backpressure_mb\":{d:.2},\"flush_interval_ms\":{d},\"node_cache_capacity\":{d},\"file_info_timeout_ms\":",
-        .{ dirty_mb, bp_mb, flush_ms, fs.node_cache.capacity() },
-    );
-    if (file_info_timeout_ms == btrfs.metrics.file_info_timeout_infinite) {
-        try w.writeAll("\"infinite\"");
-    } else {
-        try w.print("{d}", .{file_info_timeout_ms});
-    }
-    try w.print(",\"live_upgrade_active\":{}", .{live_upgrade_active});
-    return out.toOwnedSlice();
-}
-
 fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     const lu = winfsp.live_upgrade;
     var cfg: lu.LiveUpgradeMountConfig = .{
@@ -1807,7 +1740,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
 
     const tuning = cfg.resolveTuning();
     const open_opts = cfg.buildOpenOptions(event_log, 0);
-    var vol = try OpenedVolume.openWithVhdx(
+    var vol = try winfsp.OpenedVolume.openWithVhdx(
         allocator,
         io,
         cfg.deviceSpec,
@@ -1815,6 +1748,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         cfg.readOnly,
         open_opts,
         .{ .enable_log_journal = cfg.vhdxLog and !cfg.readOnly },
+        cfg.part,
     );
     var vol_owned = true;
     defer if (vol_owned) vol.close();
@@ -1851,7 +1785,11 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         .dir_case_cache_max_entries = tuning.dir_case_cache_max_entries,
         .enable_live_upgrade = enable_live_upgrade,
     });
-    defer host.deinit();
+    var host_owned = true;
+    defer if (host_owned) {
+        host.stop() catch {};
+        host.deinit();
+    };
 
     const eff_mp = try host.effectiveMountPoint(allocator);
     defer allocator.free(eff_mp);
@@ -1864,20 +1802,12 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         cfg.controlPipe = auto_pipe_owned.?;
     }
 
-    vol_owned = false; // ownership transferred to runMountedHostLoop
-    try runMountedHostLoop(
-        allocator,
-        io,
-        out,
-        host,
-        vol,
-        cfg,
-        event_log,
-        effective_ro,
-        true,
-        0,
-        null,
-    );
+    var session = try winfsp.MountSession.init(allocator, io, host, vol, cfg, event_log, effective_ro, null);
+    vol_owned = false;
+    host_owned = false;
+    defer session.deinit();
+
+    try runMountedHostLoop(&session, out, true, 0);
 }
 
 fn runTakeoverStandby(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, takeover_pipe: []const u8) !void {
@@ -1894,12 +1824,9 @@ fn runTakeoverStandby(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, tak
     defer if (payload_parsed) |*pp| pp.deinit();
 
     var event_log: ?*btrfs.metrics.BtrfsEventLog = null;
-    var event_log_transferred = false;
-    defer if (!event_log_transferred) {
-        if (event_log) |el| el.deinit();
-    };
+    defer if (event_log) |el| el.deinit();
 
-    var vol_opt: ?OpenedVolume = null;
+    var vol_opt: ?winfsp.OpenedVolume = null;
     var host_opt: ?*winfsp.Host = null;
     var timings: lu.StandbyTakeoverTimings = .{};
     var final_cfg: lu.LiveUpgradeMountConfig = .{};
@@ -1982,7 +1909,6 @@ fn runTakeoverStandby(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, tak
                         if (vn.len > 0) p.volumeLabel = vn;
                     }
                 }
-                g_cli_part_num = final_cfg.part;
 
                 if (final_cfg.eventLog.len > 0) {
                     event_log = btrfs.metrics.BtrfsEventLog.init(allocator, final_cfg.eventLog) catch null;
@@ -2073,9 +1999,13 @@ fn runTakeoverStandby(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, tak
     }
 
     const host = host_opt.?;
-    defer host.deinit();
-    event_log_transferred = true;
-    defer if (event_log) |el| el.deinit();
+    var vol = vol_opt.?;
+    var owns_resources = true;
+    defer if (owns_resources) {
+        host.stop() catch {};
+        vol.close();
+        host.deinit();
+    };
 
     var auto_pipe_owned: ?[]u8 = null;
     defer if (auto_pipe_owned) |ap| allocator.free(ap);
@@ -2093,59 +2023,28 @@ fn runTakeoverStandby(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, tak
         _ = lu.waitForProcessExitMs(old_pid, 3000);
     }
 
-    try runMountedHostLoop(
-        allocator,
-        io,
-        out,
-        host,
-        vol_opt.?,
-        final_cfg,
-        event_log,
-        final_cfg.readOnly,
-        false,
-        old_pid,
-        timings,
-    );
+    var session = try winfsp.MountSession.init(allocator, io, host, vol, final_cfg, event_log, final_cfg.readOnly, timings);
+    owns_resources = false;
+    defer session.deinit();
+
+    try runMountedHostLoop(&session, out, false, old_pid);
 }
 
 fn runMountedHostLoop(
-    allocator: std.mem.Allocator,
-    io: Io,
+    session: *winfsp.MountSession,
     out: *Io.Writer,
-    host: *winfsp.Host,
-    initial_vol: OpenedVolume,
-    cfg: winfsp.live_upgrade.LiveUpgradeMountConfig,
-    event_log: ?*btrfs.metrics.BtrfsEventLog,
-    effective_ro: bool,
     write_ready_file: bool,
     prev_pid: u32,
-    takeover_timings: ?winfsp.live_upgrade.StandbyTakeoverTimings,
 ) !void {
     const lu = winfsp.live_upgrade;
-    var active_vol: ?OpenedVolume = initial_vol;
-    var engine_lock: blockdev.RwLock = .{};
-    defer {
-        engine_lock.lockExclusive();
-        if (active_vol) |*v| {
-            v.close();
-            active_vol = null;
-        }
-        engine_lock.unlockExclusive();
-    }
-    // LIFO defer order: ALWAYS stop WinFsp host BEFORE closing active_vol, even on error unwind!
-    defer {
-        if (!host.wasHandedOff()) {
-            host.stop() catch {};
-        }
-    }
-
-    const eff_mp = try host.effectiveMountPoint(allocator);
-    defer allocator.free(eff_mp);
+    const allocator = session.allocator;
+    const io = session.io;
+    const cfg = session.cfg;
 
     if (write_ready_file and cfg.readyFile.len > 0) {
         const tmp_ready = try std.fmt.allocPrint(allocator, "{s}.tmp", .{cfg.readyFile});
         defer allocator.free(tmp_ready);
-        const content = try std.fmt.allocPrint(allocator, "{s}\nreadOnly={}\n", .{ eff_mp, effective_ro or active_vol.?.fs.isReadOnly() });
+        const content = try std.fmt.allocPrint(allocator, "{s}\nreadOnly={}\n", .{ session.eff_mp, session.isReadOnlyEffective() });
         defer allocator.free(content);
         if (writeFilePath(io, tmp_ready, content)) {
             renamePath(io, tmp_ready, cfg.readyFile) catch {
@@ -2156,66 +2055,24 @@ fn runMountedHostLoop(
         }
     }
 
-    const is_live = if (comptime builtin.os.tag == .windows) host.liveUpgradeActive() else false;
-    const eff_fit: u32 = if (comptime builtin.os.tag == .windows) host.effective_file_info_timeout_ms else btrfs.metrics.file_info_timeout_infinite;
-    const cc_dirs: usize = if (comptime builtin.os.tag == .windows) host.case_cache_max_dirs else 1024;
-    const cc_entries: usize = if (comptime builtin.os.tag == .windows) host.case_cache_max_entries else 262_144;
+    session.logLifecycleStart(prev_pid);
 
-    if (event_log) |el| {
-        const cfg_json = formatMountConfigSummaryJson(allocator, active_vol.?.fs, eff_fit, is_live) catch "";
-        defer if (cfg_json.len > 0) allocator.free(cfg_json);
-        var ev_buf: std.Io.Writer.Allocating = .init(allocator);
-        defer ev_buf.deinit();
-        const ew = &ev_buf.writer;
-        ew.writeAll("\"mount_point\":") catch {};
-        btrfs.metrics.writeJsonEscaped(ew, eff_mp) catch {};
-        ew.writeAll(",\"device_spec\":") catch {};
-        btrfs.metrics.writeJsonEscaped(ew, cfg.deviceSpec) catch {};
-        if (takeover_timings) |tt| {
-            ew.print(
-                ",\"old_pid\":{d},\"handles_transferred\":{d},\"payload_bytes\":{d},\"standby_recv_ms\":{d:.3},\"standby_decode_ms\":{d:.3},\"standby_vhdx_open_ms\":{d:.3},\"standby_fs_open_ms\":{d:.3},\"standby_import_handles_ms\":{d:.3},\"standby_start_threads_ms\":{d:.3}",
-                .{ prev_pid, tt.handlesTransferred, tt.payloadBytes, tt.standbyRecvMs, tt.standbyDecodeMs, tt.standbyVhdxOpenMs, tt.standbyFsOpenMs, tt.standbyImportHandlesMs, tt.standbyStartThreadsMs },
-            ) catch {};
-            if (cfg_json.len > 0) {
-                ew.writeByte(',') catch {};
-                ew.writeAll(cfg_json) catch {};
-            }
-            el.writeEventRawFields("takeover_completed", ev_buf.written());
-        } else {
-            const m = &active_vol.?.fs.metrics;
-            ew.print(
-                ",\"read_only\":{},\"vhdx_open_us\":{d},\"chunk_tree_load_us\":{d},\"root_tree_load_us\":{d}",
-                .{
-                    effective_ro,
-                    btrfs.metrics.nsToUs(m.vhdx_open_ns.load(.monotonic)),
-                    btrfs.metrics.nsToUs(m.chunk_tree_load_ns.load(.monotonic)),
-                    btrfs.metrics.nsToUs(m.root_tree_load_ns.load(.monotonic)),
-                },
-            ) catch {};
-            if (cfg_json.len > 0) {
-                ew.writeByte(',') catch {};
-                ew.writeAll(cfg_json) catch {};
-            }
-            el.writeEventRawFields("mount_started", ev_buf.written());
-        }
-    }
-
-    const mode_str = if (active_vol.?.fs.isReadOnlyForced())
+    const mode_str = if (session.isReadOnlyForced())
         "read-only (forced)"
-    else if (effective_ro)
+    else if (session.effective_ro)
         "read-only"
     else if (!cfg.syncMode)
         "read-write, writeback"
     else
         "read-write, sync";
-    if (takeover_timings == null) {
+    if (session.takeover_timings == null) {
         if (cfg.controlPipe.len > 0) {
             out.print("Mounted {s} at {s} ({s}, pid={d}) [upgrade-pipe={s}]. Press Ctrl+C to unmount.\n", .{
-                cfg.deviceSpec, eff_mp, mode_str, btrfs.metrics.currentProcessId(), cfg.controlPipe,
+                cfg.deviceSpec, session.eff_mp, mode_str, btrfs.metrics.currentProcessId(), cfg.controlPipe,
             }) catch {};
         } else {
             out.print("Mounted {s} at {s} ({s}, pid={d}). Press Ctrl+C to unmount.\n", .{
-                cfg.deviceSpec, eff_mp, mode_str, btrfs.metrics.currentProcessId(),
+                cfg.deviceSpec, session.eff_mp, mode_str, btrfs.metrics.currentProcessId(),
             }) catch {};
         }
         out.flush() catch {};
@@ -2228,17 +2085,12 @@ fn runMountedHostLoop(
 
         var loop_stop: std.atomic.Value(bool) = .init(false);
 
-        // Background periodic metrics snapshot writer
         const MetricsWorker = struct {
-            allocator: std.mem.Allocator,
-            host: *winfsp.Host,
-            active_vol: *?OpenedVolume,
-            engine_lock: *blockdev.RwLock,
-            cfg: lu.LiveUpgradeMountConfig,
+            session: *winfsp.MountSession,
             stop_flag: *std.atomic.Value(bool),
 
             fn run(ctx: *@This()) void {
-                const interval_ms: u64 = @as(u64, @max(@as(u32, 1), ctx.cfg.metricsIntervalSec)) * 1000;
+                const interval_ms: u64 = @as(u64, @max(@as(u32, 1), ctx.session.cfg.metricsIntervalSec)) * 1000;
                 var last_ms = btrfs.ondisk.monotonicMillis();
                 while (!ctx.stop_flag.load(.acquire)) {
                     WinConsole.Sleep(100);
@@ -2246,50 +2098,16 @@ fn runMountedHostLoop(
                     const now_ms = btrfs.ondisk.monotonicMillis();
                     if (now_ms >= last_ms and (now_ms - last_ms) >= interval_ms) {
                         last_ms = now_ms;
-                        ctx.engine_lock.lockShared();
-                        if (ctx.active_vol.*) |*v| {
-                            writeMetricsSnapshotBestEffort(
-                                ctx.allocator,
-                                ctx.cfg.metricsFile,
-                                v.fs,
-                                &v.dev_set,
-                                &ctx.host.metrics,
-                                ctx.host.effective_file_info_timeout_ms,
-                                ctx.host.case_cache_max_dirs,
-                                ctx.host.case_cache_max_entries,
-                                ctx.host.liveUpgradeActive(),
-                                ctx.cfg.enableStreams,
-                            );
-                        }
-                        ctx.engine_lock.unlockShared();
+                        ctx.session.writeMetricsSnapshot();
                     }
                 }
             }
         };
 
-        var metrics_ctx: MetricsWorker = .{
-            .allocator = allocator,
-            .host = host,
-            .active_vol = &active_vol,
-            .engine_lock = &engine_lock,
-            .cfg = cfg,
-            .stop_flag = &loop_stop,
-        };
+        var metrics_ctx: MetricsWorker = .{ .session = session, .stop_flag = &loop_stop };
         var metrics_thread: ?std.Thread = null;
         if (cfg.metricsFile.len > 0) {
-            // Write an initial snapshot right after mount!
-            writeMetricsSnapshotBestEffort(
-                allocator,
-                cfg.metricsFile,
-                active_vol.?.fs,
-                &active_vol.?.dev_set,
-                &host.metrics,
-                eff_fit,
-                cc_dirs,
-                cc_entries,
-                is_live,
-                cfg.enableStreams,
-            );
+            session.writeMetricsSnapshot();
             metrics_thread = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, MetricsWorker.run, .{&metrics_ctx}) catch null;
         }
         defer {
@@ -2297,63 +2115,48 @@ fn runMountedHostLoop(
             if (metrics_thread) |mt| mt.join();
         }
 
-        // Control Pipe server thread for Plan D STATUS & HANDOFF (OVERLAPPED + CancelIoEx on unmount)
         const CtrlServer = struct {
-            allocator: std.mem.Allocator,
-            io: Io,
-            host: *winfsp.Host,
-            active_vol: *?OpenedVolume,
-            engine_lock: *blockdev.RwLock,
-            cfg: lu.LiveUpgradeMountConfig,
-            eff_mp: []const u8,
-            event_log: ?*btrfs.metrics.BtrfsEventLog,
-            takeover_timings: ?lu.StandbyTakeoverTimings,
+            session: *winfsp.MountSession,
             stop_flag: *std.atomic.Value(bool),
             cancel_event: lu.CancelEvent,
 
             fn run(ctx: *@This()) void {
+                const alloc = ctx.session.allocator;
                 while (!ctx.stop_flag.load(.acquire)) {
-                    const srv = lu.createPipeServer(ctx.allocator, ctx.cfg.controlPipe) catch {
+                    const srv = lu.createPipeServer(alloc, ctx.session.cfg.controlPipe) catch {
                         WinConsole.Sleep(100);
                         continue;
                     };
-                    defer lu.disconnectAndClosePipeCancelable(srv, ctx.cancel_event, 500);
+                    var disconnect_cancel: ?lu.CancelEvent = ctx.cancel_event;
+                    var disconnect_drain_ms: u32 = 500;
+                    defer lu.disconnectAndClosePipeCancelable(srv, disconnect_cancel, disconnect_drain_ms);
                     lu.waitForPipeClientCancelable(srv, ctx.cancel_event, 0xFFFFFFFF) catch continue;
                     if (ctx.stop_flag.load(.acquire)) break;
 
-                    const frame = (lu.readFrameAllocCancelable(ctx.allocator, srv, ctx.cancel_event, 10000) catch continue) orelse continue;
-                    defer ctx.allocator.free(frame);
+                    const frame = (lu.readFrameAllocCancelable(alloc, srv, ctx.cancel_event, 10000) catch continue) orelse continue;
+                    defer alloc.free(frame);
 
                     const tab_pos = std.mem.indexOfScalar(u8, frame[0..@min(frame.len, 32)], '\t');
                     const cmd_str = if (tab_pos) |tp| frame[0..tp] else frame;
                     const body = if (tab_pos) |tp| frame[tp + 1 ..] else "";
 
                     if (std.mem.eql(u8, cmd_str, "STATUS")) {
-                        const st: lu.LiveUpgradeStatusResponse = .{
-                            .pid = btrfs.metrics.currentProcessId(),
-                            .mountPoint = ctx.eff_mp,
-                            .controlPipe = ctx.cfg.controlPipe,
-                            .liveUpgradeActive = ctx.host.liveUpgradeActive(),
-                            .fallbackReason = ctx.host.live_upgrade_fallback_reason,
-                            .openHandles = ctx.host.openHandleCount(),
-                            .winFspServiceVersion = ctx.host.api.service_version,
-                            .deviceSpec = ctx.cfg.deviceSpec,
-                            .postSbSync = ctx.cfg.effectivePostSbSync().name(),
-                            .lastTakeover = ctx.takeover_timings,
-                        };
-                        const st_json = lu.serializeJsonAlloc(ctx.allocator, st) catch continue;
-                        defer ctx.allocator.free(st_json);
-                        const reply = std.fmt.allocPrint(ctx.allocator, "OK\t{s}", .{st_json}) catch continue;
-                        defer ctx.allocator.free(reply);
+                        const st = ctx.session.buildStatusResponse();
+                        const st_json = lu.serializeJsonAlloc(alloc, st) catch continue;
+                        defer alloc.free(st_json);
+                        const reply = std.fmt.allocPrint(alloc, "OK\t{s}", .{st_json}) catch continue;
+                        defer alloc.free(reply);
                         lu.writeFrameCancelable(srv, reply, ctx.cancel_event, 5000) catch {};
                     } else if (std.mem.eql(u8, cmd_str, "HANDOFF")) {
-                        const resp = ctx.handleHandoff(body);
-                        const resp_json = lu.serializeJsonAlloc(ctx.allocator, resp) catch continue;
-                        defer ctx.allocator.free(resp_json);
-                        // Detach HANDOFF reply from ctx.cancel_event so host detach/exit signaling
-                        // can never abort delivery of the response frame back to `upgrade`.
+                        const resp = ctx.session.executeHandoff(body);
+                        const resp_json = lu.serializeJsonAlloc(alloc, resp) catch continue;
+                        defer alloc.free(resp_json);
+                        // Detach both write and disconnect drain from ctx.cancel_event so host detach/exit
+                        // signaling never truncates the HANDOFF response before the client finishes reading it.
+                        disconnect_cancel = null;
+                        disconnect_drain_ms = 2000;
                         lu.writeFrameCancelable(srv, resp_json, null, 10_000) catch {};
-                        if (resp.@"error".len > 0) ctx.allocator.free(resp.@"error");
+                        if (resp.@"error".len > 0) alloc.free(resp.@"error");
                         if (resp.succeeded) {
                             ctx.stop_flag.store(true, .release);
                             break;
@@ -2363,270 +2166,13 @@ fn runMountedHostLoop(
                     }
                 }
             }
-
-            fn handleHandoff(ctx: *@This(), req_json: []const u8) lu.LiveUpgradeHandoffResponse {
-                const total_t0 = btrfs.metrics.monotonicNs();
-                var resp: lu.LiveUpgradeHandoffResponse = .{
-                    .oldPid = btrfs.metrics.currentProcessId(),
-                    .hasDetailedTimings = true,
-                };
-                if (!ctx.host.liveUpgradeActive()) {
-                    resp.@"error" = ctx.allocator.dupe(u8, "live upgrade not active") catch "";
-                    return resp;
-                }
-
-                var req_parsed = lu.parseJsonAlloc(lu.LiveUpgradeHandoffRequest, ctx.allocator, req_json) catch |err| {
-                    resp.@"error" = std.fmt.allocPrint(ctx.allocator, "invalid handoff request: {s}", .{@errorName(err)}) catch "";
-                    return resp;
-                };
-                defer req_parsed.deinit();
-                const req = req_parsed.value;
-
-                // Flush metrics snapshot before draining
-                ctx.engine_lock.lockExclusive();
-                defer ctx.engine_lock.unlockExclusive();
-
-                // 1. Drain custom OVERLAPPED threads WITHOUT FspFsctlStop0/Stop!
-                const drain_t0 = btrfs.metrics.monotonicNs();
-                ctx.host.drainForLiveHandoff() catch |err| {
-                    resp.@"error" = std.fmt.allocPrint(ctx.allocator, "drain failed: {s}", .{@errorName(err)}) catch "";
-                    return resp;
-                };
-                resp.drainMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(drain_t0));
-
-                // 2. Strictly flush & sync dirty writeback + staged metadata BEFORE closing FS/VHDX!
-                const fc_t0 = btrfs.metrics.monotonicNs();
-                if (ctx.active_vol.*) |*v| {
-                    if (ctx.cfg.metricsFile.len > 0) {
-                        writeMetricsSnapshotBestEffort(
-                            ctx.allocator,
-                            ctx.cfg.metricsFile,
-                            v.fs,
-                            &v.dev_set,
-                            &ctx.host.metrics,
-                            ctx.host.effective_file_info_timeout_ms,
-                            ctx.host.case_cache_max_dirs,
-                            ctx.host.case_cache_max_entries,
-                            ctx.host.liveUpgradeActive(),
-                            ctx.cfg.enableStreams,
-                        );
-                    }
-                    v.fs.flushAndSyncForClose() catch |err| {
-                        resp.flushCloseMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(fc_t0));
-                        const forced_ro = v.fs.isReadOnlyForced();
-                        if (ctx.host.resumeAfterHandoffRollback(v.fs, v.dev_set.devices()[0])) {
-                            resp.rolledBack = !forced_ro;
-                        } else |_| {
-                            resp.rolledBack = false;
-                        }
-                        resp.totalMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(total_t0));
-                        resp.@"error" = std.fmt.allocPrint(ctx.allocator, "pre-handoff flush/sync failed (forced_ro={}): {s}", .{
-                            forced_ro, @errorName(err),
-                        }) catch "";
-                        if (ctx.event_log) |el| {
-                            var eb: std.Io.Writer.Allocating = .init(ctx.allocator);
-                            defer eb.deinit();
-                            const ew = &eb.writer;
-                            ew.writeAll("\"reason\":") catch {};
-                            btrfs.metrics.writeJsonEscaped(ew, resp.@"error") catch {};
-                            ew.print(",\"rolled_back\":{},\"total_ms\":{d:.3}", .{ resp.rolledBack, resp.totalMs }) catch {};
-                            el.writeEventRawFields("live_upgrade_rollback", eb.written());
-                        }
-                        return resp;
-                    };
-                    v.close();
-                    ctx.active_vol.* = null;
-                }
-                resp.flushCloseMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(fc_t0));
-
-                // 3. Export handles & duplicate kernel VolumeHandle + MountHandle into target standby PID
-                const exp_t0 = btrfs.metrics.monotonicNs();
-                const exported = ctx.host.exportOpenHandlesAlloc(ctx.allocator) catch |err| {
-                    return ctx.rollbackAndReturn(&resp, total_t0, "export handles failed", @errorName(err));
-                };
-                defer winfsp.Host.freeExportedHandles(ctx.allocator, exported.handles);
-                const dup_handles = ctx.host.duplicateKernelHandlesToProcess(req.targetPid) catch |err| {
-                    return ctx.rollbackAndReturn(&resp, total_t0, "DuplicateHandle failed", @errorName(err));
-                };
-                const vol_name = ctx.host.kernelVolumeNameAlloc(ctx.allocator) catch "";
-                defer if (vol_name.len > 0) ctx.allocator.free(vol_name);
-                const vol_label = ctx.host.currentVolumeLabelAlloc(ctx.allocator) catch "";
-                defer if (vol_label.len > 0) ctx.allocator.free(vol_label);
-                resp.exportHandlesMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(exp_t0));
-                resp.handlesTransferred = exported.handles.len;
-
-                // 4. Serialize handoff payload
-                const ser_t0 = btrfs.metrics.monotonicNs();
-                const merged_cfg = ctx.cfg.applyOverrides(req, ctx.eff_mp);
-                const payload: lu.LiveUpgradeHandoffPayload = .{
-                    .protocolVersion = lu.current_protocol_version,
-                    .oldPid = btrfs.metrics.currentProcessId(),
-                    .volumeHandle = dup_handles.volume_handle,
-                    .mountHandle = dup_handles.mount_handle,
-                    .volumeName = vol_name,
-                    .mountPoint = ctx.eff_mp,
-                    .volumeLabel = if (req.overrideVolumeName) |ov| (if (ov.len > 0) ov else vol_label) else vol_label,
-                    .nextHandleId = exported.next_handle_id,
-                    .handles = exported.handles,
-                    .config = merged_cfg,
-                    .simulateTakeoverFailure = req.simulateFailure,
-                    .requestDetailedTiming = true,
-                };
-                const payload_json = lu.serializeJsonAlloc(ctx.allocator, payload) catch |err| {
-                    return ctx.rollbackAndReturn(&resp, total_t0, "serialize payload failed", @errorName(err));
-                };
-                defer ctx.allocator.free(payload_json);
-                resp.serializeMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(ser_t0));
-                resp.payloadBytes = lu.takeover_prefix.len + payload_json.len;
-
-                // 5. Connect to standby takeover pipe, send TAKEOVER frame, await confirmation
-                const take_t0 = btrfs.metrics.monotonicNs();
-                const cli = lu.connectPipeClient(ctx.allocator, req.takeoverPipe, 10000) catch |err| {
-                    return ctx.rollbackAndReturn(&resp, total_t0, "connect takeover pipe failed", @errorName(err));
-                };
-                defer lu.closePipe(cli);
-
-                const send_t0 = btrfs.metrics.monotonicNs();
-                lu.writeFrameParts(cli, lu.takeover_prefix, payload_json) catch |err| {
-                    return ctx.confirmStandbyDeadAndRollback(&resp, total_t0, req.targetPid, "send takeover frame failed", @errorName(err));
-                };
-                resp.pipeSendMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(send_t0));
-
-                const reply_opt = lu.readFrameAlloc(ctx.allocator, cli) catch |err| {
-                    return ctx.confirmStandbyDeadAndRollback(&resp, total_t0, req.targetPid, "read takeover reply failed", @errorName(err));
-                };
-                resp.takeoverMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(take_t0));
-
-                const reply = reply_opt orelse {
-                    return ctx.confirmStandbyDeadAndRollback(&resp, total_t0, req.targetPid, "standby closed pipe without reply", "eof");
-                };
-                defer ctx.allocator.free(reply);
-
-                if (!std.mem.startsWith(u8, reply, "OK\t")) {
-                    const reason = if (std.mem.startsWith(u8, reply, "ERR\t")) reply[4..] else reply;
-                    return ctx.confirmStandbyDeadAndRollback(&resp, total_t0, req.targetPid, "standby rejected takeover", reason);
-                }
-
-                // Parse OK\t<new_pid>[\t<standby_timings_json>]
-                const rest_ok = reply[3..];
-                if (std.mem.indexOfScalar(u8, rest_ok, '\t')) |tp| {
-                    resp.newPid = std.fmt.parseInt(u32, rest_ok[0..tp], 10) catch req.targetPid;
-                    if (lu.parseJsonAlloc(lu.StandbyTakeoverTimings, ctx.allocator, rest_ok[tp + 1 ..])) |st_p| {
-                        defer st_p.deinit();
-                        resp.standbyRecvMs = st_p.value.standbyRecvMs;
-                        resp.standbyDecodeMs = st_p.value.standbyDecodeMs;
-                        resp.standbyVhdxOpenMs = st_p.value.standbyVhdxOpenMs;
-                        resp.standbyFsOpenMs = st_p.value.standbyFsOpenMs;
-                        resp.standbyImportHandlesMs = st_p.value.standbyImportHandlesMs;
-                        resp.standbyStartThreadsMs = st_p.value.standbyStartThreadsMs;
-                    } else |_| {}
-                } else {
-                    resp.newPid = std.fmt.parseInt(u32, rest_ok, 10) catch req.targetPid;
-                }
-
-                // 6. Standby confirmed active! Detach locally (closes ONLY local handles, keeping kernel volume alive!).
-                const det_t0 = btrfs.metrics.monotonicNs();
-                ctx.host.completeHandoffAndDetach();
-                resp.detachMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(det_t0));
-                resp.totalMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(total_t0));
-                resp.succeeded = true;
-
-                if (ctx.event_log) |el| {
-                    var eb: std.Io.Writer.Allocating = .init(ctx.allocator);
-                    defer eb.deinit();
-                    const ew = &eb.writer;
-                    ew.print(
-                        "\"old_pid\":{d},\"new_pid\":{d},\"handles_transferred\":{d},\"drain_ms\":{d:.3},\"flush_close_ms\":{d:.3},\"takeover_ms\":{d:.3},\"detach_ms\":{d:.3},\"total_ms\":{d:.3}",
-                        .{ resp.oldPid, resp.newPid, resp.handlesTransferred, resp.drainMs, resp.flushCloseMs, resp.takeoverMs, resp.detachMs, resp.totalMs },
-                    ) catch {};
-                    el.writeEventRawFields("live_upgrade_handoff", eb.written());
-                }
-                return resp;
-            }
-
-            fn confirmStandbyDeadAndRollback(
-                ctx: *@This(),
-                resp: *lu.LiveUpgradeHandoffResponse,
-                total_t0: u64,
-                standby_pid: u32,
-                prefix: []const u8,
-                detail: []const u8,
-            ) lu.LiveUpgradeHandoffResponse {
-                if (standby_pid != 0 and !lu.waitForProcessExitMs(standby_pid, 3000)) {
-                    ctx.host.completeHandoffAndDetach();
-                    resp.rolledBack = false;
-                    resp.totalMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(total_t0));
-                    resp.@"error" = std.fmt.allocPrint(ctx.allocator, "{s}: {s} (standby pid={d} still alive; refusing dual-dispatcher rollback)", .{
-                        prefix, detail, standby_pid,
-                    }) catch "";
-                    if (ctx.event_log) |el| {
-                        var eb: std.Io.Writer.Allocating = .init(ctx.allocator);
-                        defer eb.deinit();
-                        const ew = &eb.writer;
-                        ew.writeAll("\"reason\":") catch {};
-                        btrfs.metrics.writeJsonEscaped(ew, resp.@"error") catch {};
-                        ew.print(",\"rolled_back\":false,\"total_ms\":{d:.3}", .{resp.totalMs}) catch {};
-                        el.writeEventRawFields("live_upgrade_rollback", eb.written());
-                    }
-                    return resp.*;
-                }
-                return ctx.rollbackAndReturn(resp, total_t0, prefix, detail);
-            }
-
-            fn rollbackAndReturn(
-                ctx: *@This(),
-                resp: *lu.LiveUpgradeHandoffResponse,
-                total_t0: u64,
-                prefix: []const u8,
-                detail: []const u8,
-            ) lu.LiveUpgradeHandoffResponse {
-                g_cli_part_num = ctx.cfg.part;
-                const open_opts = ctx.cfg.buildOpenOptions(ctx.event_log, 0);
-                if (OpenedVolume.openWithVhdx(
-                    ctx.allocator,
-                    ctx.io,
-                    ctx.cfg.deviceSpec,
-                    ctx.cfg.scanDirStr(),
-                    ctx.cfg.readOnly,
-                    open_opts,
-                    .{ .enable_log_journal = ctx.cfg.vhdxLog and !ctx.cfg.readOnly },
-                )) |reopened| {
-                    if (ctx.cfg.subvol.len > 0) {
-                        _ = reopened.fs.setMountSubvol(ctx.cfg.subvol) catch {};
-                    }
-                    ctx.active_vol.* = reopened;
-                    ctx.host.resumeAfterHandoffRollback(reopened.fs, reopened.dev_set.devices()[0]) catch {};
-                    resp.rolledBack = true;
-                } else |_| {}
-
-                resp.totalMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(total_t0));
-                resp.@"error" = std.fmt.allocPrint(ctx.allocator, "{s}: {s}", .{ prefix, detail }) catch "";
-                if (ctx.event_log) |el| {
-                    var eb: std.Io.Writer.Allocating = .init(ctx.allocator);
-                    defer eb.deinit();
-                    const ew = &eb.writer;
-                    ew.writeAll("\"reason\":") catch {};
-                    btrfs.metrics.writeJsonEscaped(ew, resp.@"error") catch {};
-                    ew.print(",\"rolled_back\":{},\"total_ms\":{d:.3}", .{ resp.rolledBack, resp.totalMs }) catch {};
-                    el.writeEventRawFields("live_upgrade_rollback", eb.written());
-                }
-                return resp.*;
-            }
         };
 
         const ctrl_cancel_ev = try lu.createCancelEvent();
         defer lu.closeCancelEvent(ctrl_cancel_ev);
 
         var ctrl_ctx: CtrlServer = .{
-            .allocator = allocator,
-            .io = io,
-            .host = host,
-            .active_vol = &active_vol,
-            .engine_lock = &engine_lock,
-            .cfg = cfg,
-            .eff_mp = eff_mp,
-            .event_log = event_log,
-            .takeover_timings = takeover_timings,
+            .session = session,
             .stop_flag = &loop_stop,
             .cancel_event = ctrl_cancel_ev,
         };
@@ -2635,7 +2181,7 @@ fn runMountedHostLoop(
             ctrl_thread = std.Thread.spawn(.{ .stack_size = 2 * 1024 * 1024 }, CtrlServer.run, .{&ctrl_ctx}) catch null;
         }
 
-        while (!host.isStopped() and !loop_stop.load(.acquire)) {
+        while (!session.host.isStopped() and !loop_stop.load(.acquire)) {
             if (g_ctrl_c_requested.load(.acquire)) {
                 out.writeAll("Unmounting...\n") catch {};
                 out.flush() catch {};
@@ -2655,55 +2201,11 @@ fn runMountedHostLoop(
             ct.join();
         }
 
-        if (!host.wasHandedOff()) {
-            var unmount_err: ?anyerror = null;
-            host.stop() catch |err| {
-                unmount_err = err;
-            };
-            engine_lock.lockExclusive();
-            if (active_vol) |*v| {
-                // Explicitly flush & sync before normal unmount exit so durability failures are surfaced (non-zero exit)!
-                v.fs.flushAndSyncForClose() catch |err| {
-                    if (unmount_err == null) unmount_err = err;
-                };
-                if (cfg.metricsFile.len > 0) {
-                    writeMetricsSnapshotBestEffort(
-                        allocator,
-                        cfg.metricsFile,
-                        v.fs,
-                        &v.dev_set,
-                        &host.metrics,
-                        host.effective_file_info_timeout_ms,
-                        host.case_cache_max_dirs,
-                        host.case_cache_max_entries,
-                        host.liveUpgradeActive(),
-                        cfg.enableStreams,
-                    );
-                }
-                if (event_log) |el| {
-                    var eb: std.Io.Writer.Allocating = .init(allocator);
-                    defer eb.deinit();
-                    const ew = &eb.writer;
-                    ew.writeAll("\"mount_point\":") catch {};
-                    btrfs.metrics.writeJsonEscaped(ew, eff_mp) catch {};
-                    ew.print(",\"generation\":{d},\"commits_total\":{d}", .{
-                        v.fs.superblock().generation,
-                        v.fs.metrics.commits_total.load(.monotonic),
-                    }) catch {};
-                    if (unmount_err) |ue| {
-                        ew.writeAll(",\"flush_error\":") catch {};
-                        btrfs.metrics.writeJsonEscaped(ew, @errorName(ue)) catch {};
-                    }
-                    el.writeEventRawFields("unmount_completed", eb.written());
-                }
-            }
-            engine_lock.unlockExclusive();
-            if (unmount_err) |ue| {
-                out.print("mount: final unmount flush/sync failed: {s}\n", .{@errorName(ue)}) catch {};
-                out.flush() catch {};
-                return ue;
-            }
-        }
+        session.unmountCleanly() catch |ue| {
+            out.print("mount: final unmount flush/sync failed: {s}\n", .{@errorName(ue)}) catch {};
+            out.flush() catch {};
+            return ue;
+        };
     }
 }
 

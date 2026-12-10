@@ -758,6 +758,27 @@ pub fn getCurrentExecutablePathAlloc(allocator: std.mem.Allocator) ![]u8 {
     return std.unicode.wtf16LeToWtf8Alloc(allocator, buf[0..len]);
 }
 
+pub const ProcessWaitHandle = if (builtin.os.tag == .windows) std.os.windows.HANDLE else usize;
+
+/// Opens a waitable `SYNCHRONIZE` handle to the exact standby process BEFORE transferring kernel handles,
+/// so rollback after an ambiguous takeover reply never mistakes `OpenProcess` failure for process exit.
+pub fn openProcessWaitHandle(pid: u32) ?ProcessWaitHandle {
+    if (comptime builtin.os.tag != .windows) return null;
+    if (pid == 0) return null;
+    const SYNCHRONIZE: u32 = 0x00100000;
+    return WinPipe.OpenProcess(SYNCHRONIZE, 0, pid);
+}
+
+pub fn waitForHandleExitMs(h: ProcessWaitHandle, timeout_ms: u32) bool {
+    if (comptime builtin.os.tag != .windows) return true;
+    return WinPipe.WaitForSingleObject(h, timeout_ms) == 0;
+}
+
+pub fn closeProcessWaitHandle(h: ProcessWaitHandle) void {
+    if (comptime builtin.os.tag != .windows) return;
+    _ = WinPipe.CloseHandle(h);
+}
+
 pub fn waitForProcessExitMs(pid: u32, timeout_ms: u32) bool {
     if (comptime builtin.os.tag != .windows) return true;
     const SYNCHRONIZE: u32 = 0x00100000;
@@ -1058,5 +1079,61 @@ test "LiveUpgrade Windows NamedPipe OVERLAPPED CancelIoEx cancellation & timeout
     const t_cn = metrics.monotonicNs();
     try std.testing.expectError(PipeError.Cancelled, readFrameAllocCancelable(alloc, srv, cancel_ev, 10000));
     try std.testing.expect(metrics.nsToMsF64(metrics.elapsedNs(t_cn)) < 1500.0);
+}
+
+test "LiveUpgrade HANDOFF disconnect drain with cancel_event=null preserves unread response frame" {
+    if (comptime builtin.os.tag != .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const pipe_name = try std.fmt.allocPrint(alloc, "btrfs-win-zig-drain-test-{d}", .{metrics.monotonicNs()});
+    defer alloc.free(pipe_name);
+
+    const srv = try createPipeServer(alloc, pipe_name);
+    var srv_closed = false;
+    defer if (!srv_closed) disconnectAndClosePipeCancelable(srv, null, 0);
+
+    const cancel_ev = try createCancelEvent();
+    defer closeCancelEvent(cancel_ev);
+
+    var expected_payload: [470]u8 = undefined;
+    for (&expected_payload, 0..) |*b, idx| b.* = @intCast('A' + (idx % 26));
+
+    const SlowReader = struct {
+        alloc: std.mem.Allocator,
+        pipe_name: []const u8,
+        expected: []const u8,
+        ok: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *@This()) void {
+            const cli = connectPipeClient(ctx.alloc, ctx.pipe_name, 5000) catch return;
+            defer closePipe(cli);
+            // Delay reading until AFTER server signals cancel_ev and enters disconnect drain.
+            WinPipe.Sleep(80);
+            const got = (readFrameAlloc(ctx.alloc, cli) catch return) orelse return;
+            defer ctx.alloc.free(got);
+            if (std.mem.eql(u8, got, ctx.expected)) {
+                ctx.ok.store(true, .release);
+            }
+        }
+    };
+    var rctx: SlowReader = .{ .alloc = alloc, .pipe_name = pipe_name, .expected = &expected_payload };
+    const rth = try std.Thread.spawn(.{}, SlowReader.run, .{&rctx});
+    var rth_joined = false;
+    defer if (!rth_joined) {
+        if (!srv_closed) {
+            disconnectAndClosePipeCancelable(srv, null, 0);
+            srv_closed = true;
+        }
+        rth.join();
+    };
+
+    try waitForPipeClientCancelable(srv, cancel_ev, 5000);
+    // Simulate HANDOFF reply path: signal cancel_ev (main loop exiting), write reply, and drain with cancel_event=null.
+    signalCancelEvent(cancel_ev);
+    try writeFrameCancelable(srv, &expected_payload, null, 5000);
+    disconnectAndClosePipeCancelable(srv, null, 2000);
+    srv_closed = true;
+
+    rth.join();
+    rth_joined = true;
+    try std.testing.expect(rctx.ok.load(.acquire));
 }
 

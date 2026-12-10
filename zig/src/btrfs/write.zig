@@ -545,7 +545,7 @@ fn flushFlushingMapInnerLocked(
     const had_staged_ops = fs.staged_ops;
     const t = if (fs.staged_tx) |stx| stx else try Tx.begin(fs);
     defer {
-        if (using_staged and t.commit_state != .committed) {
+        if (using_staged and !t.commit_state.isPublished()) {
             // Staged tx failed during commit: detach tx pointer so it is never reused in a half-converged state.
             // Keep staged_nodes/staged_subvols read-only if acknowledged ops existed so readers remain consistent!
             if (had_staged_ops > 0) {
@@ -606,7 +606,12 @@ fn flushFlushingMapInnerLocked(
         }
     }
 
-    try t.commitEx(do_sync, decouple_fs_lock);
+    const durability = tx_mod.CommitDurability.fromBool(do_sync);
+    if (decouple_fs_lock) {
+        try t.commitDecoupled(durability);
+    } else {
+        try t.commitLocked(durability);
+    }
 }
 
 // --- Public Write Operations ---

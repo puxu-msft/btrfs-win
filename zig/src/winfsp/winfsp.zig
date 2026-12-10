@@ -6,6 +6,7 @@ const btrfs = @import("../btrfs/btrfs.zig");
 pub const abi = @import("abi.zig");
 pub const dir_case_cache = @import("dir_case_cache.zig");
 pub const live_upgrade = @import("live_upgrade.zig");
+pub const mount_session = @import("mount_session.zig");
 
 const StubHost = struct {
     pub const MountOptions = struct {
@@ -52,6 +53,8 @@ pub const host = if (builtin.os.tag == .windows) @import("host_windows.zig") els
 
 pub const Host = host.Host;
 pub const MountOptions = host.MountOptions;
+pub const OpenedVolume = mount_session.OpenedVolume;
+pub const MountSession = mount_session.MountSession;
 
 test {
     _ = abi;

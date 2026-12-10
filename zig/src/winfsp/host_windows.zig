@@ -689,6 +689,8 @@ pub const Host = struct {
     drain_probe_seq: std.atomic.Value(u64) = .init(0),
 
     flusher_thread: ?std.Thread = null,
+    flusher_stop: std.atomic.Value(bool) = .init(false),
+    engine_attached: std.atomic.Value(bool) = .init(true),
     stopping: std.atomic.Value(bool) = .init(false),
     cleanup_started: std.atomic.Value(bool) = .init(false),
     stopped_event: HANDLE,
@@ -974,7 +976,8 @@ pub const Host = struct {
 
     fn maybeStartFlusherThread(self: *Host) void {
         if (self.read_only or !self.writeback or self.flush_interval_ms == 0 or
-            self.flusher_thread != null or self.fs.async_writeback_enabled or self.stopping.load(.acquire))
+            self.flusher_thread != null or self.fs.async_writeback_enabled or
+            self.flusher_stop.load(.acquire) or self.stopping.load(.acquire))
         {
             return;
         }
@@ -982,9 +985,9 @@ pub const Host = struct {
     }
 
     fn flusherLoop(self: *Host) void {
-        while (!self.stopping.load(.acquire)) {
+        while (!self.flusher_stop.load(.acquire) and !self.stopping.load(.acquire)) {
             Sleep(50);
-            if (self.stopping.load(.acquire)) break;
+            if (self.flusher_stop.load(.acquire) or self.stopping.load(.acquire)) break;
             self.fs.flushIfOlderThan(self.flush_interval_ms, true) catch {};
         }
     }
@@ -1069,6 +1072,7 @@ pub const Host = struct {
     /// (`cleanup_started`), performs full cache drain + orphan purge + final `fs.flush(true)`, and
     /// propagates the first writeback/sync error back to the caller / CLI exit code!
     pub fn stop(self: *Host) anyerror!void {
+        self.flusher_stop.store(true, .release);
         self.stopping.store(true, .release);
         if (self.cleanup_started.swap(true, .acq_rel)) {
             if (self.stop_err) |e| return e;
@@ -1110,8 +1114,9 @@ pub const Host = struct {
             self.flusher_thread = null;
         }
 
-        // 4. Purge any surviving orphan inodes and atomically commit remaining writeback data.
-        if (!self.read_only) {
+        // 4. Purge any surviving orphan inodes and atomically commit remaining writeback data
+        //    (skip when the FS engine was already detached & closed during a failed handoff rollback!).
+        if (!self.read_only and self.engine_attached.load(.acquire)) {
             {
                 self.handle_lock.lockExclusive();
                 defer self.handle_lock.unlockExclusive();
@@ -2068,11 +2073,18 @@ pub const Host = struct {
         };
     }
 
+    /// Marks the underlying FS/Device engine detached (about to be closed for handoff) so any
+    /// subsequent error-unwind `Host.stop()` will never dereference a closed FS pointer.
+    pub fn detachEngineForHandoff(self: *Host) void {
+        self.engine_attached.store(false, .release);
+    }
+
     /// Drains all custom OVERLAPPED transact threads WITHOUT calling FspFsctlStop0/Stop so client IRPs queue safely.
+    /// Does NOT set terminal `stopping` so a successful rollback never causes the mount loop to unmount!
     pub fn drainForLiveHandoff(self: *Host) WinFspError!void {
         if (!self.use_custom_dispatcher) return WinFspError.LiveUpgradeNotActive;
+        self.flusher_stop.store(true, .release);
         if (self.flusher_thread) |th| {
-            self.stopping.store(true, .release);
             th.join();
             self.flusher_thread = null;
         }
@@ -2084,7 +2096,8 @@ pub const Host = struct {
         if (!self.use_custom_dispatcher) return WinFspError.LiveUpgradeNotActive;
         self.fs = reopened_fs;
         self.dev = reopened_dev;
-        self.stopping.store(false, .release);
+        self.engine_attached.store(true, .release);
+        self.flusher_stop.store(false, .release);
         self.case_cache.clear();
         {
             self.handle_lock.lockShared();
@@ -5330,5 +5343,16 @@ test "Host maybeStartFlusherThread respects disabled flush_interval_ms == 0 and 
     th.host.releaseCustomOverlappedGate();
     try std.testing.expect(th.host.flusher_thread != null);
     try std.testing.expectEqual(first_handle, th.host.flusher_thread.?.getHandle());
+
+    // 3. Stopping flusher via `flusher_stop` (handoff drain) MUST NOT set `isStopped()`;
+    //    detaching the engine allows `stop()` to tear down cleanly without touching FS.
+    th.host.flusher_stop.store(true, .release);
+    if (th.host.flusher_thread) |ft| {
+        ft.join();
+        th.host.flusher_thread = null;
+    }
+    try std.testing.expect(!th.host.isStopped());
+    th.host.detachEngineForHandoff();
+    try th.host.stop();
 }
 

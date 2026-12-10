@@ -87,10 +87,26 @@ pub const DirCacheOp = struct {
     is_add: bool,
 };
 
+pub const CommitDurability = enum {
+    /// Follow `fs.post_sb_sync` policy (`always` syncs after SB; `on_flush` skips post-SB sync and pins gen).
+    flush_policy,
+    /// Unconditionally execute the post-superblock device sync barrier and retire pins up to `self.gen`.
+    durable,
+
+    pub inline fn fromBool(do_sync: bool) CommitDurability {
+        return if (do_sync) .durable else .flush_policy;
+    }
+};
+
 pub const CommitState = enum {
     uncommitted,
     uncertain,
+    written_unsynced,
     committed,
+
+    pub inline fn isPublished(self: CommitState) bool {
+        return self == .written_unsynced or self == .committed;
+    }
 };
 
 pub const TreeSnapshot = struct {
@@ -241,7 +257,7 @@ pub const Tx = struct {
                     self.fs.recordWriteErrorLocked(error.IoFailed);
                 }
             },
-            .committed => {},
+            .written_unsynced, .committed => {},
         }
         self.arena.deinit();
         backing.destroy(self);
@@ -1369,18 +1385,448 @@ pub const Tx = struct {
     }
 
     pub fn commit(self: *Tx, do_sync: bool) !void {
-        return self.commitEx(do_sync, false);
+        return self.commitLocked(CommitDurability.fromBool(do_sync));
     }
 
-    /// Executes the full COW commit pipeline. When `decouple_fs_lock == true` (caller holds `fs.commit_lock`
-    /// and `fs.lock` exclusively), releases `fs.lock` across ALL Phase-3 disk I/O & barriers (data writes,
-    /// tree writes, pre-SB SyncAll, SB mirror writes, post-SB SyncAll) and reacquires `fs.lock` before returning!
-    pub fn commitEx(self: *Tx, do_sync: bool, decouple_fs_lock: bool) !void {
-        try self.fs.checkStickyErrorLocked();
-        const effective_sync = do_sync or (self.fs.post_sb_sync == .always);
+    /// Commits the transaction while holding `fs.lock` exclusively across all phases.
+    pub fn commitLocked(self: *Tx, durability: CommitDurability) !void {
         const commit_t0 = metrics.monotonicNs();
-        const pool = self.fs.devicePool();
-        if (!decouple_fs_lock) {
+        var prep = try self.prepareCommit(durability, false);
+        defer prep.deinit();
+
+        var timings: PersistTimings = .{};
+        prep.persistToDisk(false, &timings) catch |err| {
+            if (self.commit_state == .uncertain) {
+                prep.latchUncertainLocked("partial superblock commit", err);
+            }
+            return err;
+        };
+
+        prep.applyInMemoryState(prep.effective_sync);
+        prep.finalizePublishedLocked(false);
+        prep.recordMetrics(commit_t0, timings);
+    }
+
+    /// Commits the transaction with decoupled `fs.lock` (caller holds `fs.commit_lock` and `fs.lock` exclusively).
+    /// Releases `fs.lock` during Phase-3 disk I/O & sync barriers and always reacquires `fs.lock` before returning.
+    pub fn commitDecoupled(self: *Tx, durability: CommitDurability) !void {
+        const commit_t0 = metrics.monotonicNs();
+        var prep = try self.prepareCommit(durability, true);
+        defer prep.deinit();
+
+        try prep.publishProvisionalForDecoupled();
+
+        // Phase 3: release fs.lock across all disk writes & barriers (still serialized by fs.commit_lock).
+        self.fs.lock.unlockExclusive();
+        var timings: PersistTimings = .{};
+        const disk_res = prep.persistToDisk(true, &timings);
+
+        // Phase 4: reacquire fs.lock before returning so caller's defer unlock stays strictly balanced.
+        self.fs.lock.lockExclusive();
+        self.fs.in_flight_commit_active.store(false, .release);
+
+        // Fail-closed if forced read-only latched during Phase 3 (never mark published or retire pins).
+        const final_res: anyerror!void = if (disk_res) |_| blk: {
+            if (self.fs.isReadOnlyForcedAtomic()) {
+                break :blk self.fs.hasStickyErrorAtomic() orelse fs_mod.FsError.ReadOnlyFs;
+            }
+            break :blk {};
+        } else |err| err;
+
+        if (final_res) |_| {
+            prep.finalizePublishedLocked(true);
+            prep.recordMetrics(commit_t0, timings);
+        } else |err| {
+            if (self.commit_state == .uncertain or self.fs.staged_tx != null or prep.had_acked_staged_ops) {
+                // Keep in_flight_nodes and provisional roots intact so acknowledged staged metadata
+                // and active/subsequent read-only readers remain consistent under forced read-only!
+                prep.latchUncertainLocked("decoupled commit failed", err);
+            } else {
+                prep.rollbackDecoupledPrePublishLocked();
+            }
+            return err;
+        }
+    }
+
+    const StagedBlock = struct { bytenr: u64, blk: *btree.BlockNode };
+    const PreparedSubvolAdd = struct { op_idx: usize, name_dup: []u8 };
+    const DevSbSnap = struct {
+        dev: @import("../blockdev.zig").Device,
+        dev_item: ondisk.DevItem,
+    };
+    const PersistTimings = struct {
+        tree_write_ns: u64 = 0,
+        pre_sb_ns: u64 = 0,
+        sb_write_ns: u64 = 0,
+        post_sb_ns: u64 = 0,
+    };
+    const RollbackSnapshot = struct {
+        sb: ondisk.Superblock,
+        extent_root: ondisk.RootItem,
+        dev_root: ondisk.RootItem,
+        csum_root: ondisk.RootItem,
+        free_space_root: ondisk.RootItem,
+        block_group_root: ondisk.RootItem,
+        uuid_root: ondisk.RootItem,
+        raid_stripe_root: ondisk.RootItem,
+        quota_root: ondisk.RootItem,
+        subvols: std.AutoHashMapUnmanaged(u64, ondisk.RootItem),
+    };
+
+    /// Owns all staged blocks, pre-allocated subvol name buffers, immutable superblock/device snapshots,
+    /// and decoupled rollback/in-flight state across the commit lifecycle so every exit path cleans up uniformly.
+    const PreparedCommit = struct {
+        tx: *Tx,
+        node_size: usize,
+        effective_sync: bool,
+        had_acked_staged_ops: bool,
+        dirty_count: usize,
+        total_delayed_refs: u64,
+        converge_ns: u64,
+        new_sb: ondisk.Superblock,
+        staged: std.ArrayList(StagedBlock) = .empty,
+        prepared_sv_adds: std.ArrayList(PreparedSubvolAdd) = .empty,
+        sv_adds_transferred: bool = false,
+        applied_quota_deltas: std.AutoHashMapUnmanaged(u64, i64) = .empty,
+        dev_snaps: []DevSbSnap,
+        rollback_snap: ?RollbackSnapshot = null,
+        flight_map: ?staged_map_mod.StagedNodeMap = null,
+
+        fn deinit(self: *PreparedCommit) void {
+            for (self.staged.items) |sb_item| sb_item.blk.release();
+            self.staged.clearRetainingCapacity();
+            if (!self.sv_adds_transferred) {
+                for (self.prepared_sv_adds.items) |pa| self.tx.fs.allocator.free(pa.name_dup);
+                self.sv_adds_transferred = true;
+            }
+            if (self.flight_map) |*fm| {
+                fm.deinit();
+                self.flight_map = null;
+            }
+        }
+
+        fn applyInMemoryState(self: *PreparedCommit, sb_synced_now: bool) void {
+            const tx = self.tx;
+            var sb_pub = self.new_sb;
+            sb_pub.bytenr = c.superblock_offset_0;
+            if (tx.fs.devices.items.len > 0) sb_pub.dev_item = tx.fs.devices.items[0].dev_item;
+            tx.fs.sb = sb_pub;
+
+            self.sv_adds_transferred = true;
+            var add_cursor: usize = 0;
+            for (tx.subvol_ops.items, 0..) |op, idx| {
+                switch (op) {
+                    .add => |a| {
+                        std.debug.assert(add_cursor < self.prepared_sv_adds.items.len and self.prepared_sv_adds.items[add_cursor].op_idx == idx);
+                        const name_dup = self.prepared_sv_adds.items[add_cursor].name_dup;
+                        add_cursor += 1;
+                        tx.fs.subvols.putAssumeCapacity(a.subvol_id, a.root_item);
+                        tx.fs.putSubvolLinkAssumeCapacityLocked(a.parent_subvol, a.parent_dir_ino, name_dup, a.subvol_id);
+                    },
+                    .delete => |d| {
+                        _ = tx.fs.subvols.remove(d.subvol_id);
+                        tx.fs.removeSubvolLinkLocked(d.parent_subvol, d.parent_dir_ino, d.name);
+                    },
+                    .set_flags => |sf| {
+                        if (tx.fs.subvols.getPtr(sf.subvol_id)) |sv| {
+                            sv.flags = sf.flags;
+                            if (sv.is_v2) sv.ctransid = tx.gen;
+                        }
+                    },
+                    .set_last_snapshot => |ls| {
+                        if (tx.fs.subvols.getPtr(ls.subvol_id)) |sv| {
+                            sv.last_snapshot = ls.last_snapshot;
+                        }
+                    },
+                }
+            }
+
+            var root_it = tx.trees.iterator();
+            while (root_it.next()) |e| {
+                const owner = e.key_ptr.*;
+                const ct = e.value_ptr.*;
+                if (!ct.dirty) continue;
+                switch (owner) {
+                    c.root_tree_objectid, c.chunk_tree_objectid => {},
+                    c.extent_tree_objectid => applyRootUpdate(&tx.fs.extent_root, ct, tx.gen, false),
+                    c.dev_tree_objectid => applyRootUpdate(&tx.fs.dev_root, ct, tx.gen, false),
+                    c.csum_tree_objectid => applyRootUpdate(&tx.fs.csum_root, ct, tx.gen, false),
+                    c.quota_tree_objectid => {
+                        if (tx.quota_root_created) |qri| {
+                            tx.fs.quota_root = qri;
+                            tx.fs.has_quota_tree = true;
+                        }
+                        applyRootUpdate(&tx.fs.quota_root, ct, tx.gen, false);
+                    },
+                    c.free_space_tree_objectid => applyRootUpdate(&tx.fs.free_space_root, ct, tx.gen, false),
+                    c.block_group_tree_objectid => applyRootUpdate(&tx.fs.block_group_root, ct, tx.gen, false),
+                    c.uuid_tree_objectid => applyRootUpdate(&tx.fs.uuid_root, ct, tx.gen, false),
+                    c.raid_stripe_tree_objectid => applyRootUpdate(&tx.fs.raid_stripe_root, ct, tx.gen, false),
+                    else => {
+                        if (tx.fs.subvols.getPtr(owner)) |sv| {
+                            applyRootUpdate(sv, ct, tx.gen, true);
+                        }
+                    },
+                }
+            }
+
+            if (tx.quota_root_created) |qri| {
+                if (!tx.fs.has_quota_tree) {
+                    tx.fs.quota_root = qri;
+                    tx.fs.has_quota_tree = true;
+                }
+            }
+            if (tx.enable_simple_quota) tx.fs.simple_quota_enabled = true;
+            if (tx.quota_status_override) |st| {
+                tx.fs.quota_status = st;
+            } else if (tx.quota_status_synced) {
+                tx.fs.quota_status.version = 1;
+                tx.fs.quota_status.generation = tx.gen;
+                tx.fs.quota_status.flags = c.qgroup_status_flag_on | c.qgroup_status_flag_simple_mode;
+            }
+            var qi_it = tx.quota_info_updates.iterator();
+            while (qi_it.next()) |e| tx.fs.qgroup_infos.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+            var ql_it = tx.quota_limit_updates.iterator();
+            while (ql_it.next()) |e| tx.fs.qgroup_limits.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
+            var qa_it = self.applied_quota_deltas.iterator();
+            while (qa_it.next()) |e| {
+                const id = e.key_ptr.*;
+                const delta = e.value_ptr.*;
+                const base = tx.fs.qgroup_infos.get(id) orelse quota.QgroupInfo{};
+                var updated = base;
+                updated.generation = tx.gen;
+                updated.referenced = quota.applySignedDelta(base.referenced, delta);
+                updated.exclusive = quota.applySignedDelta(base.exclusive, delta);
+                tx.fs.qgroup_infos.putAssumeCapacity(id, updated);
+                if (!tx.fs.qgroup_limits.contains(id)) tx.fs.qgroup_limits.putAssumeCapacity(id, .{});
+            }
+
+            for (tx.dir_cache_ops.items[tx.dir_cache_ops_applied..]) |op| {
+                if (op.is_add) {
+                    tx.fs.dirCaseCacheOnAddLocked(op.subvol_id, op.dir_ino, op.name);
+                } else {
+                    tx.fs.dirCaseCacheOnRemoveLocked(op.subvol_id, op.dir_ino, op.name);
+                }
+            }
+            tx.dir_cache_ops_applied = tx.dir_cache_ops.items.len;
+
+            if (tx.fs.staged_tx == tx) {
+                tx.fs.clearStagedStateLocked(false);
+            }
+
+            if (!sb_synced_now and tx.freed_dev_extents.items.len > 0) {
+                for (tx.freed_dev_extents.items) |fde| {
+                    tx.fs.pending_freed_dev_extents.appendAssumeCapacity(fde);
+                }
+            }
+            tx.space.onTxCommittedWithGen(tx.gen, sb_synced_now);
+        }
+
+        fn publishProvisionalForDecoupled(self: *PreparedCommit) !void {
+            const tx = self.tx;
+            const flight_puts = try tx.allocator.alloc(staged_map_mod.StagedNodeMap.Entry, self.staged.items.len);
+            for (self.staged.items, 0..) |sb_item, i| {
+                _ = sb_item.blk.acquire();
+                flight_puts[i] = .{ .key = sb_item.bytenr, .node = sb_item.blk };
+            }
+            const flight_map = staged_map_mod.StagedNodeMap.empty().withUpdates(tx.fs.allocator, flight_puts, &.{}) catch |err| {
+                for (flight_puts) |fp| fp.node.release();
+                return err;
+            };
+            for (flight_puts) |fp| fp.node.release();
+            self.flight_map = flight_map;
+
+            self.rollback_snap = .{
+                .sb = tx.fs.sb,
+                .extent_root = tx.fs.extent_root,
+                .dev_root = tx.fs.dev_root,
+                .csum_root = tx.fs.csum_root,
+                .free_space_root = tx.fs.free_space_root,
+                .block_group_root = tx.fs.block_group_root,
+                .uuid_root = tx.fs.uuid_root,
+                .raid_stripe_root = tx.fs.raid_stripe_root,
+                .quota_root = tx.fs.quota_root,
+                .subvols = try tx.fs.subvols.clone(tx.allocator),
+            };
+
+            // Infallible handoff into fs.in_flight_nodes & provisional memory roots under fs.lock.
+            var old_flight = tx.fs.in_flight_nodes;
+            tx.fs.in_flight_nodes = self.flight_map.?;
+            self.flight_map = null;
+            old_flight.deinit();
+            tx.fs.has_in_flight_nodes_atomic.store(true, .release);
+            tx.fs.in_flight_commit_active.store(true, .release);
+            self.applyInMemoryState(false);
+        }
+
+        fn persistToDisk(self: *PreparedCommit, run_data_io: bool, timings: *PersistTimings) !void {
+            const tx = self.tx;
+            const dev_pool = tx.fs.devicePool();
+            if (run_data_io) {
+                try tx.flushPendingDataIO();
+            }
+
+            const tw_t0 = metrics.monotonicNs();
+            if (self.staged.items.len > 0) {
+                const max_coalesce_bytes: usize = 1024 * 1024;
+                const max_nodes_per_run = @max(@as(usize, 1), max_coalesce_bytes / self.node_size);
+                var coal_buf: ?[]u8 = null;
+                defer if (coal_buf) |cb| tx.fs.allocator.free(cb);
+
+                var i_node: usize = 0;
+                while (i_node < self.staged.items.len) {
+                    const run_start = self.staged.items[i_node].bytenr;
+                    const cr = try tx.fs.chunks.findChunkRange(run_start, self.node_size);
+                    const run_chunk_end = cr.logical + cr.length;
+                    var run_cnt: usize = 1;
+                    while (i_node + run_cnt < self.staged.items.len and
+                        run_cnt < max_nodes_per_run and
+                        self.staged.items[i_node + run_cnt].bytenr == run_start + @as(u64, run_cnt) * @as(u64, self.node_size) and
+                        run_start + @as(u64, run_cnt + 1) * @as(u64, self.node_size) <= run_chunk_end)
+                    {
+                        run_cnt += 1;
+                    }
+
+                    if (run_cnt == 1) {
+                        try tx.fs.chunks.writeLogical(dev_pool, run_start, self.staged.items[i_node].blk.rawBuf());
+                    } else {
+                        const run_bytes = run_cnt * self.node_size;
+                        if (coal_buf == null or coal_buf.?.len < run_bytes) {
+                            if (coal_buf) |old| tx.fs.allocator.free(old);
+                            coal_buf = try tx.fs.allocator.alloc(u8, @max(run_bytes, @min(max_coalesce_bytes, self.staged.items.len * self.node_size)));
+                        }
+                        const dst = coal_buf.?[0..run_bytes];
+                        for (0..run_cnt) |k| {
+                            @memcpy(dst[k * self.node_size .. (k + 1) * self.node_size], self.staged.items[i_node + k].blk.rawBuf());
+                        }
+                        try tx.fs.chunks.writeLogical(dev_pool, run_start, dst);
+                    }
+                    i_node += run_cnt;
+                }
+            }
+            timings.tree_write_ns = metrics.elapsedNs(tw_t0);
+            _ = tx.fs.metrics.tree_write_ns.fetchAdd(timings.tree_write_ns, .monotonic);
+
+            // Mandatory pre-superblock barrier sync; abort before touching any SB if forced-RO latched.
+            if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
+            const ps_t0 = metrics.monotonicNs();
+            try tx.fs.syncAllDevicesBarrier();
+            timings.pre_sb_ns = metrics.elapsedNs(ps_t0);
+            _ = tx.fs.metrics.pre_sb_sync_ns.fetchAdd(timings.pre_sb_ns, .monotonic);
+            tx.fs.metrics.pre_sb_sync_latency.recordNs(timings.pre_sb_ns);
+
+            if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+            const sw_t0 = metrics.monotonicNs();
+            var raw_sb: [c.superblock_size]u8 = undefined;
+            for (self.dev_snaps) |snap| {
+                var dev_sb = self.new_sb;
+                dev_sb.dev_item = snap.dev_item;
+                for (c.superblock_offsets) |sb_off| {
+                    if (sb_off + c.superblock_size > snap.dev.size()) continue;
+                    try dev_sb.marshal(sb_off, &raw_sb);
+                    tx.commit_state = .uncertain;
+                    _ = try snap.dev.writeAt(&raw_sb, sb_off);
+                }
+            }
+            timings.sb_write_ns = metrics.elapsedNs(sw_t0);
+            _ = tx.fs.metrics.sb_write_ns.fetchAdd(timings.sb_write_ns, .monotonic);
+            tx.fs.last_written_sb_gen.store(tx.gen, .release);
+
+            if (self.effective_sync) {
+                const post_t0 = metrics.monotonicNs();
+                try tx.fs.syncAllDevicesBarrier();
+                timings.post_sb_ns = metrics.elapsedNs(post_t0);
+                _ = tx.fs.metrics.post_sb_sync_ns.fetchAdd(timings.post_sb_ns, .monotonic);
+            } else {
+                _ = tx.fs.metrics.post_sb_sync_skipped.fetchAdd(1, .monotonic);
+            }
+            if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
+        }
+
+        fn finalizePublishedLocked(self: *PreparedCommit, clear_in_flight: bool) void {
+            const tx = self.tx;
+            for (tx.fs.devices.items) |*slot| slot.sb_gen = tx.gen;
+            for (self.staged.items) |sb_item| {
+                tx.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
+                sb_item.blk.release();
+            }
+            self.staged.clearRetainingCapacity();
+
+            if (clear_in_flight) {
+                tx.fs.has_in_flight_nodes_atomic.store(false, .release);
+                tx.fs.in_flight_nodes.deinit();
+                tx.fs.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();
+            }
+
+            if (self.effective_sync) {
+                tx.fs.retireDurablePinsLocked(tx.gen);
+                tx.commit_state = .committed;
+            } else {
+                // pre_sb_sync succeeded -> all generations <= tx.gen - 1 are durable and safe to retire.
+                if (tx.gen > 0) tx.fs.retireDurablePinsLocked(tx.gen - 1);
+                tx.commit_state = .written_unsynced;
+            }
+        }
+
+        fn rollbackDecoupledPrePublishLocked(self: *PreparedCommit) void {
+            const tx = self.tx;
+            const snap = self.rollback_snap.?;
+            tx.fs.sb = snap.sb;
+            tx.fs.extent_root = snap.extent_root;
+            tx.fs.dev_root = snap.dev_root;
+            tx.fs.csum_root = snap.csum_root;
+            tx.fs.free_space_root = snap.free_space_root;
+            tx.fs.block_group_root = snap.block_group_root;
+            tx.fs.uuid_root = snap.uuid_root;
+            tx.fs.raid_stripe_root = snap.raid_stripe_root;
+            tx.fs.quota_root = snap.quota_root;
+            tx.fs.subvols.clearRetainingCapacity();
+            var svit = snap.subvols.iterator();
+            while (svit.next()) |e| {
+                tx.fs.subvols.put(tx.fs.allocator, e.key_ptr.*, e.value_ptr.*) catch {};
+            }
+            tx.fs.has_in_flight_nodes_atomic.store(false, .release);
+            tx.fs.in_flight_nodes.deinit();
+            tx.fs.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();
+            tx.fs.invalidateSpaceAllocatorLocked();
+        }
+
+        fn latchUncertainLocked(self: *PreparedCommit, reason_prefix: []const u8, err: anyerror) void {
+            const tx = self.tx;
+            tx.commit_state = .uncertain;
+            tx.fs.setForcedReadOnlyFmt("{s} at gen {d} ({s})", .{ reason_prefix, tx.gen, @errorName(err) });
+            tx.fs.recordWriteErrorLocked(err);
+        }
+
+        fn recordMetrics(self: *const PreparedCommit, commit_t0: u64, timings: PersistTimings) void {
+            const tx = self.tx;
+            const commit_total_ns = metrics.elapsedNs(commit_t0);
+            tx.fs.metrics.commit_total_latency.recordNs(commit_total_ns);
+            _ = tx.fs.metrics.commits_total.fetchAdd(1, .monotonic);
+            if (tx.fs.event_log) |log| {
+                log.logSlowCommitIfExceeded(
+                    tx.trigger,
+                    tx.batch_dirty_bytes,
+                    tx.batch_files,
+                    tx.last_commit_iters,
+                    metrics.nsToMsF64(commit_total_ns),
+                    metrics.nsToMsF64(self.converge_ns),
+                    metrics.nsToMsF64(timings.tree_write_ns),
+                    metrics.nsToMsF64(timings.pre_sb_ns),
+                    metrics.nsToMsF64(timings.sb_write_ns),
+                    metrics.nsToMsF64(timings.post_sb_ns),
+                    self.dirty_count,
+                    self.total_delayed_refs,
+                );
+            }
+        }
+    };
+
+    fn prepareCommit(self: *Tx, durability: CommitDurability, defer_data_io: bool) !PreparedCommit {
+        try self.fs.checkStickyErrorLocked();
+        const effective_sync = (durability == .durable) or (self.fs.post_sb_sync == .always);
+        if (!defer_data_io) {
             try self.flushPendingDataIO();
         }
 
@@ -1388,11 +1834,6 @@ pub const Tx = struct {
         try self.flushCsumWrites();
         try self.flushRstWrites();
 
-        // 2. Three-phase layered convergence loop:
-        //    Phase A: EXTENT_TREE (delayed_refs) + CSUM/RST removals + metadata relocation + non-skinny first-key + quota
-        //    Phase B: BLOCK_GROUP_TREE / EXTENT_TREE BG items + incremental-diff FREE_SPACE_TREE sync
-        //    Phase C: ROOT_TREE updates (only after Phase A & B are quiescent)
-        //    Hysteresis: for iter >= 4, pause opportunistic non-empty leaf merges to prevent 2-cycle oscillation.
         const max_iters: usize = 64;
         const is_skinny = (self.fs.sb.incompat_flags & c.incompat_skinny_metadata) != 0;
         const has_fst = (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree) != 0 and
@@ -1428,7 +1869,7 @@ pub const Tx = struct {
             var iter_fst_dels: usize = 0;
             var iter_root_upd: usize = 0;
 
-            // --- Phase A ---
+            // Phase A: EXTENT_TREE + CSUM/RST removals + metadata relocation + non-skinny first-key + quota.
             if (self.delayed_refs.items.len > 0) {
                 const refs = try self.delayed_refs.toOwnedSlice(self.allocator);
                 iter_refs = refs.len;
@@ -1458,7 +1899,7 @@ pub const Tx = struct {
 
             if (!is_skinny) {
                 const ext_tree = try self.tree(c.extent_tree_objectid);
-                const node_size: u64 = self.fs.sb.nodesize;
+                const node_size_u64: u64 = self.fs.sb.nodesize;
                 var to_fix: std.ArrayList(struct { bytenr: u64, fk: ondisk.DiskKey }) = .empty;
                 var nit = self.dirty_nodes.iterator();
                 while (nit.next()) |e| {
@@ -1470,10 +1911,10 @@ pub const Tx = struct {
                     }
                 }
                 for (to_fix.items) |fix| {
-                    const key: ondisk.DiskKey = .{ .objectid = fix.bytenr, .key_type = c.extent_item_key, .offset = node_size };
+                    const key: ondisk.DiskKey = .{ .objectid = fix.bytenr, .key_type = c.extent_item_key, .offset = node_size_u64 };
                     if (try ext_tree.get(key)) |hit| {
                         defer hit.deinit();
-                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size);
+                        var ei = try extent_ondisk.ExtentItem.parse(self.allocator, key, hit.data, node_size_u64);
                         ei.first_key = fix.fk;
                         const m = try ei.marshal(self.allocator);
                         try ext_tree.put(m.key, m.data);
@@ -1490,7 +1931,6 @@ pub const Tx = struct {
                 }
             }
 
-            // Drain Phase A completely before mutating BGT / FST / ROOT_TREE.
             if (self.delayed_refs.items.len > 0 or self.csum_removes.items.len > 0 or self.rst_removes.items.len > 0) {
                 const line = std.fmt.allocPrint(
                     self.allocator,
@@ -1505,7 +1945,7 @@ pub const Tx = struct {
                 continue;
             }
 
-            // --- Phase B: sync BLOCK_GROUP_ITEMs and incremental-diff FREE_SPACE_TREE ---
+            // Phase B: BLOCK_GROUP_ITEMs and incremental-diff FREE_SPACE_TREE sync.
             const bg_tree_id: u64 = if (has_bgt) c.block_group_tree_objectid else c.extent_tree_objectid;
             const bg_snap = try self.allocator.dupe(*alloc_mod.BgState, self.space.groups.items);
             for (bg_snap) |bg| {
@@ -1543,7 +1983,6 @@ pub const Tx = struct {
                 }
             }
 
-            // Drain Phase B delayed refs before touching ROOT_TREE.
             if (self.delayed_refs.items.len > 0 or self.csum_removes.items.len > 0 or self.rst_removes.items.len > 0) {
                 const line = std.fmt.allocPrint(
                     self.allocator,
@@ -1558,7 +1997,7 @@ pub const Tx = struct {
                 continue;
             }
 
-            // --- Phase C: update ROOT_TREE items once child & space trees are quiescent ---
+            // Phase C: ROOT_TREE updates once child & space trees are quiescent.
             var dirty_owners: std.ArrayList(u64) = .empty;
             var tit = self.trees.iterator();
             while (tit.next()) |e| {
@@ -1580,7 +2019,6 @@ pub const Tx = struct {
                 changed = true;
             }
 
-            // Ensure ROOT_TREE root block is COWed at `self.gen` so `sb.root` header.generation == `new_sb.generation`!
             const root_ct = try self.tree(c.root_tree_objectid);
             if (!root_ct.dirty) {
                 try root_ct.touchRoot();
@@ -1623,6 +2061,7 @@ pub const Tx = struct {
                 return TxError.CommitConvergenceFailed;
             }
         }
+
         const converge_ns = metrics.elapsedNs(converge_t0);
         _ = self.fs.metrics.btree_converge_ns.fetchAdd(converge_ns, .monotonic);
         _ = self.fs.metrics.btree_delayed_refs_total.fetchAdd(total_delayed_refs, .monotonic);
@@ -1637,19 +2076,67 @@ pub const Tx = struct {
             );
         }
 
-        // 4. Sort dirty tree blocks by logical address, serialize in parallel (>= 8 nodes), and coalesce
-        // 4. Serialize all dirty tree blocks in parallel into immutable zero-copy BlockNodes.
         const node_size: usize = self.fs.sb.nodesize;
         const csum_type = self.fs.sb.csum_type;
-        const SortedDirty = struct { bytenr: u64, node: *btree.TreeNode };
-        const StagedBlock = struct { bytenr: u64, blk: *btree.BlockNode };
-
         const dirty_count = self.dirty_nodes.count();
-        var staged: std.ArrayList(StagedBlock) = .empty;
-        errdefer {
-            for (staged.items) |sb| sb.blk.release();
+
+        var new_sb = self.fs.sb;
+        new_sb.generation = self.gen;
+        new_sb.bytes_used = self.space.totalUsedBytes();
+        new_sb.incompat_flags |= self.incompat_flags_or;
+        new_sb.compat_ro_flags |= self.compat_ro_flags_or;
+        var total_bytes_sum: u64 = 0;
+        for (self.fs.devices.items) |slot| total_bytes_sum += slot.dev_item.total_bytes;
+        if (total_bytes_sum > 0 and self.fs.devices.items.len == new_sb.num_devices) {
+            new_sb.total_bytes = total_bytes_sum;
         }
+        if (self.clear_log_root) {
+            new_sb.log_root = 0;
+            new_sb.log_root_transid = 0;
+            new_sb.log_root_level = 0;
+        }
+        if (self.label_override) |lbl| new_sb.label = lbl;
+        if (self.trees.get(c.root_tree_objectid)) |rt| {
+            if (rt.dirty) {
+                new_sb.root = rt.root;
+                new_sb.root_level = rt.level;
+            }
+        }
+        if (self.trees.get(c.chunk_tree_objectid)) |ct| {
+            if (ct.dirty) {
+                new_sb.chunk_root = ct.root;
+                new_sb.chunk_root_level = ct.level;
+                new_sb.chunk_root_generation = self.gen;
+            }
+        }
+        if (self.trees.get(c.uuid_tree_objectid)) |ut| {
+            if (ut.dirty) new_sb.uuid_tree_generation = self.gen;
+        }
+        if (!has_fst) new_sb.cache_generation = 0;
+        self.updateSuperRoots(&new_sb);
+
+        const dev_snaps = try self.allocator.alloc(DevSbSnap, self.fs.devices.items.len);
+        for (self.fs.devices.items, 0..) |slot, i| {
+            dev_snaps[i] = .{ .dev = slot.dev, .dev_item = slot.dev_item };
+        }
+
+        var prep: PreparedCommit = .{
+            .tx = self,
+            .node_size = node_size,
+            .effective_sync = effective_sync,
+            .had_acked_staged_ops = (self.fs.staged_tx == self and self.fs.staged_ops > 0),
+            .dirty_count = dirty_count,
+            .total_delayed_refs = total_delayed_refs,
+            .converge_ns = converge_ns,
+            .new_sb = new_sb,
+            .applied_quota_deltas = applied_quota_deltas,
+            .dev_snaps = dev_snaps,
+        };
+        errdefer prep.deinit();
+
+        // Parallel-marshal all dirty tree blocks into immutable zero-copy BlockNodes owned by `prep.staged`.
         if (dirty_count > 0) {
+            const SortedDirty = struct { bytenr: u64, node: *btree.TreeNode };
             const sorted = try self.allocator.alloc(SortedDirty, dirty_count);
             var idx: usize = 0;
             var nit = self.dirty_nodes.iterator();
@@ -1747,31 +2234,20 @@ pub const Tx = struct {
                 if (err_flag.load(.acquire)) return error.OutOfMemory;
             }
 
-            try staged.ensureTotalCapacity(self.allocator, dirty_count);
+            try prep.staged.ensureTotalCapacity(self.allocator, dirty_count);
             for (sorted, 0..) |sd, i| {
-                staged.appendAssumeCapacity(.{ .bytenr = sd.bytenr, .blk = blks[i].? });
-                blks[i] = null; // ownership transferred to `staged`
+                prep.staged.appendAssumeCapacity(.{ .bytenr = sd.bytenr, .blk = blks[i].? });
+                blks[i] = null;
             }
         }
 
-        // 4.5. ZIG-TX-PUBLISH: Pre-allocate ALL in-memory FS table capacity & owned buffers BEFORE writing
-        //      any Superblock (or releasing fs.lock) so post-publish state transitions are 100% infallible!
-        const PreparedSubvolAdd = struct {
-            op_idx: usize,
-            name_dup: []u8,
-        };
-        var prepared_sv_adds: std.ArrayList(PreparedSubvolAdd) = .empty;
-        var sv_adds_transferred = false;
-        errdefer if (!sv_adds_transferred) {
-            for (prepared_sv_adds.items) |pa| self.fs.allocator.free(pa.name_dup);
-        };
-
+        // Pre-allocate ALL in-memory FS table capacity & subvol names before touching any SB or unlocking fs.lock.
         var sv_add_count: u32 = 0;
         for (self.subvol_ops.items, 0..) |op, idx| {
             if (op == .add) {
                 const dup = try self.fs.allocator.dupe(u8, op.add.name);
                 errdefer self.fs.allocator.free(dup);
-                try prepared_sv_adds.append(self.allocator, .{ .op_idx = idx, .name_dup = dup });
+                try prep.prepared_sv_adds.append(self.allocator, .{ .op_idx = idx, .name_dup = dup });
                 sv_add_count += 1;
             }
         }
@@ -1779,461 +2255,18 @@ pub const Tx = struct {
             try self.fs.subvols.ensureUnusedCapacity(self.fs.allocator, sv_add_count);
             try self.fs.subvol_links.ensureUnusedCapacity(self.fs.allocator, sv_add_count);
         }
-        const qinfo_need: u32 = @intCast(self.quota_info_updates.count() + applied_quota_deltas.count());
-        const qlimit_need: u32 = @intCast(self.quota_limit_updates.count() + applied_quota_deltas.count());
+        const qinfo_need: u32 = @intCast(self.quota_info_updates.count() + prep.applied_quota_deltas.count());
+        const qlimit_need: u32 = @intCast(self.quota_limit_updates.count() + prep.applied_quota_deltas.count());
         if (qinfo_need > 0) try self.fs.qgroup_infos.ensureUnusedCapacity(self.fs.allocator, qinfo_need);
         if (qlimit_need > 0) try self.fs.qgroup_limits.ensureUnusedCapacity(self.fs.allocator, qlimit_need);
         if (self.freed_dev_extents.items.len > 0) {
             try self.fs.pending_freed_dev_extents.ensureUnusedCapacity(self.fs.allocator, self.freed_dev_extents.items.len);
         }
-        if (!effective_sync or decouple_fs_lock) {
+        if (!effective_sync or defer_data_io) {
             try self.space.preparePendingSyncPins();
         }
 
-        // Prepare immutable updated Superblock + per-device DevItem snapshots BEFORE releasing fs.lock.
-        var new_sb = self.fs.sb;
-        new_sb.generation = self.gen;
-        new_sb.bytes_used = self.space.totalUsedBytes();
-        new_sb.incompat_flags |= self.incompat_flags_or;
-        new_sb.compat_ro_flags |= self.compat_ro_flags_or;
-        var total_bytes_sum: u64 = 0;
-        for (self.fs.devices.items) |slot| total_bytes_sum += slot.dev_item.total_bytes;
-        if (total_bytes_sum > 0 and self.fs.devices.items.len == new_sb.num_devices) {
-            new_sb.total_bytes = total_bytes_sum;
-        }
-        if (self.clear_log_root) {
-            new_sb.log_root = 0;
-            new_sb.log_root_transid = 0;
-            new_sb.log_root_level = 0;
-        }
-        if (self.label_override) |lbl| {
-            new_sb.label = lbl;
-        }
-        if (self.trees.get(c.root_tree_objectid)) |rt| {
-            if (rt.dirty) {
-                new_sb.root = rt.root;
-                new_sb.root_level = rt.level;
-            }
-        }
-        if (self.trees.get(c.chunk_tree_objectid)) |ct| {
-            if (ct.dirty) {
-                new_sb.chunk_root = ct.root;
-                new_sb.chunk_root_level = ct.level;
-                new_sb.chunk_root_generation = self.gen;
-            }
-        }
-        if (self.trees.get(c.uuid_tree_objectid)) |ut| {
-            if (ut.dirty) {
-                new_sb.uuid_tree_generation = self.gen;
-            }
-        }
-        if (!has_fst) {
-            new_sb.cache_generation = 0;
-        }
-        self.updateSuperRoots(&new_sb);
-
-        const DevSbSnap = struct {
-            dev: @import("../blockdev.zig").Device,
-            dev_item: ondisk.DevItem,
-        };
-        const dev_snaps = try self.allocator.alloc(DevSbSnap, self.fs.devices.items.len);
-        for (self.fs.devices.items, 0..) |slot, i| {
-            dev_snaps[i] = .{ .dev = slot.dev, .dev_item = slot.dev_item };
-        }
-
-        const publishInMemoryState = struct {
-            fn apply(
-                tx: *Tx,
-                pub_sb: ondisk.Superblock,
-                sv_adds: []const PreparedSubvolAdd,
-                sv_transferred: *bool,
-                q_deltas: *std.AutoHashMapUnmanaged(u64, i64),
-                sb_synced_now: bool,
-            ) void {
-                var sb_pub = pub_sb;
-                sb_pub.bytenr = c.superblock_offset_0;
-                if (tx.fs.devices.items.len > 0) sb_pub.dev_item = tx.fs.devices.items[0].dev_item;
-                tx.fs.sb = sb_pub;
-
-                sv_transferred.* = true;
-                var add_cursor: usize = 0;
-                for (tx.subvol_ops.items, 0..) |op, idx| {
-                    switch (op) {
-                        .add => |a| {
-                            std.debug.assert(add_cursor < sv_adds.len and sv_adds[add_cursor].op_idx == idx);
-                            const name_dup = sv_adds[add_cursor].name_dup;
-                            add_cursor += 1;
-                            tx.fs.subvols.putAssumeCapacity(a.subvol_id, a.root_item);
-                            tx.fs.putSubvolLinkAssumeCapacityLocked(a.parent_subvol, a.parent_dir_ino, name_dup, a.subvol_id);
-                        },
-                        .delete => |d| {
-                            _ = tx.fs.subvols.remove(d.subvol_id);
-                            tx.fs.removeSubvolLinkLocked(d.parent_subvol, d.parent_dir_ino, d.name);
-                        },
-                        .set_flags => |sf| {
-                            if (tx.fs.subvols.getPtr(sf.subvol_id)) |sv| {
-                                sv.flags = sf.flags;
-                                if (sv.is_v2) sv.ctransid = tx.gen;
-                            }
-                        },
-                        .set_last_snapshot => |ls| {
-                            if (tx.fs.subvols.getPtr(ls.subvol_id)) |sv| {
-                                sv.last_snapshot = ls.last_snapshot;
-                            }
-                        },
-                    }
-                }
-
-                var root_it = tx.trees.iterator();
-                while (root_it.next()) |e| {
-                    const owner = e.key_ptr.*;
-                    const ct = e.value_ptr.*;
-                    if (!ct.dirty) continue;
-                    switch (owner) {
-                        c.root_tree_objectid, c.chunk_tree_objectid => {},
-                        c.extent_tree_objectid => applyRootUpdate(&tx.fs.extent_root, ct, tx.gen, false),
-                        c.dev_tree_objectid => applyRootUpdate(&tx.fs.dev_root, ct, tx.gen, false),
-                        c.csum_tree_objectid => applyRootUpdate(&tx.fs.csum_root, ct, tx.gen, false),
-                        c.quota_tree_objectid => {
-                            if (tx.quota_root_created) |qri| {
-                                tx.fs.quota_root = qri;
-                                tx.fs.has_quota_tree = true;
-                            }
-                            applyRootUpdate(&tx.fs.quota_root, ct, tx.gen, false);
-                        },
-                        c.free_space_tree_objectid => applyRootUpdate(&tx.fs.free_space_root, ct, tx.gen, false),
-                        c.block_group_tree_objectid => applyRootUpdate(&tx.fs.block_group_root, ct, tx.gen, false),
-                        c.uuid_tree_objectid => applyRootUpdate(&tx.fs.uuid_root, ct, tx.gen, false),
-                        c.raid_stripe_tree_objectid => applyRootUpdate(&tx.fs.raid_stripe_root, ct, tx.gen, false),
-                        else => {
-                            if (tx.fs.subvols.getPtr(owner)) |sv| {
-                                applyRootUpdate(sv, ct, tx.gen, true);
-                            }
-                        },
-                    }
-                }
-
-                if (tx.quota_root_created) |qri| {
-                    if (!tx.fs.has_quota_tree) {
-                        tx.fs.quota_root = qri;
-                        tx.fs.has_quota_tree = true;
-                    }
-                }
-                if (tx.enable_simple_quota) tx.fs.simple_quota_enabled = true;
-                if (tx.quota_status_override) |st| {
-                    tx.fs.quota_status = st;
-                } else if (tx.quota_status_synced) {
-                    tx.fs.quota_status.version = 1;
-                    tx.fs.quota_status.generation = tx.gen;
-                    tx.fs.quota_status.flags = c.qgroup_status_flag_on | c.qgroup_status_flag_simple_mode;
-                }
-                var qi_it = tx.quota_info_updates.iterator();
-                while (qi_it.next()) |e| tx.fs.qgroup_infos.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
-                var ql_it = tx.quota_limit_updates.iterator();
-                while (ql_it.next()) |e| tx.fs.qgroup_limits.putAssumeCapacity(e.key_ptr.*, e.value_ptr.*);
-                var qa_it = q_deltas.iterator();
-                while (qa_it.next()) |e| {
-                    const id = e.key_ptr.*;
-                    const delta = e.value_ptr.*;
-                    const base = tx.fs.qgroup_infos.get(id) orelse quota.QgroupInfo{};
-                    var updated = base;
-                    updated.generation = tx.gen;
-                    updated.referenced = quota.applySignedDelta(base.referenced, delta);
-                    updated.exclusive = quota.applySignedDelta(base.exclusive, delta);
-                    tx.fs.qgroup_infos.putAssumeCapacity(id, updated);
-                    if (!tx.fs.qgroup_limits.contains(id)) tx.fs.qgroup_limits.putAssumeCapacity(id, .{});
-                }
-
-                for (tx.dir_cache_ops.items[tx.dir_cache_ops_applied..]) |op| {
-                    if (op.is_add) {
-                        tx.fs.dirCaseCacheOnAddLocked(op.subvol_id, op.dir_ino, op.name);
-                    } else {
-                        tx.fs.dirCaseCacheOnRemoveLocked(op.subvol_id, op.dir_ino, op.name);
-                    }
-                }
-                tx.dir_cache_ops_applied = tx.dir_cache_ops.items.len;
-
-                if (tx.fs.staged_tx == tx) {
-                    tx.fs.clearStagedStateLocked(false);
-                }
-
-                if (!sb_synced_now and tx.freed_dev_extents.items.len > 0) {
-                    for (tx.freed_dev_extents.items) |fde| {
-                        tx.fs.pending_freed_dev_extents.appendAssumeCapacity(fde);
-                    }
-                }
-                tx.space.onTxCommittedWithGen(tx.gen, sb_synced_now);
-            }
-        }.apply;
-
-        // Helper for Phase-3 disk persistence (coalesced data writes, coalesced tree writes, pre-SB sync, SB writes, post-SB sync).
-        var tree_write_ns: u64 = 0;
-        var pre_sb_ns: u64 = 0;
-        var sb_write_ns: u64 = 0;
-        var post_sb_ns: u64 = 0;
-
-        const persistToDisk = struct {
-            fn run(
-                tx: *Tx,
-                dev_pool: @import("chunk.zig").DevicePool,
-                staged_items: []const StagedBlock,
-                n_size: usize,
-                pub_sb: ondisk.Superblock,
-                snaps: []const DevSbSnap,
-                run_data_io: bool,
-                sync_after_sb: bool,
-                out_tree_ns: *u64,
-                out_pre_sb_ns: *u64,
-                out_sb_ns: *u64,
-                out_post_sb_ns: *u64,
-            ) !void {
-                if (run_data_io) {
-                    try tx.flushPendingDataIO();
-                }
-
-                const tw_t0 = metrics.monotonicNs();
-                if (staged_items.len > 0) {
-                    const max_coalesce_bytes: usize = 1024 * 1024;
-                    const max_nodes_per_run = @max(@as(usize, 1), max_coalesce_bytes / n_size);
-                    var coal_buf: ?[]u8 = null;
-                    defer if (coal_buf) |cb| tx.fs.allocator.free(cb);
-
-                    var i_node: usize = 0;
-                    while (i_node < staged_items.len) {
-                        const run_start = staged_items[i_node].bytenr;
-                        const cr = try tx.fs.chunks.findChunkRange(run_start, n_size);
-                        const run_chunk_end = cr.logical + cr.length;
-                        var run_cnt: usize = 1;
-                        while (i_node + run_cnt < staged_items.len and
-                            run_cnt < max_nodes_per_run and
-                            staged_items[i_node + run_cnt].bytenr == run_start + @as(u64, run_cnt) * @as(u64, n_size) and
-                            run_start + @as(u64, run_cnt + 1) * @as(u64, n_size) <= run_chunk_end)
-                        {
-                            run_cnt += 1;
-                        }
-
-                        if (run_cnt == 1) {
-                            try tx.fs.chunks.writeLogical(dev_pool, run_start, staged_items[i_node].blk.rawBuf());
-                        } else {
-                            const run_bytes = run_cnt * n_size;
-                            if (coal_buf == null or coal_buf.?.len < run_bytes) {
-                                if (coal_buf) |old| tx.fs.allocator.free(old);
-                                coal_buf = try tx.fs.allocator.alloc(u8, @max(run_bytes, @min(max_coalesce_bytes, staged_items.len * n_size)));
-                            }
-                            const dst = coal_buf.?[0..run_bytes];
-                            for (0..run_cnt) |k| {
-                                @memcpy(dst[k * n_size .. (k + 1) * n_size], staged_items[i_node + k].blk.rawBuf());
-                            }
-                            try tx.fs.chunks.writeLogical(dev_pool, run_start, dst);
-                        }
-                        i_node += run_cnt;
-                    }
-                }
-                out_tree_ns.* = metrics.elapsedNs(tw_t0);
-                _ = tx.fs.metrics.tree_write_ns.fetchAdd(out_tree_ns.*, .monotonic);
-
-                // Mandatory pre-Superblock barrier sync on ALL member devices!
-                // Abort BEFORE writing any Superblock if a concurrent error latched forced read-only!
-                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
-                const ps_t0 = metrics.monotonicNs();
-                try tx.fs.syncAllDevicesBarrier();
-                out_pre_sb_ns.* = metrics.elapsedNs(ps_t0);
-                _ = tx.fs.metrics.pre_sb_sync_ns.fetchAdd(out_pre_sb_ns.*, .monotonic);
-                tx.fs.metrics.pre_sb_sync_latency.recordNs(out_pre_sb_ns.*);
-
-                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
-
-                // Write per-device Superblock mirrors using immutable DevItem snapshots.
-                const sw_t0 = metrics.monotonicNs();
-                var raw_sb: [c.superblock_size]u8 = undefined;
-                for (snaps) |snap| {
-                    var dev_sb = pub_sb;
-                    dev_sb.dev_item = snap.dev_item;
-                    for (c.superblock_offsets) |sb_off| {
-                        if (sb_off + c.superblock_size > snap.dev.size()) continue;
-                        try dev_sb.marshal(sb_off, &raw_sb);
-                        tx.commit_state = .uncertain;
-                        _ = try snap.dev.writeAt(&raw_sb, sb_off);
-                    }
-                }
-                out_sb_ns.* = metrics.elapsedNs(sw_t0);
-                _ = tx.fs.metrics.sb_write_ns.fetchAdd(out_sb_ns.*, .monotonic);
-                tx.fs.last_written_sb_gen.store(tx.gen, .release);
-
-                if (sync_after_sb) {
-                    const post_t0 = metrics.monotonicNs();
-                    try tx.fs.syncAllDevicesBarrier();
-                    out_post_sb_ns.* = metrics.elapsedNs(post_t0);
-                    _ = tx.fs.metrics.post_sb_sync_ns.fetchAdd(out_post_sb_ns.*, .monotonic);
-                } else {
-                    _ = tx.fs.metrics.post_sb_sync_skipped.fetchAdd(1, .monotonic);
-                }
-                if (tx.fs.isReadOnlyForcedAtomic()) return fs_mod.FsError.ReadOnlyFs;
-            }
-        }.run;
-
-        if (decouple_fs_lock) {
-            // Phase 2 (SHORT fs.lock): build in_flight_nodes, snapshot rollback state, publish provisional roots, release fs.lock!
-            var flight_puts = try self.allocator.alloc(staged_map_mod.StagedNodeMap.Entry, staged.items.len);
-            for (staged.items, 0..) |sb_item, i| {
-                _ = sb_item.blk.acquire();
-                flight_puts[i] = .{ .key = sb_item.bytenr, .node = sb_item.blk };
-            }
-            const flight_map = staged_map_mod.StagedNodeMap.empty().withUpdates(self.fs.allocator, flight_puts, &.{}) catch |err| {
-                for (flight_puts) |fp| fp.node.release();
-                return err;
-            };
-            for (flight_puts) |fp| fp.node.release();
-
-            const pre_sb = self.fs.sb;
-            const pre_extent_root = self.fs.extent_root;
-            const pre_dev_root = self.fs.dev_root;
-            const pre_csum_root = self.fs.csum_root;
-            const pre_free_space_root = self.fs.free_space_root;
-            const pre_block_group_root = self.fs.block_group_root;
-            const pre_uuid_root = self.fs.uuid_root;
-            const pre_raid_stripe_root = self.fs.raid_stripe_root;
-            const pre_quota_root = self.fs.quota_root;
-            var pre_subvols = try self.fs.subvols.clone(self.allocator);
-
-            // Publish provisional state atomically under fs.lock, then unlock fs.lock for Phase-3 disk I/O!
-            var old_flight = self.fs.in_flight_nodes;
-            self.fs.in_flight_nodes = flight_map;
-            old_flight.deinit();
-            self.fs.has_in_flight_nodes_atomic.store(true, .release);
-            self.fs.in_flight_commit_active.store(true, .release);
-            publishInMemoryState(self, new_sb, prepared_sv_adds.items, &sv_adds_transferred, &applied_quota_deltas, false);
-
-            self.fs.lock.unlockExclusive();
-
-            // Phase 3 (COMPLETELY OUTSIDE fs.lock, serialized by fs.commit_lock)!
-            const disk_res = persistToDisk(
-                self,
-                pool,
-                staged.items,
-                node_size,
-                new_sb,
-                dev_snaps,
-                true,
-                effective_sync,
-                &tree_write_ns,
-                &pre_sb_ns,
-                &sb_write_ns,
-                &post_sb_ns,
-            );
-
-            // Phase 4 (MICROSECOND fs.lock): reacquire fs.lock before returning (keeps caller's defer unlock balanced!).
-            self.fs.lock.lockExclusive();
-            self.fs.in_flight_commit_active.store(false, .release);
-
-            // Fail-closed if forced read-only latched during Phase 3 (NEVER report .committed or clear pins!).
-            const final_disk_res: anyerror!void = if (disk_res) |_| blk: {
-                if (self.fs.isReadOnlyForcedAtomic()) {
-                    break :blk self.fs.hasStickyErrorAtomic() orelse fs_mod.FsError.ReadOnlyFs;
-                }
-                break :blk {};
-            } else |err| err;
-
-            if (final_disk_res) |_| {
-                for (self.fs.devices.items) |*slot| slot.sb_gen = self.gen;
-                for (staged.items) |sb_item| {
-                    self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
-                    sb_item.blk.release();
-                }
-                staged.clearRetainingCapacity();
-
-                self.fs.has_in_flight_nodes_atomic.store(false, .release);
-                self.fs.in_flight_nodes.deinit();
-                self.fs.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();
-
-                if (effective_sync) {
-                    self.fs.retireDurablePinsLocked(self.gen);
-                } else if (self.gen > 0) {
-                    // pre_sb_sync succeeded in Phase 3 -> all generations <= self.gen - 1 are durable and safe to retire!
-                    self.fs.retireDurablePinsLocked(self.gen - 1);
-                }
-                self.commit_state = .committed;
-            } else |err| {
-                if (self.commit_state == .uncertain or self.fs.staged_tx != null) {
-                    // Keep in_flight_nodes intact so active/subsequent read-only readers never see dangling pointers!
-                    self.fs.setForcedReadOnlyFmt("decoupled commit failed at gen {d} ({s})", .{ self.gen, @errorName(err) });
-                    self.fs.recordWriteErrorLocked(err);
-                } else {
-                    self.fs.sb = pre_sb;
-                    self.fs.extent_root = pre_extent_root;
-                    self.fs.dev_root = pre_dev_root;
-                    self.fs.csum_root = pre_csum_root;
-                    self.fs.free_space_root = pre_free_space_root;
-                    self.fs.block_group_root = pre_block_group_root;
-                    self.fs.uuid_root = pre_uuid_root;
-                    self.fs.raid_stripe_root = pre_raid_stripe_root;
-                    self.fs.quota_root = pre_quota_root;
-                    self.fs.subvols.clearRetainingCapacity();
-                    var svit = pre_subvols.iterator();
-                    while (svit.next()) |e| {
-                        self.fs.subvols.put(self.fs.allocator, e.key_ptr.*, e.value_ptr.*) catch {};
-                    }
-                    self.fs.has_in_flight_nodes_atomic.store(false, .release);
-                    self.fs.in_flight_nodes.deinit();
-                    self.fs.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();
-                    self.fs.invalidateSpaceAllocatorLocked();
-                }
-                for (staged.items) |sb_item| sb_item.blk.release();
-                staged.clearRetainingCapacity();
-                return err;
-            }
-        } else {
-            // Legacy synchronous path (caller holds fs.lock exclusively, no fs.commit_lock release).
-            persistToDisk(
-                self,
-                pool,
-                staged.items,
-                node_size,
-                new_sb,
-                dev_snaps,
-                false,
-                effective_sync,
-                &tree_write_ns,
-                &pre_sb_ns,
-                &sb_write_ns,
-                &post_sb_ns,
-            ) catch |err| {
-                if (self.commit_state == .uncertain) {
-                    self.fs.setForcedReadOnlyFmt("partial superblock commit at gen {d} ({s})", .{ self.gen, @errorName(err) });
-                    self.fs.recordWriteErrorLocked(err);
-                }
-                return err;
-            };
-            self.fs.retireDurablePinsLocked(if (effective_sync) self.gen else (self.gen -| 1));
-            for (self.fs.devices.items) |*slot| slot.sb_gen = self.gen;
-            for (staged.items) |sb_item| {
-                self.fs.node_cache.put(sb_item.bytenr, sb_item.blk) catch {};
-                sb_item.blk.release();
-            }
-            staged.clearRetainingCapacity();
-            publishInMemoryState(self, new_sb, prepared_sv_adds.items, &sv_adds_transferred, &applied_quota_deltas, effective_sync);
-            self.commit_state = .committed;
-        }
-
-        const commit_total_ns = metrics.elapsedNs(commit_t0);
-        self.fs.metrics.commit_total_latency.recordNs(commit_total_ns);
-        _ = self.fs.metrics.commits_total.fetchAdd(1, .monotonic);
-        if (self.fs.event_log) |log| {
-            log.logSlowCommitIfExceeded(
-                self.trigger,
-                self.batch_dirty_bytes,
-                self.batch_files,
-                self.last_commit_iters,
-                metrics.nsToMsF64(commit_total_ns),
-                metrics.nsToMsF64(converge_ns),
-                metrics.nsToMsF64(tree_write_ns),
-                metrics.nsToMsF64(pre_sb_ns),
-                metrics.nsToMsF64(sb_write_ns),
-                metrics.nsToMsF64(post_sb_ns),
-                dirty_count,
-                total_delayed_refs,
-            );
-        }
+        return prep;
     }
 
     fn logConvergenceFailure(self: *const Tx, max_iters: usize, trace: []const []const u8) void {
