@@ -4,9 +4,9 @@
 
 .EXAMPLE
     .\tests\contract\Run-ContractSuite.ps1 -RequireWinFsp -Engines `
-      "csharp=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-csharp-windows-amd64.exe", `
-      "go=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-go-windows-amd64.exe", `
-      "zig=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-zig-windows-amd64.exe" `
+      "csharp=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-csharp-windows-amd64.exe", `
+      "go=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-go-windows-amd64.exe", `
+      "zig=C:\opt\btrfs-win\releases\v0.3.3\btrfs-win-zig-windows-amd64.exe" `
       -JsonOut .\contract-report.json
 #>
 [CmdletBinding()]

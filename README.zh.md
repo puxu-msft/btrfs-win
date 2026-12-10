@@ -12,7 +12,7 @@
 ## 为什么选择 `btrfs-win`？
 
 - **纯用户态安全 + 原生 VHDX / BitLocker 协同**：基于 WinFsp 2.2 实现，读写路径零自定义内核代码。将 Btrfs 封装在动态 `.vhdx` 或差分 `.avhdx` 中，既保留宿主 NTFS 与 BitLocker 保护，又完整获得 Btrfs 特性。
-- **活句柄零停盘热升级（方案 D）**：升级二进制或在线调整运行期参数（`-profile`、`-post-sb-sync`、`-compress`、缓存容量等）无需卸载盘符，也不会中断应用已打开的文件句柄。实测 2,007 个活句柄同引擎切换停顿仅 **16.0–30.0 ms**（三语言跨引擎闭环 `csharp -> go -> zig -> csharp` 仅 **7.1–17.4 ms**），且接管失败自动回滚。
+- **活句柄零停盘热升级（方案 D）**：升级二进制或在线调整运行期参数（`-profile`、`-post-sb-sync`、`-compress`、缓存容量等）无需卸载盘符，也不会中断应用已打开的文件句柄。实测 2,007 个活句柄同引擎切换停顿仅 **17.1–21.5 ms**（三语言跨引擎闭环 `csharp -> go -> zig -> csharp` 仅 **9.5–25.7 ms**），且接管失败自动回滚。
 - **开箱即用的 Windows 生态集成**：默认启用 NTFS 备用数据流 ADS（`user.ads.*` xattr 支撑，可用 `-no-streams` 关闭），与资源管理器及 SmartScreen 无缝兼容；同时提供目录大小写缓存（`WinFspDirCaseCache`）、UNC 共享挂载（`-unc`）、符号链接/联接点与可选 NTFS ACL 映射（`-acl`）。
 - **端到端校验和、透明压缩与 Reflink**：默认全扇区 `blake2b`/`crc32c`/`xxhash`/`sha256` 校验，透明 `zstd`/`zlib`/`lzo` 压缩配合 4 KiB 熵探针（不可压缩数据 100% 跳过零浪费，可压缩 W2 实测 32× 压缩比），以及 O(1) 子卷快照与元数据级 Reflink 块克隆。
 - **显式 COW 崩溃一致性与 7 维离线修复**：支持 `-post-sb-sync always`（默认，逐事务超级块持久化）与 `on-flush`（减少高延迟介质额外刷盘屏障），支持 `[MS-VHDX]` 元数据 BAT 日志化（`-vhdx-log`，`vhdx compact` 默认开启，可用 `-no-vhdx-log` 关闭），并自带纯 Windows 离线 7 维 `check [-repair] -data`。
@@ -21,11 +21,11 @@
 
 ## 该选哪套引擎？
 
-三套引擎磁盘格式完全一致、CLI 参数对齐，且通过 3×3 跨引擎 `check -data` 零错误验证。基于 `v0.3.2` 官方成品物理机实测（[`BENCHMARK.zh.md`](BENCHMARK.zh.md)）：
+三套引擎磁盘格式完全一致、CLI 参数对齐，且通过 3×3 跨引擎 `check -data` 零错误验证。基于 `v0.3.3` 官方成品物理机实测（[`BENCHMARK.zh.md`](BENCHMARK.zh.md)）：
 
-- **Go（`btrfs-win-go.exe`，`10.16 MiB`）——综合与并发默认首选**：4 线程混合写最高（`498.6 MiB/s`）、并发元数据尾延迟最低（P99 `32.73 ms` / Max `53.57 ms`）、2,007 活句柄同引擎热升级停顿最短（`15.96 ms`）、`zstd` 压缩 CPU 耗时最短（`16.3 ms`），直读达 `889.0 / 989.5 MiB/s`，并内置完整 REST API 控制面（`ui`）。
-- **C# NativeAOT（`btrfs-win-csharp.exe`，`9.29 MiB`）——压缩 I/O 冠军与最低私有内存**：`zstd` 可压缩同步写（`1,185.2 MiB/s`）与直读（`1,016.7 MiB/s`）、2,000 小文件创建（`676.1 files/s`）均列第一，空闲与热切后私有内存最低（`7.2 / 10.9 MiB`），离线 `check -data` 仅需 `348.7–379.2 ms`，2,007 句柄热升级停顿 `24.47 ms`，同样内置完整 REST API 控制面（`ui`）。
-- **Zig（`btrfs-win-zig.exe`，`4.18 MiB`）——最小体积、最低工作集与不可压缩 I/O + 校验冠军**：单文件体积最小（`amd64` `4.18 MiB` / `arm64` `3.44 MiB`）、空闲/峰值/压测后工作集最低（`11.2 / 238.3 / 106.1 MiB`），不可压缩同步写（`495.0 MiB/s`）、不可压缩直读（`966.7 MiB/s`）、离线 `check -data`（`325.8–339.0 ms`）与 1,000 次大小写不敏感 `Stat`（`94.6 ms`）全面领跑，跨引擎接管停顿仅 `7.11 ms`（`go -> zig`）。
+- **C# NativeAOT（`btrfs-win-csharp.exe`，`9.30 MiB`）——顺序 I/O、小文件与最低私有内存冠军**：不可压缩与 `zstd` 同步写（`517.2 / 1,174.2 MiB/s`）、`NO_BUFFERING` 直读（`946.0 / 918.8 MiB/s`）、4 线程混合写（`607.3 MiB/s`）、2,000 小文件创建（`682.4 files/s`）与 1,000 次大小写不敏感 `Stat`（`80.3 ms`）全部第一，2,007 活句柄同引擎热升级停顿最短（`17.07 ms`），空闲/热切后私有内存最低（`7.2 / 10.7 MiB`），同时内置完整 REST API 控制面（`ui`）。
+- **Zig（`btrfs-win-zig.exe`，`4.19 MiB`）——最小体积、最低工作集与并发低延迟冠军**：单文件体积最小（`amd64` `4.19 MiB` / `arm64` `3.44 MiB`），空闲/峰值/压测后工作集最低（`11.5 / 322.0 / 237.2 MiB`），同步写达 `515.1 MiB/s`（不可压缩）/ `1,033.0 MiB/s`（zstd），并发元数据尾延迟最优（P99 `19.33 ms` / Max `36.49 ms`），离线 `check -data`（`389.4–403.8 ms`）与跨引擎接管（`go -> zig` `9.48 ms`）最快。
+- **Go（`btrfs-win-go.exe`，`10.17 MiB`）——均衡并发、零 CGO 构建与内置 Web 控制面**：并发元数据尾延迟持续稳健（主基准 P99 `34.97 ms`，连续 3 轮 `23.92–38.50 ms`），4 线程写 `523.3 MiB/s`，`zstd` 压缩 CPU 耗时仅 `19.8 ms`，2,007 句柄热升级停顿 `20.70 ms`、回滚最快（`123.2 ms`），并内置完整 REST API 控制面（`ui`）。
 
 完整三语言基准（吞吐、尾延迟、`-post-sb-sync` 与 `-vhdx-log` 开销、方案 D 同/跨引擎活句柄热升级、内存、3×3 交叉体检）以及与 NTFS、ReFS、ReFS DevDrive、`kernel/btrfskm.sys` 的跨文件系统参照，统一收录于 [**`BENCHMARK.zh.md`**](BENCHMARK.zh.md)。
 
@@ -163,4 +163,4 @@ Pop-Location
 | `web/` | React 19 + TypeScript + Vite 独立 Web 管理界面与 `Caddyfile` |
 | `kernel/` | Windows x64 原生内核态只读 Btrfs FSD 原型（`btrfskm.sys`，用于内核态性能上限参照与原生 DevDrive 验证） |
 | `tests/` | 场景化黑盒契约套件（`tests/contract/`）、统一基准入口（`tests/benchmarks/`）与共享验收/互通套件 |
-| `BENCHMARK.md` / `BENCHMARK.zh.md` | 统一权威的 `v0.3.2` 三语言性能基准、持久性/热升级实测，以及与 NTFS / ReFS / DevDrive / `kernel/btrfskm.sys` 的跨文件系统参照 |
+| `BENCHMARK.md` / `BENCHMARK.zh.md` | 统一权威的 `v0.3.3` 三语言性能基准、瓶颈天花板剖析、持久性/热升级实测，以及与 NTFS / ReFS / DevDrive / `kernel/btrfskm.sys` 的跨文件系统参照 |
