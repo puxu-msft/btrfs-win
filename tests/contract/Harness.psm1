@@ -25,6 +25,25 @@ public sealed class BtrfsSeqWriteResult
     public long BytesWritten;
 }
 
+public sealed class BtrfsW3SlowRound
+{
+    public int ThreadId;
+    public int Round;
+    public double TotalMs;
+    public double CreateWriteMs;
+    public double StatMs;
+    public double MoveMs;
+    public double DeleteMs;
+}
+
+public sealed class BtrfsW3StepPercentile
+{
+    public double CreateWriteMs;
+    public double StatMs;
+    public double MoveMs;
+    public double DeleteMs;
+}
+
 public sealed class BtrfsW3Result
 {
     public double Write4TMiBPerSec;
@@ -32,6 +51,9 @@ public sealed class BtrfsW3Result
     public double MetaP50Ms;
     public double MetaP99Ms;
     public double MetaMaxMs;
+    public BtrfsW3StepPercentile StepP99Ms;
+    public BtrfsW3StepPercentile StepMaxMs;
+    public BtrfsW3SlowRound[] SlowRounds;
     public string[] Errors;
 }
 
@@ -455,7 +477,13 @@ public static class BtrfsContractNative
         string metaDir = drive + "\\conc_meta";
         Directory.CreateDirectory(metaDir);
         var errs = new List<string>();
-        var lats = new List<double>(metaThreads * metaRoundsPerThread);
+        int cap = metaThreads * metaRoundsPerThread;
+        var lats = new List<double>(cap);
+        var cwLats = new List<double>(cap);
+        var stLats = new List<double>(cap);
+        var mvLats = new List<double>(cap);
+        var dlLats = new List<double>(cap);
+        var slowRounds = new List<BtrfsW3SlowRound>();
         object gate = new object();
         byte[] metaPayload = new byte[4096];
         for (int i = 0; i < metaPayload.Length; i++) metaPayload[i] = (byte)'M';
@@ -494,27 +522,67 @@ public static class BtrfsContractNative
             int tid = t;
             mThreads[t] = new Thread(() =>
             {
-                var local = new List<double>(metaRoundsPerThread);
+                var localTotal = new List<double>(metaRoundsPerThread);
+                var localCw = new List<double>(metaRoundsPerThread);
+                var localSt = new List<double>(metaRoundsPerThread);
+                var localMv = new List<double>(metaRoundsPerThread);
+                var localDl = new List<double>(metaRoundsPerThread);
+                var localSlow = new List<BtrfsW3SlowRound>();
                 try
                 {
+                    var sw = new Stopwatch();
                     for (int i = 0; i < metaRoundsPerThread; i++)
                     {
                         string p1 = metaDir + "\\t" + tid + "_" + i + ".dat";
                         string p2 = metaDir + "\\t" + tid + "_" + i + "_r.dat";
-                        var sw = Stopwatch.StartNew();
+                        sw.Restart();
                         File.WriteAllBytes(p1, metaPayload);
+                        double t1 = sw.Elapsed.TotalMilliseconds;
                         long sz = new FileInfo(p1).Length;
                         if (sz != 4096) throw new IOException("unexpected meta file size " + sz);
+                        double t2 = sw.Elapsed.TotalMilliseconds;
                         File.Move(p1, p2);
+                        double t3 = sw.Elapsed.TotalMilliseconds;
                         File.Delete(p2);
-                        local.Add(sw.Elapsed.TotalMilliseconds);
+                        double t4 = sw.Elapsed.TotalMilliseconds;
+
+                        double cwMs = t1;
+                        double stMs = t2 - t1;
+                        double mvMs = t3 - t2;
+                        double dlMs = t4 - t3;
+                        localTotal.Add(t4);
+                        localCw.Add(cwMs);
+                        localSt.Add(stMs);
+                        localMv.Add(mvMs);
+                        localDl.Add(dlMs);
+                        if (t4 >= 40.0)
+                        {
+                            localSlow.Add(new BtrfsW3SlowRound
+                            {
+                                ThreadId = tid,
+                                Round = i,
+                                TotalMs = t4,
+                                CreateWriteMs = cwMs,
+                                StatMs = stMs,
+                                MoveMs = mvMs,
+                                DeleteMs = dlMs
+                            });
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     lock (gate) { errs.Add("meta" + tid + ": " + ex.Message); }
                 }
-                lock (gate) { lats.AddRange(local); }
+                lock (gate)
+                {
+                    lats.AddRange(localTotal);
+                    cwLats.AddRange(localCw);
+                    stLats.AddRange(localSt);
+                    mvLats.AddRange(localMv);
+                    dlLats.AddRange(localDl);
+                    slowRounds.AddRange(localSlow);
+                }
             });
         }
 
@@ -525,14 +593,42 @@ public static class BtrfsContractNative
         foreach (var th in mThreads) th.Join();
 
         lats.Sort();
+        cwLats.Sort();
+        stLats.Sort();
+        mvLats.Sort();
+        dlLats.Sort();
+        slowRounds.Sort((a, b) => b.TotalMs.CompareTo(a.TotalMs));
+        Func<List<double>, double, double> pct = (list, q) =>
+        {
+            if (list.Count == 0) return 0.0;
+            int idx = (int)(list.Count * q);
+            if (idx >= list.Count) idx = list.Count - 1;
+            return list[idx];
+        };
+
         long totalWriteBytes = (long)writerThreads * chunksPerWriter * uncompChunks[0].Length;
         return new BtrfsW3Result
         {
             Write4TMiBPerSec = (totalWriteBytes / (1024.0 * 1024.0)) / Math.Max(dtWrite, 1e-6),
             MetaRounds = lats.Count,
-            MetaP50Ms = lats.Count > 0 ? lats[lats.Count / 2] : 0.0,
-            MetaP99Ms = lats.Count > 0 ? lats[(int)(lats.Count * 0.99)] : 0.0,
+            MetaP50Ms = pct(lats, 0.50),
+            MetaP99Ms = pct(lats, 0.99),
             MetaMaxMs = lats.Count > 0 ? lats[lats.Count - 1] : 0.0,
+            StepP99Ms = new BtrfsW3StepPercentile
+            {
+                CreateWriteMs = pct(cwLats, 0.99),
+                StatMs = pct(stLats, 0.99),
+                MoveMs = pct(mvLats, 0.99),
+                DeleteMs = pct(dlLats, 0.99)
+            },
+            StepMaxMs = new BtrfsW3StepPercentile
+            {
+                CreateWriteMs = cwLats.Count > 0 ? cwLats[cwLats.Count - 1] : 0.0,
+                StatMs = stLats.Count > 0 ? stLats[stLats.Count - 1] : 0.0,
+                MoveMs = mvLats.Count > 0 ? mvLats[mvLats.Count - 1] : 0.0,
+                DeleteMs = dlLats.Count > 0 ? dlLats[dlLats.Count - 1] : 0.0
+            },
+            SlowRounds = slowRounds.ToArray(),
             Errors = errs.ToArray()
         };
     }
@@ -985,7 +1081,8 @@ function Read-BtrfsMetricsSnapshot {
 function Wait-BtrfsMetricsDrained {
     param(
         [Parameter(Mandatory = $true)][string]$MetricsFile,
-        [int]$TimeoutSec = 15
+        [int]$TimeoutSec = 15,
+        [DateTime]$AfterUtc = [DateTime]::MinValue
     )
     Start-Sleep -Milliseconds 1250
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
@@ -993,14 +1090,21 @@ function Wait-BtrfsMetricsDrained {
     while ([DateTime]::UtcNow -lt $deadline) {
         if (Test-Path -LiteralPath $MetricsFile) {
             try {
+                $fi = Get-Item -LiteralPath $MetricsFile -ErrorAction Stop
+                $fresh = ($AfterUtc -eq [DateTime]::MinValue) -or ($fi.LastWriteTimeUtc -gt $AfterUtc)
                 $m = ([System.IO.File]::ReadAllText($MetricsFile) | ConvertFrom-Json)
                 $last = $m
-                if ($m.writeback -and $m.writeback.dirty_bytes_current -eq 0 -and $m.writeback.flushing_bytes_current -eq 0) {
+                if ($fresh -and $m.writeback -and $m.writeback.dirty_bytes_current -eq 0 -and $m.writeback.flushing_bytes_current -eq 0) {
+                    $m | Add-Member -NotePropertyName "_metrics_stale" -NotePropertyValue $false -Force
                     return $m
                 }
             } catch {}
         }
         Start-Sleep -Milliseconds 250
+    }
+    Write-Warning ("Wait-BtrfsMetricsDrained timed out after {0}s waiting for fresh drained snapshot at '{1}'; marking snapshot stale." -f $TimeoutSec, $MetricsFile)
+    if ($null -ne $last) {
+        $last | Add-Member -NotePropertyName "_metrics_stale" -NotePropertyValue $true -Force
     }
     return $last
 }
