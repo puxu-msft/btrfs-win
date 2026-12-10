@@ -14,6 +14,9 @@ public sealed class WebControlPlaneOptions
     public string? EngineSearchRoot { get; init; }
     public IDefenderExecutor? DefenderExecutor { get; init; }
     internal Func<List<PhysicalDiskDto>>? DiskEnumeratorOverride { get; init; }
+    internal Func<int?>? SystemDiskNumberOverride { get; init; }
+    internal Func<(bool Ok, List<PhysicalDiskDto> Disks)>? AuthoritativeDiskProbeOverride { get; init; }
+    internal Action<IReadOnlyList<string>>? OnBeforeDestructiveFormatForTest { get; init; }
 }
 
 /// <summary>
@@ -477,6 +480,8 @@ public sealed class BtrfsControlPlane : IDisposable
         {
             ValidatePhysicalTargetsNotSystemOrBoot(targetDevices);
         }
+
+        _opts.OnBeforeDestructiveFormatForTest?.Invoke(targetDevices);
 
         string engine = NormalizeEngine(body.Engine);
         bool useVhdx = !isPhysical && (kind == "vhdx" || body.VhdxFixed || targetDevices.Any(VhdxBlockDevice.IsVhdxPath));
@@ -2310,25 +2315,80 @@ public sealed class BtrfsControlPlane : IDisposable
 
     /// <summary>
     /// Authoritative physical disk/partition protection (api-destructive-guard):
-    /// resolves every physical target (PhysicalDriveN, HarddiskNPartitionM, drive letters, Volume{...}) to its
-    /// underlying physical disk number, FAILS CLOSED if disk inventory or target identity cannot be verified,
-    /// and unconditionally rejects any system/boot disk regardless of -force!
+    /// 1) Always checks the live OS system disk number directly via Win32 <c>IOCTL_STORAGE_GET_DEVICE_NUMBER</c>
+    ///    (&lt; 0.1 ms, zero PowerShell dependency) and unconditionally rejects any target resolving to it with
+    ///    <c>403 SYSTEM_DISK_PROTECTED</c>;
+    /// 2) Requires an authoritative full disk inventory (NEVER trusts partial fallback results) and FAILS CLOSED
+    ///    with <c>403 SYSTEM_DISK_UNVERIFIED</c> when disk inventory or target identity cannot be verified;
+    /// 3) Unconditionally rejects any system/boot disk or partition regardless of <c>-force</c>.
     /// </summary>
     private void ValidatePhysicalTargetsNotSystemOrBoot(IReadOnlyList<string> targetDevices)
     {
+        bool hasOsSysDisk = false;
+        int osSysDiskNum = -1;
         List<PhysicalDiskDto> disks;
-        try
+
+        if (_opts.DiskEnumeratorOverride is not null)
         {
-            disks = _opts.DiskEnumeratorOverride is not null
-                ? _opts.DiskEnumeratorOverride()
-                : SystemDiscovery.EnumerateDisks();
+            try
+            {
+                disks = _opts.DiskEnumeratorOverride();
+            }
+            catch (Exception ex)
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    $"Refusing physical disk write because system/boot disk inventory failed (fail-closed): {ex.Message}",
+                    "SYSTEM_DISK_UNVERIFIED");
+            }
         }
-        catch (Exception ex)
+        else
         {
-            throw new HttpBadRequestException(
-                403,
-                $"Refusing physical disk write because system/boot disk inventory failed (fail-closed): {ex.Message}",
-                "SYSTEM_DISK_UNVERIFIED");
+            // Step 1: Fast native OS system disk guard (independent of PowerShell/CIM availability).
+            if (_opts.SystemDiskNumberOverride is { } sysOv)
+            {
+                int? val = sysOv();
+                hasOsSysDisk = val.HasValue && val.Value >= 0;
+                osSysDiskNum = hasOsSysDisk ? val!.Value : -1;
+            }
+            else
+            {
+                hasOsSysDisk = SystemDiscovery.TryGetSystemDiskNumber(out osSysDiskNum);
+            }
+            if (hasOsSysDisk)
+            {
+                foreach (string rawTarget in targetDevices)
+                {
+                    string td = rawTarget.Trim();
+                    if (TryResolvePhysicalDiskNumber(td, [], out int directNum) && directNum == osSysDiskNum)
+                    {
+                        throw new HttpBadRequestException(
+                            403,
+                            $"Refusing to format system/boot disk or partition '{td}' (PhysicalDrive{osSysDiskNum}; -force cannot override system disk protection).",
+                            "SYSTEM_DISK_PROTECTED");
+                    }
+                }
+            }
+
+            // Step 2: Authoritative full disk inventory (strict fail-closed; never accept incomplete fallback list).
+            bool authOk;
+            if (_opts.AuthoritativeDiskProbeOverride is { } authOv)
+            {
+                var res = authOv();
+                disks = res.Disks ?? [];
+                authOk = res.Ok && disks.Count > 0;
+            }
+            else
+            {
+                authOk = SystemDiscovery.TryEnumerateDisksAuthoritative(out disks);
+            }
+            if (!authOk)
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    "Refusing physical disk write because authoritative system/boot disk inventory is unavailable (fail-closed).",
+                    "SYSTEM_DISK_UNVERIFIED");
+            }
         }
 
         if (disks is null || disks.Count == 0)
@@ -2350,6 +2410,14 @@ public sealed class BtrfsControlPlane : IDisposable
                     "SYSTEM_DISK_UNVERIFIED");
             }
 
+            if (hasOsSysDisk && diskNum == osSysDiskNum)
+            {
+                throw new HttpBadRequestException(
+                    403,
+                    $"Refusing to format system/boot disk or partition '{td}' (PhysicalDrive{diskNum}; -force cannot override system disk protection).",
+                    "SYSTEM_DISK_PROTECTED");
+            }
+
             var disk = disks.FirstOrDefault(d => d.Number == diskNum);
             if (disk is null)
             {
@@ -2369,7 +2437,7 @@ public sealed class BtrfsControlPlane : IDisposable
         }
     }
 
-    private static unsafe bool TryResolvePhysicalDiskNumber(string rawPath, List<PhysicalDiskDto> disks, out int diskNumber)
+    private static bool TryResolvePhysicalDiskNumber(string rawPath, List<PhysicalDiskDto> disks, out int diskNumber)
     {
         diskNumber = -1;
         if (string.IsNullOrWhiteSpace(rawPath))
@@ -2436,64 +2504,8 @@ public sealed class BtrfsControlPlane : IDisposable
         }
 
         // 3. Authoritative Win32 IOCTL_STORAGE_GET_DEVICE_NUMBER query (handles \\?\Volume{GUID}, mounted drive letters, symlinks).
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            const uint ioctlStorageGetDeviceNumber = 0x002D1080u;
-            const uint fileShareAll = 0x00000007u;
-            const uint openExisting = 3u;
-            nint invalidHandle = new(-1);
-
-            fixed (char* pWin = p)
-            {
-                nint h = CreateFileW(pWin, 0u, fileShareAll, null, openExisting, 0u, 0);
-                if (h != 0 && h != invalidHandle)
-                {
-                    try
-                    {
-                        uint* devNumBuf = stackalloc uint[3]; // STORAGE_DEVICE_NUMBER { DeviceType, DeviceNumber, PartitionNumber }
-                        uint bytesRet = 0;
-                        if (DeviceIoControl(h, ioctlStorageGetDeviceNumber, null, 0, devNumBuf, 12u, &bytesRet, null) && bytesRet >= 8)
-                        {
-                            diskNumber = unchecked((int)devNumBuf[1]);
-                            return diskNumber >= 0;
-                        }
-                    }
-                    finally
-                    {
-                        CloseHandle(h);
-                    }
-                }
-            }
-        }
-
-        return false;
+        return SystemDiscovery.TryQueryPhysicalDiskNumber(p, out diskNumber);
     }
-
-    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
-    private static extern unsafe nint CreateFileW(
-        char* lpFileName,
-        uint dwDesiredAccess,
-        uint dwShareMode,
-        void* lpSecurityAttributes,
-        uint dwCreationDisposition,
-        uint dwFlagsAndAttributes,
-        nint hTemplateFile);
-
-    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern unsafe bool DeviceIoControl(
-        nint hDevice,
-        uint dwIoControlCode,
-        void* lpInBuffer,
-        uint nInBufferSize,
-        void* lpOutBuffer,
-        uint nOutBufferSize,
-        uint* lpBytesReturned,
-        void* lpOverlapped);
-
-    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CloseHandle(nint hObject);
 
     private string RequireExternalEngine(string engine)
     {

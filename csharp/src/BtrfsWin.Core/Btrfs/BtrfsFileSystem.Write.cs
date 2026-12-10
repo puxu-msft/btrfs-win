@@ -366,7 +366,9 @@ public sealed partial class BtrfsFileSystem
         bool retriedAfterPinSync = false;
         while (true)
         {
-            bool needStagedFlush = false;
+            bool needSyncStagedFlush = false;
+            bool needAsyncStagedFlush = false;
+            bool needPreStageHardCapFlush = false;
             bool needRetryAfterPinSync = false;
             if (!_metaLock.TryEnter())
             {
@@ -378,6 +380,21 @@ public sealed partial class BtrfsFileSystem
             try
             {
                 ThrowIfStickyWriteError();
+                int maxOps = Options.StagedMetaMaxOps;
+                int maxNodes = Options.StagedMetaMaxDirtyNodes;
+                int maxRefs = Options.StagedMetaMaxDelayedRefs;
+
+                // Pre-admission hard-cap check: if _stagedTx is ALREADY at or above the 2x hard cap (e.g., while
+                // another thread is waiting on _commitLock to flush it), refuse to grow it further before flushing!
+                if (_stagedTx is not null &&
+                    ((long)_stagedOps >= (long)maxOps * 2 ||
+                     (long)_stagedTx.DirtyNodes.Count >= (long)maxNodes * 2 ||
+                     (long)_stagedTx.DelayedRefs.Count >= (long)maxRefs * 2))
+                {
+                    needPreStageHardCapFlush = true;
+                }
+                else
+                {
                 var baseSnap = _baseForNextTx;
                 if (_stagedTx is null)
                 {
@@ -463,18 +480,34 @@ public sealed partial class BtrfsFileSystem
                     Volatile.Write(ref _hasStagedTx, 1);
                     _stagedOps++;
 
-                    // Bound memory for massive bulk creates by committing staged metadata periodically (always with full COW barriers).
-                    if (_stagedOps >= Options.StagedMetaMaxOps ||
-                        _stagedTx.DirtyNodes.Count >= Options.StagedMetaMaxDirtyNodes ||
-                        _stagedTx.DelayedRefs.Count >= Options.StagedMetaMaxDelayedRefs)
+                    // Bound memory for massive bulk creates with a two-tier threshold (aligned with Go/Zig):
+                    // - At 1x soft threshold under async writeback, wake the background flusher non-blockingly so
+                    //   metadata callers never stall behind an in-flight streaming commit on _commitLock.
+                    // - At 2x hard cap (or when async writeback is disabled), flush synchronously to strictly bound RAM.
+                    if (_stagedOps >= maxOps ||
+                        _stagedTx.DirtyNodes.Count >= maxNodes ||
+                        _stagedTx.DelayedRefs.Count >= maxRefs)
                     {
-                        needStagedFlush = true;
+                        bool hitHardCap = (long)_stagedOps >= (long)maxOps * 2 ||
+                                          (long)_stagedTx.DirtyNodes.Count >= (long)maxNodes * 2 ||
+                                          (long)_stagedTx.DelayedRefs.Count >= (long)maxRefs * 2;
+                        if (EffectiveAsyncWriteback && !hitHardCap)
+                            needAsyncStagedFlush = true;
+                        else
+                            needSyncStagedFlush = true;
                     }
+                }
                 }
             }
             finally
             {
                 _metaLock.Exit();
+            }
+
+            if (needPreStageHardCapFlush)
+            {
+                FlushInternal(WritebackTrigger.StagedMeta);
+                continue;
             }
 
             if (needRetryAfterPinSync)
@@ -485,8 +518,10 @@ public sealed partial class BtrfsFileSystem
             }
 
             // Preserve strict lock order (_commitLock -> _metaLock -> _wbLock) by releasing _metaLock first.
-            if (needStagedFlush)
+            if (needSyncStagedFlush)
                 FlushInternal(WritebackTrigger.StagedMeta);
+            else if (needAsyncStagedFlush)
+                TriggerBackgroundFlush(WritebackTrigger.StagedMeta);
             return;
         }
     }

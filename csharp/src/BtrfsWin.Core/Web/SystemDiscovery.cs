@@ -392,13 +392,96 @@ public sealed class SystemDiscovery
         }
     }
 
+    /// <summary>
+    /// Queries the authoritative Win32 physical disk number for a volume/partition/disk device path
+    /// (e.g., <c>\\.\C:</c>, <c>C:</c>, <c>\\?\Volume{GUID}</c>, <c>\\.\Harddisk1Partition2</c>)
+    /// via <c>IOCTL_STORAGE_GET_DEVICE_NUMBER</c> (&lt; 0.1 ms, zero PowerShell dependency).
+    /// </summary>
+    public static unsafe bool TryQueryPhysicalDiskNumber(string devicePath, out int diskNumber)
+    {
+        diskNumber = -1;
+        if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || string.IsNullOrWhiteSpace(devicePath))
+            return false;
+
+        string winPath = devicePath.Trim().Replace('/', '\\');
+        if (winPath.Length == 2 && char.IsAsciiLetter(winPath[0]) && winPath[1] == ':')
+            winPath = $@"\\.\{char.ToUpperInvariant(winPath[0])}:";
+        else if (winPath.Length == 3 && char.IsAsciiLetter(winPath[0]) && winPath[1] == ':' && winPath[2] == '\\')
+            winPath = $@"\\.\{char.ToUpperInvariant(winPath[0])}:";
+
+        const uint ioctlStorageGetDeviceNumber = 0x002D1080u;
+        const uint fileDeviceDisk = 0x00000007u;
+        const uint fileShareAll = 0x00000007u;
+        const uint openExisting = 3u;
+        nint invalidHandle = new(-1);
+
+        fixed (char* pWin = winPath)
+        {
+            nint h = CreateFileW(pWin, 0u, fileShareAll, null, openExisting, 0u, 0);
+            if (h == 0 || h == invalidHandle)
+                return false;
+            try
+            {
+                uint* devNumBuf = stackalloc uint[3]; // STORAGE_DEVICE_NUMBER { DeviceType, DeviceNumber, PartitionNumber }
+                uint bytesRet = 0;
+                if (DeviceIoControl(h, ioctlStorageGetDeviceNumber, null, 0, devNumBuf, 12u, &bytesRet, null) &&
+                    bytesRet >= 8 &&
+                    devNumBuf[0] == fileDeviceDisk)
+                {
+                    int num = unchecked((int)devNumBuf[1]);
+                    if (num >= 0)
+                    {
+                        diskNumber = num;
+                        return true;
+                    }
+                }
+            }
+            finally
+            {
+                CloseHandle(h);
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Returns the real physical disk number backing the active Windows OS volume (e.g. <c>C:</c>)
+    /// using native <c>IOCTL_STORAGE_GET_DEVICE_NUMBER</c>, never assuming <c>PhysicalDrive0</c>.
+    /// </summary>
+    public static bool TryGetSystemDiskNumber(out int diskNumber)
+    {
+        string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
+        if (sysRoot.Length >= 1 && char.IsAsciiLetter(sysRoot[0]))
+        {
+            char sysLetter = char.ToUpperInvariant(sysRoot[0]);
+            if (TryQueryPhysicalDiskNumber($@"\\.\{sysLetter}:", out diskNumber))
+                return true;
+        }
+        diskNumber = -1;
+        return false;
+    }
+
+    /// <summary>
+    /// Authoritative full physical disk inventory (used by destructive format guards).
+    /// Returns <see langword="false"/> when PowerShell/CIM probing fails so callers fail closed rather
+    /// than trusting a partial fallback inventory.
+    /// </summary>
+    public static bool TryEnumerateDisksAuthoritative(out List<PhysicalDiskDto> disks)
+    {
+        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) && TryEnumerateDisksViaPowerShell(out var psDisks))
+        {
+            disks = psDisks;
+            return disks.Count > 0;
+        }
+
+        disks = [];
+        return false;
+    }
+
     public static List<PhysicalDiskDto> EnumerateDisks()
     {
-        if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
-        {
-            if (TryEnumerateDisksViaPowerShell(out var psDisks))
-                return psDisks;
-        }
+        if (TryEnumerateDisksAuthoritative(out var authDisks))
+            return authDisks;
         return EnumerateDisksFallback();
     }
 
@@ -406,13 +489,27 @@ public sealed class SystemDiscovery
     {
         disks = [];
         const string script = """
-            $ErrorActionPreference = 'SilentlyContinue'
+            $ErrorActionPreference = 'Stop'
             $disksOut = @()
-            foreach ($d in (Get-Disk | Sort-Object Number)) {
+            $rawDisks = @(Get-Disk -ErrorAction Stop | Sort-Object Number)
+            if ($rawDisks.Count -eq 0) { exit 2 }
+            foreach ($d in $rawDisks) {
+                if ($null -eq $d.Number -or $null -eq $d.IsSystem -or $null -eq $d.IsBoot) { exit 3 }
                 $partsOut = @()
-                foreach ($p in (Get-Partition -DiskNumber $d.Number | Sort-Object PartitionNumber)) {
+                $rawParts = @()
+                try {
+                    $rawParts = @(Get-Partition -DiskNumber $d.Number -ErrorAction Stop | Sort-Object PartitionNumber)
+                } catch {
+                    $cat = $_.CategoryInfo.Category
+                    $msg = [string]$_.Exception.Message
+                    if ($cat -ne 'ObjectNotFound' -and $msg -notmatch 'No MSFT_Partition objects found') {
+                        exit 4
+                    }
+                }
+                foreach ($p in $rawParts) {
+                    if ($null -eq $p.PartitionNumber -or $null -eq $p.IsSystem -or $null -eq $p.IsBoot) { exit 5 }
                     $vol = $null
-                    try { $vol = Get-Volume -Partition $p } catch {}
+                    try { $vol = Get-Volume -Partition $p -ErrorAction SilentlyContinue } catch {}
                     $dl = if ($p.DriveLetter -and [char]$p.DriveLetter -ne [char]0) { "$($p.DriveLetter):" } else { "" }
                     $pdev = if ($dl) { "\\.\$dl" } else { "\\.\Harddisk$($d.Number)Partition$($p.PartitionNumber)" }
                     $partsOut += [PSCustomObject]@{
@@ -455,6 +552,7 @@ public sealed class SystemDiscovery
                 UseShellExecute = false,
                 CreateNoWindow = true,
             };
+            psi.ArgumentList.Add("-NoLogo");
             psi.ArgumentList.Add("-NoProfile");
             psi.ArgumentList.Add("-NonInteractive");
             psi.ArgumentList.Add("-Command");
@@ -465,7 +563,7 @@ public sealed class SystemDiscovery
                 return false;
             var outTask = proc.StandardOutput.ReadToEndAsync();
             var errTask = proc.StandardError.ReadToEndAsync();
-            if (!proc.WaitForExit(8000))
+            if (!proc.WaitForExit(25000))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 return false;
@@ -486,24 +584,51 @@ public sealed class SystemDiscovery
         return false;
     }
 
-    private static List<PhysicalDiskDto> EnumerateDisksFallback()
+    internal static List<PhysicalDiskDto> EnumerateDisksFallback(int? forcedSystemDiskNumber = null)
     {
         var result = new List<PhysicalDiskDto>();
+        int realSysDiskNum;
+        if (forcedSystemDiskNumber.HasValue)
+        {
+            if (forcedSystemDiskNumber.Value < 0)
+                return result; // Never fabricate PhysicalDrive0 when real OS disk identity cannot be queried.
+            realSysDiskNum = forcedSystemDiskNumber.Value;
+        }
+        else if (!TryGetSystemDiskNumber(out realSysDiskNum))
+        {
+            return result; // Never fabricate PhysicalDrive0 when real OS disk identity cannot be queried.
+        }
+
         string sysRoot = Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\";
         char sysLetter = sysRoot.Length > 0 ? char.ToUpperInvariant(sysRoot[0]) : 'C';
 
-        var parts = new List<PartitionDto>();
-        int idx = 1;
+        var partsByDisk = new SortedDictionary<int, List<PartitionDto>>
+        {
+            [realSysDiskNum] = [],
+        };
+
         foreach (var d in DriveInfo.GetDrives())
         {
             try
             {
-                if (!d.IsReady) continue;
+                if (!d.IsReady || d.Name.Length == 0 || !char.IsAsciiLetter(d.Name[0]))
+                    continue;
                 char letter = char.ToUpperInvariant(d.Name[0]);
                 bool isSys = letter == sysLetter;
-                parts.Add(new PartitionDto
+                int diskNum;
+                if (isSys)
+                    diskNum = realSysDiskNum;
+                else if (!TryQueryPhysicalDiskNumber($@"\\.\{letter}:", out diskNum))
+                    continue;
+
+                if (!partsByDisk.TryGetValue(diskNum, out var list))
                 {
-                    Number = idx++,
+                    list = [];
+                    partsByDisk[diskNum] = list;
+                }
+                list.Add(new PartitionDto
+                {
+                    Number = list.Count + 1,
                     DevicePath = $@"\\.\{letter}:",
                     DriveLetter = $"{letter}:",
                     SizeBytes = d.TotalSize,
@@ -516,18 +641,23 @@ public sealed class SystemDiscovery
             }
             catch { }
         }
-        result.Add(new PhysicalDiskDto
+
+        foreach (var (diskNum, parts) in partsByDisk)
         {
-            Number = 0,
-            DevicePath = @"\\.\PhysicalDrive0",
-            FriendlyName = "System Disk (Fallback)",
-            SizeBytes = parts.Sum(p => p.SizeBytes),
-            BusType = "Unknown",
-            PartitionStyle = "Unknown",
-            IsSystem = true,
-            IsBoot = true,
-            Partitions = parts,
-        });
+            bool isSysDisk = diskNum == realSysDiskNum;
+            result.Add(new PhysicalDiskDto
+            {
+                Number = diskNum,
+                DevicePath = $@"\\.\PhysicalDrive{diskNum}",
+                FriendlyName = isSysDisk ? "System Disk (Fallback)" : $"Disk {diskNum} (Fallback)",
+                SizeBytes = parts.Sum(p => p.SizeBytes),
+                BusType = "Unknown",
+                PartitionStyle = "Unknown",
+                IsSystem = isSysDisk,
+                IsBoot = isSysDisk,
+                Partitions = parts,
+            });
+        }
         return result;
     }
 
@@ -611,4 +741,30 @@ public sealed class SystemDiscovery
 
     [DllImport("advapi32.dll", ExactSpelling = true)]
     private static extern int RegCloseKey(nint hKey);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern unsafe nint CreateFileW(
+        char* lpFileName,
+        uint dwDesiredAccess,
+        uint dwShareMode,
+        void* lpSecurityAttributes,
+        uint dwCreationDisposition,
+        uint dwFlagsAndAttributes,
+        nint hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern unsafe bool DeviceIoControl(
+        nint hDevice,
+        uint dwIoControlCode,
+        void* lpInBuffer,
+        uint nInBufferSize,
+        void* lpOutBuffer,
+        uint nOutBufferSize,
+        uint* lpBytesReturned,
+        void* lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(nint hObject);
 }

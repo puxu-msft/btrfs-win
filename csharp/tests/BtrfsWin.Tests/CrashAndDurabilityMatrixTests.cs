@@ -1693,4 +1693,83 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
             Assert.Equal(2 * 1024 * 1024 + 128 * 1024, ro.ReadFile("/stream_b.bin").Length);
         });
     }
+
+    [Fact]
+    public async Task Tier4_RunMetadataTx_TwoTierStagedMetaThreshold_AsyncAt1x_SyncHardCapAt2x()
+    {
+        using var sim = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = true,
+            Compression = BtrfsConstants.CompressNone,
+            PostSbSync = PostSbSyncMode.OnFlush,
+            DirtyFlushThresholdBytes = 2L * 1024 * 1024,
+            DirtyBackpressureBytes = 16L * 1024 * 1024,
+            StagedMetaMaxOps = 8,
+            StagedMetaMaxDirtyNodes = 512,
+            StagedMetaMaxDelayedRefs = 2048,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        var big = fs.CreateFileAndStat("/hold_commit.bin", 0x1A4);
+        fs.Flush();
+
+        using var phase3Entered = new ManualResetEventSlim(false);
+        using var releasePhase3 = new ManualResetEventSlim(false);
+        int blockFirst = 1;
+        fs.OnBeforePhase3DataWriteForTest = () =>
+        {
+            if (Interlocked.Exchange(ref blockFirst, 0) == 1)
+            {
+                phase3Entered.Set();
+                Assert.True(releasePhase3.Wait(TimeSpan.FromSeconds(15)));
+            }
+        };
+
+        // Trigger a background commit that holds _commitLock in Phase 3 while _metaLock is completely free!
+        byte[] buf2M = new byte[2 * 1024 * 1024];
+        buf2M.AsSpan().Fill(0x55);
+        fs.WriteAtByIno(big.SubvolId, big.Ino, buf2M, 0);
+        Assert.True(phase3Entered.Wait(TimeSpan.FromSeconds(10)));
+
+        try
+        {
+            // Ops 1..15 cross the 1x soft threshold (8) without reaching the 2x hard cap (16):
+            // every CreateFile MUST return non-blockingly without stalling on _commitLock!
+            var swSoft = Stopwatch.StartNew();
+            for (int i = 0; i < 15; i++)
+                fs.CreateFile($"/soft_meta_{i:D2}.txt");
+            swSoft.Stop();
+            Assert.True(swSoft.Elapsed < TimeSpan.FromMilliseconds(500), $"1x staged-meta soft threshold unexpectedly blocked on _commitLock: {swSoft.Elapsed}");
+
+            // Op 16 reaches the 2x hard cap (16) -> MUST synchronously flush (blocking on _commitLock until Phase 3 finishes)!
+            var hardCapTask = Task.Run(() => fs.CreateFile("/hard_meta_16.txt"));
+            Assert.NotSame(hardCapTask, await Task.WhenAny(hardCapTask, Task.Delay(120)));
+
+            // Op 17 arriving concurrently while _stagedTx is already at the 2x hard cap MUST ALSO block BEFORE staging!
+            var concurrentCapTask = Task.Run(() => fs.CreateFile("/hard_meta_17.txt"));
+            Assert.NotSame(concurrentCapTask, await Task.WhenAny(concurrentCapTask, Task.Delay(120)));
+            Assert.False(fs.TryStat("/hard_meta_17.txt", out _));
+
+            releasePhase3.Set();
+            await hardCapTask;
+            await concurrentCapTask;
+        }
+        finally
+        {
+            releasePhase3.Set();
+            fs.OnBeforePhase3DataWriteForTest = null;
+        }
+
+        fs.Flush();
+        AssertDurableImageClean(sim, ro =>
+        {
+            for (int i = 0; i < 15; i++)
+                Assert.True(ro.TryStat($"/soft_meta_{i:D2}.txt", out _));
+            Assert.True(ro.TryStat("/hard_meta_16.txt", out _));
+            Assert.True(ro.TryStat("/hard_meta_17.txt", out _));
+        });
+    }
 }

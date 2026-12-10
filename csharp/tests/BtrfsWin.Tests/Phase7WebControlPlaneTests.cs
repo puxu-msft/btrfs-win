@@ -532,4 +532,98 @@ public sealed class Phase7WebControlPlaneTests(ITestOutputHelper output)
             Assert.False(File.Exists(img));
         }
     }
+
+    [Fact]
+    public async Task SystemDiskDiscovery_NativeIoctlFallbackAndFailClosedGuard_NeverFabricatesDisk0OrFailsOpen()
+    {
+        // 1. Native Win32 IOCTL_STORAGE_GET_DEVICE_NUMBER must resolve the real OS system disk on Windows,
+        //    and EnumerateDisksFallback() must report that exact real disk number (never hardcoded PhysicalDrive0).
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.True(SystemDiscovery.TryGetSystemDiskNumber(out int realSysDisk));
+            Assert.True(realSysDisk >= 0);
+            var fbLive = SystemDiscovery.EnumerateDisksFallback();
+            var sysEntry = Assert.Single(fbLive, d => d.IsSystem);
+            Assert.Equal(realSysDisk, sysEntry.Number);
+            Assert.Equal($@"\\.\PhysicalDrive{realSysDisk}", sysEntry.DevicePath);
+        }
+
+        // 2. Fallback with system disk = PhysicalDrive1 reports PhysicalDrive1 (NOT fabricated PhysicalDrive0);
+        //    fallback when system disk cannot be queried returns empty (never fabricates PhysicalDrive0).
+        var fbDisk1 = SystemDiscovery.EnumerateDisksFallback(forcedSystemDiskNumber: 1);
+        var sys1 = Assert.Single(fbDisk1, d => d.IsSystem);
+        Assert.Equal(1, sys1.Number);
+        Assert.Equal(@"\\.\PhysicalDrive1", sys1.DevicePath);
+        Assert.Empty(SystemDiscovery.EnumerateDisksFallback(forcedSystemDiskNumber: -1));
+
+        // 3. Fail-closed guard when PowerShell/CIM probe fails/times out (OS system disk = PhysicalDrive1):
+        //    - Target PhysicalDrive1 / Harddisk1Partition2 -> 403 SYSTEM_DISK_PROTECTED (via native IOCTL guard)
+        //    - Target PhysicalDrive0 (non-system disk) -> 403 SYSTEM_DISK_UNVERIFIED (NEVER fail-open!)
+        //    Always attach a destructive-format tripwire so even a future guard regression can never touch a host disk.
+        int formatAttempted = 0;
+        Action<IReadOnlyList<string>> formatTripwire = targets =>
+        {
+            Interlocked.Increment(ref formatAttempted);
+            throw new InvalidOperationException($"Destructive format guard bypassed for: {string.Join(',', targets)}");
+        };
+
+        string dir = TempDir("sysdisk_failclosed");
+        using (var cpNoPs = new BtrfsControlPlane(new WebControlPlaneOptions
+        {
+            ListenAddr = "127.0.0.1:0",
+            StateFilePath = Path.Combine(dir, "state1.json"),
+            EngineSearchRoot = dir,
+            SystemDiskNumberOverride = () => 1,
+            AuthoritativeDiskProbeOverride = () => (false, []),
+            OnBeforeDestructiveFormatForTest = formatTripwire,
+        }))
+        {
+            cpNoPs.Start();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://{cpNoPs.BoundAddress}") };
+
+            foreach (string target in new[] { @"\\.\PhysicalDrive1", @"\\.\Harddisk1Partition2" })
+            {
+                var req = new CreateVolumeRequest { Kind = "physical", Path = target, Force = true };
+                using var resp = await http.PostAsync("/api/v1/volumes/create", JsonBody(JsonSerializer.Serialize(req, BtrfsWebJsonContext.Default.CreateVolumeRequest)));
+                Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+                var err = JsonSerializer.Deserialize(await resp.Content.ReadAsStringAsync(), BtrfsWebJsonContext.Default.ApiErrorResponse)!;
+                Assert.Equal("SYSTEM_DISK_PROTECTED", err.Code);
+            }
+
+            var nonSysReq = new CreateVolumeRequest { Kind = "physical", Path = @"\\.\PhysicalDrive0", Force = true };
+            using (var resp0 = await http.PostAsync("/api/v1/volumes/create", JsonBody(JsonSerializer.Serialize(nonSysReq, BtrfsWebJsonContext.Default.CreateVolumeRequest))))
+            {
+                Assert.Equal(HttpStatusCode.Forbidden, resp0.StatusCode);
+                var err0 = JsonSerializer.Deserialize(await resp0.Content.ReadAsStringAsync(), BtrfsWebJsonContext.Default.ApiErrorResponse)!;
+                Assert.Equal("SYSTEM_DISK_UNVERIFIED", err0.Code);
+            }
+        }
+
+        // 4. Even if PowerShell returns an inventory that omits IsSystem/IsBoot on PhysicalDrive1,
+        //    native OS system disk number still unconditionally rejects PhysicalDrive1 with 403 SYSTEM_DISK_PROTECTED!
+        using (var cpOverride = new BtrfsControlPlane(new WebControlPlaneOptions
+        {
+            ListenAddr = "127.0.0.1:0",
+            StateFilePath = Path.Combine(dir, "state2.json"),
+            EngineSearchRoot = dir,
+            SystemDiskNumberOverride = () => 1,
+            AuthoritativeDiskProbeOverride = () => (true,
+            [
+                new PhysicalDiskDto { Number = 0, DevicePath = @"\\.\PhysicalDrive0", IsSystem = false, IsBoot = false, Partitions = [] },
+                new PhysicalDiskDto { Number = 1, DevicePath = @"\\.\PhysicalDrive1", IsSystem = false, IsBoot = false, Partitions = [] },
+            ]),
+            OnBeforeDestructiveFormatForTest = formatTripwire,
+        }))
+        {
+            cpOverride.Start();
+            using var http = new HttpClient { BaseAddress = new Uri($"http://{cpOverride.BoundAddress}") };
+            var req = new CreateVolumeRequest { Kind = "physical", Path = @"\\.\PhysicalDrive1", Force = true };
+            using var resp = await http.PostAsync("/api/v1/volumes/create", JsonBody(JsonSerializer.Serialize(req, BtrfsWebJsonContext.Default.CreateVolumeRequest)));
+            Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+            var err = JsonSerializer.Deserialize(await resp.Content.ReadAsStringAsync(), BtrfsWebJsonContext.Default.ApiErrorResponse)!;
+            Assert.Equal("SYSTEM_DISK_PROTECTED", err.Code);
+        }
+
+        Assert.Equal(0, Volatile.Read(ref formatAttempted));
+    }
 }
