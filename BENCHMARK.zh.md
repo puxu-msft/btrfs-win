@@ -56,7 +56,7 @@
 
 **负载定义（`tests/benchmarks/Run-UnifiedBenchmark.ps1`）：**
 
-- **计时隔离与快照新鲜度检测**：所有顺序吞吐均采用二进制 `MiB/s`（`2^20 B/s`）。期望 SHA-256 在写计时前预计算，直读计时器仅包裹 Win32 `ReadFile`（`FILE_FLAG_NO_BUFFERING`）系统调用，同时仍逐块做全量 SHA-256 核验。每段 `metrics.json` 差值检测 `LastWriteTimeUtc > phase_end` 与写回队列排空状态，超时则标记 `metrics_stale=true`；本报告仅采纳全部引擎与阶段均满足 `metrics_stale=false` 的样本。
+- **计时隔离与快照新鲜度检测**：所有顺序吞吐均采用二进制 `MiB/s`（`2^20 B/s`）。期望 SHA-256 在写计时前预计算，直读计时器仅包裹 Win32 `ReadFile`（`FILE_FLAG_NO_BUFFERING`）系统调用，同时仍逐块做全量 SHA-256 核验。快照新鲜度（`LastWriteTimeUtc > phase_end` 与写回队列排空）仅在指定采样点（排空后 / 操作完成后）检查（W1 主流程与 A/B 的起始基线仅等待可读快照）；超时且已有可读快照时标记 `metrics_stale=true`（本文仅采纳 `metrics_stale=false` 样本），若始终未能读到有效快照则直接报错失败。
 - **W1（256 MiB 不可压缩数据）**：64 × 4 MiB 高熵随机块顺序 `WriteFile`（缓存写）+ `FlushFileBuffers`（同步写），随后执行 `FILE_FLAG_NO_BUFFERING` 直读并核验 SHA-256。主流程运行于 `-post-sb-sync on-flush`，并在全新 2 GiB VHDX 上另跑一轮 `-post-sb-sync always` 做 A/B 对照。
 - **W2（256 MiB 可压缩数据）**：64 × 4 MiB 结构化 JSON 日志在 `-compress zstd` 下执行缓存写 + `FlushFileBuffers` 同步写 + `NO_BUFFERING` 直读 + SHA-256 核验。
 - **W3（8 线程混合竞争）**：4 个写线程并发写入 4 × 32 MiB（共 `128 MiB`），同时 4 个元数据线程各执行 100 轮（共 `400` 轮），记录每轮 4 个步骤（`Create+Write`、`Stat`、`Move`、`Delete`）的分项延迟与慢轮（`>= 40 ms`）明细。
