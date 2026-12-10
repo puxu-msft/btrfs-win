@@ -1,8 +1,8 @@
-[English](BENCHMARK.md) | 简体中文 | [README](README.zh.md)
+[English](BENCHMARK.md) · **简体中文** | [概览](README.zh.md) · [使用与运维指南](docs/user-guide.zh.md) · [架构与验证](docs/architecture.zh.md) · [与 WinBtrfs 对比](docs/vs-winbtrfs.zh.md) · **性能基准**
 
 # btrfs-win 性能基准报告
 
-本文汇总 `btrfs-win` 三套用户态 WinFsp 2.2 引擎（**Go 1.27.4**、**C# .NET 11.0.100 NativeAOT**、**Zig 0.17.1 `ReleaseFast`**）在吞吐、延迟、内存、持久性策略、方案 D 活句柄热升级以及跨文件系统对比上的实测结果。文中所有数字均直接取自自动化基准产出的原始 JSON，不同测试环境与测量口径边界均明确区分、绝不混用。
+本文汇总 `btrfs-win` 三套用户态 WinFsp 2.2 引擎（**Go 1.27.4**、**C# .NET 11.0.100 NativeAOT**、**Zig 0.17.1 `ReleaseFast`**）在吞吐、延迟、内存、持久性策略、保句柄在线热升级以及跨文件系统对比上的实测结果。文中所有数字均直接取自自动化基准产出的原始 JSON，不同测试环境与测量口径边界均明确区分、绝不混用。
 
 ---
 
@@ -16,8 +16,8 @@
 | W2 256 MiB 可压缩 `zstd` 同步写 / 直读 (MiB/s) | 1,015.7 / **914.8** | **1,081.3** / 899.0 | 984.4 / 769.8 |
 | W3 4 线程混合写 / 并发元数据 P99 (MiB/s / ms) | **520.2** / 28.81 | 510.4 / 187.91* | 509.0 / **19.57** |
 | W4 2,000 小文件创建 / 1,000 次大小写不敏感 `Stat` | 543.4 f/s / 106.7 ms | **595.5 f/s** / **93.2 ms** | 543.3 f/s / 194.9 ms |
-| 方案 D 活句柄热升级停顿（2,007 追踪句柄，`total_ms`） | 19.63 ms | **13.12 ms** | 15.42 ms |
-| 离线 7 维 `check -data`（ms，100,352 个 BLAKE2b 扇区 / 392 MiB） | 422.4–641.2 | **393.4–489.8** | 403.6–474.0 |
+| 保句柄在线热升级停顿（2,007 追踪句柄，`total_ms`） | 19.63 ms | **13.12 ms** | 15.42 ms |
+| 离线全量 `check -data`（ms，100,352 个 BLAKE2b 扇区 / 392 MiB） | 422.4–641.2 | **393.4–489.8** | 403.6–474.0 |
 | 空闲工作集 WS / 私有内存 Private (MiB) | 18.2 / 54.2 | 15.4 / **7.2** | **11.4** / 42.4 |
 | 压测峰值 WS / 压测后 WS (MiB) | 440.1 / 440.1 | 441.7 / 406.6 | **303.1** / **235.7** |
 
@@ -44,7 +44,7 @@
 | 宿主存储（`C:`） | KIOXIA KXG60ZNV1T02 1 TB NVMe SSD（GPT） |
 | WinFsp 版本 | WinFsp 2.2（`2.2.26323.ada6de1`） |
 | 被测成品（`v0.3.5` `windows-amd64`） | Go 1.27.4（`f4e3516060bcb81b77ed1883cc427ce51e8c22d9fa47fb52f0f829cc68c20240`）、C# .NET 11.0.100 NativeAOT（`7b092f0e40e0b3a572dcba03aac6a8eb3558a55cab92cd34811d9a39503fe732`）、Zig 0.17.1 `ReleaseFast`（`2cb78052b02e20aa64134817882811bb6bedd6b618adfbc472a3e35b66c82b34`）；默认 `oss` 编解码/哈希后端 |
-| 卷与挂载配置 | 每引擎独立创建全新 2 GiB 动态 VHDX 挂载至 `S:`；`-csum blake2`、`-profile ssd`、`-compress zstd`、方案 D 自定义 OVERLAPPED 分发器开启、默认启用 NTFS ADS 流 |
+| 卷与挂载配置 | 每引擎独立创建全新 2 GiB 动态 VHDX 挂载至 `S:`；`-csum blake2`、`-profile ssd`、`-compress zstd`、自定义 OVERLAPPED 热升级分发器开启、默认启用 NTFS ADS 流 |
 | Defender 状态 | Windows Defender 实时防护开启（`defender_realtime_protection=true`）；`defender_bench_excluded=false` 仅表示本次运行未额外新增临时排除（未假定宿主机不存在既有预存排除）。`Run-UnifiedBenchmark.ps1` 亦提供显式 opt-in 开关 `-ExcludeBenchmarkDriveFromDefender`（需管理员权限），移除后会重读 `(Get-MpPreference).ExclusionPath` 验证并输出 `defender_exclusions_restored_verified`。 |
 
 **第 2 节 4 项独立数据来源（各表口径分列，绝不跨源混拼）：**
@@ -61,7 +61,7 @@
 - **W2（256 MiB 可压缩数据）**：64 × 4 MiB 结构化 JSON 日志在 `-compress zstd` 下执行缓存写 + `FlushFileBuffers` 同步写 + `NO_BUFFERING` 直读 + SHA-256 核验。
 - **W3（8 线程混合竞争）**：4 个写线程并发写入 4 × 32 MiB（共 `128 MiB`），同时 4 个元数据线程各执行 100 轮（共 `400` 轮），记录每轮 4 个步骤（`Create+Write`、`Stat`、`Move`、`Delete`）的分项延迟与慢轮（`>= 40 ms`）明细。
 - **W4（小文件与大小写不敏感 `Stat`）**：同目录创建并写入 2,000 个 2 KiB 小文件，随后执行 1,000 次大小写不敏感 `Stat` 压测 `WinFspDirCaseCache`，汇总选定 13 项已计时 WinFsp 回调耗时（三套引擎实际导出 15 项回调计时，另含 `rename` 与 `can_delete_or_set_delete`）并如实记录原始算术残差（`wall - sum(选定 13 项回调)`，不做截断掩盖）。
-- **活句柄热升级与 3×3 交叉体检**：W4 后测试脚本持续持有 **1** 个应用层验证文件句柄（引擎向备进程交接 **2,007** 条追踪句柄记录），先验证 `-simulate-fail` 自动回滚，再执行不卸载盘符的方案 D 热升级（动态覆盖 `-profile hdd -post-sb-sync always`）并在跨 PID 切换前后经同一句柄连续写入校验，卸载后执行 3×3 跨引擎离线 `check -data`。此外通过 `Run-ContractSuite.ps1 -Scenarios winfsp-cross-engine-upgrade` 实测三引擎闭环热切（`csharp -> go -> zig -> csharp`，持续持有 **3** 个应用层活句柄：同文件双开 + 1 个辅助句柄）。
+- **活句柄热升级与 3×3 交叉体检**：W4 后测试脚本持续持有 **1** 个应用层验证文件句柄（引擎向备进程交接 **2,007** 条追踪句柄记录），先验证 `-simulate-fail` 自动回滚，再执行不卸载盘符的保句柄热升级（动态覆盖 `-profile hdd -post-sb-sync always`）并在跨 PID 切换前后经同一句柄连续写入校验，卸载后执行 3×3 跨引擎离线 `check -data`。此外通过 `Run-ContractSuite.ps1 -Scenarios winfsp-cross-engine-upgrade` 实测三引擎闭环热切（`csharp -> go -> zig -> csharp`，持续持有 **3** 个应用层活句柄：同文件双开 + 1 个辅助句柄）。
 
 ### 2.2 二进制体积、冷启停与内存占用
 
@@ -150,7 +150,7 @@
 | C#（`BtrfsWin.Core`） | 动态盘 / 差分盘新块分配 | 基准 1.00× | 动态 **2.21×** / 差分 **11.3×** | **2.21× / 11.3×** |
 | Zig（`zig/src/vhdx.zig`） | 32 次新块 BAT 分配 | 基准 1.00× | **2.06×** | **2.06×** |
 
-### 2.6 方案 D 活句柄热升级与 3×3 跨引擎离线校验
+### 2.6 保句柄在线热升级与 3×3 跨引擎离线校验
 
 #### 同引擎活句柄热升级（1 个持续验证应用句柄 + 2,007 条追踪句柄交接，动态切 `-profile hdd -post-sb-sync always`）与自动回滚
 
@@ -180,7 +180,7 @@
 
 #### 3×3 跨引擎离线 `check -data` 矩阵（压测后 2 GiB VHDX：100,352 × 4 KiB = 392 MiB BLAKE2b 数据 + B-tree）
 
-以下为包含进程启停、开卷、7 维全 B-tree 校验及全部 100,352 个数据扇区 BLAKE2b 核验的端到端 CLI 墙钟耗时：
+以下为包含进程启停、开卷、全量 B-tree 与元数据核对（详述见 [使用与运维指南 §7](docs/user-guide.zh.md)）及全部 100,352 个数据扇区 BLAKE2b 核验的端到端 CLI 墙钟耗时：
 
 | 校验引擎 \ 镜像产出引擎 | C# NativeAOT VHDX | Go VHDX | Zig VHDX |
 | --- | ---: | ---: | ---: |
@@ -323,7 +323,7 @@
 
 | 维度 | `btrfs-win`（用户态 WinFsp） | NTFS | ReFS / ReFS DevDrive |
 | --- | --- | --- | --- |
-| 数据完整性保护 | 默认全数据+元数据校验和（4 种算法）+ 在线 `scrub` | 仅元数据日志 | 默认仅元数据；数据 Integrity 需手动开启（DevDrive 默认关闭） |
+| 数据完整性保护 | 默认全数据+元数据校验和（4 种算法）+ `scrub` 与离线 `check -repair` | 仅元数据日志 | 默认仅元数据；数据 Integrity 需手动开启（DevDrive 默认关闭） |
 | 透明压缩与快照 | 透明 `zstd`/`zlib`/`lzo` + 子卷与 O(1) RW/RO 快照 | 仅 LZNT1 / WOF；仅卷级 VSS | 无透明压缩；无子卷 |
 | Linux 双向互通 | 原生逐字节兼容 Linux 6.18 + 增量 `send`/`receive` | 仅基础读写（`ntfs3`/`ntfs-3g`） | Linux 不支持 |
 | Windows 最佳定位 | 移动卷/VHDX 数据盘、BitLocker 承载的 Btrfs 容器、跨系统交换、压缩归档、可热升级挂载 | Windows 系统启动盘与通用本地盘 | 本地高频极小文件编译构建缓存（DevDrive） |

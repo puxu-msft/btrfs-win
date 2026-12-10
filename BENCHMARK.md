@@ -1,4 +1,4 @@
-English | [简体中文](BENCHMARK.zh.md) | [README](README.md)
+**English** · [简体中文](BENCHMARK.zh.md) | [Overview](README.md) · [User Guide](docs/user-guide.md) · [Architecture](docs/architecture.md) · [vs WinBtrfs](docs/vs-winbtrfs.md) · **Benchmarks**
 
 # btrfs-win Benchmarks
 
@@ -16,8 +16,8 @@ This document provides the consolidated performance, memory, durability, live-up
 | W2 256 MiB Compressible `zstd` Sync Write / Direct Read (MiB/s) | 1,015.7 / **914.8** | **1,081.3** / 899.0 | 984.4 / 769.8 |
 | W3 4T Concurrent Write / Concurrent Metadata P99 (MiB/s / ms) | **520.2** / 28.81 | 510.4 / 187.91* | 509.0 / **19.57** |
 | W4 2,000 Small Files / 1,000 Case-Insensitive `Stat` | 543.4 f/s / 106.7 ms | **595.5 f/s** / **93.2 ms** | 543.3 f/s / 194.9 ms |
-| Option D Live Upgrade Pause (2,007 Tracked Handles, `total_ms`) | 19.63 ms | **13.12 ms** | 15.42 ms |
-| Offline 7-Dimension `check -data` (ms, 100,352 BLAKE2b Sectors / 392 MiB) | 422.4–641.2 | **393.4–489.8** | 403.6–474.0 |
+| Handle-Preserving Live Upgrade Pause (2,007 Tracked Handles, `total_ms`) | 19.63 ms | **13.12 ms** | 15.42 ms |
+| Offline Full `check -data` (ms, 100,352 BLAKE2b Sectors / 392 MiB) | 422.4–641.2 | **393.4–489.8** | 403.6–474.0 |
 | Idle Working Set / Private Memory (MiB) | 18.2 / 54.2 | 15.4 / **7.2** | **11.4** / 42.4 |
 | Peak / Post-Stress Working Set (MiB) | 440.1 / 440.1 | 441.7 / 406.6 | **303.1** / **235.7** |
 
@@ -44,7 +44,7 @@ This document provides the consolidated performance, memory, durability, live-up
 | Host Storage (`C:`) | KIOXIA KXG60ZNV1T02 1 TB NVMe SSD (GPT) |
 | WinFsp | WinFsp 2.2 (`2.2.26323.ada6de1`) |
 | Tested Binaries (`v0.3.5` `windows-amd64`) | Go 1.27.4 (`f4e3516060bcb81b77ed1883cc427ce51e8c22d9fa47fb52f0f829cc68c20240`), C# .NET 11.0.100 NativeAOT (`7b092f0e40e0b3a572dcba03aac6a8eb3558a55cab92cd34811d9a39503fe732`), Zig 0.17.1 `ReleaseFast` (`2cb78052b02e20aa64134817882811bb6bedd6b618adfbc472a3e35b66c82b34`); default `oss` codec/hash backend |
-| Volume & Mount Config | Fresh 2 GiB dynamic VHDX per engine mounted on `S:`; `-csum blake2`, `-profile ssd`, `-compress zstd`, Option D custom OVERLAPPED dispatcher active, default NTFS ADS streams enabled |
+| Volume & Mount Config | Fresh 2 GiB dynamic VHDX per engine mounted on `S:`; `-csum blake2`, `-profile ssd`, `-compress zstd`, custom OVERLAPPED live-upgrade dispatcher active, default NTFS ADS streams enabled |
 | Defender State | Windows Defender real-time protection ON (`defender_realtime_protection=true`); `defender_bench_excluded=false` indicates this run added no temporary benchmark exclusions (without assuming the host had no pre-existing exclusions). `Run-UnifiedBenchmark.ps1` also provides an opt-in `-ExcludeBenchmarkDriveFromDefender` switch for elevated runs, re-reading `(Get-MpPreference).ExclusionPath` after removal and recording `defender_exclusions_restored_verified`. |
 
 **Data Sources in Section 2 (4 Distinct Artifacts, Never Mixed Across Tables):**
@@ -150,7 +150,7 @@ On local NVMe, `always` adds only `4.1–4.3 ms` of cumulative `post_sb_sync` ti
 | C# (`BtrfsWin.Core`) | Dynamic / differencing new-block allocation | 1.00× baseline | Dynamic **2.21×** / Diff **11.3×** | **2.21× / 11.3×** |
 | Zig (`zig/src/vhdx.zig`) | 32 × new-block BAT allocations | 1.00× baseline | **2.06×** | **2.06×** |
 
-### 2.6 Option D Live Upgrade & 3×3 Cross-Engine Integrity
+### 2.6 Handle-Preserving Live Upgrade & 3×3 Cross-Engine Integrity
 
 #### Same-Engine Live Upgrade (1 Active Application Handle + 2,007 Tracked Handle Entries, `-profile hdd -post-sb-sync always`) & Rollback
 
@@ -180,7 +180,7 @@ After completing the closed three-engine ring and unmounting, all three engines 
 
 #### 3×3 Cross-Engine Offline `check -data` Matrix (Post-Stress 2 GiB VHDX: 100,352 × 4 KiB = 392 MiB BLAKE2b Data + B-trees)
 
-End-to-end CLI wall time below includes process startup, VHDX open, full 7-dimension B-tree verification, and all 100,352 data-sector BLAKE2b checks:
+End-to-end CLI wall time below includes process startup, VHDX open, full B-tree and metadata reconciliation (see [User Guide §7](docs/user-guide.md)), and all 100,352 data-sector BLAKE2b checks:
 
 | Checker \ Image Producer | C# NativeAOT VHDX | Go VHDX | Zig VHDX |
 | --- | ---: | ---: | ---: |
@@ -323,7 +323,7 @@ Opt-in exclusions remove **4.1–5.2×** cold-boot scan spikes during initial bi
 
 | Dimension | `btrfs-win` (User-Mode WinFsp) | NTFS | ReFS / ReFS DevDrive |
 | --- | --- | --- | --- |
-| Integrity protection | Full data + metadata checksums by default (4 algorithms) + online `scrub` | Metadata journaling only | Metadata default; data Integrity opt-in (disabled by default on DevDrive) |
+| Integrity protection | Full data + metadata checksums by default (4 algorithms) + `scrub` & offline `check -repair` | Metadata journaling only | Metadata default; data Integrity opt-in (disabled by default on DevDrive) |
 | Compression & snapshots | Transparent `zstd`/`zlib`/`lzo` + subvolumes & O(1) RW/RO snapshots | LZNT1 / WOF only; volume VSS only | No transparent compression; no subvolumes |
 | Linux interoperability | Native byte-for-byte Linux 6.18 bidirectional compatibility + `send`/`receive` | Basic RW via `ntfs3`/`ntfs-3g` | Not supported on Linux |
 | Best-fit role on Windows | Portable/VHDX data volumes, BitLocker-backed Btrfs containers, Linux/Windows exchange, compressed archives, live-upgradable mounts | OS boot volume & general Windows system drive | High-frequency local tiny-file build caches (DevDrive) |

@@ -1,166 +1,97 @@
-[English](README.md) | 简体中文 | [性能基准](BENCHMARK.zh.md)
+[English](README.md) · **简体中文** | **概览** · [使用与运维指南](docs/user-guide.zh.md) · [架构与验证](docs/architecture.zh.md) · [与 WinBtrfs 对比](docs/vs-winbtrfs.zh.md) · [性能基准](BENCHMARK.zh.md)
 
 # btrfs-win
 
 [![CI](https://github.com/puxu-msft/btrfs-win/actions/workflows/ci.yml/badge.svg)](https://github.com/puxu-msft/btrfs-win/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/puxu-msft/btrfs-win)](https://github.com/puxu-msft/btrfs-win/releases)
 
-**在 Windows 上以纯用户态运行标准、Linux 兼容的 Btrfs 文件系统——免内核驱动签名、无蓝屏风险。**
+**在 Windows 用户态运行标准、Linux 兼容的 Btrfs 数据卷——读写路径零自研内核代码，通过已签名的 WinFsp 2.2 接入 Windows。**
 
-`btrfs-win` 提供 **Go 1.27.4**、**C# (.NET 11.0.100 NativeAOT)**、**Zig 0.17.1 (`ReleaseFast`)** 三套功能对齐的 WinFsp 2.2 用户态读写引擎，附带共享 React 19 + Caddy 独立 Web 控制面板，以及一套原生 Windows 内核态只读 FSD 原型（`kernel/btrfskm.sys`）。卷可装入 Windows 原生动态或差分 VHDX（天然兼容宿主 NTFS 与 BitLocker 加密），也可直接挂载 MBR/GPT 原始分区与多盘 RAID 阵列。三套引擎的格式化与读写产物均通过 WSL2 Linux 6.18 `btrfs check --readonly --check-data-csum`（0 错误）、真实 Linux 内核挂载及 3×3 跨引擎 `check -data` 交叉验证。
+`btrfs-win` 提供 **Go 1.27.4**、**C#（.NET 11.0.100 NativeAOT）**、**Zig 0.17.1（`ReleaseFast`）**三套磁盘格式完全对齐的用户态读写引擎，并附带独立的 React 19 + Caddy 本地 Web 控制面板。数据卷可直接装入 Windows 原生动态或差分 `[MS-VHDX]` 容器（自动继承宿主 NTFS 与 BitLocker 静态加密），也可直接挂载 MBR/GPT 原始分区与多盘 RAID 阵列。三套引擎的产物均经过 3×3 跨引擎 `check -data` 交叉校验、WSL2 Linux 6.18 `btrfs check --readonly --check-data-csum` 及真实 Linux 内核挂载回归验证。
+
+> **边界说明**：挂载卷仍需先安装已签名的 [WinFsp 2.2+](https://winfsp.dev/rel/) 驱动（`btrfs-win` 本身在读写路径不安装任何自研内核驱动）。仓库中独立的 `kernel/btrfskm.sys` 仅为 x64 单盘 CRC32C **只读**研究原型，不随正式读写 Release 发布，也不等同于微软官方支持的生产级可写 Dev Drive。
 
 ## 为什么选择 `btrfs-win`？
 
-- **纯用户态安全 + 原生 VHDX / BitLocker 协同**：基于 WinFsp 2.2 实现，读写路径零自定义内核代码。将 Btrfs 封装在动态 `.vhdx` 或差分 `.avhdx` 中，既保留宿主 NTFS 与 BitLocker 保护，又完整获得 Btrfs 特性。
-- **活句柄零停盘热升级（方案 D）**：升级二进制或在线调整运行期参数（`-profile`、`-post-sb-sync`、`-compress`、缓存容量等）无需卸载盘符，也不会中断应用已打开的文件句柄。实测持续持有应用活句柄并交接 2,007 条追踪句柄时同引擎停顿仅 **13.1–19.6 ms**（三语言跨引擎闭环 `csharp -> go -> zig -> csharp` 仅 **10.2–21.8 ms**），且接管失败自动回滚。
-- **开箱即用的 Windows 生态集成**：默认启用 NTFS 备用数据流 ADS（`user.ads.*` xattr 支撑，可用 `-no-streams` 关闭），与资源管理器及 SmartScreen 无缝兼容；同时提供目录大小写缓存（`WinFspDirCaseCache`）、UNC 共享挂载（`-unc`）、符号链接/联接点与可选 NTFS ACL 映射（`-acl`）。
-- **端到端校验和、透明压缩与 Reflink**：默认全扇区 `blake2b`/`crc32c`/`xxhash`/`sha256` 校验，透明 `zstd`/`zlib`/`lzo` 压缩配合 4 KiB 熵探针（不可压缩数据 100% 跳过零浪费，可压缩 W2 实测 32× 压缩比），以及 O(1) 子卷快照与元数据级 Reflink 块克隆。
-- **显式 COW 崩溃一致性与 7 维离线修复**：支持 `-post-sb-sync always`（默认，逐事务超级块持久化）与 `on-flush`（减少高延迟介质额外刷盘屏障），支持 `[MS-VHDX]` 元数据 BAT 日志化（`-vhdx-log`，`vhdx compact` 默认开启，可用 `-no-vhdx-log` 关闭），并自带纯 Windows 离线 7 维 `check [-repair] -data`。
-- **零开销可观测性**：提供原子落盘的 `metrics.json`（`-metrics-file`）与带节流的 JSONL 运行事件流（`-event-log`）。
-- **三语言全功能互通 + 独立 Web UI**：同一份卷可在 Go、C#、Zig 之间自由切换挂载与体检，也可通过 React 19 + Caddy Web 面板统一编排管理。
+- **用户态隔离 + 原生 VHDX / BitLocker 协同**：Btrfs 解析、校验、压缩与 COW 事务全部运行在用户态，引擎故障通常局限于对应进程与挂载点。原生 `[MS-VHDX]` 1.0 支持让你无需重分物理硬盘，即可在已开启 BitLocker 的 NTFS 分区上创建动态 `.vhdx` 与差分 `.avhdx`（支持 BAT 写日志与离线 `vhdx compact`）。
+- **紧跟现代 Linux 6.x 格式 + 纯 Windows 离线体检修复**：支持 `RAID_STRIPE_TREE`（Linux 6.18 无头布局）、Simple Quota（`squota`）、`send`/`receive` v1 与 v2（含压缩 `ENCODED_WRITE`）、SHA-256 `fs-verity`，以及无需切回 Linux 的离线深度 `check [-repair] -data`。
+- **保句柄在线热升级与跨引擎切换**：无需卸载盘符或关闭应用已打开的文件句柄，即可升级引擎二进制、在线调整参数（`-profile`、`-post-sb-sync`、`-compress`、缓存等），甚至在同一活盘符上跨 Go / C# / Zig 无缝接管（实测同引擎停顿 `13.1–19.6 ms`、三引擎闭环单跳 `10.2–21.8 ms`，接管失败自动回滚）。
+- **端到端校验和、透明压缩与快照**：支持 4 种全扇区校验算法（`crc32c`、`xxhash`、`sha256`、`blake2b`），透明 `zstd`/`zlib`/`lzo` 压缩配合 4 KiB 熵探针自动跳过不可压缩数据，以及 O(1) 子卷快照与元数据级 Reflink 克隆。
+- **显式双层持久性、可观测性与本地 Web 控制面**：Btrfs 超级块刷盘（`-post-sb-sync always|on-flush`，默认严格 `always`）与 VHDX 元数据日志（`-vhdx-log`）解耦可控；内置原子 `metrics.json`、JSONL `-event-log` 与仅绑定本机环回的 React 19 + Caddy 管理界面。
+- **开箱即用的 Windows 语义**：默认启用 NTFS 备用数据流（`user.ads.<name>`）以无缝兼容资源管理器与 SmartScreen，内置有界大小写不敏感目录缓存、UNC 挂载（`-unc`）、符号链接/联接点与按需开启的 NT ACL 持久化（`-acl`）。
+
+## 什么时候该选 `btrfs-win`？
+
+| 你的首要诉求 | 推荐方案 | 核心原因 |
+| --- | --- | --- |
+| 在 Windows 上以动态/差分 VHDX 承载可移植 Btrfs 数据卷（复用宿主 BitLocker），使用 Linux 6.x 新特性（`RAID_STRIPE_TREE`、`squota`、`send v2`、`fs-verity`），避免自研内核驱动或需要保句柄热升级 | **`btrfs-win`** | 通过已签名 WinFsp 2.2 实现用户态隔离，原生 `[MS-VHDX]` 生命周期，三语言交叉验证，纯 Windows 离线 `check -repair`，支持脚本与 Web 编排。 |
+| 插入 Linux 物理硬盘后希望 Windows PnP 自动发现分区、在资源管理器属性页管理子卷、对已挂载卷直接在线执行 `scrub`/`balance`，或访问既有 RAID5/6 阵列 | [**`WinBtrfs`**](docs/vs-winbtrfs.zh.md) | 成熟的 Windows 原生内核驱动（`btrfs.sys`），具备 `shellbtrfs.dll` 桌面集成、注册表 SID↔UID 映射与 parity RAID 实现。 |
+| Windows 系统启动盘，或高频创建数万个极小文件的本地编译构建缓存 | **NTFS / ReFS Dev Drive** | `btrfs-win` 不支持引导 Windows，且高频极小文件受 WinFsp 用户态跨界开销制约。 |
+
+完整的源码核验对比与双驱动互操作注意事项请见 [**`docs/vs-winbtrfs.zh.md`**](docs/vs-winbtrfs.zh.md)。
 
 ## 该选哪套引擎？
 
-三套引擎磁盘格式完全一致、CLI 参数对齐，且通过 3×3 跨引擎 `check -data` 零错误验证。基于 `v0.3.5` 官方成品物理机实测（Windows Defender 默认开启，[`BENCHMARK.zh.md`](BENCHMARK.zh.md)）：
+三套引擎共享同一磁盘格式与 CLI 契约，可随时在同一卷上互换挂载、互相校验或在线热切接管。下表摘要来自 `v0.3.5` 物理机 NVMe 实测（Windows Defender 实时防护默认开启，详见 [`BENCHMARK.zh.md`](BENCHMARK.zh.md)）：
 
-- **Go（`btrfs-win-go.exe`，`10.17 MiB`）——均衡并发、最快直读与内置 Web 控制面**：领跑 W1/W2 双项 `NO_BUFFERING` 直读（`895.8 / 914.8 MiB/s`）、`zstd` 压缩 CPU 耗时（`16.3 ms`）、4 线程混合写（`520.2 MiB/s`）与自动回滚（`124.9 ms`），并发元数据 P99 稳健（`28.81 ms`，仅 1 慢轮），2,007 条目热切 `19.63 ms`，并内置完整 REST API 控制面（`ui`）。
-- **C# NativeAOT（`btrfs-win-csharp.exe`，`9.33 MiB`）——`zstd` 同步写、小文件、最快热切与最低私有内存**：领跑 `zstd` 同步写（`1,081.3 MiB/s`）、2,000 小文件创建（`595.5 f/s`）、1,000 次大小写不敏感 `Stat`（`93.2 ms`）、同引擎热切停顿（`13.12 ms`）、离线 `check -data`（`393.4–489.8 ms`）与空闲/热切后私有内存（`7.2 / 10.9 MiB`），同时内置完整 REST API 控制面（`ui`）。
-- **Zig（`btrfs-win-zig.exe`，`4.20 MiB`）——最小体积、最低工作集与 W3 零慢轮**：单文件体积最小（`amd64` `4.20 MiB` / `arm64` `3.45 MiB`），空闲/峰值/压测后工作集最低（`11.4 / 303.1 / 235.7 MiB`），不可压缩同步写第一（`503.0 MiB/s`），W3 全程 0 慢轮（P99 `19.57 ms` / Max `31.71 ms`），同引擎热切停顿 `15.42 ms`，跨引擎接管最快（`go -> zig` `10.23 ms`）。
+| 引擎（`windows-amd64`） | 体积 | 内置 Web API（`ui`） | 突出优势 |
+| --- | ---: | :---: | --- |
+| **Go**（`btrfs-win-go.exe`） | 10.17 MiB | ✅ | 均衡通用主力；无缓冲直读最快（`895.8–914.8 MiB/s`）、4 线程并发写最高（`520.2 MiB/s`）、零 CGO 构建简单。 |
+| **C# NativeAOT**（`btrfs-win-csharp.exe`） | 9.33 MiB | ✅ | Zstd 同步写最快（`1,081.3 MiB/s`）、小文件创建（`595.5 文件/秒`）与大小写不敏感 `Stat`（`93.2 ms`）最快、同引擎热升级停顿最短（`13.12 ms`）、空闲私有内存最低（`7.2 MiB`）。 |
+| **Zig**（`btrfs-win-zig.exe`） | **4.20 MiB** | ❌（可由 Go/C# `ui` 编排） | 体积最小（`arm64` 仅 `3.45 MiB`）、空闲/峰值/压测后工作集最低（`11.4 / 303.1 / 235.7 MiB`）、不可压缩同步写最快（`503.0 MiB/s`）、并发元数据尾延迟最稳（P99 `19.57 ms`，全程 0 慢轮）、跨引擎接管最快（`10.23 ms`）。 |
 
-完整三语言基准（吞吐、尾延迟、`-post-sb-sync` 与 `-vhdx-log` 开销、方案 D 同/跨引擎活句柄热升级、内存、3×3 交叉体检）以及与 NTFS、ReFS、ReFS DevDrive、`kernel/btrfskm.sys` 的跨文件系统参照，统一收录于 [**`BENCHMARK.zh.md`**](BENCHMARK.zh.md)。
+## 快速上手（3 条命令）
 
-## 核心特性对比
-
-| 特性 | `btrfs-win` (Go / C# / Zig) | NTFS | ReFS | ReFS DevDrive |
-| --- | :---: | :---: | :---: | :---: |
-| 默认全数据+元数据校验和 | ✅（4 种算法） | ❌ | 需手动开启 | 需手动开启 |
-| 透明 `zstd` / `zlib` / `lzo` 压缩 | ✅（含 4 KiB 熵探针） | 仅 LZNT1 / WOF | ❌ | ❌ |
-| 子卷与 O(1) RW/RO 快照 | ✅ | ❌ | ❌ | ❌ |
-| 元数据级 Reflink 块克隆 | ✅ | ❌ | ✅ | ✅ |
-| 内置多盘 RAID0/1/10/1C3/1C4 + `RAID_STRIPE_TREE` | ✅ | 外部方案 | 外部方案 | 外部方案 |
-| 在线 `scrub` / `balance` / `discard` | ✅ | 部分 | 部分 | 部分 |
-| Linux 6.18 `send`/`receive`、`squota`、`fs-verity` | ✅ | ❌ | ❌ | ❌ |
-| 活句柄零停盘热升级（不断开已打开文件） | ✅（方案 D） | ❌ | ❌ | ❌ |
-| Windows/Linux 原生双向无损互通 | ✅ | 仅基础读写 | ❌ | ❌ |
-
-## 快速上手
-
-### 1. 直接使用 GitHub Releases 预编译单文件（`amd64` / `arm64`，3 条命令跑起来）
-
-1. 安装 [WinFsp 2.2+](https://winfsp.dev/rel/)。
-2. 从 [GitHub Releases](https://github.com/puxu-msft/btrfs-win/releases) 下载单文件可执行程序（`btrfs-win-{go,csharp,zig}-windows-{amd64,arm64}.exe`，可对照 `SHA256SUMS.txt` 校验）。
-3. 创建、挂载并体验活句柄热升级：
+1. 安装 [**WinFsp 2.2+**](https://winfsp.dev/rel/)。
+2. 从 [**GitHub Releases**](https://github.com/puxu-msft/btrfs-win/releases) 下载单文件可执行程序（`btrfs-win-{go,csharp,zig}-windows-{amd64,arm64}.exe`，可对照 `SHA256SUMS.txt` 核验）。
+3. 格式化、挂载并体验保句柄在线调优或热升级：
 
 ```powershell
 # 1) 创建 2 GiB Windows 原生动态 VHDX 并格式化为 Btrfs（启用 BLAKE2b 校验）
 .\btrfs-win-go-windows-amd64.exe mkfs -vhdx -size 2G -csum blake2 -label data -force .\data.vhdx
 
-# 2) 挂载到 Z:（SSD 调优档位、zstd 压缩、默认严格持久性、默认启用方案 D 活句柄热升级）
+# 2) 挂载到 Z:（SSD 调优档位、透明 Zstd 压缩、默认严格超级块刷盘策略）
 .\btrfs-win-go-windows-amd64.exe mount -profile ssd -compress zstd .\data.vhdx Z:
 
-# 3) （另开终端）不卸载盘符、不中断已打开句柄，在线升级或动态切换运行参数
+# 3) （另开终端）不卸载盘符、不中断已打开文件句柄，在线调优、升级或切换引擎
 .\btrfs-win-go-windows-amd64.exe upgrade -mount Z: -profile hdd -post-sb-sync always
 ```
 
-### 2. 常用 CLI 命令（Go / C# / Zig 参数对齐）
+关于差分 `.avhdx`、`vhdx compact`、原始 MBR/GPT 分区（`-part`）、多盘 RAID、子卷/快照、`squota`、`fs-verity`、`send`/`receive`、离线 `check -repair`、本地 Web UI 部署、按需 Defender 排除及源码构建步骤，请阅读 [**使用与运维指南**](docs/user-guide.zh.md)。
 
-```powershell
-# 调优档位（-profile default|hdd|ssd|low-mem）、超级块后刷盘策略（-post-sb-sync always|on-flush，默认 always）与可观测性输出
-.\btrfs-win-go.exe mount -profile ssd -compress zstd -post-sb-sync always -metrics-file .\metrics.json -event-log .\events.jsonl .\data.vhdx Z:
+## 核心能力速览
 
-# 关闭 NTFS ADS 流（默认开启），或挂载为 UNC 共享 / 指定子卷 / 指定分区
-.\btrfs-win-go.exe mount -no-streams .\data.vhdx Z:
-.\btrfs-win-go.exe mount -unc \btrfs\data .\data.vhdx
-.\btrfs-win-go.exe mount -subvol @work -part 2 .\disk.img Z:
+| 能力 | `btrfs-win`（Go / C# / Zig） | NTFS | ReFS / ReFS Dev Drive |
+| --- | :---: | :---: | :---: |
+| 默认全数据 + 元数据校验和 | ✅（4 种算法） | ❌ | 需手动开启（Dev Drive 默认关闭） |
+| 透明 `zstd` / `zlib` / `lzo` 压缩 | ✅（含 4 KiB 熵探针） | 仅 LZNT1 / WOF | ❌ |
+| 子卷与 O(1) RW/RO 快照 | ✅ | ❌ | ❌ |
+| 元数据级 Reflink 块克隆 | ✅ | ❌ | ✅ |
+| 内置多盘 RAID0/1/10/1C3/1C4 + `RAID_STRIPE_TREE` | ✅（不支持 RAID5/6） | 外部方案 | 外部方案 |
+| `scrub` / `balance` / `discard` 与离线 `check` | 在线 `mount -discard`；卸载后 `scrub`/`balance`/`discard`/`check -repair` | 部分 | 部分 |
+| Linux 6.18 `send`/`receive` v1 & v2、`squota`、`fs-verity` | ✅ | ❌ | ❌ |
+| 保句柄在线热升级与跨引擎接管 | ✅ | ❌ | ❌ |
+| Windows / Linux 原生双向卷互通 | ✅ | 仅基础读写 | ❌ |
 
-# 指定新版本可执行文件热升级，或演练接管失败自动回滚（-simulate-fail）
-.\btrfs-win-go.exe upgrade -mount Z: -exe .\btrfs-win-go-new.exe
-.\btrfs-win-go.exe upgrade -mount Z: -simulate-fail
+## 文档体系与目录结构
 
-# 创建差分盘 .avhdx 与物理收缩 VHDX（compact 默认启用日志化 BAT 保护，可用 -no-vhdx-log 关闭）
-.\btrfs-win-go.exe vhdx diff .\data.vhdx .\child.avhdx
-.\btrfs-win-go.exe vhdx compact .\data.vhdx
-.\btrfs-win-go.exe vhdx compact -no-vhdx-log .\data.vhdx
+### 四层文档导航
 
-# 查看分区表、激活的编解码/哈希后端与 CPU SIMD 指令集、卷元数据
-.\btrfs-win-go.exe inspect -partitions .\disk.img
-.\btrfs-win-go.exe inspect -backends
-.\btrfs-win-go.exe inspect .\data.vhdx
+| 层级 | 文档 | 内容定位 |
+| --- | --- | --- |
+| **L1 入口概览** | [`README.md`](README.md) / `README.zh.md` | 3 分钟了解项目定位、引擎选型与快速上手 |
+| **L2 选型对比** | [`docs/vs-winbtrfs.md`](docs/vs-winbtrfs.md) / [**`docs/vs-winbtrfs.zh.md`**](docs/vs-winbtrfs.zh.md) | 与 `maharmstone/btrfs`（WinBtrfs）的源码级客观对比、场景选型表与双驱动互操作避坑指南 |
+| **L3 使用与运维** | [`docs/user-guide.md`](docs/user-guide.md) / [**`docs/user-guide.zh.md`**](docs/user-guide.zh.md) | 全量已核验 CLI 用法、VHDX/Raw/RAID 运维、调优档位、热升级、持久性、离线 `check`、Web 控制面与已知限制 |
+| **L4 原理与证据** | [`docs/architecture.md`](docs/architecture.md) / [**`docs/architecture.zh.md`**](docs/architecture.zh.md) · [`BENCHMARK.md`](BENCHMARK.md) / [**`BENCHMARK.zh.md`**](BENCHMARK.zh.md) | 分层架构、保句柄热升级协议、编解码/哈希后端、CI/契约/Linux 6.18 验证体系、`kernel/btrfskm.sys` 原型边界与全量实测基准 |
 
-# 纯 Windows 离线 7 维深度体检与安全原地修复
-.\btrfs-win-go.exe check -data .\data.vhdx
-.\btrfs-win-go.exe check -repair -data .\data.vhdx
-
-# 子卷、快照与 Linux 6.x 维护生态
-.\btrfs-win-go.exe subvol create .\data.vhdx /work
-.\btrfs-win-go.exe subvol snapshot -r .\data.vhdx /work /work-snap1
-.\btrfs-win-go.exe subvol set-default .\data.vhdx /work
-.\btrfs-win-go.exe scrub -repair .\data.vhdx
-.\btrfs-win-go.exe balance -dusage 50 .\data.vhdx
-.\btrfs-win-go.exe quota enable -simple .\data.vhdx
-.\btrfs-win-go.exe verity enable .\data.vhdx /work/release.bin
-.\btrfs-win-go.exe send -proto 2 -compressed .\data.vhdx /work-snap1 .\snap1.btrfs
-
-# 可选：按需管理 Windows Defender 性能排除（绝不自动修改，需管理员权限与显式 -confirm）
-.\btrfs-win-go.exe defender status
-.\btrfs-win-go.exe defender add -confirm Z:\
-.\btrfs-win-go.exe defender remove Z:\
-```
-
-### 3. 从源码构建（默认 `oss` 后端，均支持编译期切换 `builtin` 自研后端）
-
-```powershell
-# 在仓库根目录执行
-$repo = (Get-Location).Path
-
-# Go 1.27.4（零 CGO 静态构建；加 -tags builtin_codecs 切至纯自研后端）
-Push-Location (Join-Path $repo "go")
-New-Item -ItemType Directory -Force .\bin | Out-Null
-go build -trimpath -ldflags="-s -w" -o .\bin\btrfs-win-go.exe .\cmd\btrfs-win-go
-Pop-Location
-
-# C# .NET 11.0.100 NativeAOT（需安装 MSVC BuildTools；加 -p:CodecBackend=builtin -p:HashBackend=builtin 切至自研后端）
-Push-Location (Join-Path $repo "csharp")
-dotnet publish .\src\BtrfsWin.Cli\BtrfsWin.Cli.csproj -c Release -r win-x64 -o .\bin
-Pop-Location
-
-# Zig 0.17.1（加 -Dcodec_backend=builtin 切至纯 Zig 自研后端）
-Push-Location (Join-Path $repo "zig")
-zig build -Doptimize=ReleaseFast
-New-Item -ItemType Directory -Force .\bin | Out-Null
-Copy-Item .\zig-out\bin\btrfs-win-zig.exe .\bin\btrfs-win-zig.exe -Force
-Pop-Location
-```
-
-### 4. 启动独立部署的 Web UI（Caddy + Go 或 C# 控制面）
-
-前端采用独立静态资产分发（Releases 中提供 `btrfs-win-web-dist.zip`，也可从 `web/` 构建）。任选 Go 或 C# 启动本地 REST API 控制面（默认监听 `127.0.0.1:8787`），即可在浏览器中统一调度三套引擎：
-
-```powershell
-# 1) 构建 web/dist（或直接解压 Releases 中的 btrfs-win-web-dist.zip）
-Push-Location .\web
-bun install
-bun run build
-Pop-Location
-
-# 2) 终端 1（仓库根目录）：启动控制面 API（Go 或 C# 二选一）
-.\go\bin\btrfs-win-go.exe ui -listen 127.0.0.1:8787
-# 或：.\csharp\bin\btrfs-win-csharp.exe ui -listen 127.0.0.1:8787
-
-# 3) 终端 2（web/ 目录）：通过 Caddy 托管静态页面并将 /api/* 反代至控制面（默认 http://127.0.0.1:8080）
-Push-Location .\web
-caddy run --config .\Caddyfile
-Pop-Location
-```
-
-## 目录结构
+### 仓库目录
 
 | 路径 | 说明 |
 | --- | --- |
-| `go/` | Go 1.27.4 零 CGO Btrfs 引擎、原生 `mkfs`/完整 `[MS-VHDX]`、WinFsp 2.2 前端（含方案 D 热升级）与 REST API v1 控制面 |
-| `csharp/` | C# .NET 11.0.100 NativeAOT（`avx` 基线）Btrfs 引擎、原生 `mkfs`/完整 `[MS-VHDX]`、WinFsp 2.2 前端（含方案 D 热升级）与 REST API v1 控制面 |
-| `zig/` | Zig 0.17.1 `ReleaseFast` Btrfs 引擎、原生 `mkfs`/完整 `[MS-VHDX]` 与 WinFsp 2.2 前端（含方案 D 热升级） |
-| `web/` | React 19 + TypeScript + Vite 独立 Web 管理界面与 `Caddyfile` |
-| `kernel/` | Windows x64 原生内核态只读 Btrfs FSD 原型（`btrfskm.sys`，用于内核态性能上限参照与原生 DevDrive 验证） |
-| `tests/` | 场景化黑盒契约套件（`tests/contract/`）、统一基准入口（`tests/benchmarks/`）与共享验收/互通套件 |
-| `BENCHMARK.md` / `BENCHMARK.zh.md` | 统一权威的 `v0.3.5` 三语言性能基准、同轮子阶段/读路径/W3/W4 拆账、持久性/热升级实测，以及与 NTFS / ReFS / DevDrive / `kernel/btrfskm.sys` 的跨文件系统参照 |
+| `go/` | Go 1.27.4 零 CGO Btrfs 引擎、原生 `mkfs`/`[MS-VHDX]`、WinFsp 2.2 前端（含保句柄热升级）与 REST API v1 控制面 |
+| `csharp/` | C# .NET 11.0.100 NativeAOT Btrfs 引擎、原生 `mkfs`/`[MS-VHDX]`、WinFsp 2.2 前端（含保句柄热升级）与 REST API v1 控制面 |
+| `zig/` | Zig 0.17.1 `ReleaseFast` Btrfs 引擎、原生 `mkfs`/`[MS-VHDX]` 与 WinFsp 2.2 前端（含保句柄热升级）；后端与分发条款见 [`zig/README.md`](zig/README.md) |
+| `web/` | React 19 + TypeScript + Vite 独立 Web 管理前端与本机环回 `Caddyfile` |
+| `kernel/` | 独立 Windows x64 单盘 CRC32C **只读**内核 FSD 原型（`btrfskm.sys`，不随正式读写 Release 发布） |
+| `tests/` | 黑盒契约套件（`tests/contract/`）、统一基准脚本（`tests/benchmarks/`）与 Linux 6.18 互通验收套件 |
+| `docs/` | 中英双语专题文档（`vs-winbtrfs`、`user-guide`、`architecture`） |

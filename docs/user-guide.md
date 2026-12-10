@@ -1,0 +1,374 @@
+**English** · [简体中文](user-guide.zh.md) | [Overview](../README.md) · **User Guide** · [Architecture](architecture.md) · [vs WinBtrfs](vs-winbtrfs.md) · [Benchmarks](../BENCHMARK.md)
+
+# btrfs-win User & Operations Guide
+
+This guide covers day-to-day workflows, runtime tuning, maintenance boundaries, and interoperability rules for `btrfs-win` across all three user-mode engines (**Go**, **C# NativeAOT**, and **Zig**). Every command, flag, and default below is verified against the current repository source.
+
+---
+
+## 1. Prerequisites & Engine Binaries
+
+### Mounting Prerequisite
+
+Mounting a volume as a Windows drive letter or UNC path requires [**WinFsp 2.2+**](https://winfsp.dev/rel/). `btrfs-win` has no custom kernel driver on its read/write path, but WinFsp installs its own signed kernel driver to bridge user-mode filesystems into Windows. Offline image commands (`mkfs`, `inspect`, `ls`, `cat`, `write`, `check`, `vhdx`, `send`, `receive`) run directly against files or devices without mounting.
+
+### Choosing a Prebuilt Binary
+
+Official [GitHub Releases](https://github.com/puxu-msft/btrfs-win/releases) publish standalone `windows-amd64` and `windows-arm64` executables verified via `SHA256SUMS.txt`, plus standalone Web UI static assets (`btrfs-win-web-dist.zip`). All three engines share the same on-disk format and CLI contract and can mount or check each other's volumes interchangeably:
+
+| Binary | Built-in Web API (`ui`) | Strengths & Best Fit |
+| --- | :---: | --- |
+| `btrfs-win-go.exe` | ✅ | General-purpose default; fastest unbuffered direct reads, highest 4-thread concurrent writes, zero-CGO builds. |
+| `btrfs-win-csharp.exe` | ✅ | Fastest Zstd-compressed sync writes, small-file creation, case-insensitive `Stat`, and same-engine live-upgrade pause; lowest idle private memory. |
+| `btrfs-win-zig.exe` | ❌ (orchestrated via Go/C# `ui`) | Smallest binary (`4.20 MiB` `amd64` / `3.45 MiB` `arm64`), lowest working set, fastest incompressible sync writes, tightest concurrent metadata tail latency. |
+
+### Building from Source
+
+By default, all three engines compile with the `oss` codec/hash backend (open-source SIMD-accelerated libraries). Each engine also supports a compile-time `builtin` fallback without external codec/hash libraries:
+
+```powershell
+# Run from the repository root
+$repo = (Get-Location).Path
+
+# Go 1.27.4 (zero-CGO static build; add -tags builtin_codecs for builtin backend)
+Push-Location (Join-Path $repo "go")
+New-Item -ItemType Directory -Force .\bin | Out-Null
+go build -trimpath -ldflags="-s -w" -o .\bin\btrfs-win-go.exe .\cmd\btrfs-win-go
+Pop-Location
+
+# C# .NET 11.0.100 NativeAOT (requires MSVC BuildTools; add -p:CodecBackend=builtin -p:HashBackend=builtin for builtin)
+Push-Location (Join-Path $repo "csharp")
+dotnet publish .\src\BtrfsWin.Cli\BtrfsWin.Cli.csproj -c Release -r win-x64 -o .\bin
+Pop-Location
+
+# Zig 0.17.1 (add -Dcodec_backend=builtin for pure Zig builtin backend; see zig/README.md before redistributing default oss builds)
+Push-Location (Join-Path $repo "zig")
+zig build -Doptimize=ReleaseFast
+New-Item -ItemType Directory -Force .\bin | Out-Null
+Copy-Item .\zig-out\bin\btrfs-win-zig.exe .\bin\btrfs-win-zig.exe -Force
+Pop-Location
+```
+
+> **Distribution note for Zig**: The default Zig `oss` build statically links GPL-2.0-or-later `miniLZO`; review [`zig/README.md`](../zig/README.md) before redistributing binaries, or build with `-Dcodec_backend=builtin` for a pure-Zig build with no linked C libraries.
+
+---
+
+## 2. VHDX & Differencing AVHDX Containers
+
+All three engines natively implement `[MS-VHDX]` 1.0 containers without requiring Hyper-V Manager or Disk Management.
+
+### Formatting Volumes (`mkfs`)
+
+Default `mkfs` settings match modern Linux 6.x Btrfs: `crc32c` checksums, `4096`-byte sectors, `16384`-byte B-tree nodes, and `-features free-space-tree,no-holes,skinny-metadata`. Additional features (`block-group-tree`, `squota`, `mixed-bg`, `raid-stripe-tree`) are additive, and `^<feature>` disables a default.
+
+```powershell
+# Create a 10 GiB dynamically expanding VHDX with BLAKE2b checksums
+.\btrfs-win-go.exe mkfs -vhdx -size 10G -csum blake2 -label work -force .\work.vhdx
+
+# Create a fixed-size VHDX with block-group-tree and simple quota enabled
+.\btrfs-win-go.exe mkfs -vhdx-fixed -size 4G -csum xxhash -features block-group-tree,squota -force .\fixed.vhdx
+
+# Format a raw image file (omit -vhdx / -vhdx-fixed)
+.\btrfs-win-go.exe mkfs -size 2G -csum crc32c -force .\disk.img
+```
+
+Supported `-csum` values: `crc32c` (default), `xxhash`, `sha256`, `blake2`. Supported `-sectorsize`: `4096` (default), `16384`, `65536`; `-nodesize` defaults to `max(16384, sectorsize)` and accepts powers of two from `4096` to `65536`. Pass `-vhdx-log` to enable VHDX BAT circular-log journaling during formatting (off by default).
+
+### Differencing Disks & Physical Compaction (`vhdx`)
+
+```powershell
+# Create a differencing child .avhdx backed by a parent .vhdx
+.\btrfs-win-go.exe vhdx diff .\base.vhdx .\branch.avhdx
+
+# Reclaim zeroed/unreferenced VHDX blocks and shrink the physical file on host NTFS (unmount first!)
+# BAT write-log protection is ON by default during compact; pass -no-vhdx-log to opt out
+.\btrfs-win-go.exe vhdx compact .\work.vhdx
+.\btrfs-win-go.exe vhdx compact -no-vhdx-log .\work.vhdx
+```
+
+To maximize space reclaimed by `vhdx compact`, run `discard` on the unmounted volume (or mount with `-discard`) before compacting.
+
+### Working Safely with Host NTFS & BitLocker
+
+- **Encryption at rest**: Placing `.vhdx` / `.avhdx` files on a BitLocker-encrypted host NTFS drive inherits host-level encryption at rest automatically. This is not native Btrfs encryption—it does not protect plaintext access while the host volume is unlocked or after copying the container to unencrypted media.
+- **Backups and parent chains**: Never copy a `.vhdx` while it is mounted read-write and expect a crash-consistent backup. Unmount first, or export a consistent read-only snapshot via `btrfs-win send`. For differencing `.avhdx` files, always preserve the entire parent chain and avoid modifying the parent `.vhdx` once children reference it.
+
+---
+
+## 3. Raw Partitions, Multi-Device RAID & `RAID_STRIPE_TREE`
+
+### MBR/GPT Partition Slicing (`-part`)
+
+Raw disk images and physical disks containing MBR or GPT partition tables can be inspected and mounted directly:
+
+```powershell
+# Probe partition table and detect Btrfs markers, labels, and FSIDs
+.\btrfs-win-go.exe inspect -partitions .\disk.img
+
+# Inspect or mount 1-based partition #2
+.\btrfs-win-go.exe inspect -part 2 .\disk.img
+.\btrfs-win-go.exe mount -part 2 .\disk.img Z:
+```
+
+When `-part 0` (the default) is used on a partitioned image, `btrfs-win` auto-selects the partition if exactly one Btrfs partition is present; if multiple Btrfs partitions exist, it returns `MultipleBtrfsPartitions` and requires an explicit `-part N`.
+
+### Multi-Device Volumes & RAID Profiles
+
+Any `<devices>` argument accepts either a single path or a comma-separated list (`d1.vhdx,d2.vhdx`). Commands that open existing volumes also accept `-scan-dir DIR` to discover peer member devices sharing the same FSID.
+
+| Profile (`-data` / `-metadata`) | Minimum Devices | Notes |
+| --- | ---: | --- |
+| `single` / `dup` | 1 | `dup` writes two copies on a single device for sector-corruption recovery, not multi-disk failure tolerance. |
+| `raid0` / `raid1` | 2 | `raid1` maintains 2 replicas across distinct devices with read-time mirror self-healing. |
+| `raid1c3` | 3 | 3-copy mirrored redundancy. |
+| `raid10` / `raid1c4` | 4 | Striped mirrors (`raid10`) or 4-copy mirrors (`raid1c4`). |
+
+```powershell
+# Format a 2-device RAID1 VHDX pair
+.\btrfs-win-go.exe mkfs -vhdx -size 4G -data raid1 -metadata raid1 -csum blake2 -force .\d1.vhdx,.\d2.vhdx
+
+# Enable Linux 6.18 RAID_STRIPE_TREE on a striped multi-device volume
+.\btrfs-win-go.exe mkfs -vhdx -size 4G -data raid0 -metadata raid1 -features raid-stripe-tree -force .\s1.vhdx,.\s2.vhdx
+
+# Mount by explicit member list or via FSID peer scan
+.\btrfs-win-go.exe mount .\d1.vhdx,.\d2.vhdx Z:
+.\btrfs-win-go.exe mount -scan-dir . .\d1.vhdx Z:
+```
+
+`RAID_STRIPE_TREE` implements the Linux 6.18 headerless `RAID_STRIPE_KEY` wire layout for eligible data-only stripes. Volumes containing pre-Linux-6.13 experimental 8-byte header items are opened read-only automatically so wire layouts are never mixed. Parity `RAID5` and `RAID6` are not supported.
+
+---
+
+## 4. Mounting, Windows Integration & Tuning Profiles
+
+### Common Mount Modes
+
+```powershell
+# Standard drive-letter mount with SSD profile and transparent Zstd compression
+.\btrfs-win-go.exe mount -profile ssd -compress zstd .\work.vhdx Z:
+
+# Mount a specific subvolume (by ID or path) as the Windows drive root
+.\btrfs-win-go.exe mount -subvol /work .\work.vhdx Z:
+
+# Mount as a WinFsp.Net UNC path (drive letter optional; does not automatically export SMB)
+.\btrfs-win-go.exe mount -unc \btrfs\work .\work.vhdx
+
+# Read-only mount, or strict synchronous mode (disables writeback coalescing), or online discard on commit
+.\btrfs-win-go.exe mount -ro .\work.vhdx Z:
+.\btrfs-win-go.exe mount -sync .\work.vhdx Z:
+.\btrfs-win-go.exe mount -discard .\work.vhdx Z:
+
+# Scripted lifecycle hooks: signal readiness and trigger clean unmount via sentinel files
+.\btrfs-win-go.exe mount -ready-file .\mount.ready -stop-file .\mount.stop .\work.vhdx Z:
+```
+
+### Windows Semantics Flags
+
+- **NTFS Alternate Data Streams (`-streams` / `-no-streams`)**: Enabled by default and backed by `user.ads.<name>` xattrs so Explorer and SmartScreen (`Zone.Identifier`) work out of the box. Pass `-no-streams` to disable ADS support.
+- **Case Sensitivity (`-case-sensitive`)**: Default mounts are case-insensitive using a bounded per-directory cache (`-case-cache-dirs`, `-case-cache-entries`). Pass `-case-sensitive` for mount-wide case-sensitive lookups (`VolFlagCaseSensitiveSearch`).
+- **NTFS ACL Persistence (`-acl`)**: Opt-in and disabled by default. When enabled, Windows security descriptors persist in `security.NTACL` xattrs.
+- **Hidden Dot Files (`-hide-dot-files`)**: Marks dot-prefixed entries (excluding `.` and `..`) with `FILE_ATTRIBUTE_HIDDEN`.
+- **Extended Attributes & Inode Flags**: Windows EA maps to `user.*` (protecting internal metadata namespaces), DOS attributes map to `user.DOSATTRIB`, and offline CLI commands expose `xattr ls|get|set|rm` and `chattr <devices> <path> <+C|-C|+m|-m>` (`+C` sets `NOCOW` + `NODATASUM`; `+m` sets `NOCOMPRESS`).
+
+### Tuning Profiles (`-profile`)
+
+Tuning follows strict precedence: **explicit CLI override > `-profile` preset > `default`**. All values below match the presets shared across Go, C#, and Zig:
+
+| Setting (CLI Override) | `default` | `ssd` | `hdd` | `low-mem` |
+| --- | ---: | ---: | ---: | ---: |
+| Dirty flush threshold (`-dirty-mb`) | 64 MiB | 32 MiB | 128 MiB | 16 MiB |
+| Writeback backpressure (`-backpressure-mb`) | 192 MiB | 128 MiB | 384 MiB | 48 MiB |
+| Background flush interval (`-flush-interval-ms`; `< 0` disables) | 5,000 ms | 2,000 ms | 15,000 ms | 3,000 ms |
+| B-tree LRU node cache (`-node-cache-nodes`) | 16,384 | 16,384 | 32,768 | 4,096 |
+| Decompressed extent cache (`-comp-cache-mb`) | 64 MiB | 64 MiB | 128 MiB | 16 MiB |
+| Staged metadata limits (`-staged-max-ops` / `-dirty-nodes` / `-delayed-refs`) | 4,096 / 512 / 2,048 | 4,096 / 512 / 2,048 | 8,192 / 1,024 / 4,096 | 1,024 / 128 / 512 |
+| Directory case cache (`-case-cache-dirs` / `-case-cache-entries`) | 1,024 / 262,144 | 1,024 / 262,144 | 2,048 / 524,288 | 256 / 32,768 |
+| WinFsp `FileInfoTimeout` (`-file-info-timeout-ms`, or `infinite`) | Engine default | Engine default | Engine default | `5000` ms |
+
+---
+
+## 5. Btrfs Data Features
+
+### Transparent Compression
+
+Pass `-compress none|zlib|zstd|lzo` on `mount` (default `none`) or `write`. Before compressing an extent, the engine runs a 4 KiB entropy micro-probe and skips incompressible data automatically so high-entropy payloads (archives, media, encrypted blobs) incur negligible CPU waste. Use `chattr <image> <path> +m` to opt specific paths out of compression.
+
+### Subvolumes, Snapshots & Reflink Cloning
+
+```powershell
+# Subvolume lifecycle (run offline on unmounted volumes)
+.\btrfs-win-go.exe subvol create .\work.vhdx /app
+.\btrfs-win-go.exe subvol snapshot -r .\work.vhdx /app /app-snap-20261211
+.\btrfs-win-go.exe subvol list .\work.vhdx
+.\btrfs-win-go.exe subvol set-ro .\work.vhdx /app-snap-20261211 false
+.\btrfs-win-go.exe subvol get-default .\work.vhdx
+.\btrfs-win-go.exe subvol set-default .\work.vhdx /app
+.\btrfs-win-go.exe subvol delete .\work.vhdx /app-snap-20261211
+
+# Zero-copy COW reflink: whole file or sector-aligned byte range [src_off dst_off length]
+.\btrfs-win-go.exe reflink .\work.vhdx /app/data.bin /app/data-copy.bin
+.\btrfs-win-go.exe reflink .\work.vhdx /app/data.bin /app/partial.bin 0 0 1048576
+```
+
+Range reflinks require sector-aligned `src_off` and `dst_off` (and sector-aligned `length` unless extending to source EOF), refuse overlapping self-clones, and require source and non-empty destination files to share the same `NODATASUM` flag. On mounted volumes, Windows duplicate-extents ioctl cloning is also supported.
+
+### Simple Quota (`squota`)
+
+`btrfs-win` implements Linux 6.7+ Simple Quota (`squota`) for `0/<subvolume>` accounting and limits. Legacy hierarchical qgroups are not supported (`quota enable -simple=false` is explicitly rejected).
+
+```powershell
+.\btrfs-win-go.exe quota enable -simple .\work.vhdx
+.\btrfs-win-go.exe quota limit .\work.vhdx /app 1073741824 536870912
+.\btrfs-win-go.exe quota show .\work.vhdx
+```
+
+### `fs-verity`
+
+Regular files can be sealed with a SHA-256 + 4 KiB Merkle tree that locks the file read-only (`INODE_RO_VERITY`) and verifies data reads against the tree:
+
+```powershell
+.\btrfs-win-go.exe verity enable .\work.vhdx /app/release.bin
+.\btrfs-win-go.exe verity measure .\work.vhdx /app/release.bin
+```
+
+### `send` & `receive` (Protocol v1 & v2)
+
+```powershell
+# Full v2 stream preserving compressed extents via ENCODED_WRITE
+.\btrfs-win-go.exe send -proto 2 -compressed .\work.vhdx /app-snap-1 .\snap1.btrfs
+
+# Incremental v2 stream relative to a read-only parent snapshot
+.\btrfs-win-go.exe send -p /app-snap-1 -proto 2 -compressed .\work.vhdx /app-snap-2 .\snap2.inc.btrfs
+
+# Interoperable v1 stream (required when sending to WinBtrfs v1.10)
+.\btrfs-win-go.exe send -proto 1 .\work.vhdx /app-snap-1 .\snap1-v1.btrfs
+
+# Receive stream into a target directory on another volume (or use "-" for stdin/stdout piping)
+.\btrfs-win-go.exe receive .\backup.vhdx /backups .\snap1.btrfs
+```
+
+When `-proto` is omitted, `send` defaults to protocol v1 unless `-compressed` is passed, which selects v2 automatically. Encrypted `ENCODED_WRITE` commands are explicitly rejected.
+
+---
+
+## 6. Handle-Preserving Live Upgrade & Cross-Engine Switching
+
+When mounted on WinFsp 2.x (enabled by default; disable with `-no-live-upgrade`), `btrfs-win` runs a custom `OVERLAPPED` dispatcher and opens a local control named pipe (derived automatically from the mount point, or overridden via `-control-pipe NAME`). You can upgrade the binary, switch among Go / C# / Zig, or retune runtime flags **without unmounting the drive or breaking open application file handles**:
+
+```powershell
+# Check live-upgrade readiness, active PID, open handle count, and control pipe
+.\btrfs-win-go.exe upgrade -mount Z: -status
+
+# Rehearse automatic rollback without replacing the active process
+.\btrfs-win-go.exe upgrade -mount Z: -simulate-fail
+
+# Retune the live mount in place (same binary)
+.\btrfs-win-go.exe upgrade -mount Z: -profile hdd -post-sb-sync always -compress zstd
+
+# Upgrade to a newer binary or switch engines on the live drive letter (e.g. Go -> Zig)
+.\btrfs-win-go.exe upgrade -mount Z: -exe .\btrfs-win-zig.exe -profile ssd
+```
+
+**Operational boundaries**:
+- Live upgrade is a **planned, controlled handoff**—it does not recover an already-crashed engine process.
+- It requires a verified WinFsp 2.x ABI (`0x00020000 <= version < 0x00030000`); if unavailable, `mount` logs a warning and falls back to the standard WinFsp dispatcher.
+- Default handoff timeout is `-timeout-sec 15` (minimum `3`). If standby startup, volume open, or takeover ACK fails, the standby releases the container and the original process resumes serving the mount automatically.
+
+---
+
+## 7. Durability Controls, Observability & Offline Verification
+
+### Two Orthogonal Durability Layers
+
+1. **Btrfs superblock barrier (`-post-sb-sync always|on-flush`, default `always`)**: Every COW commit always issues a mandatory pre-superblock flush barrier (`pre_sb_sync`) before updating superblocks. `always` also flushes immediately after writing superblocks on every background commit (adding only ~4.1–4.3 ms across a 256 MiB NVMe write in `v0.3.5` benchmarks). `on-flush` defers that post-superblock flush on intermediate background commits while still flushing strictly on explicit `FlushFileBuffers`, `Sync()`, unmount, live-upgrade handoff, or `-sync` mode—useful on high-latency HDDs or network-backed storage.
+2. **VHDX BAT metadata journaling (`-vhdx-log`)**: Protects `[MS-VHDX]` dynamic block-allocation table updates via circular-log replay. Off by default on `mount` and `mkfs` (steady-state overwrites to already-allocated blocks have ~0% overhead, while allocating brand-new dynamic blocks incurs extra BAT log flushes), and **on by default during `vhdx compact`** (opt out with `-no-vhdx-log`).
+
+### Observability (`-metrics-file`, `-event-log`, `inspect -backends`)
+
+```powershell
+# Emit atomic JSON metric snapshots every 5 seconds (default) and append operational JSONL events
+.\btrfs-win-go.exe mount -metrics-file .\metrics.json -metrics-interval-sec 5 -event-log .\events.jsonl .\work.vhdx Z:
+
+# Inspect active codec/hash backends and detected CPU SIMD features
+.\btrfs-win-go.exe inspect -backends
+```
+
+`-metrics-file` writes via temporary file + atomic rename so external collectors never read partial JSON. `-event-log` records low-frequency lifecycle and safety events (`mount_started`, `takeover_completed`, `live_upgrade_rollback`, forced read-only reasons, etc.).
+
+### Offline Integrity Check & Safe In-Place Repair (`check`)
+
+`verify` performs a quick read-only tree/extent check; `check [-repair] [-data]` performs a deep offline inspection across seven concrete dimensions directly on Windows:
+
+1. **Superblock mirrors**: Validates every valid superblock offset across all member devices against the authoritative superblock (`-repair` rewrites stale/corrupt mirrors).
+2. **Chunk and device accounting**: Reconciles `sys_chunk_array`, `CHUNK_ITEM` stripes, `DEV_EXTENT`s, and `DEV_ITEM.bytes_used` (`-repair` fixes `DEV_ITEM.bytes_used`).
+3. **Full B-tree structure and physical replicas**: Validates checksums, levels, generations, and key ordering across all trees and replicas (`-repair` heals corrupt/stale replicas from a verified healthy copy, refusing blind repair when conflicting generations lack an authoritative expected generation).
+4. **Extent tree and block groups**: Checks refcounts, bounds, overlaps, `BLOCK_GROUP_ITEM.used`, and `superblock.bytes_used` (`-repair` fixes `BG.used` and `SB.bytes_used`).
+5. **Free space tree**: Reconciles FST extents and bitmaps against the complement of `EXTENT_TREE` (`-repair` rebuilds mismatched block-group FST entries).
+6. **Checksum coverage and data replicas (`-data`)**: Verifies `CSUM_TREE` coverage and, with `-data`, hashes every referenced data sector across all physical replicas (`-repair` heals corrupt sectors from healthy mirrors when present).
+7. **Filesystem trees across all subvolumes and snapshots**: Checks inode `nlink`, `DIR_ITEM` ↔ `DIR_INDEX` pairing, directory `size`, `nbytes`, file-extent overlaps, and `ROOT_REF` ↔ `ROOT_BACKREF` (`-repair` applies deterministically recomputable `nlink`, directory `size`, and `nbytes` fixes in one atomic COW transaction).
+
+```powershell
+# Read-only deep verification including all data sectors
+.\btrfs-win-go.exe check -data .\work.vhdx
+
+# Unmount and back up before attempting safe in-place repair
+.\btrfs-win-go.exe check -repair -data .\work.vhdx
+```
+
+> `check -repair` intentionally limits itself to deterministically recomputable metadata and redundant mirror healing. It is not a full substitute for every forensic recovery tool in Linux `btrfs-progs`.
+
+---
+
+## 8. Maintenance Boundaries, Local Web Control Plane & Defender Exclusions
+
+### Online vs Unmounted Maintenance Boundaries
+
+| Operation | Live Mount Behavior & Requirement |
+| --- | --- |
+| `mount -discard` | Runs **online** after COW commits for newly freed extents. |
+| `balance`, explicit `discard`, `scrub -repair`, `check -repair`, `vhdx compact`, offline `subvol`/`quota`/`verity`/`receive`/`write` | **Must run while unmounted.** In the Web control plane, an exclusive volume lease rejects these with HTTP `409 VOLUME_MOUNTED` until unmounted. CLI commands open backing devices directly—never run mutating CLI commands against a currently mounted volume. |
+| Read-only `scrub`, `verify`, `check` (without `-repair`) | Opens backing devices read-only directly. On an actively written mount, this is not a point-in-time consistent snapshot—unmount first for clean verification. |
+
+### Local Web Control Plane (`ui` + Caddy)
+
+Either **Go** or **C# NativeAOT** can run the local REST API v1 server (`127.0.0.1:8787` by default, state persisted in `var/webui-volumes.json` unless overridden via `-state-file`), and dispatch mounts or maintenance jobs across all three engines (including Zig). Static frontend assets (`web/dist` or `btrfs-win-web-dist.zip` from Releases) are served separately by Caddy:
+
+```powershell
+# 1) Build web/dist once (or extract btrfs-win-web-dist.zip)
+Push-Location .\web
+bun install
+bun run build
+Pop-Location
+
+# 2) Terminal 1: start the REST API control plane (Go or C#)
+.\go\bin\btrfs-win-go.exe ui -listen 127.0.0.1:8787
+
+# 3) Terminal 2 (inside web/): serve UI and proxy /api/* via Caddy (default http://127.0.0.1:8080)
+Push-Location .\web
+caddy run --config .\Caddyfile
+Pop-Location
+```
+
+`web/Caddyfile` binds to `127.0.0.1:8080` by default and accepts environment overrides `BTRFS_UI_BIND`, `BTRFS_UI_LISTEN`, `BTRFS_API_UPSTREAM`, and `BTRFS_UI_ROOT`. The control plane has no built-in authentication and is designed strictly for local loopback administration, not public or multi-tenant exposure.
+
+### Optional Windows Defender Exclusions (Strictly Opt-In)
+
+`btrfs-win` **never** changes Windows Defender settings automatically, and you should never disable Windows Defender real-time protection. If cold-boot small-file bursts hit antivirus scanning spikes (see [`BENCHMARK.md` §3.3](../BENCHMARK.md)), administrators can explicitly opt in to narrow path or process exclusions and remove them anytime:
+
+```powershell
+.\btrfs-win-go.exe defender status
+.\btrfs-win-go.exe defender add -confirm Z:\
+.\btrfs-win-go.exe defender add -confirm -process .\btrfs-win-go.exe
+.\btrfs-win-go.exe defender remove Z:\
+```
+
+`defender add` requires an elevated shell and explicit `-confirm`.
+
+---
+
+## 9. Known Limitations & Interoperability Checklist
+
+- **Unsupported on-disk features**: `RAID56` (rejected even for read-only open), `zoned`, `extent-tree-v2`, legacy hierarchical qgroups, and encrypted `send` `ENCODED_WRITE`. Unknown `incompat` flags are rejected at open time; unknown `compat_ro` flags force read-only mode.
+- **Non-empty Linux tree log (`log_root != 0`)**: `btrfs-win` does not blindly discard an unplayed Linux transaction log. It preserves the log and forces a read-only mount; mount and cleanly unmount the volume once on Linux before mounting read-write again.
+- **Interoperability with WinBtrfs (`maharmstone/btrfs` v1.10)**: See [`docs/vs-winbtrfs.md`](vs-winbtrfs.md) for full details—specifically, ADS encodings differ (`user.ads.<name>` vs `user.<stream>`), WinBtrfs v1.10 rejects `RAID_STRIPE_TREE` and `squota`, `btrfs-win` rejects `RAID56`, and `send` streams exchanged with WinBtrfs must use `-proto 1`.
+- **Workload fit**: `btrfs-win` does not support Windows OS boot or native PnP auto-discovery of physical disks. For local build caches creating tens of thousands of tiny files, prefer **ReFS Dev Drive**.
