@@ -671,4 +671,93 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
 
         _output.WriteLine($"[BENCH7 Phase3+ParVerify] W3Create(180ms data IO): p50={cP50:F1} us p99={cP99:F1} us max={cMax / 1000.0:F2} ms | Stat p99={sP99:F1} us | CheckData(64M BLAKE2b)={swCheck.Elapsed.TotalMilliseconds:F1} ms ({checkMbps:F0} MiB/s) | DirectRead(64M BLAKE2b 4M chunks)={swRead.Elapsed.TotalMilliseconds:F1} ms ({readMbps:F0} MiB/s)");
     }
+
+    [Fact]
+    public void Bench8_SimdBlake2b_4LaneVs8LaneVsSingle_Throughput()
+    {
+        const int totalBytes = 64 * 1024 * 1024; // 16,384 x 4 KiB sectors
+        const int numSectors = totalBytes / 4096;
+        byte[] data = new byte[totalBytes];
+        new Random(8801).NextBytes(data);
+        byte[] outSingle = new byte[numSectors * 32];
+        byte[] outAvx2 = new byte[numSectors * 32];
+        byte[] outAvx512 = new byte[numSectors * 32];
+        byte[] outPar4 = new byte[numSectors * 32];
+        byte[] outPar8 = new byte[numSectors * 32];
+
+        // Warmup all paths once
+        for (int i = 0; i < 64; i++)
+            Checksums.Blake2b256(data.AsSpan(i * 4096, 4096), outSingle.AsSpan(i * 32, 32));
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            SimdBlake2b.HashBatch4K_Avx2(data, 64, outAvx2);
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+            SimdBlake2b.HashBatch4K_Avx512(data, 64, outAvx512);
+
+        // Single-threaded 64 MiB
+        var swSingle1T = Stopwatch.StartNew();
+        for (int i = 0; i < numSectors; i++)
+            Checksums.Blake2b256(data.AsSpan(i * 4096, 4096), outSingle.AsSpan(i * 32, 32));
+        swSingle1T.Stop();
+
+        var swAvx2_1T = Stopwatch.StartNew();
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            SimdBlake2b.HashBatch4K_Avx2(data, numSectors, outAvx2);
+        swAvx2_1T.Stop();
+
+        var swAvx512_1T = Stopwatch.StartNew();
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+            SimdBlake2b.HashBatch4K_Avx512(data, numSectors, outAvx512);
+        swAvx512_1T.Stop();
+
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+            Assert.True(outAvx2.AsSpan().SequenceEqual(outSingle));
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+            Assert.True(outAvx512.AsSpan().SequenceEqual(outSingle));
+
+        // 16-thread Parallel 64 MiB (simulating W1 256 MiB / 4 windows -> scales by 4x)
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
+        const int sectorsPerTask = 64;
+        int numTasks = numSectors / sectorsPerTask;
+
+        var swSingleMT = Stopwatch.StartNew();
+        Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+        {
+            int s0 = t * sectorsPerTask;
+            for (int k = 0; k < sectorsPerTask; k++)
+                Checksums.Blake2b256(data.AsSpan((s0 + k) * 4096, 4096), outSingle.AsSpan((s0 + k) * 32, 32));
+        });
+        swSingleMT.Stop();
+
+        var swAvx2MT = Stopwatch.StartNew();
+        if (System.Runtime.Intrinsics.X86.Avx2.IsSupported)
+        {
+            Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+            {
+                int s0 = t * sectorsPerTask;
+                SimdBlake2b.HashBatch4K_Avx2(data.AsSpan(s0 * 4096, sectorsPerTask * 4096), sectorsPerTask, outPar4.AsSpan(s0 * 32, sectorsPerTask * 32));
+            });
+        }
+        swAvx2MT.Stop();
+
+        var swAvx512MT = Stopwatch.StartNew();
+        if (System.Runtime.Intrinsics.X86.Avx512F.IsSupported)
+        {
+            Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+            {
+                int s0 = t * sectorsPerTask;
+                SimdBlake2b.HashBatch4K_Avx512(data.AsSpan(s0 * 4096, sectorsPerTask * 4096), sectorsPerTask, outPar8.AsSpan(s0 * 32, sectorsPerTask * 32));
+            });
+        }
+        swAvx512MT.Stop();
+
+        double gib = totalBytes / (1024.0 * 1024.0 * 1024.0);
+        _output.WriteLine(
+            $"[BENCH8 BLAKE2b 64MiB] " +
+            $"1T: Single={swSingle1T.Elapsed.TotalMilliseconds:F1}ms ({gib / swSingle1T.Elapsed.TotalSeconds:F2} GiB/s) | " +
+            $"AVX2-4L={swAvx2_1T.Elapsed.TotalMilliseconds:F1}ms ({gib / Math.Max(swAvx2_1T.Elapsed.TotalSeconds, 1e-9):F2} GiB/s) | " +
+            $"AVX512-8L={swAvx512_1T.Elapsed.TotalMilliseconds:F1}ms ({gib / Math.Max(swAvx512_1T.Elapsed.TotalSeconds, 1e-9):F2} GiB/s) || " +
+            $"{maxDop}T: Single={swSingleMT.Elapsed.TotalMilliseconds:F1}ms ({gib / swSingleMT.Elapsed.TotalSeconds:F2} GiB/s) | " +
+            $"AVX2-4L={swAvx2MT.Elapsed.TotalMilliseconds:F1}ms ({gib / Math.Max(swAvx2MT.Elapsed.TotalSeconds, 1e-9):F2} GiB/s) | " +
+            $"AVX512-8L={swAvx512MT.Elapsed.TotalMilliseconds:F1}ms ({gib / Math.Max(swAvx512MT.Elapsed.TotalSeconds, 1e-9):F2} GiB/s)");
+    }
 }

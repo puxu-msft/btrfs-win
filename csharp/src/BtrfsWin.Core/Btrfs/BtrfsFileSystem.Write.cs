@@ -8,6 +8,9 @@ public sealed partial class BtrfsFileSystem
 {
     private const uint DefaultFileMode = BtrfsConstants.ModeReg | 0x1A4; // 0644
     private const uint DefaultDirMode = BtrfsConstants.ModeDir | 0x1ED;  // 0755
+    internal const int SmallWriteMaxBytes = 64 * 1024;
+    internal const long SmallWriteMaxFileDirtyBytes = 256 * 1024;
+    internal const long SmallWriteBackpressureHeadroomBytes = 16L * 1024 * 1024;
 
     private ulong MaxInlineSizeFor(FsSnapshot snap) => Math.Min((ulong)snap.Sb.SectorSize - 1, 2048UL);
 
@@ -269,11 +272,14 @@ public sealed partial class BtrfsFileSystem
                 {
                     _dirtyFiles[df.Key] = df;
                     Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + df.DirtyBytes);
+                    Volatile.Write(ref _totalDirtyAllocatedBytes, _totalDirtyAllocatedBytes + df.AllocatedBytes);
                 }
                 else
                 {
+                    long oldAlloc = newer.AllocatedBytes;
                     long mergeDelta = newer.MergeOlderUnder(df);
                     Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + mergeDelta);
+                    Volatile.Write(ref _totalDirtyAllocatedBytes, _totalDirtyAllocatedBytes + (newer.AllocatedBytes - oldAlloc));
                     df.Dispose();
                 }
             }
@@ -285,6 +291,7 @@ public sealed partial class BtrfsFileSystem
         }
         _flushingFiles = null;
         Volatile.Write(ref _flushingBytes, 0);
+        Volatile.Write(ref _flushingAllocatedBytes, 0);
         if (_dirtyFiles.Count > 0)
             Volatile.Write(ref _hasDirtyData, 1);
     }
@@ -504,10 +511,13 @@ public sealed partial class BtrfsFileSystem
             {
                 batch = new List<DirtyFileState>(_dirtyFiles.Values);
                 batchBytes = _totalDirtyBytes;
+                long batchAlloc = _totalDirtyAllocatedBytes;
                 _flushingFiles = new Dictionary<InodeKey, DirtyFileState>(_dirtyFiles);
                 _dirtyFiles.Clear();
                 Volatile.Write(ref _flushingBytes, batchBytes);
                 Volatile.Write(ref _totalDirtyBytes, 0);
+                Volatile.Write(ref _flushingAllocatedBytes, batchAlloc);
+                Volatile.Write(ref _totalDirtyAllocatedBytes, 0);
             }
         }
 
@@ -775,6 +785,7 @@ public sealed partial class BtrfsFileSystem
             {
                 foreach (var df in batch)
                     df.Dispose();
+                Volatile.Write(ref _flushingAllocatedBytes, 0);
             }
         }
     }
@@ -920,6 +931,7 @@ public sealed partial class BtrfsFileSystem
             if (_dirtyFiles.Remove(key, out removed))
             {
                 Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes - removed.DirtyBytes);
+                Volatile.Write(ref _totalDirtyAllocatedBytes, _totalDirtyAllocatedBytes - removed.AllocatedBytes);
                 if (_dirtyFiles.Count == 0 && _flushingFiles is null)
                     Volatile.Write(ref _hasDirtyData, 0);
             }
@@ -1061,93 +1073,149 @@ public sealed partial class BtrfsFileSystem
         ThrowIfStickyWriteError();
         bool asyncWb = EffectiveAsyncWriteback;
         long backpressureBytes = EffectiveBackpressureBytes;
-
-        // Apply backpressure only when total buffered (dirty + flushing) exceeds high watermark.
-        if (asyncWb &&
-            Volatile.Read(ref _totalDirtyBytes) + Volatile.Read(ref _flushingBytes) >= backpressureBytes &&
-            Volatile.Read(ref _totalDirtyBytes) >= Options.DirtyFlushThresholdBytes)
-        {
-            Metrics.RecordTrigger(WritebackTrigger.Backpressure);
-            TriggerBackgroundFlush(WritebackTrigger.Threshold);
-            long bpT0 = Stopwatch.GetTimestamp();
-            lock (_commitLock)
-            {
-                long bpWait = Stopwatch.GetTimestamp() - bpT0;
-                if (bpWait > 0) Interlocked.Add(ref Metrics.FlushingWaitTicks, bpWait);
-                ThrowIfStickyWriteError();
-                // If dirty buffer is STILL at/above backpressure after waiting for the in-flight commit, commit now.
-                if (Volatile.Read(ref _totalDirtyBytes) >= backpressureBytes)
-                    CommitStagedAndDirtyAlreadyLocked(syncToDisk: ShouldSyncAfterSuperblock(WritebackTrigger.Backpressure), WritebackTrigger.Backpressure);
-            }
-        }
-
+        long smallWriteHardCap = backpressureBytes > long.MaxValue - SmallWriteBackpressureHeadroomBytes
+            ? long.MaxValue
+            : backpressureBytes + SmallWriteBackpressureHeadroomBytes;
         var key = new InodeKey(subvolId, ino);
+
+        // Atomic admission & anti-starvation backpressure under _wbLock (strictly maintaining _commitLock -> _metaLock -> _wbLock):
+        // - Large streaming writes (> 64 KiB, or files with > 256 KiB retained buffered memory) throttle at backpressureBytes.
+        // - Small interactive writes (<= 64 KiB on files with <= 256 KiB retained buffered memory) receive a bounded
+        //   +16 MiB headroom above backpressureBytes, charged against actual retained ArrayPool capacity (including
+        //   Phase-3 in-flight flush buffers) so fragmented 1-byte writes cannot amplify RAM past the hard cap.
         bool needFlush;
         bool hasFastStat = false;
-        long wbT0 = Stopwatch.GetTimestamp();
-        lock (_wbLock)
+        while (true)
         {
-            long wbWait = Stopwatch.GetTimestamp() - wbT0;
-            if (wbWait > 0) Interlocked.Add(ref Metrics.WbLockWaitTicks, wbWait);
-            if (ReadOnly)
-                throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
-            ThrowIfStickyWriteError();
-
-            var snap = Volatile.Read(ref _snapshot);
-            DirtyFileState? flushingState = null;
-            _flushingFiles?.TryGetValue(key, out flushingState);
-            if (!_dirtyFiles.TryGetValue(key, out var state))
+            long waitLimit = 0;
+            bool needBackpressure = false;
+            needFlush = false;
+            long wbT0 = Stopwatch.GetTimestamp();
+            lock (_wbLock)
             {
-                if (flushingState is not null)
+                long wbWait = Stopwatch.GetTimestamp() - wbT0;
+                if (wbWait > 0) Interlocked.Add(ref Metrics.WbLockWaitTicks, wbWait);
+                if (ReadOnly)
+                    throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
+                ThrowIfStickyWriteError();
+
+                DirtyFileState? flushingState = null;
+                _flushingFiles?.TryGetValue(key, out flushingState);
+                _dirtyFiles.TryGetValue(key, out var state);
+
+                if (asyncWb)
                 {
-                    // Same-inode double-buffering: inherit the logical size & cached base inode info from immutable flushing snapshot.
-                    EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, flushingState.LogicalSize);
-                    state = new DirtyFileState(key, flushingState.LogicalSize)
+                    long retainedBuffered = Math.Max(
+                        _totalDirtyBytes + Volatile.Read(ref _flushingBytes),
+                        _totalDirtyAllocatedBytes + Volatile.Read(ref _flushingAllocatedBytes));
+                    bool thresholdReached = _totalDirtyBytes >= Options.DirtyFlushThresholdBytes ||
+                                            _totalDirtyAllocatedBytes >= Options.DirtyFlushThresholdBytes;
+                    if (retainedBuffered >= backpressureBytes && thresholdReached)
                     {
-                        CachedBaseFi = flushingState.CachedBaseFi,
-                    };
-                    _dirtyFiles[key] = state;
+                        long effectiveLimit = backpressureBytes;
+                        if (data.Length <= SmallWriteMaxBytes)
+                        {
+                            long fileRetainedBytes = 0;
+                            if (state is not null)
+                                fileRetainedBytes += Math.Max(state.DirtyBytes, state.AllocatedBytes);
+                            if (flushingState is not null)
+                                fileRetainedBytes += Math.Max(flushingState.DirtyBytes, flushingState.AllocatedBytes);
+                            if (fileRetainedBytes <= SmallWriteMaxFileDirtyBytes)
+                                effectiveLimit = smallWriteHardCap;
+                        }
+
+                        if (retainedBuffered >= effectiveLimit)
+                        {
+                            needBackpressure = true;
+                            waitLimit = effectiveLimit;
+                        }
+                        else
+                        {
+                            // Small-file headroom path: wake async flusher without blocking on _commitLock.
+                            needFlush = true;
+                        }
+                    }
                 }
-                else
+
+                if (!needBackpressure)
                 {
-                    var committedInode = GetInodeSnap(snap, subvolId, ino);
-                    if (committedInode.IsDir)
-                        throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
-                    if ((committedInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
-                        throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
-                    if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
-                        throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
-                    EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, committedInode.Size);
-                    state = new DirtyFileState(key, committedInode.Size)
+                    var snap = Volatile.Read(ref _snapshot);
+                    if (state is null)
                     {
-                        CachedBaseFi = FileInfoFromInode(subvolId, ino, string.Empty, committedInode),
-                    };
-                    _dirtyFiles[key] = state;
+                        if (flushingState is not null)
+                        {
+                            // Same-inode double-buffering: inherit the logical size & cached base inode info from immutable flushing snapshot.
+                            EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, flushingState.LogicalSize);
+                            state = new DirtyFileState(key, flushingState.LogicalSize)
+                            {
+                                CachedBaseFi = flushingState.CachedBaseFi,
+                            };
+                            _dirtyFiles[key] = state;
+                        }
+                        else
+                        {
+                            var committedInode = GetInodeSnap(snap, subvolId, ino);
+                            if (committedInode.IsDir)
+                                throw new BtrfsException(BtrfsErrorKind.IsDir, $"btrfs: inode {ino} is a directory");
+                            if ((committedInode.Flags & BtrfsConstants.InodeRoVerity) != 0)
+                                throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: inode {ino} is protected by fs-verity (read-only)");
+                            if (snap.Subvols.TryGetValue(subvolId, out var ri) && (ri.Flags & BtrfsConstants.RootSubvolReadOnly) != 0)
+                                throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, $"btrfs: subvolume {subvolId} is read-only");
+                            EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, committedInode.Size);
+                            state = new DirtyFileState(key, committedInode.Size)
+                            {
+                                CachedBaseFi = FileInfoFromInode(subvolId, ino, string.Empty, committedInode),
+                            };
+                            _dirtyFiles[key] = state;
+                        }
+                    }
+                    else
+                    {
+                        EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, state.LogicalSize);
+                    }
+
+                    long prevAlloc = state.AllocatedBytes;
+                    long delta = state.AddWrite((ulong)offset, data, DateTime.UtcNow);
+                    long newTotal = _totalDirtyBytes + delta;
+                    long newAllocTotal = _totalDirtyAllocatedBytes + (state.AllocatedBytes - prevAlloc);
+                    Volatile.Write(ref _totalDirtyBytes, newTotal);
+                    Volatile.Write(ref _totalDirtyAllocatedBytes, newAllocTotal);
+                    Volatile.Write(ref _hasDirtyData, 1);
+                    if (newTotal >= Options.DirtyFlushThresholdBytes || newAllocTotal >= Options.DirtyFlushThresholdBytes)
+                        needFlush = true;
+
+                    if (wantUpdatedFi && state.CachedBaseFi is { } baseFi)
+                    {
+                        updatedFi = baseFi with
+                        {
+                            Name = name,
+                            Size = state.LogicalSize,
+                            ATime = state.PendingATime ?? flushingState?.PendingATime ?? baseFi.ATime,
+                            MTime = state.PendingMTime ?? flushingState?.PendingMTime ?? baseFi.MTime,
+                            CTime = state.PendingCTime ?? flushingState?.PendingCTime ?? baseFi.CTime,
+                        };
+                        hasFastStat = true;
+                    }
                 }
             }
-            else
-            {
-                EnforceSimpleQuotaForBufferedWriteLocked(snap, subvolId, (ulong)offset + (ulong)data.Length, state.LogicalSize);
-            }
 
-            long delta = state.AddWrite((ulong)offset, data, DateTime.UtcNow);
-            long newTotal = _totalDirtyBytes + delta;
-            Volatile.Write(ref _totalDirtyBytes, newTotal);
-            Volatile.Write(ref _hasDirtyData, 1);
-            needFlush = newTotal >= Options.DirtyFlushThresholdBytes;
-
-            if (wantUpdatedFi && state.CachedBaseFi is { } baseFi)
+            if (needBackpressure)
             {
-                updatedFi = baseFi with
+                Metrics.RecordTrigger(WritebackTrigger.Backpressure);
+                TriggerBackgroundFlush(WritebackTrigger.Threshold);
+                long bpT0 = Stopwatch.GetTimestamp();
+                lock (_commitLock)
                 {
-                    Name = name,
-                    Size = state.LogicalSize,
-                    ATime = state.PendingATime ?? flushingState?.PendingATime ?? baseFi.ATime,
-                    MTime = state.PendingMTime ?? flushingState?.PendingMTime ?? baseFi.MTime,
-                    CTime = state.PendingCTime ?? flushingState?.PendingCTime ?? baseFi.CTime,
-                };
-                hasFastStat = true;
+                    long bpWait = Stopwatch.GetTimestamp() - bpT0;
+                    if (bpWait > 0) Interlocked.Add(ref Metrics.FlushingWaitTicks, bpWait);
+                    ThrowIfStickyWriteError();
+                    // If dirty buffer is STILL at/above waitLimit after waiting for the in-flight commit, commit now.
+                    if (Math.Max(Volatile.Read(ref _totalDirtyBytes), Volatile.Read(ref _totalDirtyAllocatedBytes)) >= waitLimit)
+                        CommitStagedAndDirtyAlreadyLocked(syncToDisk: ShouldSyncAfterSuperblock(WritebackTrigger.Backpressure), WritebackTrigger.Backpressure);
+                }
+                continue;
             }
+            break;
         }
 
         if (needFlush)
@@ -1292,8 +1360,10 @@ public sealed partial class BtrfsFileSystem
                 state = new DirtyFileState(key, baseSize);
                 _dirtyFiles[key] = state;
             }
+            long prevAlloc = state.AllocatedBytes;
             long delta = state.ApplyTruncate(size, baseSize, DateTime.UtcNow);
             Volatile.Write(ref _totalDirtyBytes, _totalDirtyBytes + delta);
+            Volatile.Write(ref _totalDirtyAllocatedBytes, _totalDirtyAllocatedBytes + (state.AllocatedBytes - prevAlloc));
             Volatile.Write(ref _hasDirtyData, 1);
             return;
         }
@@ -1717,25 +1787,11 @@ public sealed partial class BtrfsFileSystem
 
                 if (compAlgo == BtrfsConstants.CompressNone)
                 {
-                    // Uncompressed aligned window: precompute sector CSUMs off-lock.
+                    // Uncompressed aligned window: precompute sector CSUMs off-lock in a single window-level parallel dispatch.
                     int numSectors = winLenInt / sectorSizeInt;
                     byte[] csums = new byte[numSectors * csumSz];
                     long cT0 = Stopwatch.GetTimestamp();
-                    if (segIdx - groupStart == 1)
-                    {
-                        var seg = df.Segments[groupStart];
-                        Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, 0);
-                    }
-                    else
-                    {
-                        int secCursor = 0;
-                        for (int k = groupStart; k < segIdx; k++)
-                        {
-                            var seg = df.Segments[k];
-                            Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, secCursor * csumSz);
-                            secCursor += seg.Length / sectorSizeInt;
-                        }
-                    }
+                    Checksums.ComputeSectorCsumsSegmentsParallel(csumType, df.Segments, groupStart, segIdx, sectorSizeInt, csums, 0);
                     Interlocked.Add(ref Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
                     Interlocked.Add(ref Metrics.CsumBytes, winLenInt);
 
@@ -1834,13 +1890,7 @@ public sealed partial class BtrfsFileSystem
                             int numSectors = winLenInt / sectorSizeInt;
                             preUncompCsums = new byte[numSectors * csumSz];
                             long cT0 = Stopwatch.GetTimestamp();
-                            int secCursor = 0;
-                            for (int k = groupStart; k < segIdx; k++)
-                            {
-                                var seg = df.Segments[k];
-                                Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, preUncompCsums, secCursor * csumSz);
-                                secCursor += seg.Length / sectorSizeInt;
-                            }
+                            Checksums.ComputeSectorCsumsSegmentsParallel(csumType, df.Segments, groupStart, segIdx, sectorSizeInt, preUncompCsums, 0);
                             Interlocked.Add(ref Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
                             Interlocked.Add(ref Metrics.CsumBytes, winLenInt);
                         }

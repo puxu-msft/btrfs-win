@@ -54,6 +54,7 @@ internal sealed class DirtyFileState : IDisposable
     public BtrfsFileInfo? CachedBaseFi { get; set; }
     public List<DirtySegment> Segments { get; } = [];
     public long DirtyBytes { get; private set; }
+    public long AllocatedBytes { get; private set; }
 
     public DirtyFileState(InodeKey key, ulong initialLogicalSize)
     {
@@ -99,11 +100,13 @@ internal sealed class DirtyFileState : IDisposable
                 int newLen = last.Length + len;
                 if (last.Buffer.Length < newLen)
                 {
-                    int newCap = Math.Min(MaxSegmentBytes, Math.Max(Math.Max(last.Buffer.Length * 2, AppendGrowthMinBytes), newLen));
+                    int oldCap = last.Buffer.Length;
+                    int newCap = Math.Min(MaxSegmentBytes, Math.Max(Math.Max(oldCap * 2, AppendGrowthMinBytes), newLen));
                     byte[] grown = ArrayPool<byte>.Shared.Rent(newCap);
                     last.Buffer.AsSpan(0, last.Length).CopyTo(grown);
                     ArrayPool<byte>.Shared.Return(last.Buffer);
                     last.Buffer = grown;
+                    AllocatedBytes += grown.Length - oldCap;
                 }
                 data.CopyTo(last.Buffer.AsSpan(last.Length, len));
                 last.Length = newLen;
@@ -115,6 +118,7 @@ internal sealed class DirtyFileState : IDisposable
                 byte[] buf = ArrayPool<byte>.Shared.Rent(rentSize);
                 data.CopyTo(buf);
                 Segments.Add(new DirtySegment(offset, buf, len));
+                AllocatedBytes += buf.Length;
                 return len;
             }
         }
@@ -124,6 +128,7 @@ internal sealed class DirtyFileState : IDisposable
             byte[] buf = ArrayPool<byte>.Shared.Rent(rentSize);
             data.CopyTo(buf);
             Segments.Add(new DirtySegment(offset, buf, len));
+            AllocatedBytes += buf.Length;
             return len;
         }
 
@@ -149,6 +154,7 @@ internal sealed class DirtyFileState : IDisposable
             byte[] buf = ArrayPool<byte>.Shared.Rent(len);
             data.CopyTo(buf);
             Segments.Insert(lo, new DirtySegment(offset, buf, len));
+            AllocatedBytes += buf.Length;
             return len;
         }
 
@@ -163,8 +169,12 @@ internal sealed class DirtyFileState : IDisposable
         ulong mergedSpan = mergedEnd - mergedStart;
 
         long oldBytes = 0;
+        long oldAlloc = 0;
         for (int i = firstOverlap; i < endOverlap; i++)
+        {
             oldBytes += Segments[i].Length;
+            oldAlloc += Segments[i].Buffer.Length;
+        }
 
         if (mergedSpan <= MaxSegmentBytes)
         {
@@ -182,12 +192,14 @@ internal sealed class DirtyFileState : IDisposable
             int removeCount = endOverlap - firstOverlap - 1;
             if (removeCount > 0)
                 Segments.RemoveRange(firstOverlap + 1, removeCount);
+            AllocatedBytes += mergedBuf.Length - oldAlloc;
             return mergedLen - oldBytes;
         }
 
         // Merged span > MaxSegmentBytes: preserve non-overlapped left/right tails separately and insert new write.
         var replacement = new List<DirtySegment>(3);
         long newBytes = 0;
+        long newAlloc = 0;
 
         var firstSeg = Segments[firstOverlap];
         if (firstSeg.Offset < offset)
@@ -197,12 +209,14 @@ internal sealed class DirtyFileState : IDisposable
             firstSeg.Buffer.AsSpan(0, leftLen).CopyTo(leftBuf);
             replacement.Add(new DirtySegment(firstSeg.Offset, leftBuf, leftLen));
             newBytes += leftLen;
+            newAlloc += leftBuf.Length;
         }
 
         byte[] midBuf = ArrayPool<byte>.Shared.Rent(len);
         data.CopyTo(midBuf);
         replacement.Add(new DirtySegment(offset, midBuf, len));
         newBytes += len;
+        newAlloc += midBuf.Length;
 
         var lastSeg = Segments[endOverlap - 1];
         if (lastSeg.End > writeEnd)
@@ -213,12 +227,14 @@ internal sealed class DirtyFileState : IDisposable
             lastSeg.Buffer.AsSpan(skip, rightLen).CopyTo(rightBuf);
             replacement.Add(new DirtySegment(writeEnd, rightBuf, rightLen));
             newBytes += rightLen;
+            newAlloc += rightBuf.Length;
         }
 
         for (int i = firstOverlap; i < endOverlap; i++)
             Segments[i].Dispose();
         Segments.RemoveRange(firstOverlap, endOverlap - firstOverlap);
         Segments.InsertRange(firstOverlap, replacement);
+        AllocatedBytes += newAlloc - oldAlloc;
         return newBytes - oldBytes;
     }
 
@@ -230,12 +246,14 @@ internal sealed class DirtyFileState : IDisposable
             TruncatedTo = newSize;
 
         long removedBytes = 0;
+        long removedAlloc = 0;
         for (int i = Segments.Count - 1; i >= 0; i--)
         {
             var seg = Segments[i];
             if (seg.Offset >= newSize)
             {
                 removedBytes += seg.Length;
+                removedAlloc += seg.Buffer.Length;
                 seg.Dispose();
                 Segments.RemoveAt(i);
             }
@@ -258,6 +276,7 @@ internal sealed class DirtyFileState : IDisposable
         PendingCTime = nowUtc;
         HasExplicitMTime = false;
         DirtyBytes -= removedBytes;
+        AllocatedBytes -= removedAlloc;
         return -removedBytes;
     }
 
@@ -301,6 +320,7 @@ internal sealed class DirtyFileState : IDisposable
         Segments.Clear();
         long oldNewerBytes = DirtyBytes;
         DirtyBytes = 0;
+        AllocatedBytes = 0;
 
         ulong curLogicalSize = LogicalSize;
         var savedATime = PendingATime ?? older.PendingATime;
@@ -335,5 +355,6 @@ internal sealed class DirtyFileState : IDisposable
             seg.Dispose();
         Segments.Clear();
         DirtyBytes = 0;
+        AllocatedBytes = 0;
     }
 }

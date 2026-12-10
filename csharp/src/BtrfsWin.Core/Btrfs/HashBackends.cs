@@ -44,9 +44,10 @@ public readonly struct BuiltinHashBackend : IBtrfsHashBackend
             : (ArmCrc32.Arm64.IsSupported ? "ARM64-CRC32C"
                 : (ArmCrc32.IsSupported ? "ARM-CRC32C" : "scalar"));
         string xxh = Avx512DQ.VL.IsSupported && Avx512F.VL.IsSupported ? "AVX-512DQ+VL 4-lane" : "scalar-64";
-        string b2b = Avx2.IsSupported
+        string b2bSingle = Avx2.IsSupported
             ? (Avx512F.VL.IsSupported ? "AVX-512VL+AVX2 4-wide" : "AVX2 4-wide")
             : "scalar-64";
+        string b2b = Avx2.IsSupported ? $"{SimdBlake2b.DescribeBatchMode()} + {b2bSingle}" : b2bSingle;
         string sha = Avx512F.IsSupported ? "AVX-512F 16-lane batch + BCL"
             : (Avx2.IsSupported ? "AVX2 8-lane batch + BCL" : "BCL");
         return $"crc32c={crc}; xxhash64={xxh}; blake2b={b2b}; sha256={sha}";
@@ -341,9 +342,12 @@ public readonly struct OssHashBackend : IBtrfsHashBackend
             : (ArmCrc32.Arm64.IsSupported ? "ARM64-CRC32C"
                 : (ArmCrc32.IsSupported ? "ARM-CRC32C" : "scalar"));
         string xxh = Avx512DQ.VL.IsSupported && Avx512F.VL.IsSupported ? "AVX-512DQ+VL 4-lane" : "scalar-64";
+        string b2b = Avx2.IsSupported
+            ? $"{SimdBlake2b.DescribeBatchMode()} + SauceControl.Blake2Fast(2.0.0)"
+            : "SauceControl.Blake2Fast(2.0.0)";
         string sha = Avx512F.IsSupported ? "AVX-512F 16-lane batch + BCL"
             : (Avx2.IsSupported ? "AVX2 8-lane batch + BCL" : "BCL");
-        return $"blake2b=SauceControl.Blake2Fast(2.0.0); crc32c={crc}; xxhash64={xxh}; sha256={sha}";
+        return $"blake2b={b2b}; crc32c={crc}; xxhash64={xxh}; sha256={sha}";
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

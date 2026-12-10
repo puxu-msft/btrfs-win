@@ -460,6 +460,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private Dictionary<InodeKey, DirtyFileState>? _flushingFiles;
     private long _totalDirtyBytes;
     private long _flushingBytes;
+    private long _totalDirtyAllocatedBytes;
+    private long _flushingAllocatedBytes;
     private int _hasDirtyData;
     private int _needsDiskSync;
     private int _bgFlushRunning;
@@ -902,7 +904,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 FlushInternal(WritebackTrigger.Threshold, recordTrigger: false);
 
                 if (Volatile.Read(ref _bgFlushRequested) == 0 &&
-                    Volatile.Read(ref _totalDirtyBytes) < Options.DirtyFlushThresholdBytes)
+                    Volatile.Read(ref _totalDirtyBytes) < Options.DirtyFlushThresholdBytes &&
+                    Volatile.Read(ref _totalDirtyAllocatedBytes) < Options.DirtyFlushThresholdBytes)
                     break;
                 Metrics.RecordTrigger(WritebackTrigger.Threshold);
             }
@@ -952,6 +955,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
             _dirtyFiles.Clear();
             Volatile.Write(ref _totalDirtyBytes, 0);
             Volatile.Write(ref _flushingBytes, 0);
+            Volatile.Write(ref _totalDirtyAllocatedBytes, 0);
+            Volatile.Write(ref _flushingAllocatedBytes, 0);
             Volatile.Write(ref _hasDirtyData, 0);
         }
         NodeCache.Clear();

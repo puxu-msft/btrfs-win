@@ -1589,4 +1589,108 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
             Assert.Contains("Phase-3 data write failure", readEx.Message);
         }
     }
+
+    [Fact]
+    public async Task Tier4_SmallFileAntiStarvationBackpressure_AllowsInteractiveWritesUpToHeadroomAndBlocksAboveHardCap()
+    {
+        // Configure a tight 2 MiB threshold / 4 MiB backpressure watermark so we can deterministically:
+        // 1) Hold an in-flight background commit in Phase 3 (holding _commitLock),
+        // 2) Fill _totalDirtyBytes >= backpressureBytes (4 MiB) via a streaming writer,
+        // 3) Verify a 4 KiB small-file write returns IMMEDIATELY without waiting on _commitLock,
+        // 4) Verify a large streaming write (> 64 KiB) DOES block on backpressure at 4 MiB,
+        // 5) Fill dirty buffer past backpressureBytes + 16 MiB (20 MiB) hard cap and verify even a 4 KiB
+        //    small-file write blocks on _commitLock to prevent unbounded OOM!
+        using var sim = CreateFormattedCrashSim(128L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = true,
+            Compression = BtrfsConstants.CompressNone,
+            PostSbSync = PostSbSyncMode.OnFlush,
+            DirtyFlushThresholdBytes = 2L * 1024 * 1024,
+            DirtyBackpressureBytes = 4L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        var streamA = fs.CreateFileAndStat("/stream_a.bin", 0x1A4);
+        var streamB = fs.CreateFileAndStat("/stream_b.bin", 0x1A4);
+        var small1 = fs.CreateFileAndStat("/small_1.txt", 0x1A4);
+        var small2 = fs.CreateFileAndStat("/small_2.txt", 0x1A4);
+        fs.Flush();
+
+        using var phase3Entered = new ManualResetEventSlim(false);
+        using var releasePhase3 = new ManualResetEventSlim(false);
+        int blockFirstCommit = 1;
+        fs.OnBeforePhase3DataWriteForTest = () =>
+        {
+            if (Interlocked.Exchange(ref blockFirstCommit, 0) == 1)
+            {
+                phase3Entered.Set();
+                Assert.True(releasePhase3.Wait(TimeSpan.FromSeconds(15)));
+            }
+        };
+
+        // Trigger background flush #1 (holds _commitLock inside Phase 3).
+        byte[] buf2M = new byte[2 * 1024 * 1024];
+        buf2M.AsSpan().Fill(0x11);
+        fs.WriteAtByIno(streamA.SubvolId, streamA.Ino, buf2M, 0);
+        Assert.True(phase3Entered.Wait(TimeSpan.FromSeconds(10)), "Background flush did not enter Phase 3");
+
+        try
+        {
+            // Phase-3 flush #1 retains 2 MiB of pooled ArrayPool buffers (_flushingAllocatedBytes = 2 MiB).
+            // Writing 2 MiB to streamB brings retainedBuffered = 4 MiB (== backpressureBytes) and dirty = 2 MiB (== threshold).
+            byte[] buf2MStreamB = new byte[2 * 1024 * 1024];
+            buf2MStreamB.AsSpan().Fill(0x22);
+            fs.WriteAtByIno(streamB.SubvolId, streamB.Ino, buf2MStreamB, 0);
+
+            // 1) Small interactive write (4 KiB on empty file) MUST NOT block while retained (4M) < bp + 16M (20M)!
+            byte[] small4K = new byte[4096];
+            small4K.AsSpan().Fill(0x77);
+            var swSmall = Stopwatch.StartNew();
+            int nSmall = fs.WriteAtByIno(small1.SubvolId, small1.Ino, small4K, 0);
+            swSmall.Stop();
+            Assert.Equal(4096, nSmall);
+            Assert.True(swSmall.Elapsed < TimeSpan.FromMilliseconds(500), $"Small write unexpectedly blocked on backpressure: {swSmall.Elapsed}");
+
+            // 2) Large write (128 KiB > 64 KiB) MUST block on _commitLock because retained (4M+) >= bp (4M)!
+            byte[] big128K = new byte[128 * 1024];
+            big128K.AsSpan().Fill(0x33);
+            var largeWriteTask = Task.Run(() => fs.WriteAtByIno(streamB.SubvolId, streamB.Ino, big128K, 2 * 1024 * 1024));
+            Assert.NotSame(largeWriteTask, await Task.WhenAny(largeWriteTask, Task.Delay(120)));
+
+            // 3) Fill retained capacity past bp + 16 MiB (20 MiB) using 256 separate small files of 64 KiB each (= 16 MiB):
+            //    all 256 writes see retained < 20 MiB so they return immediately; once total retained >= 20 MiB hard cap,
+            //    the next small 4 KiB write MUST block to prevent OOM!
+            byte[] small64K = new byte[64 * 1024];
+            small64K.AsSpan().Fill(0x44);
+            for (int i = 0; i < 256; i++)
+            {
+                var fi = fs.CreateFileAndStat($"/headroom_fill_{i:D3}.bin", 0x1A4);
+                fs.WriteAtByIno(fi.SubvolId, fi.Ino, small64K, 0);
+            }
+            // Now retained >= 2M (flushing) + 2M (streamB) + 4K (small1) + 16M = 20.004M > 20M hard cap!
+            var hardCapSmallTask = Task.Run(() => fs.WriteAtByIno(small2.SubvolId, small2.Ino, small4K, 0));
+            Assert.NotSame(hardCapSmallTask, await Task.WhenAny(hardCapSmallTask, Task.Delay(120)));
+
+            // Release Phase 3 -> both blocked writers must unblock and complete cleanly!
+            releasePhase3.Set();
+            Assert.Equal(big128K.Length, await largeWriteTask);
+            Assert.Equal(small4K.Length, await hardCapSmallTask);
+        }
+        finally
+        {
+            releasePhase3.Set();
+            fs.OnBeforePhase3DataWriteForTest = null;
+        }
+
+        fs.Flush();
+        AssertDurableImageClean(sim, ro =>
+        {
+            Assert.Equal(4096, ro.ReadFile("/small_1.txt").Length);
+            Assert.Equal(4096, ro.ReadFile("/small_2.txt").Length);
+            Assert.Equal(2 * 1024 * 1024 + 128 * 1024, ro.ReadFile("/stream_b.bin").Length);
+        });
+    }
 }

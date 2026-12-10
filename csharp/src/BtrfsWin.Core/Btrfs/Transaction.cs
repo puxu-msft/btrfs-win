@@ -1080,13 +1080,7 @@ internal sealed class BtrfsTransaction
                 int csumSz = Checksums.CsumSize(csumType);
                 int totalSectors = checked((int)(totalLength / sectorSize));
                 byte[] csums = new byte[totalSectors * csumSz];
-                int secCursor = 0;
-                for (int i = startIdx; i < endIdx; i++)
-                {
-                    var seg = segments[i];
-                    Checksums.ComputeSectorCsumsParallel(csumType, seg.Buffer, 0, seg.Length, sectorSizeInt, csums, secCursor * csumSz);
-                    secCursor += seg.Length / sectorSizeInt;
-                }
+                Checksums.ComputeSectorCsumsSegmentsParallel(csumType, segments, startIdx, endIdx, sectorSizeInt, csums, 0);
                 Interlocked.Add(ref Fs.Metrics.CsumTicks, Stopwatch.GetTimestamp() - cT0);
                 Interlocked.Add(ref Fs.Metrics.CsumBytes, checked((long)totalLength));
                 CsumWrites.Add(new CsumWrite(addr, csums));

@@ -340,6 +340,14 @@ public static class Checksums
     public static void Sha256Batch4K(ReadOnlySpan<byte> blocks, int blockCount, Span<byte> dest32xN) =>
         ActiveHashBackend.Sha256Batch4K(blocks, blockCount, dest32xN);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void Blake2b256Batch4K(ReadOnlySpan<byte> blocks, int blockCount, Span<byte> dest32xN)
+    {
+        int done = SimdBlake2b.HashBatch4KCore(blocks, blockCount, dest32xN);
+        for (int i = done; i < blockCount; i++)
+            ActiveHashBackend.Blake2b256(blocks.Slice(i * 4096, 4096), dest32xN.Slice(i * 32, 32));
+    }
+
     /// <summary>
     /// Fast sector-by-sector checksum calculation directly into a packed csum buffer.
     /// </summary>
@@ -374,12 +382,106 @@ public static class Checksums
                 }
                 break;
             case BtrfsConstants.CsumTypeBlake2:
-                for (int i = 0; i < numSectors; i++)
-                    Blake2b256(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                if (sectorSize == 4096 && numSectors >= 4)
+                {
+                    Blake2b256Batch4K(data, numSectors, dest);
+                }
+                else
+                {
+                    for (int i = 0; i < numSectors; i++)
+                        Blake2b256(data.Slice(i * sectorSize, sectorSize), dest.Slice(i * 32, 32));
+                }
                 break;
             default:
                 throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported csum type {csumType}");
         }
+    }
+
+    private readonly record struct SegmentCsumTask(byte[] Buffer, int DataOffset, int Length, int DestOffset);
+
+    /// <summary>
+    /// Window-level parallel sector checksum computation across multiple contiguous <see cref="DirtySegment"/>s
+    /// (e.g., an 8 MiB incompressible window of 8 x 1 MiB segments) using a SINGLE <see cref="Parallel.For"/>
+    /// dispatch so all CPU cores stay saturated with minimal fork/join overhead.
+    /// </summary>
+    internal static void ComputeSectorCsumsSegmentsParallel(
+        ushort csumType,
+        List<DirtySegment> segments,
+        int startIdx,
+        int endIdx,
+        int sectorSize,
+        byte[] dest,
+        int destOffset)
+    {
+        int segCount = endIdx - startIdx;
+        if (segCount <= 0)
+            return;
+        if (segCount == 1)
+        {
+            var only = segments[startIdx];
+            ComputeSectorCsumsParallel(csumType, only.Buffer, 0, only.Length, sectorSize, dest, destOffset);
+            return;
+        }
+
+        int csumSz = CsumSize(csumType);
+        int totalSectors = 0;
+        for (int i = startIdx; i < endIdx; i++)
+            totalSectors += segments[i].Length / sectorSize;
+        if (totalSectors <= 0)
+            return;
+
+        int minParallelSectors = (csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256) ? 64 : 512;
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
+        if (maxDop <= 1 || totalSectors < minParallelSectors)
+        {
+            int curDest = destOffset;
+            for (int i = startIdx; i < endIdx; i++)
+            {
+                var seg = segments[i];
+                int secs = seg.Length / sectorSize;
+                if (secs > 0)
+                {
+                    ComputeSectorCsums(csumType, seg.Buffer.AsSpan(0, secs * sectorSize), sectorSize, dest.AsSpan(curDest, secs * csumSz));
+                    curDest += secs * csumSz;
+                }
+            }
+            return;
+        }
+
+        const int sectorsPerTask = 64;
+        int taskCap = 0;
+        for (int i = startIdx; i < endIdx; i++)
+        {
+            int secs = segments[i].Length / sectorSize;
+            if (secs > 0)
+                taskCap += (secs + sectorsPerTask - 1) / sectorsPerTask;
+        }
+
+        var tasks = new SegmentCsumTask[taskCap];
+        int taskCount = 0;
+        int curDst = destOffset;
+        for (int i = startIdx; i < endIdx; i++)
+        {
+            var seg = segments[i];
+            int secs = seg.Length / sectorSize;
+            for (int s = 0; s < secs; s += sectorsPerTask)
+            {
+                int cnt = Math.Min(sectorsPerTask, secs - s);
+                tasks[taskCount++] = new SegmentCsumTask(seg.Buffer, s * sectorSize, cnt * sectorSize, curDst);
+                curDst += cnt * csumSz;
+            }
+        }
+
+        Parallel.For(0, taskCount, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+        {
+            ref readonly var task = ref tasks[t];
+            int cnt = task.Length / sectorSize;
+            ComputeSectorCsums(
+                csumType,
+                task.Buffer.AsSpan(task.DataOffset, task.Length),
+                sectorSize,
+                dest.AsSpan(task.DestOffset, cnt * csumSz));
+        });
     }
 
     /// <summary>
@@ -535,7 +637,7 @@ public static class Checksums
         return firstBad == int.MaxValue ? -1 : firstBad;
     }
 
-    private static int VerifySectorRangeFirstBad(
+    internal static int VerifySectorRangeFirstBad(
         ushort csumType,
         ReadOnlySpan<byte> data,
         ReadOnlySpan<byte> expectedCsums,
@@ -547,22 +649,28 @@ public static class Checksums
         int endSec = startSec + count;
         int s = startSec;
 
-        if (csumType == BtrfsConstants.CsumTypeSha256 && sectorSize == 4096)
+        if (sectorSize == 4096 && csumSz == 32 && csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256)
         {
             int fullEndSec = Math.Min(endSec, data.Length / 4096);
-            if (fullEndSec - s >= 8)
+            int minBatch = csumType == BtrfsConstants.CsumTypeBlake2 ? 4 : 8;
+            if (fullEndSec - s >= minBatch)
             {
                 Span<byte> batchOut = stackalloc byte[16 * 32];
-                while (s + 8 <= fullEndSec)
+                while (s + minBatch <= fullEndSec)
                 {
                     int batchCount = Math.Min(16, fullEndSec - s);
-                    ActiveHashBackend.Sha256Batch4K(data.Slice(s * 4096, batchCount * 4096), batchCount, batchOut[..(batchCount * 32)]);
+                    Span<byte> outSlice = batchOut[..(batchCount * 32)];
+                    if (csumType == BtrfsConstants.CsumTypeBlake2)
+                        Blake2b256Batch4K(data.Slice(s * 4096, batchCount * 4096), batchCount, outSlice);
+                    else
+                        ActiveHashBackend.Sha256Batch4K(data.Slice(s * 4096, batchCount * 4096), batchCount, outSlice);
+
                     ReadOnlySpan<byte> expBatch = expectedCsums.Slice(s * 32, batchCount * 32);
-                    if (!batchOut[..(batchCount * 32)].SequenceEqual(expBatch))
+                    if (!outSlice.SequenceEqual(expBatch))
                     {
                         for (int k = 0; k < batchCount; k++)
                         {
-                            if (!batchOut.Slice(k * 32, 32).SequenceEqual(expBatch.Slice(k * 32, 32)))
+                            if (!outSlice.Slice(k * 32, 32).SequenceEqual(expBatch.Slice(k * 32, 32)))
                                 return s + k;
                         }
                     }

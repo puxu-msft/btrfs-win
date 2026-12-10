@@ -841,35 +841,62 @@ public sealed partial class BtrfsFileSystem
                                     Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
                                     {
                                         int sStart = t * sectorsPerTask;
-                                        int sEnd = Math.Min(sStart + sectorsPerTask, segSectors);
+                                        int sCount = Math.Min(sectorsPerTask, segSectors - sStart);
+                                        int sEnd = sStart + sCount;
+                                        ReadOnlySpan<byte> taskExpected = csumRented.AsSpan((segStartSec + sStart) * csumSz, sCount * csumSz);
+
                                         if (repCount == 1)
                                         {
                                             if (!repIoOk[0])
                                             {
-                                                secStatus.AsSpan(sStart, sEnd - sStart).Fill(1);
+                                                secStatus.AsSpan(sStart, sCount).Fill(1);
                                                 Volatile.Write(ref anyBad, 1);
                                                 return;
                                             }
-                                            byte[] rep0 = repBufs[0];
-                                            bool localBad = false;
-                                            for (int s = sStart; s < sEnd; s++)
+                                            ReadOnlySpan<byte> rep0Span = repBufs[0].AsSpan(sStart * sectorSizeInt, sCount * sectorSizeInt);
+                                            int firstBadLocal = Checksums.VerifySectorRangeFirstBad(csumType, rep0Span, taskExpected, 0, sCount, sectorSizeInt, csumSz);
+                                            if (firstBadLocal < 0)
+                                            {
+                                                secStatus.AsSpan(sStart, sCount).Clear();
+                                                return;
+                                            }
+                                            if (firstBadLocal > 0)
+                                                secStatus.AsSpan(sStart, firstBadLocal).Clear();
+                                            secStatus[sStart + firstBadLocal] = 1;
+                                            for (int k = firstBadLocal + 1; k < sCount; k++)
                                             {
                                                 bool valid = Checksums.TryVerifySectorCsum(
                                                     csumType,
-                                                    rep0.AsSpan(s * sectorSizeInt, sectorSizeInt),
-                                                    csumRented.AsSpan((segStartSec + s) * csumSz, csumSz));
-                                                if (valid)
-                                                {
-                                                    secStatus[s] = 0;
-                                                }
-                                                else
-                                                {
-                                                    secStatus[s] = 1;
-                                                    localBad = true;
-                                                }
+                                                    rep0Span.Slice(k * sectorSizeInt, sectorSizeInt),
+                                                    taskExpected.Slice(k * csumSz, csumSz));
+                                                secStatus[sStart + k] = valid ? (byte)0 : (byte)1;
                                             }
-                                            if (localBad)
-                                                Volatile.Write(ref anyBad, 1);
+                                            Volatile.Write(ref anyBad, 1);
+                                            return;
+                                        }
+
+                                        // Multi-replica SIMD batch fast path: verify every replica's 64-sector chunk first;
+                                        // when all replicas are intact (common case), skip per-sector scalar checks completely.
+                                        bool allReplicasGood = true;
+                                        for (int r = 0; r < repCount; r++)
+                                        {
+                                            if (!repIoOk[r] ||
+                                                Checksums.VerifySectorRangeFirstBad(
+                                                    csumType,
+                                                    repBufs[r].AsSpan(sStart * sectorSizeInt, sCount * sectorSizeInt),
+                                                    taskExpected,
+                                                    0,
+                                                    sCount,
+                                                    sectorSizeInt,
+                                                    csumSz) >= 0)
+                                            {
+                                                allReplicasGood = false;
+                                                break;
+                                            }
+                                        }
+                                        if (allReplicasGood)
+                                        {
+                                            secStatus.AsSpan(sStart, sCount).Clear();
                                             return;
                                         }
 
