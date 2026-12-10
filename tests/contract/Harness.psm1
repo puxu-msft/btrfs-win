@@ -354,42 +354,49 @@ public static class BtrfsContractNative
     public static BtrfsSeqWriteResult SequentialWriteAndFlush(string path, byte[][] chunks, int chunkCount)
     {
         long totalBytes = 0;
+        string expectedSha;
         using (var sha = SHA256.Create())
         {
-            IntPtr h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
-            if (h == INVALID_HANDLE_VALUE)
-                throw new IOException("CreateFileW(seq) failed for " + path + " (win32=" + Marshal.GetLastWin32Error() + ")");
-            try
+            for (int i = 0; i < chunkCount; i++)
             {
-                var sw = Stopwatch.StartNew();
-                for (int i = 0; i < chunkCount; i++)
-                {
-                    byte[] ch = chunks[i % chunks.Length];
-                    uint written;
-                    if (!WriteFile(h, ch, (uint)ch.Length, out written, IntPtr.Zero) || written != (uint)ch.Length)
-                        throw new IOException("WriteFile(seq) failed (win32=" + Marshal.GetLastWin32Error() + ")");
-                    sha.TransformBlock(ch, 0, ch.Length, null, 0);
-                    totalBytes += ch.Length;
-                }
-                double dtBuf = sw.Elapsed.TotalSeconds;
-                if (!FlushFileBuffers(h))
-                    throw new IOException("FlushFileBuffers(seq) failed (win32=" + Marshal.GetLastWin32Error() + ")");
-                double dtSync = sw.Elapsed.TotalSeconds;
-                sha.TransformFinalBlock(new byte[0], 0, 0);
+                byte[] ch = chunks[i % chunks.Length];
+                sha.TransformBlock(ch, 0, ch.Length, null, 0);
+                totalBytes += ch.Length;
+            }
+            sha.TransformFinalBlock(new byte[0], 0, 0);
+            expectedSha = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+        }
 
-                double mib = totalBytes / (1024.0 * 1024.0);
-                return new BtrfsSeqWriteResult
-                {
-                    BufferedMiBPerSec = mib / Math.Max(dtBuf, 1e-6),
-                    SyncMiBPerSec = mib / Math.Max(dtSync, 1e-6),
-                    Sha256Hex = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant(),
-                    BytesWritten = totalBytes
-                };
-            }
-            finally
+        IntPtr h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, IntPtr.Zero, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, IntPtr.Zero);
+        if (h == INVALID_HANDLE_VALUE)
+            throw new IOException("CreateFileW(seq) failed for " + path + " (win32=" + Marshal.GetLastWin32Error() + ")");
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            for (int i = 0; i < chunkCount; i++)
             {
-                CloseHandle(h);
+                byte[] ch = chunks[i % chunks.Length];
+                uint written;
+                if (!WriteFile(h, ch, (uint)ch.Length, out written, IntPtr.Zero) || written != (uint)ch.Length)
+                    throw new IOException("WriteFile(seq) failed (win32=" + Marshal.GetLastWin32Error() + ")");
             }
+            double dtBuf = sw.Elapsed.TotalSeconds;
+            if (!FlushFileBuffers(h))
+                throw new IOException("FlushFileBuffers(seq) failed (win32=" + Marshal.GetLastWin32Error() + ")");
+            double dtSync = sw.Elapsed.TotalSeconds;
+
+            double mib = totalBytes / (1024.0 * 1024.0);
+            return new BtrfsSeqWriteResult
+            {
+                BufferedMiBPerSec = mib / Math.Max(dtBuf, 1e-6),
+                SyncMiBPerSec = mib / Math.Max(dtSync, 1e-6),
+                Sha256Hex = expectedSha,
+                BytesWritten = totalBytes
+            };
+        }
+        finally
+        {
+            CloseHandle(h);
         }
     }
 
@@ -411,11 +418,14 @@ public static class BtrfsContractNative
             using (var sha = SHA256.Create())
             {
                 long done = 0;
-                var sw = Stopwatch.StartNew();
+                var sw = new Stopwatch();
                 while (done < totalBytes)
                 {
                     uint n;
-                    if (!ReadFile(h, buf, (uint)chunkSize, out n, IntPtr.Zero))
+                    sw.Start();
+                    bool ok = ReadFile(h, buf, (uint)chunkSize, out n, IntPtr.Zero);
+                    sw.Stop();
+                    if (!ok)
                         throw new IOException("ReadFile(NO_BUFFERING) failed: win32=" + Marshal.GetLastWin32Error());
                     if (n == 0) break;
                     int take = (int)Math.Min((long)n, totalBytes - done);

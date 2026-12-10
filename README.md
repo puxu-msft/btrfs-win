@@ -12,7 +12,7 @@ English | [简体中文](README.zh.md) | [Benchmarks](BENCHMARK.md)
 ## Why `btrfs-win`?
 
 - **Pure user-mode safety + native VHDX/BitLocker synergy**: Built on WinFsp 2.2 with zero custom kernel code required on the read/write path. Putting Btrfs inside a dynamic `.vhdx` or differencing `.avhdx` lets you keep host NTFS and BitLocker protection while gaining full Btrfs semantics.
-- **Zero-disconnect live upgrade (Option D)**: Upgrade binaries or change runtime mount tuning (`-profile`, `-post-sb-sync`, `-compress`, cache sizes) without unmounting the drive or breaking open user file handles. Verified across 2,013–2,015 active handles with **23.1–26.1 ms** I/O handoff pause (Go / Zig) and automatic rollback on failure.
+- **Zero-disconnect live upgrade (Option D)**: Upgrade binaries or change runtime mount tuning (`-profile`, `-post-sb-sync`, `-compress`, cache sizes) without unmounting the drive or breaking open user file handles. Verified across 2,007 active handles with **18.0–33.2 ms** same-engine I/O pause (`10.5–22.8 ms` across a three-engine `csharp -> go -> zig -> csharp` ring) and automatic rollback on failure.
 - **Out-of-the-box Windows integration**: NTFS Alternate Data Streams (ADS) are enabled by default (`user.ads.*` xattrs; opt out via `-no-streams`) for seamless Explorer and SmartScreen compatibility, alongside case-insensitive directory caching (`WinFspDirCaseCache`), UNC shares (`-unc`), symlinks/junctions, and optional NTFS ACL mapping (`-acl`).
 - **End-to-end integrity, transparent compression & Reflink**: Full per-sector checksums (`crc32c`, `xxhash`, `sha256`, `blake2b`), transparent `zstd`/`zlib`/`lzo` compression with a 4 KiB entropy micro-probe (100% skip rate on incompressible data, 32× ratio on compressible W2), O(1) subvolume snapshots, and metadata-level Reflink cloning.
 - **Explicit COW durability controls & 7-dimension offline repair**: Choose `-post-sb-sync always` (default, per-commit superblock durability) or `on-flush` (fewer flush barriers on high-latency storage), enable `[MS-VHDX]` metadata BAT journaling (`-vhdx-log`; enabled by default in `vhdx compact`, disable via `-no-vhdx-log`), and verify or repair volumes offline with `check [-repair] -data`.
@@ -21,13 +21,13 @@ English | [简体中文](README.zh.md) | [Benchmarks](BENCHMARK.md)
 
 ## Which Engine Should I Choose?
 
-All three engines share the same on-disk format, CLI flags, and 3×3 cross-engine `check -data` verification (0 errors). Based on the [v0.3.0 unified host benchmarks (`BENCHMARK.md`)](BENCHMARK.md):
+All three engines share the same on-disk format, CLI flags, and 3×3 cross-engine `check -data` verification (0 errors). Based on the official `v0.3.1` bare-metal benchmarks ([`BENCHMARK.md`](BENCHMARK.md)):
 
-- **Go (`btrfs-win-go.exe`) — Best all-around default**: Leads the v0.3.0 host suite in sync write throughput (`467.3 MiB/s` incompressible / `931.5 MiB/s` zstd), 4-thread mixed writes (`530.5 MiB/s`), concurrent metadata tail latency (`38.52 ms` P99), live-upgrade pause (`23.06 ms`), and offline `check -data` (`388 ms`), while including the built-in REST API control plane (`ui`).
-- **Zig (`btrfs-win-zig.exe`) — Smallest footprint & fastest standby takeover**: Compact standalone binary (`4.06 MiB`), lowest idle/peak memory (`11.4 MiB` idle WS / `296.8 MiB` peak WS), fast cold mount (`63.2 ms`), lowest metadata P50 (`2.64 ms`), and fastest standby takeover (`7.55 ms`, `26.14 ms` total live-upgrade pause).
-- **C# (`btrfs-win-csharp.exe`) — Strong buffered/small-file engine path + Web UI control plane**: Ships as a CI-linked `.NET 11` NativeAOT binary (`win-x64` / `win-arm64`), leads buffered compressible writes (`2,462.5 MiB/s`), 2,000-file engine-side create/write time (`132.0 / 54.0 ms`), 1,000 case-insensitive `Stat` lookups (`83.1 ms`), and incompressible direct read (`224.1 MiB/s`), and also provides the full REST API control plane (`ui`).
+- **Go (`btrfs-win-go.exe`, `10.14 MiB`) — Best all-around & concurrent default**: Leads 4-thread mixed writes (`538.5 MiB/s`), concurrent metadata tail latency (`36.82 ms` P99 / `60.22 ms` Max), same-engine live-upgrade pause (`17.98 ms` across 2,007 handles), and offline `check -data` (`407–421 ms`), with a built-in REST API control plane (`ui`).
+- **C# NativeAOT (`btrfs-win-csharp.exe`, `9.26 MiB`) — Fastest sequential I/O & lowest private memory**: Leads sequential sync writes (`477.6 MiB/s` incompressible / `1,147.8 MiB/s` zstd), `NO_BUFFERING` direct reads (`617.6 / 923.8 MiB/s`), 2,000-file creation (`654.7 files/s`), and idle/post-upgrade private memory (`7.2 / 11.1 MiB`), runs live upgrade in `24.41 ms`, and includes the full REST API control plane (`ui`).
+- **Zig (`btrfs-win-zig.exe`, `4.14 MiB`) — Smallest binary & lowest working set**: Compact standalone binary (`4.14 MiB` `amd64` / `3.42 MiB` `arm64`), lowest idle, peak, and post-stress working set (`11.1 / 350.5 / 105.9 MiB`), leads buffered zstd writes (`2,707.1 MiB/s`) and 1,000 case-insensitive `Stat` lookups (`93.0 ms`), and takes over a cross-engine handoff in `10.50 ms` (`go -> zig`).
 
-See [**`BENCHMARK.md`**](BENCHMARK.md) for the complete v0.3.0 three-language dataset (throughput, tail latency, `-post-sb-sync` A/B, Option D live upgrade, memory, and 3×3 interop), and [**`docs/benchmark-report.md`**](docs/benchmark-report.md) for the historical Hyper-V cross-filesystem comparison against NTFS, ReFS, ReFS DevDrive, and `kernel/btrfskm.sys`.
+See [**`BENCHMARK.md`**](BENCHMARK.md) for the complete three-language dataset (throughput, tail latency, `-post-sb-sync` & `-vhdx-log` overhead, Option D same/cross-engine live upgrade, memory, 3×3 interop, and the cross-filesystem comparison against NTFS, ReFS, ReFS DevDrive, and `kernel/btrfskm.sys`).
 
 ## Feature Matrix
 
@@ -162,6 +162,5 @@ Pop-Location
 | `zig/` | Zig 0.17.1 `ReleaseFast` Btrfs engine, native `mkfs` / full `[MS-VHDX]`, and WinFsp 2.2 frontend (Option D live upgrade) |
 | `web/` | React 19 + TypeScript + Vite standalone Web management UI and `Caddyfile` |
 | `kernel/` | Windows x64 native kernel-mode read-only Btrfs FSD prototype (`btrfskm.sys`, ceiling reference and native DevDrive validation) |
-| `tests/` | Language-agnostic shared acceptance, durability, and benchmark suites |
-| `BENCHMARK.md` / `BENCHMARK.zh.md` | Latest v0.3.0 unified three-language host benchmarks (throughput, latency, durability A/B, live upgrade, 3×3 interop, memory) |
-| `docs/benchmark-report.md` | Historical `2026-12-05` Hyper-V VM cross-filesystem report (btrfs-win vs NTFS / ReFS / ReFS DevDrive / `btrfskm.sys` / `memfs`) |
+| `tests/` | Scenario-based contract harness (`tests/contract/`), unified benchmark runner (`tests/benchmarks/`), and shared acceptance/interop suites |
+| `BENCHMARK.md` / `BENCHMARK.zh.md` | Consolidated `v0.3.1` three-language benchmarks, durability/live-upgrade measurements, and cross-filesystem reference vs NTFS / ReFS / DevDrive / `kernel/btrfskm.sys` |

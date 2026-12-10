@@ -12,7 +12,7 @@
 ## 为什么选择 `btrfs-win`？
 
 - **纯用户态安全 + 原生 VHDX / BitLocker 协同**：基于 WinFsp 2.2 实现，读写路径零自定义内核代码。将 Btrfs 封装在动态 `.vhdx` 或差分 `.avhdx` 中，既保留宿主 NTFS 与 BitLocker 保护，又完整获得 Btrfs 特性。
-- **活句柄零停盘热升级（方案 D）**：升级二进制或在线调整运行期参数（`-profile`、`-post-sb-sync`、`-compress`、缓存容量等）无需卸载盘符，也不会中断应用已打开的文件句柄。实测 2,013–2,015 个活句柄跨 PID 切换停顿仅 **23.1–26.1 ms**（Go / Zig），且接管失败自动回滚。
+- **活句柄零停盘热升级（方案 D）**：升级二进制或在线调整运行期参数（`-profile`、`-post-sb-sync`、`-compress`、缓存容量等）无需卸载盘符，也不会中断应用已打开的文件句柄。实测 2,007 个活句柄同引擎切换停顿仅 **18.0–33.2 ms**（三语言跨引擎闭环 `csharp -> go -> zig -> csharp` 仅 **10.5–22.8 ms**），且接管失败自动回滚。
 - **开箱即用的 Windows 生态集成**：默认启用 NTFS 备用数据流 ADS（`user.ads.*` xattr 支撑，可用 `-no-streams` 关闭），与资源管理器及 SmartScreen 无缝兼容；同时提供目录大小写缓存（`WinFspDirCaseCache`）、UNC 共享挂载（`-unc`）、符号链接/联接点与可选 NTFS ACL 映射（`-acl`）。
 - **端到端校验和、透明压缩与 Reflink**：默认全扇区 `blake2b`/`crc32c`/`xxhash`/`sha256` 校验，透明 `zstd`/`zlib`/`lzo` 压缩配合 4 KiB 熵探针（不可压缩数据 100% 跳过零浪费，可压缩 W2 实测 32× 压缩比），以及 O(1) 子卷快照与元数据级 Reflink 块克隆。
 - **显式 COW 崩溃一致性与 7 维离线修复**：支持 `-post-sb-sync always`（默认，逐事务超级块持久化）与 `on-flush`（减少高延迟介质额外刷盘屏障），支持 `[MS-VHDX]` 元数据 BAT 日志化（`-vhdx-log`，`vhdx compact` 默认开启，可用 `-no-vhdx-log` 关闭），并自带纯 Windows 离线 7 维 `check [-repair] -data`。
@@ -21,13 +21,13 @@
 
 ## 该选哪套引擎？
 
-三套引擎磁盘格式完全一致、CLI 参数对齐，且通过 3×3 跨引擎 `check -data` 零错误验证。基于 [v0.3.0 宿主机三语言统一测评（`BENCHMARK.zh.md`）](BENCHMARK.zh.md)：
+三套引擎磁盘格式完全一致、CLI 参数对齐，且通过 3×3 跨引擎 `check -data` 零错误验证。基于 `v0.3.1` 官方成品物理机实测（[`BENCHMARK.zh.md`](BENCHMARK.zh.md)）：
 
-- **Go（`btrfs-win-go.exe`）——综合性能默认首选**：在 v0.3.0 宿主机套件中全面领先，同步写吞吐最高（不可压缩 `467.3 MiB/s` / zstd 压缩 `931.5 MiB/s`）、4 线程混合写最高（`530.5 MiB/s`）、并发元数据尾延迟最低（P99 `38.52 ms`）、活句柄热升级停顿最短（`23.06 ms`）、离线 `check -data` 最快（`388 ms`），并内置完整 REST API 控制面（`ui`）。
-- **Zig（`btrfs-win-zig.exe`）——最小体积与最低内存占用**：单文件体积极小（`4.06 MiB`），空闲与压测峰值内存最低（空闲 WS `11.4 MiB` / 峰值 WS `296.8 MiB`），冷挂载极快（`63.2 ms`），并发元数据 P50 最低（`2.64 ms`），备进程接管耗时最短（`7.55 ms`，热升级总停顿 `26.14 ms`）。
-- **C#（`btrfs-win-csharp.exe`）——缓存写/小文件引擎侧与控制面兼备**：GitHub Releases 发布 CI 链接的 `.NET 11` NativeAOT 单文件（`win-x64` / `win-arm64`），可压缩缓存写最高（`2,462.5 MiB/s`）、2,000 小文件引擎侧 create/write 耗时最低（`132.0 / 54.0 ms`）、1,000 次大小写不敏感 `Stat` 最快（`83.1 ms`）、不可压缩直读最高（`224.1 MiB/s`），同样内置完整 REST API 控制面（`ui`）。
+- **Go（`btrfs-win-go.exe`，`10.14 MiB`）——综合与并发默认首选**：4 线程混合写最高（`538.5 MiB/s`）、并发元数据尾延迟最低（P99 `36.82 ms` / Max `60.22 ms`）、2,007 活句柄同引擎热升级停顿最短（`17.98 ms`）、离线 `check -data` 最快（`407–421 ms`），并内置完整 REST API 控制面（`ui`）。
+- **C# NativeAOT（`btrfs-win-csharp.exe`，`9.26 MiB`）——顺序吞吐冠军与最低私有内存**：不可压缩与 zstd 同步写全面领跑（`477.6 / 1,147.8 MiB/s`）、`NO_BUFFERING` 直读最高（`617.6 / 923.8 MiB/s`）、2,000 小文件创建最快（`654.7 files/s`）、空闲与热切后私有内存最低（`7.2 / 11.1 MiB`），2,007 句柄热升级停顿 `24.41 ms`，同样内置完整 REST API 控制面（`ui`）。
+- **Zig（`btrfs-win-zig.exe`，`4.14 MiB`）——最小体积与最低工作集**：单文件体积最小（`amd64` `4.14 MiB` / `arm64` `3.42 MiB`）、空闲/峰值/压测后工作集最低（`11.1 / 350.5 / 105.9 MiB`）、zstd 缓存写（`2,707.1 MiB/s`）与 1,000 次大小写不敏感 `Stat`（`93.0 ms`）最快，跨引擎接管停顿最短（`go -> zig` `10.50 ms`）。
 
-完整 v0.3.0 三语言实测数据（吞吐、尾延迟、`-post-sb-sync` A/B、方案 D 热升级、内存与 3×3 交叉体检）详见 [**`BENCHMARK.zh.md`**](BENCHMARK.zh.md)；与 NTFS、ReFS、ReFS DevDrive 及 `kernel/btrfskm.sys` 的历史 Hyper-V 跨文件系统对比详见 [**`docs/benchmark-report.md`**](docs/benchmark-report.md)。
+完整三语言基准（吞吐、尾延迟、`-post-sb-sync` 与 `-vhdx-log` 开销、方案 D 同/跨引擎活句柄热升级、内存、3×3 交叉体检）以及与 NTFS、ReFS、ReFS DevDrive、`kernel/btrfskm.sys` 的跨文件系统参照，统一收录于 [**`BENCHMARK.zh.md`**](BENCHMARK.zh.md)。
 
 ## 核心特性对比
 
@@ -162,6 +162,5 @@ Pop-Location
 | `zig/` | Zig 0.17.1 `ReleaseFast` Btrfs 引擎、原生 `mkfs`/完整 `[MS-VHDX]` 与 WinFsp 2.2 前端（含方案 D 热升级） |
 | `web/` | React 19 + TypeScript + Vite 独立 Web 管理界面与 `Caddyfile` |
 | `kernel/` | Windows x64 原生内核态只读 Btrfs FSD 原型（`btrfskm.sys`，用于内核态性能上限参照与原生 DevDrive 验证） |
-| `tests/` | 语言无关的共享验收、持久性与性能基准套件 |
-| `BENCHMARK.md` / `BENCHMARK.zh.md` | 最新 v0.3.0 宿主机三语言统一测评报告（吞吐、尾延迟、持久性 A/B、活句柄热升级、3×3 交叉体检与内存占用） |
-| `docs/benchmark-report.md` | 历史 `2026-12-05` Hyper-V 虚拟机跨文件系统对比报告（btrfs-win vs NTFS / ReFS / ReFS DevDrive / `btrfskm.sys` / `memfs`） |
+| `tests/` | 场景化黑盒契约套件（`tests/contract/`）、统一基准入口（`tests/benchmarks/`）与共享验收/互通套件 |
+| `BENCHMARK.md` / `BENCHMARK.zh.md` | 统一权威的 `v0.3.1` 三语言性能基准、持久性/热升级实测，以及与 NTFS / ReFS / DevDrive / `kernel/btrfskm.sys` 的跨文件系统参照 |
