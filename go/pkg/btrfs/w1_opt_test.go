@@ -2056,9 +2056,20 @@ func TestReadPathBreakdownMetricsRecordedAndSerialized(t *testing.T) {
 		Compression:     CompressNone,
 		FlushIntervalMs: -1,
 	})
-	fs, cdev := makeCrashSimTestFS(t, 64*1024*1024, opts)
+	cdev := newCrashSimDevice(64 * 1024 * 1024)
+	mk := DefaultMkfsOptions()
+	mk.Label = "read-metrics"
+	mk.CsumType = CsumTypeBlake2
+	if _, err := Format([]blockdev.Device{cdev}, mk); err != nil {
+		t.Fatalf("Format failed: %v", err)
+	}
+	fs, err := OpenWithFSOptions(cdev, opts)
+	if err != nil {
+		t.Fatalf("OpenWithFSOptions failed: %v", err)
+	}
+	t.Cleanup(func() { _ = fs.Close() })
 
-	const sz = 2 * 1024 * 1024
+	const sz = 4 * 1024 * 1024
 	data := make([]byte, sz)
 	if _, err := rand.Read(data); err != nil {
 		t.Fatal(err)
@@ -2094,8 +2105,10 @@ func TestReadPathBreakdownMetricsRecordedAndSerialized(t *testing.T) {
 		t.Fatalf("expected csum lookup and dev io timers > 0, got csum=%d io=%d",
 			fs.Metrics().ReadCsumLookupNs.Load(), fs.Metrics().ReadDevIoNs.Load())
 	}
-	// Repeat fast in-memory reads if needed so ReadVerifyNs exceeds a single clock tick.
-	for i := 0; i < 64 && fs.Metrics().ReadVerifyNs.Load() == 0; i++ {
+	// On coarse Windows system timer ticks (up to 15.625 ms on windows-arm64 CI runners),
+	// repeat 4 MiB BLAKE2b reads within a bounded deadline until ReadVerifyNs crosses at least one tick.
+	verifyDeadline := time.Now().Add(250 * time.Millisecond)
+	for fs.Metrics().ReadVerifyNs.Load() == 0 && time.Now().Before(verifyDeadline) {
 		if _, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, 0); err != nil {
 			t.Fatal(err)
 		}
