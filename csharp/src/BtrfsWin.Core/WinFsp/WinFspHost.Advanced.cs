@@ -781,48 +781,48 @@ public sealed unsafe partial class WinFspHost
         FspFileInfo* fileInfo)
     {
         if (oh.StreamXattrKey is null) return WinFspAbi.StatusInvalidParameter;
-        byte[] cur = _fs.TryGetXattrByIno(oh.SubvolId, oh.Ino, oh.StreamXattrKey, out var existing, oh.IsEmptySubvolStub)
-            ? existing
-            : [];
-
-        ulong writeOff = writeToEof ? (ulong)cur.Length : offset;
-        ulong reqLen = (ulong)src.Length;
-        if (constrainedIo)
+        var target = oh.Target;
+        lock (oh.XattrLock)
         {
-            if (writeOff >= (ulong)cur.Length)
+            byte[] cur = _fs.TryGetXattrByIno(target.SubvolId, target.Ino, oh.StreamXattrKey, out var existing, target.IsEmptySubvolStub)
+                ? existing
+                : [];
+
+            ulong writeOff = writeToEof ? (ulong)cur.Length : offset;
+            ulong reqLen = (ulong)src.Length;
+            if (constrainedIo)
             {
-                if (fileInfo != null)
+                if (writeOff >= (ulong)cur.Length)
                 {
-                    var fi = _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
-                    FillFileInfoForHandle(oh, fi, ref *fileInfo);
+                    goto FillAndReturn;
                 }
-                return WinFspAbi.StatusSuccess;
+                if (writeOff + reqLen > (ulong)cur.Length)
+                    reqLen = (ulong)cur.Length - writeOff;
             }
-            if (writeOff + reqLen > (ulong)cur.Length)
-                reqLen = (ulong)cur.Length - writeOff;
+
+            ulong endOff = writeOff + reqLen;
+            ulong maxAdsBytes = _fs.Superblock.NodeSize > 512 ? _fs.Superblock.NodeSize - 512 : 3584;
+            if (endOff > maxAdsBytes)
+                return WinFspAbi.StatusDiskFull;
+
+            int newLen = Math.Max(cur.Length, (int)endOff);
+            byte[] next = new byte[newLen];
+            if (cur.Length > 0)
+                Buffer.BlockCopy(cur, 0, next, 0, cur.Length);
+            if (reqLen > 0)
+                src[..(int)reqLen].CopyTo(next.AsSpan((int)writeOff));
+
+            if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
+                return WinFspAbi.StatusDiskFull;
+
+            _fs.ApplyXattrChangesByIno(target.SubvolId, target.Ino, [(oh.StreamXattrKey, next)]);
+            *pBytesTransferred = (uint)reqLen;
         }
 
-        ulong endOff = writeOff + reqLen;
-        ulong maxAdsBytes = _fs.Superblock.NodeSize > 512 ? _fs.Superblock.NodeSize - 512 : 3584;
-        if (endOff > maxAdsBytes)
-            return WinFspAbi.StatusDiskFull;
-
-        int newLen = Math.Max(cur.Length, (int)endOff);
-        byte[] next = new byte[newLen];
-        if (cur.Length > 0)
-            Buffer.BlockCopy(cur, 0, next, 0, cur.Length);
-        if (reqLen > 0)
-            src[..(int)reqLen].CopyTo(next.AsSpan((int)writeOff));
-
-        if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
-            return WinFspAbi.StatusDiskFull;
-
-        _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(oh.StreamXattrKey, next)]);
-        *pBytesTransferred = (uint)reqLen;
-
+    FillAndReturn:
         if (fileInfo != null)
         {
-            var fi = _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+            var fi = _fs.StatByIno(target.SubvolId, target.Ino, oh.Name, target.IsEmptySubvolStub);
             FillFileInfoForHandle(oh, fi, ref *fileInfo);
         }
         return WinFspAbi.StatusSuccess;
@@ -831,36 +831,35 @@ public sealed unsafe partial class WinFspHost
     private uint HandleStreamSetFileSize(OpenHandle oh, ulong newSize, bool setAllocSize, FspFileInfo* fileInfo)
     {
         if (oh.StreamXattrKey is null) return WinFspAbi.StatusInvalidParameter;
-        byte[] cur = _fs.TryGetXattrByIno(oh.SubvolId, oh.Ino, oh.StreamXattrKey, out var existing, oh.IsEmptySubvolStub)
-            ? existing
-            : [];
-
-        if (setAllocSize && newSize >= (ulong)cur.Length)
+        var target = oh.Target;
+        lock (oh.XattrLock)
         {
-            if (fileInfo != null)
-            {
-                var fi0 = _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
-                FillFileInfoForHandle(oh, fi0, ref *fileInfo);
-            }
-            return WinFspAbi.StatusSuccess;
+            byte[] cur = _fs.TryGetXattrByIno(target.SubvolId, target.Ino, oh.StreamXattrKey, out var existing, target.IsEmptySubvolStub)
+                ? existing
+                : [];
+
+            if (setAllocSize && newSize >= (ulong)cur.Length)
+                goto FillAndReturn;
+
+            ulong maxAdsBytes = _fs.Superblock.NodeSize > 512 ? _fs.Superblock.NodeSize - 512 : 3584;
+            if (newSize > maxAdsBytes)
+                return WinFspAbi.StatusDiskFull;
+
+            byte[] next = new byte[(int)newSize];
+            int copyLen = Math.Min(cur.Length, next.Length);
+            if (copyLen > 0)
+                Buffer.BlockCopy(cur, 0, next, 0, copyLen);
+
+            if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
+                return WinFspAbi.StatusDiskFull;
+
+            _fs.ApplyXattrChangesByIno(target.SubvolId, target.Ino, [(oh.StreamXattrKey, next)]);
         }
 
-        ulong maxAdsBytes = _fs.Superblock.NodeSize > 512 ? _fs.Superblock.NodeSize - 512 : 3584;
-        if (newSize > maxAdsBytes)
-            return WinFspAbi.StatusDiskFull;
-
-        byte[] next = new byte[(int)newSize];
-        int copyLen = Math.Min(cur.Length, next.Length);
-        if (copyLen > 0)
-            Buffer.BlockCopy(cur, 0, next, 0, copyLen);
-
-        if (!_fs.ValidateXattrChangesCapacity([(oh.StreamXattrKey, next)]))
-            return WinFspAbi.StatusDiskFull;
-
-        _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(oh.StreamXattrKey, next)]);
+    FillAndReturn:
         if (fileInfo != null)
         {
-            var fi = _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+            var fi = _fs.StatByIno(target.SubvolId, target.Ino, oh.Name, target.IsEmptySubvolStub);
             FillFileInfoForHandle(oh, fi, ref *fileInfo);
         }
         return WinFspAbi.StatusSuccess;
@@ -1202,12 +1201,11 @@ public sealed unsafe partial class WinFspHost
     internal uint GetSecurityForTest(nint fileCtx, out byte[] sdBytes)
     {
         sdBytes = [];
-        if (!TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
         byte[] buf = new byte[4096];
         nuint sz = (nuint)buf.Length;
         fixed (byte* p = buf)
         {
-            uint st = CopySdForInode(oh, oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub, p, &sz);
+            uint st = HandleGetSecurity(fileCtx, p, &sz);
             if (st == WinFspAbi.StatusSuccess)
                 sdBytes = buf[..(int)sz];
             return st;

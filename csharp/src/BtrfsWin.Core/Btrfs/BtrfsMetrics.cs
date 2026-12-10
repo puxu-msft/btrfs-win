@@ -42,6 +42,12 @@ public sealed class BtrfsMetrics
     public long DataWriteBytes;
     private long _padD3, _padD4, _padD5, _padD6, _padD7;
 
+    // Hot concurrent data read breakdown counters (isolated 64B cache line)
+    public long ReadCsumLookupTicks;
+    public long ReadVhdxIoTicks;
+    public long ReadVerifyTicks;
+    private long _padR3, _padR4, _padR5, _padR6, _padR7;
+
     // Hot concurrent compression & csum counters (isolated 64B cache line)
     public long CompressTicks;
     public long CompressAttempts;
@@ -235,6 +241,10 @@ public sealed class BtrfsMetrics
                 w.WriteNumber("cb_read_us", ToMicroseconds(Volatile.Read(ref winFsp.ReadTicks)));
                 w.WriteNumber("cb_flush_calls", Volatile.Read(ref winFsp.FlushCalls));
                 w.WriteNumber("cb_flush_us", ToMicroseconds(Volatile.Read(ref winFsp.FlushTicks)));
+                w.WriteNumber("cb_get_file_info_calls", Volatile.Read(ref winFsp.GetFileInfoCalls));
+                w.WriteNumber("cb_get_file_info_us", ToMicroseconds(Volatile.Read(ref winFsp.GetFileInfoTicks)));
+                w.WriteNumber("cb_get_security_calls", Volatile.Read(ref winFsp.GetSecurityCalls));
+                w.WriteNumber("cb_get_security_us", ToMicroseconds(Volatile.Read(ref winFsp.GetSecurityTicks)));
                 w.WriteNumber("cb_create_calls", Volatile.Read(ref winFsp.CreateCalls));
                 w.WriteNumber("cb_create_us", ToMicroseconds(Volatile.Read(ref winFsp.CreateTicks)));
                 w.WriteNumber("cb_set_file_size_calls", Volatile.Read(ref winFsp.SetFileSizeCalls));
@@ -270,6 +280,13 @@ public sealed class BtrfsMetrics
                 w.WriteEndObject();
                 w.WriteEndObject();
             }
+
+            // Read breakdown layer
+            w.WriteStartObject("read");
+            w.WriteNumber("read_csum_lookup_us", ToMicroseconds(Volatile.Read(ref m.ReadCsumLookupTicks)));
+            w.WriteNumber("read_dev_io_us", ToMicroseconds(Volatile.Read(ref m.ReadVhdxIoTicks)));
+            w.WriteNumber("read_verify_us", ToMicroseconds(Volatile.Read(ref m.ReadVerifyTicks)));
+            w.WriteEndObject();
 
             // Writeback layer
             w.WriteStartObject("writeback");
@@ -483,6 +500,10 @@ public sealed class WinFspMetrics
     // Lower-frequency metadata callback counters
     public long FlushCalls;
     public long FlushTicks;
+    public long GetFileInfoCalls;
+    public long GetFileInfoTicks;
+    public long GetSecurityCalls;
+    public long GetSecurityTicks;
     public long SetFileSizeCalls;
     public long SetFileSizeTicks;
     public long CleanupCalls;

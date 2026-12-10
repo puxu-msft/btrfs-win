@@ -3026,6 +3026,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 bool ok = false;
                 for (int r = 0; r < count; r++)
                 {
+                    long ioT0 = Stopwatch.GetTimestamp();
                     try
                     {
                         Devices.GetDevice(reps[r].DevId).ReadAt(segBuf, reps[r].PhysOffset);
@@ -3033,6 +3034,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
                         break;
                     }
                     catch (Exception ex) { lastErr = ex; }
+                    finally
+                    {
+                        Interlocked.Add(ref Metrics.ReadVhdxIoTicks, Stopwatch.GetTimestamp() - ioT0);
+                    }
                 }
                 if (!ok)
                     throw lastErr ?? new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: failed to read logical 0x{logical + pos:x}");
@@ -3049,7 +3054,15 @@ public sealed partial class BtrfsFileSystem : IDisposable
         try
         {
             Span<byte> expectedCsums = csumRented is not null ? csumRented.AsSpan(0, totalCsumBytes) : stackalloc byte[totalCsumBytes];
-            LookupDataCsumsSnap(snap, logical, numSectors, csumSz, expectedCsums);
+            long csumT0 = Stopwatch.GetTimestamp();
+            try
+            {
+                LookupDataCsumsSnap(snap, logical, numSectors, csumSz, expectedCsums);
+            }
+            finally
+            {
+                Interlocked.Add(ref Metrics.ReadCsumLookupTicks, Stopwatch.GetTimestamp() - csumT0);
+            }
             ushort csumType = snap.Sb.CsumType;
             int sectorSizeInt = (int)sectorSize;
 
@@ -3067,6 +3080,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 // Fast path: read entire segment from replica 0 and verify sectors (multi-core for large crypto extents).
                 bool readOk = true;
                 Exception? firstErr = null;
+                long ioT0 = Stopwatch.GetTimestamp();
                 try
                 {
                     Devices.GetDevice(reps[0].DevId).ReadAt(segBuf, reps[0].PhysOffset);
@@ -3076,13 +3090,19 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     readOk = false;
                     firstErr = ex;
                 }
+                finally
+                {
+                    Interlocked.Add(ref Metrics.ReadVhdxIoTicks, Stopwatch.GetTimestamp() - ioT0);
+                }
 
                 if (readOk)
                 {
-                    int firstBad = Checksums.VerifySectorsFirstBad(csumType, segBuf, segExpected, sectorSizeInt, csumSz);
-                    if (firstBad >= 0)
+                    int firstBad;
+                    long verT0 = Stopwatch.GetTimestamp();
+                    try
                     {
-                        if (count <= 1)
+                        firstBad = Checksums.VerifySectorsFirstBad(csumType, segBuf, segExpected, sectorSizeInt, csumSz);
+                        if (firstBad >= 0 && count <= 1)
                         {
                             int badOff = firstBad * sectorSizeInt;
                             int badLen = Math.Min(sectorSizeInt, segBuf.Length - badOff);
@@ -3092,8 +3112,13 @@ public sealed partial class BtrfsFileSystem : IDisposable
                                 segExpected.Slice(firstBad * csumSz, csumSz),
                                 logical + pos + (ulong)badOff);
                         }
-                        readOk = false;
                     }
+                    finally
+                    {
+                        Interlocked.Add(ref Metrics.ReadVerifyTicks, Stopwatch.GetTimestamp() - verT0);
+                    }
+                    if (firstBad >= 0)
+                        readOk = false;
                 }
 
                 if (!readOk)
@@ -3145,8 +3170,24 @@ public sealed partial class BtrfsFileSystem : IDisposable
             {
                 try
                 {
-                    Devices.GetDevice(reps[r].DevId).ReadAt(secDst, reps[r].PhysOffset + off);
-                    Checksums.VerifySectorCsum(csumType, secDst, exp, segLogical + (ulong)off);
+                    long ioT0 = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        Devices.GetDevice(reps[r].DevId).ReadAt(secDst, reps[r].PhysOffset + off);
+                    }
+                    finally
+                    {
+                        Interlocked.Add(ref Metrics.ReadVhdxIoTicks, Stopwatch.GetTimestamp() - ioT0);
+                    }
+                    long verT0 = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        Checksums.VerifySectorCsum(csumType, secDst, exp, segLogical + (ulong)off);
+                    }
+                    finally
+                    {
+                        Interlocked.Add(ref Metrics.ReadVerifyTicks, Stopwatch.GetTimestamp() - verT0);
+                    }
                     ok = true;
 
                     // Read-time self-healing: non-blocking TryEnter(_commitLock) + never invert _metaLock -> _commitLock.

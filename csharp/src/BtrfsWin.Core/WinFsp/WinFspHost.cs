@@ -62,16 +62,47 @@ public sealed class WinFspMountOptions
 [SkipLocalsInit]
 public sealed unsafe partial class WinFspHost : IDisposable
 {
+    internal sealed record HandleInodeTarget(
+        ulong SubvolId,
+        ulong Ino,
+        bool IsDir,
+        bool IsSymlink,
+        bool IsEmptySubvolStub);
+
     internal sealed class OpenHandle
     {
+        private string _path;
+        private string _name;
+        private HandleInodeTarget _target;
+
         public nint Id { get; }
-        public string Path { get; set; }
-        public string Name { get; set; }
-        public ulong SubvolId { get; set; }
-        public ulong Ino { get; set; }
-        public bool IsDir { get; set; }
-        public bool IsSymlink { get; set; }
-        public bool IsEmptySubvolStub { get; set; }
+        public string Path
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _path);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => Volatile.Write(ref _path, value);
+        }
+        public string Name
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _name);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => Volatile.Write(ref _name, value);
+        }
+        public HandleInodeTarget Target
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => Volatile.Read(ref _target);
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set => Volatile.Write(ref _target, value);
+        }
+
+        public ulong SubvolId => Volatile.Read(ref _target).SubvolId;
+        public ulong Ino => Volatile.Read(ref _target).Ino;
+        public bool IsDir => Volatile.Read(ref _target).IsDir;
+        public bool IsSymlink => Volatile.Read(ref _target).IsSymlink;
+        public bool IsEmptySubvolStub => Volatile.Read(ref _target).IsEmptySubvolStub;
         public string? StreamName { get; }
         public string? StreamXattrKey { get; }
         public bool IsStream => StreamXattrKey is not null;
@@ -79,7 +110,10 @@ public sealed unsafe partial class WinFspHost : IDisposable
         public int RefCount;
 
         // Cached user.DOSATTRIB, NTFS EaSize, and optional security.NTACL for O(1) hot-path lookups.
+        // XattrVersion is bumped on every InvalidateXattrSummary so concurrent lock-free Read/Write/Flush
+        // callbacks can never populate stale xattr summaries after an overlapping SetBasicInfo/SetEa/Rebind.
         public readonly Lock XattrLock = new();
+        public int XattrVersion;
         public bool XattrSummaryLoaded;
         public uint? CachedDosAttrib;
         public uint CachedEaSize;
@@ -117,13 +151,9 @@ public sealed unsafe partial class WinFspHost : IDisposable
             string? streamXattrKey = null)
         {
             Id = id;
-            Path = path;
-            Name = name;
-            SubvolId = subvolId;
-            Ino = ino;
-            IsDir = isDir;
-            IsSymlink = isSymlink;
-            IsEmptySubvolStub = isEmptySubvolStub;
+            _path = path;
+            _name = name;
+            _target = new HandleInodeTarget(subvolId, ino, isDir, isSymlink, isEmptySubvolStub);
             StreamName = streamName;
             StreamXattrKey = streamXattrKey;
             RefCount = 1;
@@ -708,20 +738,23 @@ public sealed unsafe partial class WinFspHost : IDisposable
         string sKey = node.StreamXattrKey ?? string.Empty;
         lock (_nodeLock)
         {
-            if (!node.IsEmptySubvolStub &&
-                _nodesByIno.TryGetValue((node.SubvolId, node.Ino, sKey), out var mapped) &&
+            var oldTarget = node.Target;
+            if (!oldTarget.IsEmptySubvolStub &&
+                _nodesByIno.TryGetValue((oldTarget.SubvolId, oldTarget.Ino, sKey), out var mapped) &&
                 ReferenceEquals(mapped, node))
             {
-                _nodesByIno.Remove((node.SubvolId, node.Ino, sKey));
+                _nodesByIno.Remove((oldTarget.SubvolId, oldTarget.Ino, sKey));
             }
 
-            node.SubvolId = newFi.SubvolId;
-            node.Ino = newFi.Ino;
-            node.IsDir = sKey.Length == 0 && newFi.IsDir;
-            node.IsSymlink = sKey.Length == 0 && newFi.IsSymlink;
-            node.IsEmptySubvolStub = newFi.Ino == BtrfsConstants.EmptySubvolDirObjectId;
-            if (!node.IsEmptySubvolStub)
-                _nodesByIno[(node.SubvolId, node.Ino, sKey)] = node;
+            var nextTarget = new HandleInodeTarget(
+                newFi.SubvolId,
+                newFi.Ino,
+                IsDir: sKey.Length == 0 && newFi.IsDir,
+                IsSymlink: sKey.Length == 0 && newFi.IsSymlink,
+                IsEmptySubvolStub: newFi.Ino == BtrfsConstants.EmptySubvolDirObjectId);
+            node.Target = nextTarget;
+            if (!nextTarget.IsEmptySubvolStub)
+                _nodesByIno[(nextTarget.SubvolId, nextTarget.Ino, sKey)] = node;
         }
         InvalidateXattrSummary(node);
     }
@@ -875,12 +908,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
         if (!_opts.EnableAcl)
             return _defaultSd;
 
+        int observedVer = 0;
         if (oh is not null)
         {
             lock (oh.XattrLock)
             {
                 if (oh.SdLoaded)
                     return oh.CachedSd ?? _defaultSd;
+                observedVer = oh.XattrVersion;
             }
         }
 
@@ -905,8 +940,11 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             lock (oh.XattrLock)
             {
-                oh.CachedSd = stored;
-                oh.SdLoaded = true;
+                if (oh.XattrVersion == observedVer)
+                {
+                    oh.CachedSd = stored;
+                    oh.SdLoaded = true;
+                }
             }
         }
 
@@ -918,6 +956,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
     private void GetOrLoadXattrSummary(OpenHandle oh, out uint? dosAttrib, out uint eaSize)
     {
+        int observedVer;
         lock (oh.XattrLock)
         {
             if (oh.XattrSummaryLoaded)
@@ -926,21 +965,45 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 eaSize = oh.CachedEaSize;
                 return;
             }
+            observedVer = oh.XattrVersion;
         }
 
-        _fs.ReadInodeXattrSummaryByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub, out dosAttrib, out eaSize);
+        var target = oh.Target;
+        _fs.ReadInodeXattrSummaryByIno(target.SubvolId, target.Ino, target.IsEmptySubvolStub, out dosAttrib, out eaSize);
         lock (oh.XattrLock)
         {
-            oh.CachedDosAttrib = dosAttrib;
-            oh.CachedEaSize = eaSize;
-            oh.XattrSummaryLoaded = true;
+            if (oh.XattrVersion == observedVer)
+            {
+                oh.CachedDosAttrib = dosAttrib;
+                oh.CachedEaSize = eaSize;
+                oh.XattrSummaryLoaded = true;
+            }
         }
     }
 
-    private static void InvalidateXattrSummary(OpenHandle oh)
+    private void InvalidateXattrSummary(OpenHandle oh)
+    {
+        InvalidateSingleHandleXattrSummary(oh);
+        var target = oh.Target;
+        if (target.IsEmptySubvolStub)
+            return;
+        // Propagate shared inode DOSATTRIB/EA/ACL invalidation to sibling handles (e.g. open ADS streams on the same inode).
+        foreach (var kv in _handles)
+        {
+            var other = kv.Value;
+            if (ReferenceEquals(other, oh))
+                continue;
+            var ot = other.Target;
+            if (ot.SubvolId == target.SubvolId && ot.Ino == target.Ino)
+                InvalidateSingleHandleXattrSummary(other);
+        }
+    }
+
+    private static void InvalidateSingleHandleXattrSummary(OpenHandle oh)
     {
         lock (oh.XattrLock)
         {
+            oh.XattrVersion++;
             oh.XattrSummaryLoaded = false;
             oh.SdLoaded = false;
         }
@@ -1497,7 +1560,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
             try
             {
                 if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-                if (oh.IsDir) return WinFspAbi.StatusFileIsADirectory;
+                var target = oh.Target;
+                if (target.IsDir) return WinFspAbi.StatusFileIsADirectory;
 
                 *pBytesTransferred = 0;
                 if (length == 0) return WinFspAbi.StatusSuccess;
@@ -1510,7 +1574,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 }
 
                 // Zero-copy Span<byte> directly wrapping WinFsp's native buffer + direct inode lookup!
-                int n = h._fs.ReadAtByIno(oh.SubvolId, oh.Ino, new Span<byte>(buf, checked((int)length)), checked((long)offset), out bool eof);
+                int n = h._fs.ReadAtByIno(target.SubvolId, target.Ino, new Span<byte>(buf, checked((int)length)), checked((long)offset), out bool eof);
                 if (n == 0 && eof)
                     return WinFspAbi.StatusEndOfFile;
                 *pBytesTransferred = (uint)n;
@@ -1540,7 +1604,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
             {
                 if (h._opts.ReadOnly) return WinFspAbi.StatusMediaWriteProtected;
                 if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-                if (oh.IsDir) return WinFspAbi.StatusFileIsADirectory;
+                var target = oh.Target;
+                if (target.IsDir) return WinFspAbi.StatusFileIsADirectory;
 
                 *pBytesTransferred = 0;
                 if (oh.IsStream)
@@ -1550,12 +1615,13 @@ public sealed unsafe partial class WinFspHost : IDisposable
                     return st;
                 }
 
+                string curName = oh.Name;
                 ulong writeOff = offset;
                 ulong reqLen = length;
 
                 if (writeToEof != 0 || constrainedIo != 0)
                 {
-                    var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                    var curFi = h._fs.StatByIno(target.SubvolId, target.Ino, curName, target.IsEmptySubvolStub);
                     if (writeToEof != 0)
                         writeOff = curFi.Size;
                     if (constrainedIo != 0)
@@ -1578,7 +1644,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 {
                     if (fileInfo != null)
                     {
-                        var curFi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
+                        var curFi = h._fs.StatByIno(target.SubvolId, target.Ino, curName, target.IsEmptySubvolStub);
                         h.FillFileInfoForHandle(oh, curFi, ref *fileInfo);
                     }
                     return WinFspAbi.StatusSuccess;
@@ -1589,14 +1655,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 int n;
                 if (fileInfo != null)
                 {
-                    n = h._fs.WriteAtByInoWithStat(oh.SubvolId, oh.Ino, oh.Name, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff), out var fi);
+                    n = h._fs.WriteAtByInoWithStat(target.SubvolId, target.Ino, curName, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff), out var fi);
                     *pBytesTransferred = (uint)n;
                     transferred = n;
                     h.FillFileInfoForHandle(oh, fi, ref *fileInfo);
                 }
                 else
                 {
-                    n = h._fs.WriteAtByIno(oh.SubvolId, oh.Ino, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
+                    n = h._fs.WriteAtByIno(target.SubvolId, target.Ino, new ReadOnlySpan<byte>(buf, checked((int)reqLen)), checked((long)writeOff));
                     *pBytesTransferred = (uint)n;
                     transferred = n;
                 }
@@ -1618,6 +1684,28 @@ public sealed unsafe partial class WinFspHost : IDisposable
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
     }
 
+    internal uint HandleFlush(nint fileCtx, FspFileInfo* fileInfo)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            if (!_opts.ReadOnly)
+                _fs.FlushInternal(WritebackTrigger.WinFspFlush);
+            if (fileCtx != 0 && fileInfo != null && TryGetHandle(fileCtx, out var oh))
+            {
+                var target = oh.Target;
+                var fi = _fs.StatByIno(target.SubvolId, target.Ino, oh.Name, target.IsEmptySubvolStub);
+                FillFileInfoForHandle(oh, fi, ref *fileInfo);
+            }
+            return WinFspAbi.StatusSuccess;
+        }
+        finally
+        {
+            Interlocked.Increment(ref Metrics.FlushCalls);
+            Interlocked.Add(ref Metrics.FlushTicks, Stopwatch.GetTimestamp() - t0);
+        }
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static uint CbFlush(nint fsPtr, nint fileCtx, FspFileInfo* fileInfo)
     {
@@ -1625,25 +1713,28 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             var h = LookupHost(fsPtr);
             if (h is null) return WinFspAbi.StatusInvalidParameter;
-            long t0 = Stopwatch.GetTimestamp();
-            try
-            {
-                if (!h._opts.ReadOnly)
-                    h._fs.FlushInternal(WritebackTrigger.WinFspFlush);
-                if (fileCtx != 0 && fileInfo != null && h.TryGetHandle(fileCtx, out var oh))
-                {
-                    var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
-                    h.FillFileInfoForHandle(oh, fi, ref *fileInfo);
-                }
-                return WinFspAbi.StatusSuccess;
-            }
-            finally
-            {
-                Interlocked.Increment(ref h.Metrics.FlushCalls);
-                Interlocked.Add(ref h.Metrics.FlushTicks, Stopwatch.GetTimestamp() - t0);
-            }
+            return h.HandleFlush(fileCtx, fileInfo);
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+    }
+
+    internal uint HandleGetFileInfo(nint fileCtx, FspFileInfo* fileInfo)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            if (fileInfo == null) return WinFspAbi.StatusInvalidParameter;
+            if (!TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
+            var target = oh.Target;
+            var fi = _fs.StatByIno(target.SubvolId, target.Ino, oh.Name, target.IsEmptySubvolStub);
+            FillFileInfoForHandle(oh, fi, ref *fileInfo);
+            return WinFspAbi.StatusSuccess;
+        }
+        finally
+        {
+            Interlocked.Increment(ref Metrics.GetFileInfoCalls);
+            Interlocked.Add(ref Metrics.GetFileInfoTicks, Stopwatch.GetTimestamp() - t0);
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -1653,10 +1744,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             var h = LookupHost(fsPtr);
             if (h is null || fileInfo == null) return WinFspAbi.StatusInvalidParameter;
-            if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-            var fi = h._fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
-            h.FillFileInfoForHandle(oh, fi, ref *fileInfo);
-            return WinFspAbi.StatusSuccess;
+            return h.HandleGetFileInfo(fileCtx, fileInfo);
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
     }
@@ -1891,6 +1979,22 @@ public sealed unsafe partial class WinFspHost : IDisposable
         return WinFspAbi.StatusSuccess;
     }
 
+    internal uint HandleGetSecurity(nint fileCtx, void* secDesc, nuint* pSecDescSize)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            if (!TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
+            var target = oh.Target;
+            return CopySdForInode(oh, target.SubvolId, target.Ino, target.IsEmptySubvolStub, secDesc, pSecDescSize);
+        }
+        finally
+        {
+            Interlocked.Increment(ref Metrics.GetSecurityCalls);
+            Interlocked.Add(ref Metrics.GetSecurityTicks, Stopwatch.GetTimestamp() - t0);
+        }
+    }
+
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static uint CbGetSecurity(nint fsPtr, nint fileCtx, void* secDesc, nuint* pSecDescSize)
     {
@@ -1898,8 +2002,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             var h = LookupHost(fsPtr);
             if (h is null) return WinFspAbi.StatusInvalidParameter;
-            if (!h.TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-            return h.CopySdForInode(oh, oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub, secDesc, pSecDescSize);
+            return h.HandleGetSecurity(fileCtx, secDesc, pSecDescSize);
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
     }
@@ -2216,12 +2319,18 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
     internal uint GetFileInfoForTest(nint fileCtx, out FspFileInfo fileInfo)
     {
-        fileInfo = default;
-        if (!TryGetHandle(fileCtx, out var oh))
-            return WinFspAbi.StatusInvalidParameter;
-        var fi = _fs.StatByIno(oh.SubvolId, oh.Ino, oh.Name, oh.IsEmptySubvolStub);
-        FillFileInfoForHandle(oh, fi, ref fileInfo);
-        return WinFspAbi.StatusSuccess;
+        FspFileInfo fiOut = default;
+        uint st = HandleGetFileInfo(fileCtx, &fiOut);
+        fileInfo = fiOut;
+        return st;
+    }
+
+    internal uint FlushForTest(nint fileCtx, out FspFileInfo fileInfo)
+    {
+        FspFileInfo fiOut = default;
+        uint st = HandleFlush(fileCtx, &fiOut);
+        fileInfo = fiOut;
+        return st;
     }
 
     internal uint SetBasicInfoForTest(nint fileCtx, uint fileAttrs, out FspFileInfo fileInfo)

@@ -307,7 +307,8 @@ public sealed partial class BtrfsFileSystem
 
     public List<string> ListXattrsInSubvol(ulong startSubvol, string path)
     {
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         var r = ResolvePathSnap(snap, startSubvol, path);
         if (r.IsEmptySubvolStub)
             return [];
@@ -335,7 +336,8 @@ public sealed partial class BtrfsFileSystem
         value = [];
         if (isEmptySubvolStub || ino == BtrfsConstants.EmptySubvolDirObjectId || string.IsNullOrEmpty(name))
             return false;
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         if (!snap.Subvols.TryGetValue(subvolId, out var ri))
             return false;
 
@@ -451,7 +453,8 @@ public sealed partial class BtrfsFileSystem
     {
         if (isEmptySubvolStub || ino == BtrfsConstants.EmptySubvolDirObjectId)
             return [];
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         if (!snap.Subvols.TryGetValue(subvolId, out var ri))
             return [];
 
@@ -488,7 +491,8 @@ public sealed partial class BtrfsFileSystem
         if (isEmptySubvolStub || ino == BtrfsConstants.EmptySubvolDirObjectId)
             return;
 
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         if (!snap.Subvols.TryGetValue(subvolId, out var ri))
             return;
 
@@ -1062,7 +1066,8 @@ public sealed partial class BtrfsFileSystem
     {
         if (string.IsNullOrEmpty(name))
             throw new BtrfsException(BtrfsErrorKind.InvalidPath, "btrfs: xattr name cannot be empty");
-        var snap = CurrentSnapshot();
+        using var lease = AcquireSnapshotLease();
+        var snap = lease.Snapshot;
         var r = ResolvePathSnap(snap, startSubvol, path);
         if (r.IsEmptySubvolStub)
             throw new BtrfsException(BtrfsErrorKind.NotFound, $"btrfs: xattr '{name}' not found on {path}");

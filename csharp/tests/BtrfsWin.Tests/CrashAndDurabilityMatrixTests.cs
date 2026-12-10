@@ -1772,4 +1772,232 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
             Assert.True(ro.TryStat("/hard_meta_17.txt", out _));
         });
     }
+
+    private static int _dispatchProbeEnter;
+    private static int _dispatchProbeOp;
+    private static int _dispatchProbeLeave;
+
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    private static unsafe uint ProbeOpEnter(nint fsPtr, void* req, void* rsp)
+    {
+        Interlocked.Increment(ref _dispatchProbeEnter);
+        return WinFspAbi.StatusSuccess;
+    }
+
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    private static unsafe uint ProbeOpFn(nint fsPtr, void* req, void* rsp)
+    {
+        Interlocked.Increment(ref _dispatchProbeOp);
+        return WinFspAbi.StatusSuccess;
+    }
+
+    [System.Runtime.InteropServices.UnmanagedCallersOnly(CallConvs = [typeof(System.Runtime.CompilerServices.CallConvStdcall)])]
+    private static unsafe uint ProbeOpLeave(nint fsPtr, void* req, void* rsp)
+    {
+        Interlocked.Increment(ref _dispatchProbeLeave);
+        return WinFspAbi.StatusSuccess;
+    }
+
+    [Fact]
+    public unsafe void Tier4_WinFspOpGuardBypass_FileFlushReadWriteSkipGuard_VolumeFlushKeepsGuard()
+    {
+        byte* req = stackalloc byte[64];
+        byte* rsp = stackalloc byte[64];
+        new Span<byte>(req, 64).Clear();
+        new Span<byte>(rsp, 64).Clear();
+
+        void AssertDispatch(uint kind, uint reqBytes, bool expectBypass)
+        {
+            Volatile.Write(ref _dispatchProbeEnter, 0);
+            Volatile.Write(ref _dispatchProbeOp, 0);
+            Volatile.Write(ref _dispatchProbeLeave, 0);
+            uint st = WinFspHost.DispatchTransactOperation(
+                0,
+                kind,
+                req,
+                reqBytes,
+                rsp,
+                &ProbeOpEnter,
+                &ProbeOpLeave,
+                &ProbeOpFn);
+            Assert.Equal(WinFspAbi.StatusSuccess, st);
+            Assert.Equal(1, Volatile.Read(ref _dispatchProbeOp));
+            Assert.Equal(expectBypass ? 0 : 1, Volatile.Read(ref _dispatchProbeEnter));
+            Assert.Equal(expectBypass ? 0 : 1, Volatile.Read(ref _dispatchProbeLeave));
+        }
+
+        // Read(5) and Write(6) bypass OpGuardLock in the actual dispatcher branch
+        AssertDispatch(WinFspHost.TransactReadKind, 64, expectBypass: true);
+        AssertDispatch(WinFspHost.TransactWriteKind, 64, expectBypass: true);
+
+        // Volume-level FlushBuffers (UserContext == 0 && UserContext2 == 0) MUST invoke OpEnter/OpLeave!
+        AssertDispatch(WinFspHost.TransactFlushBuffersKind, 64, expectBypass: false);
+
+        // File-level FlushBuffers (UserContext != 0) skips OpEnter/OpLeave
+        *(ulong*)(req + WinFspHost.FlushUserContextOffset) = 0x1234UL;
+        AssertDispatch(WinFspHost.TransactFlushBuffersKind, 64, expectBypass: true);
+
+        // Defensive length check: truncated request < 32 bytes MUST invoke OpEnter/OpLeave
+        AssertDispatch(WinFspHost.TransactFlushBuffersKind, 24, expectBypass: false);
+
+        // File-level FlushBuffers (UserContext == 0, UserContext2 != 0) skips OpEnter/OpLeave
+        *(ulong*)(req + WinFspHost.FlushUserContextOffset) = 0UL;
+        *(ulong*)(req + WinFspHost.FlushUserContext2Offset) = 0x5678UL;
+        AssertDispatch(WinFspHost.TransactFlushBuffersKind, 64, expectBypass: true);
+
+        // Metadata/namespace ops (Create=1, Overwrite=2, Cleanup=3, Close=4, SetInfo=8, QueryVol=12, SetVol=13, QueryDir=14) keep OpEnter/OpLeave!
+        foreach (uint kind in new uint[] { 1, 2, 3, 4, 8, 12, 13, 14 })
+            AssertDispatch(kind, 64, expectBypass: false);
+    }
+
+    [Fact]
+    public async Task Tier4_WinFspConcurrentSlowFlush_WithRenameReadWriteAndMetrics_NoBlockingOrDataRace()
+    {
+        using var sim = CreateFormattedCrashSim(128L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = true,
+            Compression = BtrfsConstants.CompressNone,
+            PostSbSync = PostSbSyncMode.Always,
+            DirtyFlushThresholdBytes = 32L * 1024 * 1024,
+            DirtyBackpressureBytes = 64L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        using var host = new WinFspHost(fs, view, fs.Superblock.SectorSize);
+
+        // Prepare: (1) a 4 MiB streaming file to flush slowly, (2) a committed 2 MiB file for read breakdown,
+        //          (3) a rename target file + an active concurrent R/W file.
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\flush_big.bin", 0, 0x20, null, [], out nint flushCtx));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\read_2m.bin", 0, 0x20, null, [], out nint readCtx));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\rw_concurrent.bin", 0, 0x20, null, [], out nint rwCtx));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\rename_a.txt", 0, 0x20, null, [], out nint renameCtx));
+
+        byte[] readPayload = new byte[2 * 1024 * 1024];
+        new Random(9901).NextBytes(readPayload);
+        Assert.Equal(WinFspAbi.StatusSuccess, host.WriteForTest(readCtx, readPayload, 0, writeToEof: false, out _, out _));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.FlushForTest(readCtx, out _));
+
+        byte[] bigPayload = new byte[4 * 1024 * 1024];
+        new Random(9902).NextBytes(bigPayload);
+        Assert.Equal(WinFspAbi.StatusSuccess, host.WriteForTest(flushCtx, bigPayload, 0, writeToEof: false, out _, out _));
+
+        using var flushInPhase3 = new ManualResetEventSlim(false);
+        using var releaseSlowFlush = new ManualResetEventSlim(false);
+        int blockOnce = 1;
+        fs.OnBeforePhase3DataWriteForTest = () =>
+        {
+            if (Interlocked.Exchange(ref blockOnce, 0) == 1)
+            {
+                flushInPhase3.Set();
+                // Hold CbFlush in Phase 3 for 150ms (or until concurrent tests finish + release)
+                Assert.True(releaseSlowFlush.Wait(TimeSpan.FromSeconds(15)));
+            }
+        };
+
+        var slowFlushTask = Task.Run(() => host.FlushForTest(flushCtx, out _));
+        Assert.True(flushInPhase3.Wait(TimeSpan.FromSeconds(10)), "Slow HandleFlush did not enter Phase 3");
+
+        try
+        {
+            // While CbFlush is paused inside 150ms+ slow disk I/O:
+            // 1) Concurrent Rename loop MUST run unblocked (no OpGuardLock stall!)
+            var swRename = Stopwatch.StartNew();
+            var renameTask = Task.Run(() =>
+            {
+                for (int i = 0; i < 30; i++)
+                {
+                    string src = (i & 1) == 0 ? @"\rename_a.txt" : @"\rename_b.txt";
+                    string dst = (i & 1) == 0 ? @"\rename_b.txt" : @"\rename_a.txt";
+                    Assert.Equal(WinFspAbi.StatusSuccess, host.HandleRename(renameCtx, src, dst, replaceIfExists: false));
+                }
+            });
+
+            // 2) Concurrent Read of committed 2 MiB file + in-flight 4 MiB file + GetFileInfo/GetSecurity
+            var readTask = Task.Run(() =>
+            {
+                byte[] r2m = new byte[readPayload.Length];
+                Assert.Equal(WinFspAbi.StatusSuccess, host.ReadForTest(readCtx, r2m, 0, out uint n1));
+                Assert.Equal((uint)readPayload.Length, n1);
+                Assert.True(r2m.AsSpan().SequenceEqual(readPayload));
+
+                byte[] rBig = new byte[64 * 1024];
+                Assert.Equal(WinFspAbi.StatusSuccess, host.ReadForTest(flushCtx, rBig, 0, out uint n2));
+                Assert.Equal((uint)rBig.Length, n2);
+                Assert.True(rBig.AsSpan().SequenceEqual(bigPayload.AsSpan(0, rBig.Length)));
+
+                for (int i = 0; i < 20; i++)
+                {
+                    Assert.Equal(WinFspAbi.StatusSuccess, host.GetFileInfoForTest(renameCtx, out _));
+                    Assert.Equal(WinFspAbi.StatusSuccess, host.GetSecurityForTest(renameCtx, out byte[] sd));
+                    Assert.True(sd.Length > 0);
+                }
+            });
+
+            // 3) Concurrent Write + Readback on independent handle
+            var writeTask = Task.Run(() =>
+            {
+                byte[] wBuf = new byte[4096];
+                byte[] rBuf = new byte[4096];
+                for (int i = 0; i < 25; i++)
+                {
+                    wBuf.AsSpan().Fill((byte)(0x40 + i));
+                    Assert.Equal(WinFspAbi.StatusSuccess, host.WriteForTest(rwCtx, wBuf, (ulong)i * 4096UL, writeToEof: false, out uint wn, out _));
+                    Assert.Equal(4096u, wn);
+                    Assert.Equal(WinFspAbi.StatusSuccess, host.ReadForTest(rwCtx, rBuf, (ulong)i * 4096UL, out uint rn));
+                    Assert.Equal(4096u, rn);
+                    Assert.True(rBuf.AsSpan().SequenceEqual(wBuf));
+                }
+            });
+
+            await Task.WhenAll(renameTask, readTask, writeTask);
+            swRename.Stop();
+            Assert.True(swRename.Elapsed < TimeSpan.FromSeconds(3), $"Concurrent Rename/Read/Write stalled behind slow CbFlush: {swRename.Elapsed}");
+        }
+        finally
+        {
+            releaseSlowFlush.Set();
+        }
+
+        Assert.Equal(WinFspAbi.StatusSuccess, await slowFlushTask);
+        fs.OnBeforePhase3DataWriteForTest = null;
+        fs.Flush();
+
+        // Verify WinFspMetrics (cb_get_file_info_*, cb_get_security_*) & BtrfsMetrics read breakdown JSON export!
+        byte[] metricsJson = BtrfsMetrics.SerializeSnapshotJson(fs, winFsp: host.Metrics);
+        using var doc = JsonDocument.Parse(metricsJson);
+        var wf = doc.RootElement.GetProperty("winfsp");
+        Assert.True(wf.GetProperty("cb_get_file_info_calls").GetInt64() >= 20);
+        Assert.True(wf.GetProperty("cb_get_file_info_us").GetInt64() >= 0);
+        Assert.True(wf.GetProperty("cb_get_security_calls").GetInt64() >= 20);
+        Assert.True(wf.GetProperty("cb_get_security_us").GetInt64() >= 0);
+
+        var rd = doc.RootElement.GetProperty("read");
+        Assert.True(rd.GetProperty("read_csum_lookup_us").GetInt64() >= 0);
+        Assert.True(rd.GetProperty("read_dev_io_us").GetInt64() >= 0);
+        Assert.True(rd.GetProperty("read_verify_us").GetInt64() >= 0);
+        Assert.True(Volatile.Read(ref fs.Metrics.ReadCsumLookupTicks) > 0);
+        Assert.True(Volatile.Read(ref fs.Metrics.ReadVhdxIoTicks) > 0);
+        Assert.True(Volatile.Read(ref fs.Metrics.ReadVerifyTicks) > 0);
+
+        // Verify shared inode DOSATTRIB invalidation propagates immediately to already-open ADS stream handles!
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\ads_base.txt", 0, WinFspAbi.FileAttributeArchive, null, [], out nint baseAdsCtx));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.CreateExWithSecurityForTest(@"\ads_base.txt:meta", 0, WinFspAbi.FileAttributeArchive, null, [], out nint streamAdsCtx));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.GetFileInfoForTest(streamAdsCtx, out var adsFiBefore));
+        Assert.Equal(0u, adsFiBefore.FileAttributes & WinFspAbi.FileAttributeHidden);
+        Assert.Equal(WinFspAbi.StatusSuccess, host.SetBasicInfoForTest(baseAdsCtx, WinFspAbi.FileAttributeArchive | WinFspAbi.FileAttributeHidden, out _));
+        Assert.Equal(WinFspAbi.StatusSuccess, host.GetFileInfoForTest(streamAdsCtx, out var adsFiAfter));
+        Assert.NotEqual(0u, adsFiAfter.FileAttributes & WinFspAbi.FileAttributeHidden);
+        fs.Flush();
+
+        AssertDurableImageClean(sim, ro =>
+        {
+            Assert.True(ro.ReadFile("/flush_big.bin").AsSpan().SequenceEqual(bigPayload));
+            Assert.True(ro.ReadFile("/read_2m.bin").AsSpan().SequenceEqual(readPayload));
+            Assert.True(ro.TryStat("/rename_a.txt", out _));
+            Assert.Equal(25 * 4096, ro.ReadFile("/rw_concurrent.bin").Length);
+        });
+    }
 }

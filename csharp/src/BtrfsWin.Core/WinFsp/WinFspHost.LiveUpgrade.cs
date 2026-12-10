@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -479,6 +480,56 @@ public sealed unsafe partial class WinFspHost
     private const int TransactRspHeaderSize = 128; // sizeof(FSP_FSCTL_TRANSACT_RSP) on x64
     private const int TransactKindCount = 22;
     private const uint StatusPending = 0x00000103u;
+    internal const uint TransactReadKind = 5u;
+    internal const uint TransactWriteKind = 6u;
+    internal const uint TransactFlushBuffersKind = 11u;
+    internal const int FlushUserContextOffset = 0x10;
+    internal const int FlushUserContext2Offset = 0x18;
+    internal const int FlushMinReqBytes = 0x20;
+
+    /// <summary>
+    /// Decides whether the custom OVERLAPPED dispatcher can safely skip WinFsp's <c>OpEnter</c>/<c>OpLeave</c>
+    /// (<c>OpGuardLock</c>) for an incoming transact request.
+    /// File-level <c>FlushBuffers</c> (<c>UserContext != 0 || UserContext2 != 0</c>), <c>Read</c>, and <c>Write</c>
+    /// bypass <c>OpGuardLock</c> because the kernel FileNode reference keeps the handle alive and our engine
+    /// enforces its own fine-grained locks (<c>_commitLock -> _metaLock -> _wbLock</c>, <c>_nodeLock</c>, <c>XattrLock</c>).
+    /// Volume-level <c>FlushBuffers</c> (<c>UserContext == 0 &amp;&amp; UserContext2 == 0</c>) MUST keep <c>OpEnter</c>/<c>OpLeave</c>!
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ShouldBypassOpGuardLock(uint kind, byte* reqBuf, uint reqBytes)
+    {
+        if (kind is TransactReadKind or TransactWriteKind)
+            return true;
+        if (kind == TransactFlushBuffersKind && reqBuf != null && reqBytes >= FlushMinReqBytes)
+        {
+            ulong userCtx = Unsafe.ReadUnaligned<ulong>(reqBuf + FlushUserContextOffset);
+            ulong userCtx2 = Unsafe.ReadUnaligned<ulong>(reqBuf + FlushUserContext2Offset);
+            return userCtx != 0 || userCtx2 != 0;
+        }
+        return false;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static uint DispatchTransactOperation(
+        nint fsPtr,
+        uint kind,
+        byte* reqBuf,
+        uint reqBytes,
+        byte* rspBuf,
+        delegate* unmanaged[Stdcall]<nint, void*, void*, uint> opEnter,
+        delegate* unmanaged[Stdcall]<nint, void*, void*, uint> opLeave,
+        delegate* unmanaged[Stdcall]<nint, void*, void*, uint> opFn)
+    {
+        if (ShouldBypassOpGuardLock(kind, reqBuf, reqBytes))
+            return opFn(fsPtr, reqBuf, rspBuf);
+
+        uint enterSt = opEnter(fsPtr, reqBuf, rspBuf);
+        if ((int)enterSt < 0)
+            return enterSt;
+        uint opSt = opFn(fsPtr, reqBuf, rspBuf);
+        opLeave(fsPtr, reqBuf, rspBuf);
+        return opSt;
+    }
 
     private bool _useCustomDispatcher;
     private bool _ownsCustomFsStruct;
@@ -613,14 +664,8 @@ public sealed unsafe partial class WinFspHost
 
                 if (kind < TransactKindCount && fs->Operations[kind] != 0)
                 {
-                    uint enterSt = opEnter(fsPtr, reqBuf, rspBuf);
-                    rspHdr->IoStatusStatus = enterSt;
-                    if ((int)enterSt >= 0)
-                    {
-                        var opFn = (delegate* unmanaged[Stdcall]<nint, void*, void*, uint>)fs->Operations[kind];
-                        rspHdr->IoStatusStatus = opFn(fsPtr, reqBuf, rspBuf);
-                        opLeave(fsPtr, reqBuf, rspBuf);
-                    }
+                    var opFn = (delegate* unmanaged[Stdcall]<nint, void*, void*, uint>)fs->Operations[kind];
+                    rspHdr->IoStatusStatus = DispatchTransactOperation(fsPtr, kind, reqBuf, reqBytes, rspBuf, opEnter, opLeave, opFn);
                 }
                 else
                 {
