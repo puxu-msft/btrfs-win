@@ -185,14 +185,104 @@ func VerifyCsum(csumType uint16, data []byte, expected []byte) error {
 		return err
 	}
 	if len(expected) < sz {
-		return fmt.Errorf("btrfs: expected csum slice too short (%d < %d)", len(expected), sz)
+		return csumShortExpectedError(len(expected), sz)
 	}
 	for i := 0; i < sz; i++ {
 		if got[i] != expected[i] {
-			return fmt.Errorf("btrfs: %s checksum mismatch: got %x want %x", CsumTypeName(csumType), got[:sz], expected[:sz])
+			return csumMismatchError(csumType, got, sz, expected)
 		}
 	}
 	return nil
+}
+
+//go:noinline
+func csumShortExpectedError(gotLen, wantLen int) error {
+	return fmt.Errorf("btrfs: expected csum slice too short (%d < %d)", gotLen, wantLen)
+}
+
+//go:noinline
+func csumMismatchError(csumType uint16, got [32]byte, sz int, expected []byte) error {
+	return fmt.Errorf("btrfs: %s checksum mismatch: got %x want %x", CsumTypeName(csumType), got[:sz], expected[:sz])
+}
+
+// verifySectorCsums verifies every sectorSize slice in cand against expectedCsums starting at bufOff.
+// For large BLAKE2b / SHA256 segments (>= 64 sectors), fans out across up to min(GOMAXPROCS, 8) workers
+// with early-exit on first mismatch so multi-replica self-heal fallback runs immediately.
+func verifySectorCsums(csumType uint16, cand []byte, bufOff uint64, expectedCsums []byte, csumSz int, sectorSize uint64) error {
+	candLen := uint64(len(cand))
+	if candLen == 0 {
+		return nil
+	}
+	numSectors := int((candLen + sectorSize - 1) / sectorSize)
+	baseSecIdx := int(bufOff / sectorSize)
+
+	verifyRange := func(startSec, endSec int, stopFlag *atomic.Bool) error {
+		for s := startSec; s < endSec; s++ {
+			if stopFlag != nil && stopFlag.Load() {
+				return nil
+			}
+			off := uint64(s) * sectorSize
+			end := off + sectorSize
+			if end > candLen {
+				end = candLen
+			}
+			secIdx := baseSecIdx + s
+			exp := expectedCsums[secIdx*csumSz : (secIdx+1)*csumSz]
+			if err := VerifyCsum(csumType, cand[off:end], exp); err != nil {
+				return fmt.Errorf("data sector at +0x%x: %w", bufOff+off, err)
+			}
+		}
+		return nil
+	}
+
+	if (csumType != CsumTypeBlake2 && csumType != CsumTypeSHA256) || numSectors < 64 {
+		return verifyRange(0, numSectors, nil)
+	}
+	workers := runtime.GOMAXPROCS(0)
+	if workers > 8 {
+		workers = 8
+	}
+	if workers <= 1 {
+		return verifyRange(0, numSectors, nil)
+	}
+
+	const sectorsPerTask = 64
+	numTasks := (numSectors + sectorsPerTask - 1) / sectorsPerTask
+	if workers > numTasks {
+		workers = numTasks
+	}
+
+	var (
+		wg         sync.WaitGroup
+		taskCursor atomic.Int64
+		failed     atomic.Bool
+		errOnce    sync.Once
+		firstErr   error
+	)
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func() {
+			defer wg.Done()
+			for !failed.Load() {
+				t := int(taskCursor.Add(1) - 1)
+				if t >= numTasks {
+					return
+				}
+				startSec := t * sectorsPerTask
+				endSec := startSec + sectorsPerTask
+				if endSec > numSectors {
+					endSec = numSectors
+				}
+				if err := verifyRange(startSec, endSec, &failed); err != nil {
+					failed.Store(true)
+					errOnce.Do(func() { firstErr = err })
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // NameHash computes the Btrfs DIR_ITEM/XATTR/INODE_EXTREF name hash: raw crc32c(~1, name) without final invert.

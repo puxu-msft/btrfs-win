@@ -21,12 +21,97 @@ var zstdDecoderPool = sync.Pool{
 
 var zstdEncoderPool = sync.Pool{
 	New: func() any {
-		enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+		// When Btrfs CSUM_TREE protects every 4 KiB sector, skip redundant zstd frame CRC
+		// (matching Linux fs/btrfs/zstd.c and C# ZstdSharp defaults) and cap window to 128 KiB.
+		enc, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(false),
+			zstd.WithWindowSize(MaxCompressedExtentBytes),
+		)
 		if err != nil {
 			return nil
 		}
 		return enc
 	},
+}
+
+var zstdEncoderCRCPool = sync.Pool{
+	New: func() any {
+		// Preserve zstd frame checksum for NODATASUM compressed extents that lack CSUM_TREE coverage.
+		enc, err := zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(true),
+			zstd.WithWindowSize(MaxCompressedExtentBytes),
+		)
+		if err != nil {
+			return nil
+		}
+		return enc
+	},
+}
+
+// Tiered compression output pools (4 KiB..128 KiB) avoid heap churn and runtime memclr
+// while preventing small compressed extents (e.g. 4 KiB) from pinning 128 KiB backing arrays.
+var compressBufTierSizes = [...]int{
+	4 * 1024,
+	16 * 1024,
+	32 * 1024,
+	64 * 1024,
+	MaxCompressedExtentBytes, // 128 KiB (also used as encoder scratch)
+}
+
+var compressBufPools [len(compressBufTierSizes)]sync.Pool
+
+func init() {
+	for i, sz := range compressBufTierSizes {
+		size := sz
+		compressBufPools[i] = sync.Pool{
+			New: func() any {
+				b := make([]byte, size)
+				return &b
+			},
+		}
+	}
+}
+
+func compressBufTierFor(need int) int {
+	for i, sz := range compressBufTierSizes {
+		if need <= sz {
+			return i
+		}
+	}
+	return -1
+}
+
+func compressBufTierExact(capacity int) int {
+	for i, sz := range compressBufTierSizes {
+		if capacity == sz {
+			return i
+		}
+	}
+	return -1
+}
+
+func getCompressBufFor(need int) *[]byte {
+	idx := compressBufTierFor(need)
+	if idx < 0 {
+		return nil
+	}
+	return compressBufPools[idx].Get().(*[]byte)
+}
+
+func putCompressBuf(p *[]byte) {
+	if p == nil {
+		return
+	}
+	idx := compressBufTierExact(cap(*p))
+	if idx < 0 {
+		return
+	}
+	*p = (*p)[:cap(*p)]
+	compressBufPools[idx].Put(p)
 }
 
 // ParseCompression parses a compression algorithm name ("none", "zlib", "zstd", "lzo").
@@ -152,6 +237,84 @@ func CompressExtent(algo uint8, plain []byte, sectorSize int) ([]byte, bool, err
 		return nil, false, nil
 	}
 	return comp, true, nil
+}
+
+// CompressExtentPooled compresses plain (len <= 128 KiB) into a sector-aligned, zero-padded slice.
+// When withCsum is false (NODATASUM), zstd retains its frame CRC so data integrity stays protected.
+// When poolPtr != nil, diskData is backed by compressBufPools and the caller owns returning poolPtr
+// via putCompressBuf ONLY after diskData is no longer referenced by pendingDataIO.
+func CompressExtentPooled(algo uint8, plain []byte, sectorSize int, withCsum bool) (diskData []byte, poolPtr *[]byte, ok bool, err error) {
+	if algo == CompressNone || len(plain) == 0 {
+		return nil, nil, false, nil
+	}
+	if sectorSize <= 0 {
+		sectorSize = 4096
+	}
+	ss := uint64(sectorSize)
+	uncompAligned := alignUp(uint64(len(plain)), ss)
+	if uncompAligned <= ss {
+		return nil, nil, false, nil
+	}
+
+	if algo == CompressZstd && len(plain) <= MaxCompressedExtentBytes {
+		scratchPtr := getCompressBufFor(MaxCompressedExtentBytes)
+		comp, cerr := fastCompressZstdInto(plain, (*scratchPtr)[:0], !withCsum)
+		if cerr != nil {
+			putCompressBuf(scratchPtr)
+			return nil, nil, false, cerr
+		}
+		origLen := len(comp)
+		if origLen == 0 {
+			putCompressBuf(scratchPtr)
+			return nil, nil, false, nil
+		}
+		compAligned := alignUp(uint64(origLen), ss)
+		if compAligned >= uncompAligned {
+			putCompressBuf(scratchPtr)
+			return nil, nil, false, nil
+		}
+		compAlignedInt := int(compAligned)
+		// Retain the 128 KiB scratch zero-copy only when compressed size > 64 KiB;
+		// move smaller outputs into a right-sized tiered pool buffer and return the 128 KiB scratch immediately.
+		if compAlignedInt <= 64*1024 {
+			smallPtr := getCompressBufFor(compAlignedInt)
+			dst := (*smallPtr)[:compAlignedInt]
+			copy(dst[:origLen], comp)
+			clear(dst[origLen:compAlignedInt])
+			putCompressBuf(scratchPtr)
+			return dst, smallPtr, true, nil
+		}
+		if cap(comp) == MaxCompressedExtentBytes && &comp[:1][0] == &(*scratchPtr)[0] {
+			padded := comp[:compAlignedInt]
+			clear(padded[origLen:compAlignedInt])
+			return padded, scratchPtr, true, nil
+		}
+		putCompressBuf(scratchPtr)
+		padded := comp
+		if len(padded) != compAlignedInt {
+			padded = make([]byte, compAlignedInt)
+			copy(padded, comp)
+		}
+		return padded, nil, true, nil
+	}
+
+	comp, okComp, cerr := CompressExtent(algo, plain, sectorSize)
+	if cerr != nil || !okComp {
+		return nil, nil, false, cerr
+	}
+	compAligned := alignUp(uint64(len(comp)), ss)
+	if uint64(len(comp)) == compAligned {
+		return comp, nil, true, nil
+	}
+	if uint64(cap(comp)) >= compAligned {
+		origLen := len(comp)
+		padded := comp[:compAligned]
+		clear(padded[origLen:compAligned])
+		return padded, nil, true, nil
+	}
+	padded := make([]byte, compAligned)
+	copy(padded, comp)
+	return padded, nil, true, nil
 }
 
 // compressBtrfsLZO encodes plain into Btrfs-framed LZO1X-1 matching Linux fs/btrfs/lzo.c.

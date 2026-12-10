@@ -64,6 +64,7 @@ type tx struct {
 	rstRemoves       []interval // logical [start, end) ranges whose data extents reached refcount 0
 	freedDataExtents []interval // for post-commit online discard (mount -discard)
 	pendingDataIO    []dataWrite
+	pooledCompBufs   []*[]byte // compressBufPool buffers referenced by pendingDataIO; returned only after flushPendingDataIO clears pendingDataIO
 	freedTreeBlocks  []uint64
 
 	// Track chunk tree changes when a dynamic chunk is allocated or removed
@@ -1296,7 +1297,19 @@ func (t *tx) flushPendingDataIO() error {
 		i = j
 	}
 	t.pendingDataIO = nil
+	t.releasePooledCompBufs()
 	return nil
+}
+
+func (t *tx) releasePooledCompBufs() {
+	if len(t.pooledCompBufs) == 0 {
+		return
+	}
+	for i, p := range t.pooledCompBufs {
+		putCompressBuf(p)
+		t.pooledCompBufs[i] = nil
+	}
+	t.pooledCompBufs = nil
 }
 
 func (t *tx) buildConvergenceFailureMessage(maxIters int, iterTrace []string) string {

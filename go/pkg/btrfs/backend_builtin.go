@@ -39,17 +39,30 @@ func fastDecompressZlib(src []byte, expectedLen int) ([]byte, error) {
 	return builtinDecompressZlib(src, expectedLen)
 }
 
-func fastCompressZstd(plain []byte) ([]byte, error) {
-	enc, _ := zstdEncoderPool.Get().(*zstd.Encoder)
+func fastCompressZstdInto(plain []byte, dst []byte, withCRC bool) ([]byte, error) {
+	pool := &zstdEncoderPool
+	if withCRC {
+		pool = &zstdEncoderCRCPool
+	}
+	enc, _ := pool.Get().(*zstd.Encoder)
 	if enc == nil {
 		var err error
-		enc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+		enc, err = zstd.NewWriter(nil,
+			zstd.WithEncoderLevel(zstd.SpeedDefault),
+			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderCRC(withCRC),
+			zstd.WithWindowSize(MaxCompressedExtentBytes),
+		)
 		if err != nil {
 			return nil, fmt.Errorf("btrfs: zstd writer: %w", err)
 		}
 	}
-	defer zstdEncoderPool.Put(enc)
-	return enc.EncodeAll(plain, make([]byte, 0, len(plain)/2+64)), nil
+	defer pool.Put(enc)
+	return enc.EncodeAll(plain, dst), nil
+}
+
+func fastCompressZstd(plain []byte) ([]byte, error) {
+	return fastCompressZstdInto(plain, make([]byte, 0, len(plain)/2+64), true)
 }
 
 func fastDecompressZstd(src []byte, expectedLen int) ([]byte, error) {

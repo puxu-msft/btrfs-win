@@ -330,10 +330,12 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger, syncTo
 	ready, needPendingSync, err := b.prepareTxLocked(prepBatch)
 	if err != nil {
 		fs.mu.Unlock()
+		releasePreparedBatch(prepBatch)
 		return err
 	}
 	if !ready {
 		fs.mu.Unlock()
+		releasePreparedBatch(prepBatch)
 		b.releaseBuffers()
 		if needPendingSync {
 			return fs.syncPendingSuperblockUnderCommitMu()
@@ -342,6 +344,8 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger, syncTo
 	}
 	b.publishProvisionalLocked()
 	fs.mu.Unlock()
+	// Any pooled buffers not transferred into b.tx.pooledCompBufs (e.g. skipped/deleted inode) can be returned now.
+	releasePreparedBatch(prepBatch)
 
 	if err := b.tx.commitPhase2PersistToDisk(b.plan, syncToDisk); err != nil {
 		fs.mu.Lock()

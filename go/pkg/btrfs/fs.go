@@ -2174,9 +2174,6 @@ func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte
 	}
 	fs.wbMu.Unlock()
 
-	// Pre-zero output so gaps (NO_HOLES / sparse / prealloc / post-truncate) naturally read as zero.
-	clear(out)
-
 	if off < diskEnd {
 		rootBytenr, ok := fs.liveSubvolRootLocked(subvolID)
 		if !ok {
@@ -2217,6 +2214,33 @@ func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte
 			if err != nil {
 				return 0, err
 			}
+		}
+
+		// Skip full-buffer pre-zeroing when regular real uncompressed extents contiguously cover [off, endOff).
+		fullyCoveredByRealReg := diskEnd == endOff
+		if fullyCoveredByRealReg {
+			covered := off
+			for _, fe := range extents {
+				extStart := fe.FileOffset
+				extEnd := fe.FileOffset + fe.NumBytes
+				if extEnd <= covered || extStart >= diskEnd {
+					continue
+				}
+				if extStart > covered || fe.Type != FileExtentReg || fe.DiskBytenr == 0 || fe.Compression != CompressNone {
+					fullyCoveredByRealReg = false
+					break
+				}
+				covered = extEnd
+				if covered >= diskEnd {
+					break
+				}
+			}
+			if covered < diskEnd {
+				fullyCoveredByRealReg = false
+			}
+		}
+		if !fullyCoveredByRealReg {
+			clear(out)
 		}
 
 		sectorSize := uint64(fs.sb.SectorSize)
@@ -2301,6 +2325,8 @@ func (fs *FS) readInodeDataRaw(subvolID, ino uint64, inode InodeItem, dst []byte
 				}
 			}
 		}
+	} else {
+		clear(out)
 	}
 
 	for _, ov := range overlays {
@@ -2360,18 +2386,7 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 
 func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []byte, csumSz int, sectorSize uint64, heal bool) error {
 	verifySlice := func(bufOff uint64, cand []byte) error {
-		for off := uint64(0); off < uint64(len(cand)); off += sectorSize {
-			secIdx := int((bufOff + off) / sectorSize)
-			exp := expectedCsums[secIdx*csumSz : (secIdx+1)*csumSz]
-			end := off + sectorSize
-			if end > uint64(len(cand)) {
-				end = uint64(len(cand))
-			}
-			if err := VerifyCsum(fs.sb.CsumType, cand[off:end], exp); err != nil {
-				return fmt.Errorf("data sector at +0x%x: %w", bufOff+off, err)
-			}
-		}
-		return nil
+		return verifySectorCsums(fs.sb.CsumType, cand, bufOff, expectedCsums, csumSz, sectorSize)
 	}
 
 	healedDevs := make(map[uint64]struct{})

@@ -147,6 +147,119 @@ type preparedSegResult struct {
 	uncompCsums   []byte // sector checksums for uncompressed full segment (or non-compressed chunks)
 }
 
+func releasePreparedBatch(prep map[preparedSegKey]*preparedSegResult) {
+	for _, res := range prep {
+		if res == nil {
+			continue
+		}
+		for i := range res.compChunks {
+			if res.compChunks[i].poolPtr != nil {
+				putCompressBuf(res.compChunks[i].poolPtr)
+				res.compChunks[i].poolPtr = nil
+				res.compChunks[i].diskData = nil
+			}
+		}
+	}
+}
+
+func prepareOneCompChunk(
+	c *preparedCompChunk,
+	winBuf []byte,
+	relOff int,
+	chunkLen int,
+	winStart uint64,
+	sectorSize uint64,
+	csumType uint16,
+	withCsum bool,
+	compressAlgo uint8,
+) error {
+	c.bufOff = relOff
+	c.fileOff = winStart + uint64(relOff)
+	c.uncompLen = chunkLen
+
+	if uint64(chunkLen) <= sectorSize {
+		return nil
+	}
+	src := winBuf[relOff : relOff+chunkLen]
+	if !IsLikelyCompressible(src) {
+		c.heuristicSkipped = true
+		return nil
+	}
+
+	diskBuf, poolPtr, ok, err := CompressExtentPooled(compressAlgo, src, int(sectorSize), withCsum)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		c.compressFailed = true
+		return nil
+	}
+	c.isCompressed = true
+	c.diskData = diskBuf
+	c.poolPtr = poolPtr
+	if withCsum {
+		csums, err := ComputeSectorCsums(csumType, diskBuf, sectorSize)
+		if err != nil {
+			putCompressBuf(poolPtr)
+			c.poolPtr = nil
+			c.diskData = nil
+			return err
+		}
+		c.csums = csums
+	}
+	return nil
+}
+
+func recordCompChunkMetrics(chunks []preparedCompChunk, withCsum bool, prepNs int64, m *Metrics) {
+	if m == nil {
+		return
+	}
+	var attempts, hits, misses, skips, inBytes, outBytes, compCsumBytes int64
+	for i := range chunks {
+		c := &chunks[i]
+		switch {
+		case c.heuristicSkipped:
+			skips++
+		case c.isCompressed:
+			attempts++
+			hits++
+			inBytes += int64(c.uncompLen)
+			outBytes += int64(len(c.diskData))
+			if withCsum {
+				compCsumBytes += int64(len(c.diskData))
+			}
+		case c.compressFailed:
+			attempts++
+			misses++
+			inBytes += int64(c.uncompLen)
+		}
+	}
+	if prepNs > 0 {
+		m.CompressNs.Add(prepNs)
+	}
+	if attempts > 0 {
+		m.CompressAttempts.Add(attempts)
+	}
+	if hits > 0 {
+		m.CompressHits.Add(hits)
+	}
+	if misses > 0 {
+		m.CompressMisses.Add(misses)
+	}
+	if skips > 0 {
+		m.CompressHeuristicSkips.Add(skips)
+	}
+	if inBytes > 0 {
+		m.CompressInBytes.Add(inBytes)
+	}
+	if outBytes > 0 {
+		m.CompressOutBytes.Add(outBytes)
+	}
+	if compCsumBytes > 0 {
+		m.CsumBytes.Add(compCsumBytes)
+	}
+}
+
 func prepareCompressedChunksParallel(
 	winBuf []byte,
 	winStart uint64,
@@ -164,54 +277,23 @@ func prepareCompressedChunksParallel(
 	prepareOne := func(i int) error {
 		relOff := i * step
 		chunkLen := min(step, winLenInt-relOff)
-		c := &chunks[i]
-		c.bufOff = relOff
-		c.fileOff = winStart + uint64(relOff)
-		c.uncompLen = chunkLen
-
-		if uint64(chunkLen) <= sectorSize {
-			return nil
-		}
-		src := winBuf[relOff : relOff+chunkLen]
-		if !IsLikelyCompressible(src) {
-			c.heuristicSkipped = true
-			return nil
-		}
-
-		compBytes, ok, err := CompressExtent(compressAlgo, src, int(sectorSize))
-		if err != nil {
-			return err
-		}
-		if !ok {
-			c.compressFailed = true
-			return nil
-		}
-		diskLen := int(alignUp(uint64(len(compBytes)), sectorSize))
-		diskBuf := compBytes
-		if len(diskBuf) != diskLen {
-			diskBuf = make([]byte, diskLen)
-			copy(diskBuf, compBytes)
-		}
-		c.isCompressed = true
-		c.diskData = diskBuf
-		if withCsum {
-			csums, err := ComputeSectorCsums(csumType, diskBuf, sectorSize)
-			if err != nil {
-				return err
-			}
-			c.csums = csums
-		}
-		return nil
+		return prepareOneCompChunk(&chunks[i], winBuf, relOff, chunkLen, winStart, sectorSize, csumType, withCsum, compressAlgo)
 	}
 
 	prepT0 := time.Now()
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
+	if workers > 16 {
+		workers = 16
 	}
 	if numChunks == 1 || workers <= 1 {
 		for i := 0; i < numChunks; i++ {
 			if err := prepareOne(i); err != nil {
+				for j := range chunks {
+					if chunks[j].poolPtr != nil {
+						putCompressBuf(chunks[j].poolPtr)
+						chunks[j].poolPtr = nil
+					}
+				}
 				return nil, err
 			}
 		}
@@ -241,62 +323,24 @@ func prepareCompressedChunksParallel(
 		}
 		wg.Wait()
 		if firstErr != nil {
+			for j := range chunks {
+				if chunks[j].poolPtr != nil {
+					putCompressBuf(chunks[j].poolPtr)
+					chunks[j].poolPtr = nil
+				}
+			}
 			return nil, firstErr
 		}
 	}
 	prepNs := time.Since(prepT0).Nanoseconds()
-
-	if m != nil {
-		var attempts, hits, misses, skips, inBytes, outBytes, compCsumBytes int64
-		for i := range chunks {
-			c := &chunks[i]
-			switch {
-			case c.heuristicSkipped:
-				skips++
-			case c.isCompressed:
-				attempts++
-				hits++
-				inBytes += int64(c.uncompLen)
-				outBytes += int64(len(c.diskData))
-				if withCsum {
-					compCsumBytes += int64(len(c.diskData))
-				}
-			case c.compressFailed:
-				attempts++
-				misses++
-				inBytes += int64(c.uncompLen)
-			}
-		}
-		if prepNs > 0 {
-			m.CompressNs.Add(prepNs)
-		}
-		if attempts > 0 {
-			m.CompressAttempts.Add(attempts)
-		}
-		if hits > 0 {
-			m.CompressHits.Add(hits)
-		}
-		if misses > 0 {
-			m.CompressMisses.Add(misses)
-		}
-		if skips > 0 {
-			m.CompressHeuristicSkips.Add(skips)
-		}
-		if inBytes > 0 {
-			m.CompressInBytes.Add(inBytes)
-		}
-		if outBytes > 0 {
-			m.CompressOutBytes.Add(outBytes)
-		}
-		if compCsumBytes > 0 {
-			m.CsumBytes.Add(compCsumBytes)
-		}
-	}
+	recordCompChunkMetrics(chunks, withCsum, prepNs, m)
 	return chunks, nil
 }
 
 // prepareDirtyBatchOutsideLock pre-computes parallel compression & sector checksums for all
 // sector-aligned regular dirty segments completely outside fs.mu so metadata threads never stall.
+// All compressible chunks across all segments in the batch share one flat worker pool dispatch
+// (up to min(GOMAXPROCS, 16)) to eliminate per-segment goroutine barriers and tail imbalance.
 func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[preparedSegKey]*preparedSegResult {
 	if len(batch) == 0 {
 		return nil
@@ -312,7 +356,27 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 		return nil
 	}
 
-	var prep map[preparedSegKey]*preparedSegResult
+	type compSegWork struct {
+		key      preparedSegKey
+		seg      dirtySeg
+		algo     uint8
+		withCsum bool
+		res      *preparedSegResult
+	}
+	type compChunkTask struct {
+		segWorkIdx int
+		chunkIdx   int
+		relOff     int
+		chunkLen   int
+	}
+
+	var (
+		prep      map[preparedSegKey]*preparedSegResult
+		compWorks []compSegWork
+		compTasks []compChunkTask
+	)
+	step := int(MaxCompressedExtentSize)
+
 	for k, df := range batch {
 		if df.size <= maxInline || len(df.segs) == 0 || !df.hasBase {
 			continue
@@ -348,38 +412,122 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 					fs.metrics.CsumBytes.Add(int64(len(seg.data)))
 				}
 				res.uncompCsums = csums
-			} else {
-				chunks, err := prepareCompressedChunksParallel(seg.data, seg.off, sectorSize, csumType, withCsum, algo, fs.metrics)
-				if err != nil {
-					continue
+				if prep == nil {
+					prep = make(map[preparedSegKey]*preparedSegResult, len(batch))
 				}
-				res.compChunks = chunks
-				// If any chunks fell back to uncompressed and csums are needed, precompute them off-lock too!
-				if withCsum {
+				prep[preparedSegKey{key: k, segIdx: si}] = res
+			} else {
+				winLenInt := len(seg.data)
+				numChunks := (winLenInt + step - 1) / step
+				res.compChunks = make([]preparedCompChunk, numChunks)
+				workIdx := len(compWorks)
+				compWorks = append(compWorks, compSegWork{
+					key:      preparedSegKey{key: k, segIdx: si},
+					seg:      seg,
+					algo:     algo,
+					withCsum: withCsum,
+					res:      res,
+				})
+				for ci := 0; ci < numChunks; ci++ {
+					relOff := ci * step
+					compTasks = append(compTasks, compChunkTask{
+						segWorkIdx: workIdx,
+						chunkIdx:   ci,
+						relOff:     relOff,
+						chunkLen:   min(step, winLenInt-relOff),
+					})
+				}
+			}
+		}
+	}
+
+	if len(compTasks) > 0 {
+		prepT0 := time.Now()
+		workers := runtime.GOMAXPROCS(0)
+		if workers > 16 {
+			workers = 16
+		}
+		var firstErr error
+		if len(compTasks) == 1 || workers <= 1 {
+			for i := range compTasks {
+				tk := &compTasks[i]
+				w := &compWorks[tk.segWorkIdx]
+				if err := prepareOneCompChunk(&w.res.compChunks[tk.chunkIdx], w.seg.data, tk.relOff, tk.chunkLen, w.seg.off, sectorSize, csumType, w.withCsum, w.algo); err != nil {
+					firstErr = err
+					break
+				}
+			}
+		} else {
+			if workers > len(compTasks) {
+				workers = len(compTasks)
+			}
+			var wg sync.WaitGroup
+			var cursor atomic.Int64
+			var errOnce sync.Once
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					for {
+						idx := int(cursor.Add(1) - 1)
+						if idx >= len(compTasks) {
+							return
+						}
+						tk := &compTasks[idx]
+						sw := &compWorks[tk.segWorkIdx]
+						if err := prepareOneCompChunk(&sw.res.compChunks[tk.chunkIdx], sw.seg.data, tk.relOff, tk.chunkLen, sw.seg.off, sectorSize, csumType, sw.withCsum, sw.algo); err != nil {
+							errOnce.Do(func() { firstErr = err })
+							return
+						}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+		prepNs := time.Since(prepT0).Nanoseconds()
+
+		if firstErr != nil {
+			for i := range compWorks {
+				for j := range compWorks[i].res.compChunks {
+					if compWorks[i].res.compChunks[j].poolPtr != nil {
+						putCompressBuf(compWorks[i].res.compChunks[j].poolPtr)
+						compWorks[i].res.compChunks[j].poolPtr = nil
+					}
+				}
+			}
+		} else {
+			if prep == nil {
+				prep = make(map[preparedSegKey]*preparedSegResult, len(compWorks))
+			}
+			for i := range compWorks {
+				sw := &compWorks[i]
+				ns := int64(0)
+				if i == 0 {
+					ns = prepNs
+				}
+				recordCompChunkMetrics(sw.res.compChunks, sw.withCsum, ns, fs.metrics)
+				if sw.withCsum {
 					anyUncomp := false
-					for i := range chunks {
-						if !chunks[i].isCompressed {
+					for j := range sw.res.compChunks {
+						if !sw.res.compChunks[j].isCompressed {
 							anyUncomp = true
 							break
 						}
 					}
 					if anyUncomp {
 						csT0 := time.Now()
-						csums, err := ComputeSectorCsumsParallel(csumType, seg.data, sectorSize)
+						csums, err := ComputeSectorCsumsParallel(csumType, sw.seg.data, sectorSize)
 						if err == nil {
 							if fs.metrics != nil {
 								fs.metrics.CsumNs.Add(time.Since(csT0).Nanoseconds())
-								fs.metrics.CsumBytes.Add(int64(len(seg.data)))
+								fs.metrics.CsumBytes.Add(int64(len(sw.seg.data)))
 							}
-							res.uncompCsums = csums
+							sw.res.uncompCsums = csums
 						}
 					}
 				}
+				prep[sw.key] = sw.res
 			}
-			if prep == nil {
-				prep = make(map[preparedSegKey]*preparedSegResult, len(batch))
-			}
-			prep[preparedSegKey{key: k, segIdx: si}] = res
 		}
 	}
 	return prep
@@ -3055,6 +3203,7 @@ type preparedCompChunk struct {
 	heuristicSkipped bool
 	compressFailed   bool
 	diskData         []byte
+	poolPtr          *[]byte // non-nil iff diskData is backed by compressBufPool; ownership transfers to tx.pooledCompBufs
 	csums            []byte
 	fileOff          uint64
 	bufOff           int
@@ -3191,7 +3340,19 @@ func (t *tx) emitRegularExtentsTxWithPrep(
 		c := &chunks[idx]
 		addr, err := t.registerPreparedDataExtent(c.diskData, compressAlgo, c.csums, subvolID, ino, c.fileOff)
 		if err != nil {
+			// Return any unconsumed pooled buffers in chunks[idx:] (those already transferred live in t.pooledCompBufs).
+			for rem := idx; rem < numChunks; rem++ {
+				if chunks[rem].poolPtr != nil {
+					putCompressBuf(chunks[rem].poolPtr)
+					chunks[rem].poolPtr = nil
+					chunks[rem].diskData = nil
+				}
+			}
 			return err
+		}
+		if c.poolPtr != nil {
+			t.pooledCompBufs = append(t.pooledCompBufs, c.poolPtr)
+			c.poolPtr = nil
 		}
 		fe := FileExtent{
 			FileOffset:   c.fileOff,

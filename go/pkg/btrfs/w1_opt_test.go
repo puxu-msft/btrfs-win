@@ -518,6 +518,137 @@ func BenchmarkW1Sequential256MiBWriteback(b *testing.B) {
 	b.ReportMetric(float64(cdev.syncCalls.Load())/float64(b.N), "syncs/op")
 }
 
+// BenchmarkW1DirectRead256MiB simulates W1 256 MiB sequential direct read in 4 MiB chunks
+// with BLAKE2b sector checksum verification enabled.
+func BenchmarkW1DirectRead256MiB(b *testing.B) {
+	const totalBytes = 256 * 1024 * 1024
+	const writeChunk = 1 * 1024 * 1024
+	const readChunk = 4 * 1024 * 1024
+
+	incomp := make([]byte, writeChunk)
+	if _, err := rand.Read(incomp); err != nil {
+		b.Fatal(err)
+	}
+
+	rawBuf := make([]byte, 512*1024*1024)
+	mem := blockdev.NewMemoryDevice(rawBuf, 4096, false)
+	mk := DefaultMkfsOptions()
+	mk.CsumType = CsumTypeBlake2
+	if _, err := Format([]blockdev.Device{mem}, mk); err != nil {
+		b.Fatal(err)
+	}
+
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		Compression:     CompressZstd,
+		FlushIntervalMs: -1,
+	})
+	fs, err := OpenWithFSOptions(mem, opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer fs.Close()
+
+	fi, err := fs.CreateFileReturnInfo("/w1_read_256m.bin", 0o644)
+	if err != nil {
+		b.Fatal(err)
+	}
+	for off := int64(0); off < totalBytes; off += writeChunk {
+		if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "w1_read_256m.bin", incomp, off); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if err := fs.Sync(); err != nil {
+		b.Fatal(err)
+	}
+
+	readBuf := make([]byte, readChunk)
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		for off := int64(0); off < totalBytes; off += readChunk {
+			n, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, readBuf, off)
+			if err != nil || n != readChunk {
+				b.Fatalf("ReadAtByIno off=%d: n=%d err=%v", off, n, err)
+			}
+		}
+	}
+}
+
+// BenchmarkW2CompressZstd256MiBWriteback simulates W2 (256 MiB compressible log text sequential
+// 64 KiB writes under ProfileSsd: 32 MiB dirty threshold, zstd + blake2b + on-flush).
+func BenchmarkW2CompressZstd256MiBWriteback(b *testing.B) {
+	const totalBytes = 256 * 1024 * 1024
+	const chunkSize = 64 * 1024
+
+	// Construct realistic semi-structured compressible log lines (~4-5x zstd ratio).
+	line := []byte("2026-12-10T16:00:00.123456Z INFO  worker=07 req_id=9f8a7b6c-1234-5678-90ab-cdef01234567 path=/api/v1/storage/volumes/btrfs-win status=200 latency_us=412 bytes_tx=65536\n")
+	chunk := make([]byte, chunkSize)
+	for pos := 0; pos < chunkSize; {
+		n := copy(chunk[pos:], line)
+		// Slightly vary digits per line so zstd performs real dictionary matching rather than trivial RLE.
+		if pos+45 < chunkSize {
+			chunk[pos+40] = byte('0' + ((pos / 128) % 10))
+			chunk[pos+41] = byte('0' + ((pos / 1280) % 10))
+		}
+		pos += n
+	}
+
+	rawBuf := make([]byte, 512*1024*1024)
+	mem := blockdev.NewMemoryDevice(rawBuf, 4096, false)
+	cdev := &benchSyncCounterDev{Device: mem}
+	mk := DefaultMkfsOptions()
+	mk.CsumType = CsumTypeBlake2
+	if _, err := Format([]blockdev.Device{cdev}, mk); err != nil {
+		b.Fatal(err)
+	}
+
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		Compression:     CompressZstd,
+		FlushIntervalMs: -1,
+	})
+	fs, err := OpenWithFSOptions(cdev, opts)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer fs.Close()
+
+	fi, err := fs.CreateFileReturnInfo("/w2_comp_256m.log", 0o644)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		b.Fatal(err)
+	}
+
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+	cdev.syncCalls.Store(0)
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		if err := fs.TruncateByIno(fi.SubvolID, fi.Ino, 0); err != nil {
+			b.Fatal(err)
+		}
+		for off := int64(0); off < totalBytes; off += chunkSize {
+			if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "w2_comp_256m.log", chunk, off); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := fs.Sync(); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.StopTimer()
+	b.ReportMetric(float64(cdev.syncCalls.Load())/float64(b.N), "syncs/op")
+}
+
 // TestDeferredTrimNeverErasesReusedSameGenExtent verifies that discardLogicalIntervalsLocked
 // intersects deferred/online discard candidates with live allocator state so a range allocated
 // and freed within the same transaction (pin == false) and then reused in the next transaction
@@ -1406,6 +1537,224 @@ func TestSetTimesPreservedAcrossSwappedFlushingBatchAndSyncMode(t *testing.T) {
 		t.Fatalf("SyncMode SetTimes mismatch: got mtime=%d want %d", st2.MTime.Unix(), wantMTime2.Unix())
 	}
 }
+
+// TestParallelReadVerifyDetectsCorruptionAndSelfHealsRAID1 verifies that parallel BLAKE2b and
+// SHA256 sector verification (>= 64 sectors) in readSegmentsVerified:
+//   1. Accurately detects a single corrupted sector on mirror 0 and self-heals from mirror 1;
+//   2. Falls back cleanly to sector-by-sector multi-replica recovery & healing when mirror 0 and
+//      mirror 1 have different corrupted sectors (split corruption across the same 512 KiB segment);
+//   3. Returns an error (never silent corrupt data) when BOTH mirrors corrupt the same sector.
+func TestParallelReadVerifyDetectsCorruptionAndSelfHealsRAID1(t *testing.T) {
+	for _, csumType := range []uint16{CsumTypeBlake2, CsumTypeSHA256} {
+		t.Run(CsumTypeName(csumType), func(t *testing.T) {
+			d0 := newCrashSimDevice(64 * 1024 * 1024)
+			d1 := newCrashSimDevice(64 * 1024 * 1024)
+			mk := DefaultMkfsOptions()
+			mk.CsumType = csumType
+			mk.DataProfile = BlockGroupRAID1
+			mk.HasDataProfile = true
+			mk.MetadataProfile = BlockGroupRAID1
+			mk.HasMetadataProfile = true
+			if _, err := Format([]blockdev.Device{d0, d1}, mk); err != nil {
+				t.Fatalf("Format RAID1 (%s) failed: %v", CsumTypeName(csumType), err)
+			}
+
+			opts := ResolveFSOptions(ResolveOptionsInput{
+				PostSbSync:      PostSbSyncAlways,
+				Compression:     CompressNone,
+				FlushIntervalMs: -1,
+			})
+			fs, err := OpenMultiWithFSOptions([]blockdev.Device{d0, d1}, opts)
+			if err != nil {
+				t.Fatalf("OpenMulti RAID1 failed: %v", err)
+			}
+			defer fs.Close()
+
+			// 512 KiB = 128 sectors (>= 64 sectors triggers parallel verification path).
+			const fileLen = 512 * 1024
+			const sectorSz = 4096
+			want := make([]byte, fileLen)
+			if _, err := rand.Read(want); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := fs.CreateFileReturnInfo("/raid1_par.bin", 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "raid1_par.bin", want, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := fs.Sync(); err != nil {
+				t.Fatal(err)
+			}
+
+			exts, err := fs.FileExtents("/raid1_par.bin")
+			if err != nil || len(exts) != 1 || exts[0].DiskNumBytes != fileLen {
+				t.Fatalf("expected 1 contiguous 512 KiB extent, got %+v (err=%v)", exts, err)
+			}
+			segs, err := fs.chunks.MapSegments(exts[0].DiskBytenr, fileLen)
+			if err != nil || len(segs) != 1 || len(segs[0].Targets) != 2 {
+				t.Fatalf("expected 1 RAID1 mapped segment with 2 targets, got %+v (err=%v)", segs, err)
+			}
+			devByID := map[uint64]*crashSimDevice{1: d0, 2: d1}
+			t0, t1 := segs[0].Targets[0], segs[0].Targets[1]
+			dev0, dev1 := devByID[t0.DevID], devByID[t1.DevID]
+
+			// Case 1: Corrupt sector 91 on mirror 0 only -> parallel verify detects mismatch,
+			// switches to mirror 1, and self-heals mirror 0 on disk!
+			dev0.CorruptBytePersistently(t0.Offset+91*sectorSz+13, 0xFF)
+			got := make([]byte, fileLen)
+			if n, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, got, 0); err != nil || n != fileLen {
+				t.Fatalf("Case 1 ReadAtByIno failed: n=%d err=%v", n, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatal("Case 1 read data mismatch after mirror-1 failover")
+			}
+			// Verify mirror 0 was self-healed on disk!
+			secProbe := make([]byte, sectorSz)
+			if _, err := dev0.ReadAt(secProbe, t0.Offset+91*sectorSz); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(secProbe, want[91*sectorSz:92*sectorSz]) {
+				t.Fatal("Case 1 expected mirror 0 sector 91 to be self-healed on disk")
+			}
+
+			// Case 2: Split corruption (mirror 0 sector 17 bad AND mirror 1 sector 103 bad) ->
+			// BOTH mirrors fail parallel segment verify -> falls back to sector-by-sector recovery & self-heals both!
+			dev0.CorruptBytePersistently(t0.Offset+17*sectorSz+5, 0xA5)
+			dev1.CorruptBytePersistently(t1.Offset+103*sectorSz+7, 0x5A)
+			clear(got)
+			if n, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, got, 0); err != nil || n != fileLen {
+				t.Fatalf("Case 2 split-corruption ReadAtByIno failed: n=%d err=%v", n, err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Fatal("Case 2 split-corruption read data mismatch")
+			}
+			rep, err := fs.Check(CheckOptions{CheckData: true})
+			if err != nil || rep.Errors != 0 {
+				t.Fatalf("Case 2 Check -data failed after split-corruption self-heal: err=%v errs=%d issues=%+v", err, rep.Errors, rep.Issues)
+			}
+
+			// Case 3: Both mirrors corrupt the SAME sector 75 -> MUST return error (never silent corrupt bytes)!
+			dev0.CorruptBytePersistently(t0.Offset+75*sectorSz+11, 0xFF)
+			dev1.CorruptBytePersistently(t1.Offset+75*sectorSz+11, 0xFF)
+			if _, err := fs.ReadAtByIno(fi.SubvolID, fi.Ino, got, 0); err == nil {
+				t.Fatal("Case 3 expected checksum error when BOTH mirrors corrupt sector 75, got nil")
+			}
+		})
+	}
+}
+
+// TestPooledZstdCompressionConcurrentAndRollbackIntegrity verifies that compressBufPool and
+// flat multi-segment zstd batch preparation stay race-free and bit-exact across concurrent
+// writes/reads, mixed compressible+incompressible segments, and pre-publish sync failure rollback.
+func TestPooledZstdCompressionConcurrentAndRollbackIntegrity(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		Profile:         ProfileSsd,
+		PostSbSync:      PostSbSyncOnFlush,
+		Compression:     CompressZstd,
+		DirtyMB:         4,
+		BackpressureMB:  16,
+		FlushIntervalMs: 10,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 128*1024*1024, opts)
+
+	// Write 12 MiB (>1 8 MiB dirtySeg -> exercises flat multi-segment batch compression + compressBufPool reuse)
+	// with mixed compressible log text and incompressible random blocks.
+	fi, err := fs.CreateFileReturnInfo("/zstd_pool.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 12 * 1024 * 1024
+	const blk = 256 * 1024
+	want := make([]byte, total)
+	incomp := make([]byte, blk)
+	if _, err := rand.Read(incomp); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < total/blk; i++ {
+		if i%4 == 0 {
+			copy(want[i*blk:(i+1)*blk], incomp)
+		} else {
+			pat := bytes.Repeat([]byte(fmt.Sprintf("pooled-zstd-block-%02d-abcdef0123456789\n", i)), blk/32)
+			copy(want[i*blk:(i+1)*blk], pat[:blk])
+		}
+	}
+
+	var stopRead atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 256*1024)
+		for !stopRead.Load() {
+			_, _ = fs.ReadAtByIno(fi.SubvolID, fi.Ino, buf, 0)
+		}
+	}()
+
+	for off := 0; off < total; off += 64 * 1024 {
+		if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "zstd_pool.bin", want[off:off+64*1024], int64(off)); err != nil {
+			stopRead.Store(true)
+			wg.Wait()
+			t.Fatalf("write off=%d: %v", off, err)
+		}
+	}
+	if err := fs.Sync(); err != nil {
+		stopRead.Store(true)
+		wg.Wait()
+		t.Fatal(err)
+	}
+	stopRead.Store(true)
+	wg.Wait()
+
+	got, err := fs.ReadFile("/zstd_pool.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("pooled zstd compressed file data mismatch")
+	}
+
+	// Verify power-loss image passes full Check -data with 0 errors (and verify zstd actually hit).
+	if fs.Metrics().CompressHits.Load() == 0 {
+		t.Fatal("expected zstd CompressHits > 0")
+	}
+	fsRec := verifyCrashImage(t, cdev.SimulatePowerLoss(), "zstd-pool-power-loss")
+	defer fsRec.Close()
+	gotRec, err := fsRec.ReadFile("/zstd_pool.bin")
+	if err != nil || !bytes.Equal(gotRec, want) {
+		t.Fatalf("reopened zstd file mismatch: err=%v", err)
+	}
+
+	// Verify tiered pool sizing (small 4 KiB output uses 4 KiB tier, not 128 KiB) and
+	// zstd frame checksum flag: withCsum=true clears Content_Checksum_Flag (bit 2 of FHD byte 4),
+	// while withCsum=false (NODATASUM) sets Content_Checksum_Flag so integrity remains covered.
+	smallPlain := bytes.Repeat([]byte("A"), 8192)
+	dWithCsum, p1, ok1, err1 := CompressExtentPooled(CompressZstd, smallPlain, 4096, true)
+	if err1 != nil || !ok1 || p1 == nil {
+		t.Fatalf("CompressExtentPooled(withCsum=true) failed: ok=%v err=%v", ok1, err1)
+	}
+	if cap(*p1) != 4096 {
+		putCompressBuf(p1)
+		t.Fatalf("expected 4 KiB compressed output to use 4 KiB pool tier, got cap=%d", cap(*p1))
+	}
+	if len(dWithCsum) < 5 || (dWithCsum[4]&0x04) != 0 {
+		putCompressBuf(p1)
+		t.Fatalf("expected Content_Checksum_Flag=0 when withCsum=true, FHD=0x%02x", dWithCsum[4])
+	}
+	putCompressBuf(p1)
+
+	dNoCsum, p2, ok2, err2 := CompressExtentPooled(CompressZstd, smallPlain, 4096, false)
+	if err2 != nil || !ok2 || p2 == nil {
+		t.Fatalf("CompressExtentPooled(withCsum=false) failed: ok=%v err=%v", ok2, err2)
+	}
+	if len(dNoCsum) < 5 || (dNoCsum[4]&0x04) == 0 {
+		putCompressBuf(p2)
+		t.Fatalf("expected Content_Checksum_Flag=1 when withCsum=false (NODATASUM), FHD=0x%02x", dNoCsum[4])
+	}
+	putCompressBuf(p2)
+}
+
 
 
 
