@@ -158,8 +158,11 @@ function Remove-TempDefenderExclusionsAndVerify {
         return $false
     }
     $AddedPaths.Clear()
+    foreach ($remaining in $stillPresent) {
+        [void]$AddedPaths.Add($remaining)
+    }
     if ($stillPresent.Count -gt 0) {
-        Write-Warning ("Temporary Defender exclusion(s) STILL PRESENT after removal: {0}" -f ($stillPresent -join ", "))
+        Write-Warning ("Temporary Defender exclusion(s) STILL PRESENT after removal (retained for retry): {0}" -f ($stillPresent -join ", "))
         return $false
     }
     Write-Host ("  [Defender opt-in] Removed and verified {0} temporary exclusion(s) absent." -f $toRemove.Count) -ForegroundColor Yellow

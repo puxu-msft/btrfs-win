@@ -21,20 +21,20 @@
 | 空闲工作集 WS / 私有内存 Private (MiB) | 18.2 / 54.2 | 15.4 / **7.2** | **11.4** / 42.4 |
 | 压测峰值 WS / 压测后 WS (MiB) | 440.1 / 440.1 | 441.7 / 406.6 | **303.1** / **235.7** |
 
-*\* 第 1 节与第 2 节全部数字严格源自同一份 `v0.3.5` 单轮基准 JSON（`metrics_stale=false`，Windows Defender 实时防护默认开启、零排除）。W3 中 C# 的 4 个慢轮（`>= 40 ms`）全部集中在同一并发轮次（`round=10`，`187.9–196.7 ms`），其余 396 轮分步骤 P99 为 `Create+Write=8.14 ms`、`Stat=0.03 ms`、`Move=6.16 ms`、`Delete=3.78 ms`（详见第 2.7 节）。*
+*\* 表 1 汇总 `v0.3.5` 统一基准单次运行结果（`runId=20261210-235757-9fba2f`，`metrics_stale=false`，Windows Defender 实时防护开启、`defender_bench_excluded=false`）。W3 中 C# 的 4 个慢样本（`>= 40 ms`）各自出现在线程本地 `round=10`（`187.9–196.7 ms`），而针对全部 400 轮分别统计的分步骤 P99 为 `Create+Write=8.14 ms`、`Stat=0.03 ms`、`Move=6.16 ms`、`Delete=3.78 ms`（详见第 2.7 节）。*
 
 **选型要点：**
 
 - **Go（`btrfs-win-go.exe`）**领跑 W1/W2 双项 `NO_BUFFERING` 直读（`895.8 / 914.8 MiB/s`）、最快 `zstd` 压缩 CPU 耗时（`16.3 ms`）、4 线程混合写（`520.2 MiB/s`）与稳健并发元数据尾延迟（P99 `28.81 ms`，仅 1 轮 `>= 40 ms`）、最快自动回滚（`124.9 ms`），并具备零 CGO 纯静态构建与内置 REST API 控制面（`ui`）。
 - **C# NativeAOT（`btrfs-win-csharp.exe`）**领跑 `zstd` 可压缩同步写（`1,081.3 MiB/s`）、2,000 小文件创建（`595.5 f/s`）、1,000 次大小写不敏感 `Stat`（`93.2 ms`）、最短同引擎活句柄热升级停顿（`13.12 ms`）、最低空闲/热切后私有内存（`7.2 / 10.9 MiB`）与最快离线 `check -data`（`393.4–489.8 ms`），同时内置 REST API 控制面（`ui`）。
-- **Zig（`btrfs-win-zig.exe`）**单文件体积最小（`amd64` `4.20 MiB` / `arm64` `3.45 MiB`），空闲/峰值/压测后工作集最低（`11.4 / 303.1 / 235.7 MiB`），领跑不可压缩同步写（`503.0 MiB/s`），W3 全程 **0 慢轮**（P99 `19.57 ms` / Max `31.71 ms`），同引擎热切停顿大幅压低至 `15.42 ms`，跨引擎接管停顿最短（`go -> zig` 仅 `10.23 ms`）。
-- **系统边界**：在 Defender 默认开启的同盘 NVMe 宿主机上（裸 NTFS 基线：同步写 `987.3 MiB/s`、直读 `1,827.6 MiB/s`），三套引擎在全扇区 BLAKE2b + COW + 动态 VHDX 双屏障下的不可压缩同步写达裸 NTFS 的 `44–51%`（`432.2–503.0 MiB/s`），开启 `zstd` 后与裸 NTFS 持平或反超（`984.4–1,081.3 MiB/s`）。W4 小文件中全部 13 项已计时 WinFsp 回调合计仅占 `12.0–23.6%`（未归因残差占 `76.4–88.0%`）；对于高频极小文件本地构建缓存，**ReFS DevDrive** 仍是原生内核态最快方案（第 3 节）。
+- **Zig（`btrfs-win-zig.exe`）**单文件体积最小（`amd64` `4.20 MiB` / `arm64` `3.45 MiB`），空闲/峰值/压测后工作集最低（`11.4 / 303.1 / 235.7 MiB`），领跑不可压缩同步写（`503.0 MiB/s`），W3 全程 **0 慢轮**（P99 `19.57 ms` / Max `31.71 ms`），同引擎热切停顿为 `15.42 ms`，跨引擎接管停顿最短（`go -> zig` 仅 `10.23 ms`）。
+- **系统边界**：在同一 NVMe 宿主机上（独立裸 NTFS 探针：同步写 `987.3 MiB/s`、直读 `1,827.6 MiB/s`），三套引擎在全扇区 BLAKE2b + COW + 动态 VHDX 屏障下的不可压缩同步写达裸 NTFS 的 `44–51%`（`432.2–503.0 MiB/s`），开启 `zstd` 后与裸 NTFS 持平或反超（`984.4–1,081.3 MiB/s`）。W4 小文件中两段应用墙钟（`2,000 文件 + 1,000 Stat`）减去选定 13 项已计时 WinFsp 回调累计和的算术残差占 `76.4–88.0%`（第 2.7 节）；对于高频极小文件本地构建缓存，**ReFS DevDrive** 仍是原生内核态最快方案（第 3 节）。
 
 ---
 
 ## 2. 三语言引擎综合基准（`v0.3.5` 官方成品，物理机 NVMe）
 
-### 2.1 测试环境与方法学
+### 2.1 测试环境、数据来源与方法学
 
 | 项目 | 物理宿主机规格 |
 | --- | --- |
@@ -43,17 +43,24 @@
 | 操作系统 | Microsoft Windows Server 2025 Standard（`10.0.26100` / Build 26100） |
 | 宿主存储（`C:`） | KIOXIA KXG60ZNV1T02 1 TB NVMe SSD（GPT） |
 | WinFsp 版本 | WinFsp 2.2（`2.2.26323.ada6de1`） |
-| 被测成品 | GitHub Release `v0.3.5` 官方 Windows `amd64` 成品（Go 1.27.4、C# .NET 11.0.100 NativeAOT、Zig 0.17.1 `ReleaseFast`；默认 `oss` 编解码/哈希后端） |
+| 被测成品（`v0.3.5` `windows-amd64`） | Go 1.27.4（`f4e3516060bcb81b77ed1883cc427ce51e8c22d9fa47fb52f0f829cc68c20240`）、C# .NET 11.0.100 NativeAOT（`7b092f0e40e0b3a572dcba03aac6a8eb3558a55cab92cd34811d9a39503fe732`）、Zig 0.17.1 `ReleaseFast`（`2cb78052b02e20aa64134817882811bb6bedd6b618adfbc472a3e35b66c82b34`）；默认 `oss` 编解码/哈希后端 |
 | 卷与挂载配置 | 每引擎独立创建全新 2 GiB 动态 VHDX 挂载至 `S:`；`-csum blake2`、`-profile ssd`、`-compress zstd`、方案 D 自定义 OVERLAPPED 分发器开启、默认启用 NTFS ADS 流 |
-| Defender 状态 | Windows Defender 实时防护保持默认开启（`defender_realtime_protection=true`、`defender_bench_excluded=false`）。`Run-UnifiedBenchmark.ps1` 亦提供显式 opt-in 开关 `-ExcludeBenchmarkDriveFromDefender`（需管理员权限），移除临时排除后会重读 `(Get-MpPreference).ExclusionPath` 验证并输出 `defender_exclusions_restored_verified`。 |
+| Defender 状态 | Windows Defender 实时防护开启（`defender_realtime_protection=true`）；`defender_bench_excluded=false` 仅表示本次运行未额外新增临时排除（未假定宿主机不存在既有预存排除）。`Run-UnifiedBenchmark.ps1` 亦提供显式 opt-in 开关 `-ExcludeBenchmarkDriveFromDefender`（需管理员权限），移除后会重读 `(Get-MpPreference).ExclusionPath` 验证并输出 `defender_exclusions_restored_verified`。 |
+
+**第 2 节 4 项独立数据来源（各表口径分列，绝不跨源混拼）：**
+
+1. **`v0.3.5` 统一基准 JSON（`runId=20261210-235757-9fba2f`）**：覆盖 §1、§2.2、§2.3、§2.4、§2.5（`-post-sb-sync` A/B）、§2.6（同引擎热升级与 3×3 `check -data`）以及 §2.7（W1/W2/W3/W4 同轮子阶段拆账）。
+2. **`v0.3.5` 跨引擎契约 JSON（`Run-ContractSuite.ps1 -Scenarios winfsp-cross-engine-upgrade`）**：覆盖 §2.6 三引擎闭环热升级（`csharp -> go -> zig -> csharp`）与卸载后 `check -data`。
+3. **同机 `C:` NVMe 宿主机裸 NTFS 探针（`2026-12-10T15:59:10Z`）**：覆盖 §2.7 裸 NTFS 256 MiB 缓存写、同步写与 `NO_BUFFERING` 直读基线。
+4. **独立新块分配微基准**：覆盖 §2.5 `-vhdx-log` 新块 BAT 分配相对延迟表（按各语言模块独立测量）。
 
 **负载定义（`tests/benchmarks/Run-UnifiedBenchmark.ps1`）：**
 
-- **计时隔离与快照新鲜度守卫**：所有顺序吞吐均采用二进制 `MiB/s`（`2^20 B/s`）。期望 SHA-256 在写计时前预计算，直读计时器仅包裹 Win32 `ReadFile`（`FILE_FLAG_NO_BUFFERING`）系统调用，同时仍逐块做全量 SHA-256 核验。每段 `metrics.json` 差值强制校验 `LastWriteTimeUtc > phase_end` 且写回队列已排空（三引擎全部阶段验证 `metrics_stale=false`）。
+- **计时隔离与快照新鲜度检测**：所有顺序吞吐均采用二进制 `MiB/s`（`2^20 B/s`）。期望 SHA-256 在写计时前预计算，直读计时器仅包裹 Win32 `ReadFile`（`FILE_FLAG_NO_BUFFERING`）系统调用，同时仍逐块做全量 SHA-256 核验。每段 `metrics.json` 差值检测 `LastWriteTimeUtc > phase_end` 与写回队列排空状态，超时则标记 `metrics_stale=true`；本报告仅采纳全部引擎与阶段均满足 `metrics_stale=false` 的样本。
 - **W1（256 MiB 不可压缩数据）**：64 × 4 MiB 高熵随机块顺序 `WriteFile`（缓存写）+ `FlushFileBuffers`（同步写），随后执行 `FILE_FLAG_NO_BUFFERING` 直读并核验 SHA-256。主流程运行于 `-post-sb-sync on-flush`，并在全新 2 GiB VHDX 上另跑一轮 `-post-sb-sync always` 做 A/B 对照。
 - **W2（256 MiB 可压缩数据）**：64 × 4 MiB 结构化 JSON 日志在 `-compress zstd` 下执行缓存写 + `FlushFileBuffers` 同步写 + `NO_BUFFERING` 直读 + SHA-256 核验。
 - **W3（8 线程混合竞争）**：4 个写线程并发写入 4 × 32 MiB（共 `128 MiB`），同时 4 个元数据线程各执行 100 轮（共 `400` 轮），记录每轮 4 个步骤（`Create+Write`、`Stat`、`Move`、`Delete`）的分项延迟与慢轮（`>= 40 ms`）明细。
-- **W4（小文件与大小写不敏感 `Stat`）**：同目录创建并写入 2,000 个 2 KiB 小文件，随后执行 1,000 次大小写不敏感 `Stat` 压测 `WinFspDirCaseCache`，汇总全部 13 项已计时 WinFsp 回调耗时并如实记录未归因残差（`wall - sum(13 callbacks)`，不做截断掩盖）。
+- **W4（小文件与大小写不敏感 `Stat`）**：同目录创建并写入 2,000 个 2 KiB 小文件，随后执行 1,000 次大小写不敏感 `Stat` 压测 `WinFspDirCaseCache`，汇总选定 13 项已计时 WinFsp 回调耗时（三套引擎实际导出 15 项回调计时，另含 `rename` 与 `can_delete_or_set_delete`）并如实记录原始算术残差（`wall - sum(选定 13 项回调)`，不做截断掩盖）。
 - **活句柄热升级与 3×3 交叉体检**：W4 后测试脚本持续持有 **1** 个应用层验证文件句柄（引擎向备进程交接 **2,007** 条追踪句柄记录），先验证 `-simulate-fail` 自动回滚，再执行不卸载盘符的方案 D 热升级（动态覆盖 `-profile hdd -post-sb-sync always`）并在跨 PID 切换前后经同一句柄连续写入校验，卸载后执行 3×3 跨引擎离线 `check -data`。此外通过 `Run-ContractSuite.ps1 -Scenarios winfsp-cross-engine-upgrade` 实测三引擎闭环热切（`csharp -> go -> zig -> csharp`，持续持有 **3** 个应用层活句柄：同文件双开 + 1 个辅助句柄）。
 
 ### 2.2 二进制体积、冷启停与内存占用
@@ -72,7 +79,7 @@
 
 ### 2.3 顺序写读与透明压缩（W1 & W2）
 
-第 2.3–2.7 节全部数据均来自同一轮 `v0.3.5` 实测（`-csum blake2 -profile ssd -compress zstd`，主流程 `-post-sb-sync on-flush`；`-post-sb-sync always` 对照见第 2.5 节）。
+以下主表 W1–W4 与子阶段数据来自统一基准单次运行 `20261210-235757-9fba2f`（`-csum blake2 -profile ssd -compress zstd`，主流程 `-post-sb-sync on-flush`；各独立来源分工见第 2.1 节，`-post-sb-sync always` 对照见第 2.5 节）。
 
 #### W1：256 MiB 不可压缩数据
 
@@ -88,7 +95,7 @@
 | 逻辑数据区写调用次数（`w1_data_write_calls`）* | 33 | 260 | 33 |
 | 提交次数 / 全量 SHA-256 读回校验 | 5 / ✅ 通过 | 5 / ✅ 通过 | 5 / ✅ 通过 |
 
-*\* `w1_data_write_calls` 反映引擎内部逻辑写段粒度（C# 为 1 MiB 分段，Go/Zig 为 8 MiB 合并段），不等同于物理 NVMe I/O 次数；Zig 额外的 `vhdx.sync_calls`（`10` vs `6`）源于空显式 flush 同步与 VHDX BAT 屏障。*
+*\* `w1_data_write_calls` 反映引擎内部逻辑写段粒度（C# 为 1 MiB 分段，Go/Zig 为 8 MiB 合并段），不等同于物理 NVMe I/O 次数；Zig `10` vs `6` 的 4 次 `vhdx.sync_calls` 差额与空显式 flush 等路径相关，但仅凭聚合计数无法把全部差额归因于单一分支。*
 
 #### W2：256 MiB 高可压缩数据（`-compress zstd`）
 
@@ -109,13 +116,13 @@
 | --- | ---: | ---: | ---: |
 | **W3**：4 线程聚合写吞吐 (MiB/s) | **520.2** | 510.4 | 509.0 |
 | **W3**：并发元数据延迟 P50 / P99 / Max（400 轮，ms） | 2.71 / 28.81 / 45.13 | 2.63 / 187.91 / 196.68 | **2.57** / **19.57** / **31.71** |
-| **W3**：慢轮次数 `>= 40 ms`（`w3_slow_round_count`） | 1 | 4（全部发生在 `round=10`） | **0** |
-| **W3**：分步骤 P99 `Create+Write` / `Stat` / `Move` / `Delete` (ms) | **3.54** / 0.03 / 10.19 / 13.80 | 8.14 / 0.03 / **6.16** / 3.78 | 7.15 / 0.03 / 12.09 / **3.22** |
+| **W3**：慢轮次数 `>= 40 ms`（`w3_slow_round_count`） | 1 | 4（各自在线程本地 `round=10`） | **0** |
+| **W3**：全部 400 轮分步骤 P99 `Create+Write` / `Stat` / `Move` / `Delete` (ms) | **3.54** / 0.03 / 10.19 / 13.80 | 8.14 / 0.03 / **6.16** / 3.78 | 7.15 / 0.03 / 12.09 / **3.22** |
 | **W4**：2,000 小文件创建墙钟耗时 / 速率 | 3.68 s（543.4 f/s） | **3.36 s（595.5 f/s）** | 3.68 s（543.3 f/s） |
 | **W4**：2,000 小文件合并 COW 提交次数 | 2 | **1** | 4 |
 | **W4**：1,000 次大小写不敏感 `Stat` 耗时 (ms) | 106.7（✅） | **93.2**（✅） | 194.9（✅） |
-| **W4**：全部 13 项已计时 WinFsp 回调总和（`w4_engine_total_cb_ms`） | 892.8 ms（`create=215.0`、`write=123.4`） | **412.6 ms**（`create=221.8`、`write=18.6`） | 728.0 ms（`create=222.9`、`write=212.5`） |
-| **W4**：未归因残差（`wall - sum(13 callbacks)`，ms / `%`） | 2,894.3 ms（`76.4%`） | 3,039.1 ms（`88.0%`） | 3,148.0 ms（`81.2%`） |
+| **W4**：选定 13 项已计时 WinFsp 回调总和（`w4_engine_total_cb_ms`） | 892.8 ms（`create=215.0`、`write=123.4`） | **412.6 ms**（`create=221.8`、`write=18.6`） | 728.0 ms（`create=222.9`、`write=212.5`） |
+| **W4**：算术残差（`wall - sum(选定 13 项回调)`，ms / `%`） | 2,894.3 ms（`76.4%`） | 3,039.1 ms（`88.0%`） | 3,148.0 ms（`81.2%`） |
 | **W4**：`WinFspDirCaseCache` 命中次数 / 目录扫描次数 | 8,002 / **1** | 8,292 / **1** | 6,001 / **1** |
 
 ### 2.5 持久性策略开销权衡（`-post-sb-sync` 与 `-vhdx-log`）
@@ -159,7 +166,7 @@
 | 含进程拉起的 CLI 墙钟总耗时 | 171.1 ms | 193.4 ms | **168.3 ms** |
 | 注入失败自动回滚（`-simulate-fail`） | ✅（`124.9 ms`） | ✅（`248.5 ms`） | ✅（`133.9 ms`） |
 
-将 `metrics.json` 写盘移出 Zig 交接停顿窗后，三套引擎在 2,007 条追踪句柄交接下的端到端 I/O 停顿全部收窄至 **`13.12–19.63 ms`**。
+在 `v0.3.5` 中，三套引擎在 2,007 条追踪句柄交接下的端到端 I/O 停顿均处于 **`13.12–19.63 ms`** 区间。Zig 从较早版本（`v0.3.4` `50.56 ms`）降至 `v0.3.5` 的 `15.42 ms` 属于跨版本观测（而非单一改动的受控 A/B）；`v0.3.5` 移除了停顿窗内新发起的同步 `metrics.json` 写盘，而 `total_ms` 仍包含等待已有在途指标快照结束的时间。
 
 #### 跨引擎闭环热升级（`csharp -> go -> zig -> csharp`，3 个持续验证应用句柄：同文件双开 + 1 个辅助句柄）
 
@@ -181,56 +188,56 @@
 | **Zig `check -data`** | ✅ 0 错误（474.0 ms） | ✅ 0 错误（**405.3 ms**） | ✅ 0 错误（403.6 ms） |
 | **Go `check -data`** | ✅ 0 错误（555.2 ms） | ✅ 0 错误（422.4 ms） | ✅ 0 错误（641.2 ms） |
 
-### 2.7 瓶颈与子阶段账本剖析（`v0.3.5` 同轮实测归因）
+### 2.7 瓶颈与子阶段账本剖析（`v0.3.5` 统一基准同轮归因）
 
-本节全部子阶段数字均取自同一轮 `v0.3.5` 实测（`metrics_stale=false`，Windows Defender 实时防护默认开启），并对照同会话在同一 `C:` NVMe 分区上现测的宿主机裸 NTFS 基线（256 MiB 缓存写 `2,198.2 MiB/s`、同步写 **`987.3 MiB/s`**、`NO_BUFFERING` 直读 **`1,827.6 MiB/s`** / 墙钟 `140.1 ms`）。
+以下引擎子阶段数字取自统一基准单次运行 `20261210-235757-9fba2f`（`metrics_stale=false`，Windows Defender 实时防护开启、`defender_bench_excluded=false`），并对照同会话在 `C:` NVMe 分区上独立采集的宿主机裸 NTFS 探针基线（256 MiB 缓存写 `2,198.2 MiB/s`、同步写 **`987.3 MiB/s`**、`NO_BUFFERING` 直读 **`1,827.6 MiB/s`** / 墙钟 `140.1 ms`）。
 
 #### A. W1 不可压缩同步写子阶段账本（256 MiB）
 
-| 子阶段（`v0.3.5` 同轮实测） | Go | C# NativeAOT | Zig | 统计口径说明 |
+| 子阶段（`v0.3.5` 统一基准） | Go | C# NativeAOT | Zig | 统计口径说明 |
 | --- | ---: | ---: | ---: | --- |
-| W1 同步写吞吐 (MiB/s) | 500.5 | 432.2 | **503.0** | 同 `C:` NVMe 宿主机裸 NTFS 基线：**`987.3 MiB/s`** |
+| W1 同步写吞吐 (MiB/s) | 500.5 | 432.2 | **503.0** | 独立 `C:` NVMe 裸 NTFS 探针基线：**`987.3 MiB/s`** |
 | `csum`（65,536 × 4 KiB BLAKE2b，ms） | 32.3 | 32.1 | **29.6** | 引擎多核 SIMD BLAKE2b 校验计算 |
 | `data_write` (ms) | **143.3** | 148.1 | 146.4 | 含引擎逻辑映射 + VHDX 动态块分配（新分配 8 块）+ 宿主 NTFS 写入（非纯 NVMe 物理耗时） |
 | `tree_write` (ms) | **6.0** | 13.1 | 6.5 | COW B-tree 节点序列化与落盘 |
-| `pre_sb_sync` (ms) | 155.3 | **155.2** | 161.2 | VHDX `alloc_flush`（`148.2–151.0 ms`）+ `bat_flush`（`3.2–4.7 ms`）+ 超级块前 `FlushFileBuffers` |
+| `pre_sb_sync` (ms) | 155.3 | **155.2** | 161.2 | 包含相关设备/BAT 屏障在内的超级块前同步总计（`alloc_flush` `148.2–151.0 ms`、`bat_flush` `3.2–4.7 ms`，不暗示在 BAT 双屏障外必然存在额外第三次刷盘） |
 | WinFsp `cb_write` (ms) | 223.7 | 214.2 | **183.0** | WinFsp `Write` 回调累计时间（与异步刷盘并发重叠，不与提交阶段简单相加） |
 
-*注：因三套引擎对背压/刷盘等待（`flushing_wait_ms`）的计时范围不同，此处不将其作为可累加阶段做横向比较。*
+*注：因三套引擎对背压/刷盘等待（`flushing_wait_ms`）的计时范围不同，此处不将其作为可累加阶段做横向比较；同样，Zig `10` vs `6` 的 `vhdx.sync_calls` 差额与空显式 flush 等路径有关，但仅凭聚合计数不能把全部 4 次差额归因给单一分支。*
 
 #### B. W1 与 W2 `NO_BUFFERING` 直读 4 段精确拆账（256 MiB）
 
-| 读路径阶段（`v0.3.5` 同轮实测，ms） | Go（W1 / W2） | C# NativeAOT（W1 / W2） | Zig（W1 / W2） |
+| 读路径阶段（`v0.3.5` 统一基准，ms） | Go（W1 / W2） | C# NativeAOT（W1 / W2） | Zig（W1 / W2） |
 | --- | ---: | ---: | ---: |
-| `ReadFile` 墙钟总耗时（裸 NTFS W1 = `140.1 ms`） | **285.8** / **279.8** | 287.8 / 284.8 | 325.2 / 332.6 |
+| `ReadFile` 墙钟总耗时（独立裸 NTFS W1 探针 = `140.1 ms`） | **285.8** / **279.8** | 287.8 / 284.8 | 325.2 / 332.6 |
 | 引擎内部 `cb_read_ms` | **211.1** / **201.3** | 219.2 / 222.1 | 224.9 / 238.6 |
 | ↳ `read_csum_lookup_ms`（CSUM_TREE B-tree 查找） | **0.7** / 3.2 | 1.1 / **0.7** | 1.4 / 1.8 |
 | ↳ `read_dev_io_ms`（后端 VHDX/NTFS 读取） | 149.2 / 21.9 | **131.4** / 22.5 | 178.5 / **19.0** |
 | ↳ `read_verify_ms`（BLAKE2b 扇区校验） | 49.9 / 10.8 | 58.8 / **7.0** | **43.6** / 15.4 |
-| ↳ `cb_read` 其余开销（`cb_read - 前3项`：zstd 解压、缓存拷贝、锁） | 11.3 / 165.4 | 27.9 / 191.9 | **1.4** / 202.4 |
+| ↳ `cb_read` 内未拆账残差（`cb_read - 前3项`） | 11.3 / 165.4 | 27.9 / 191.9 | **1.4** / 202.4 |
 | 未归因残差（`wall - cb_read`，含 WinFsp IPC、OS I/O 与调度等） | 74.7 / 78.5 | **68.6** / **62.6** | 100.3 / 93.9 |
 
-4 段拆账清晰区分了两类读路径的主导成本：W1 不可压缩直读的引擎大头在后端 VHDX/NTFS 读取（`131.4–178.5 ms`）与 BLAKE2b 校验（`43.6–58.8 ms`），`csum_lookup` 仅 `0.7–1.4 ms`；W2 压缩直读的后端读取降至 `19.0–22.5 ms`，主导转为 256 MiB `zstd` 实时解压（`~165–202 ms`）。两组负载的未归因残差（`wall - cb_read`）稳定在 `62.6–100.3 ms`。
+在 W1 不可压缩直读中，后端 VHDX/NTFS 读取（`131.4–178.5 ms`）与 BLAKE2b 校验（`43.6–58.8 ms`）几乎占满 `cb_read`，`csum_lookup` 仅 `0.7–1.4 ms`。在 W2 压缩直读中，后端读取降至 `19.0–22.5 ms`，而 `165.4 / 191.9 / 202.4 ms` 落入 **`cb_read` 内的未拆账残差**（`cb_read - (csum_lookup + dev_io + verify)`）：该数值并非单独实测的 zstd 解压计时——代码结构表明逐 extent 串行 `zstd` 解压是主要嫌疑，但其中同样混杂了压缩缓存处理、内存拷贝、extent 映射与锁开销。两组负载的 `wall - cb_read` 残差位于 `62.6–100.3 ms`。
 
-#### C. W3 并发元数据尾延迟 —— 逐步骤 Profiler（400 轮）
+#### C. W3 并发元数据尾延迟 —— 逐步骤 Profiler（全部 400 轮）
 
-| 引擎（`v0.3.5`） | 总延迟 P50 / P99 / Max (ms) | 分步骤 P99：`Create+Write` / `Stat` / `Move` / `Delete` (ms) | 分步骤 Max：`Create+Write` / `Stat` / `Move` / `Delete` (ms) | 慢轮数（`>= 40 ms`） |
+| 引擎（`v0.3.5`） | 总延迟 P50 / P99 / Max (ms) | 全部 400 轮分步骤 P99：`Create+Write` / `Stat` / `Move` / `Delete` (ms) | 分步骤 Max：`Create+Write` / `Stat` / `Move` / `Delete` (ms) | 慢轮数（`>= 40 ms`） |
 | --- | ---: | ---: | ---: | ---: |
 | **Zig** | **2.57** / **19.57** / **31.71** | 7.15 / 0.03 / 12.09 / **3.22** | 19.06 / 0.04 / **16.12** / 12.08 | **0** |
 | **Go** | 2.71 / 28.81 / 45.13 | **3.54** / 0.03 / 10.19 / 13.80 | **13.78** / 0.09 / 19.50 / 17.14 | 1（`45.13 ms`：`cw=11.98`、`mv=17.20`、`dl=15.94`） |
-| **C# NativeAOT** | 2.63 / 187.91 / 196.68 | 8.14 / 0.03 / **6.16** / 3.78 | 187.55 / 0.09 / 187.67 / **6.81** | 4（4 线程同时在 `round=10` 停顿：2 线程在 `Move` `180.2–187.7 ms`，2 线程在 `Create+Write` `186.8–187.6 ms`） |
+| **C# NativeAOT** | 2.63 / 187.91 / 196.68 | 8.14 / 0.03 / **6.16** / 3.78 | 187.55 / 0.09 / 187.67 / **6.81** | 4（线程本地 `round=10`：2 样本在 `Move` `180.2–187.7 ms`，2 样本在 `Create+Write` `186.8–187.6 ms`） |
 
-在文件级 `Read`/`Write`/`Flush` 绕过 WinFsp 用户态 `OpGuardLock` 后，Zig 全程 0 慢轮（P99 `19.57 ms`）、Go 仅 1 慢轮（P99 `28.81 ms`）。当单次并发点偶发停顿同时落在 `Move` 与 `Create+Write`（如 C# `round=10`）且用户态回调累计耗时远低于停顿时长时，等待主要发生在 `winfsp-x64.sys` 内核卷级重命名资源锁（`FspFsvolDeviceFileRenameAcquire`）等待在途 `FlushBuffers` IRP 完成或同步提交边界；单轮并发竞争压测本身存在样本方差。
+需要说明的是，表中各分步骤 P99 均是对**全部 400 轮**分别计算的（而非剔除慢轮后的子集），且 `round=10` 是各线程本地迭代序号而非跨线程共同绝对时间戳。本轮 C# 的 4 个慢样本落在 `Move` 与 `Create+Write` 上，同期用户态 `cb_rename`/`cb_create` 累计耗时仅几十毫秒；因脚本未记录跨线程共同绝对时间戳，也未采集 Windows 内核等待栈，将停顿归于 `winfsp-x64.sys` 内核卷级重命名锁等待在途 `FlushBuffers` IRP 或提交屏障仅作为**待内核/ETW 跟踪进一步证实的候选解释**，同时单轮并发压测本身亦存在样本方差。
 
-#### D. W4 小文件 —— 全部 13 项已计时回调 vs 未归因残差
+#### D. W4 小文件 —— 选定 13 项已计时回调 vs 算术残差
 
-| 引擎（`v0.3.5`，Defender 默认开启） | W4 总墙钟（`2,000 文件 + 1,000 Stat`，ms） | 全部 13 项已计时 WinFsp 回调总和（`w4_engine_total_cb_ms`） | 未归因残差（`wall - sum(13 callbacks)`，ms / `%`） |
+| 引擎（`v0.3.5`，Defender 开启、`defender_bench_excluded=false`） | W4 两段应用墙钟（`2,000 文件 + 1,000 Stat`，ms） | 选定 13 项已计时 WinFsp 回调总和（`w4_engine_total_cb_ms`） | 算术残差（`wall - sum(选定 13 项回调)`，ms / `%`） |
 | --- | ---: | ---: | ---: |
 | **C# NativeAOT** | **3,451.7** | **412.6 ms**（`create=221.8`、`write=18.6`） | 3,039.1 ms（`88.0%`） |
 | **Go** | 3,787.1 | 892.8 ms（`create=215.0`、`write=123.4`） | 2,894.3 ms（`76.4%`） |
 | **Zig** | 3,876.0 | 728.0 ms（`create=222.9`、`write=212.5`） | 3,148.0 ms（`81.2%`） |
 
-`w4_engine_total_cb_ms` 累加全部 13 项已计时回调（`create`、`write`、`open`、`close`、`cleanup`、`set_file_size`、`set_basic_info`、`get_sec_by_name`、`read_dir`、`read`、`flush`、`get_file_info`、`get_security`）。未归因残差（`76.4–88.0%`）包含上述 13 项用户态计时器之外的全部路径——Windows I/O Manager、Defender 实时扫描、WinFsp 内核/用户态 IPC 切换、未埋点回调、目录创建及 OS 延迟关闭窗口等——在缺少隔离内核/ETW 采样时不应单一归咎于其中某一项。
+`w4_engine_total_cb_ms` 累加的是**选定 13 项已计时回调**（`create`、`write`、`open`、`close`、`cleanup`、`set_file_size`、`set_basic_info`、`get_sec_by_name`、`read_dir`、`read`、`flush`、`get_file_info`、`get_security`；三套引擎共导出 15 项回调计时，另含 `rename` 与 `can_delete_or_set_delete`）。表中 `76.4–88.0%` 严格定义为两段应用墙钟（`2,000 文件 + 1,000 Stat`）减去阶段累计选定 13 项回调的**算术残差**（而非严格的“回调外墙钟占比”），其间混杂了 Windows I/O Manager、Defender 实时扫描、WinFsp IPC 切换、未计入/未选定回调、目录创建及 OS 延迟关闭窗口等路径。
 
 ---
 
