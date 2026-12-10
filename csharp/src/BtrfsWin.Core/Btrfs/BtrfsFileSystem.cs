@@ -74,7 +74,7 @@ public sealed class VerifyReport
 /// Immutable committed filesystem metadata snapshot published atomically via Volatile.Write.
 /// Concurrent readers access FsSnapshot completely lock-free.
 /// </summary>
-internal sealed class FsSnapshot
+internal sealed record FsSnapshot
 {
     public required Superblock Sb { get; init; }
     public required ChunkMap ChunksMap { get; init; }
@@ -296,14 +296,21 @@ public sealed partial class BtrfsFileSystem : IDisposable
             // AND no active reader holds an older snapshot lease!
             if (item.FreedAtGen <= syncedGen && item.FreedAtGen < minActiveReaderGen)
             {
-                _pendingDiscards.RemoveAt(i);
+                // Best-effort post-commit discard cleanup must NEVER turn an already-durable publish into a failure
+                // or drop entries that could not be clipped safely (e.g. transient allocator rebuild read error).
+                List<ByteInterval> safeRanges;
+                try
+                {
+                    alloc ??= GetOrCreateAllocatorLocked(_committedSnap);
+                    safeRanges = alloc.ClipRangeToFreeExcludingPinned(item.Logical, item.Length);
+                }
+                catch
+                {
+                    // Retain this and any remaining entries for a future flush once metadata reads recover.
+                    return;
+                }
 
-                // Critical safety check: an extent freed in the same generation (pin == false) or after a prior
-                // pin release may have already been reallocated, re-pinned, or had its chunk removed/remapped.
-                // Intersect with live SpaceAllocator (excluding BOTH Allocated AND Pinned) and verify the live
-                // ChunkMap still maps to the exact same physical stripes before issuing any TRIM!
-                alloc ??= GetOrCreateAllocatorLocked(_committedSnap);
-                var safeRanges = alloc.ClipRangeToFreeExcludingPinned(item.Logical, item.Length);
+                _pendingDiscards.RemoveAt(i);
                 for (int r = 0; r < safeRanges.Count; r++)
                 {
                     var iv = safeRanges[r];
@@ -634,6 +641,25 @@ public sealed partial class BtrfsFileSystem : IDisposable
         return fs;
     }
 
+    internal void WriteSuperblockMirrors(Superblock sb, IReadOnlyDictionary<ulong, DevItem> devItems)
+    {
+        foreach (var member in Devices.Members)
+        {
+            var devSb = sb.Clone();
+            if (devItems.TryGetValue(member.DevId, out var di))
+                devSb.DevItem = di.Clone();
+            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+            {
+                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                    continue;
+                byte[] rawSb = devSb.Marshal((ulong)sbOff);
+                int written = member.Device.WriteAt(rawSb, sbOff);
+                if (written != rawSb.Length)
+                    throw new IOException($"btrfs: short superblock write on devid={member.DevId} at 0x{sbOff:x} (wrote {written}/{rawSb.Length} bytes)");
+            }
+        }
+    }
+
     private static bool HealStaleSuperblockMirrorsOnWritableOpen(DeviceSet devices, FsSnapshot snap)
     {
         bool healedAny = false;
@@ -653,8 +679,11 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 {
                     member.Device.ReadAt(buf, sbOff);
                     var existing = Superblock.Parse(buf, (ulong)sbOff);
-                    if (existing.Generation != snap.Sb.Generation)
+                    if (existing.Generation != snap.Sb.Generation ||
+                        !existing.Label.AsSpan().SequenceEqual(snap.Sb.Label))
+                    {
                         needsHeal = true;
+                    }
                 }
                 catch
                 {
@@ -664,7 +693,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 if (needsHeal)
                 {
                     byte[] rawSb = devSb.Marshal((ulong)sbOff);
-                    member.Device.WriteAt(rawSb, sbOff);
+                    int written = member.Device.WriteAt(rawSb, sbOff);
+                    if (written != rawSb.Length)
+                        throw new IOException($"btrfs: short superblock heal write on devid={member.DevId} at 0x{sbOff:x} (wrote {written}/{rawSb.Length} bytes)");
                     healedAny = true;
                 }
             }

@@ -634,7 +634,9 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
         Assert.True(fs.NeedsDiskSync);
         Assert.True(fs.TotalPinnedBytes >= (ulong)big1.Length);
 
-        // Exceeds unpinned space; engine MUST auto-sync pending SB, reclaim 8 MiB pins, succeed, and stay non-sticky!
+        // Stage a brand-new file BEFORE writing big3 so the staged CreateFile's DelayedRefs/TreeAlloc
+        // MUST survive TxSavepoint rollback + pin-sync retry without losing extent references!
+        var fStaged = fs.CreateFileAndStat("/staged_during_nospace_retry.txt", 0x1A4);
         byte[] big3 = new byte[10 * 1024 * 1024];
         new Random(3303).NextBytes(big3);
         var f3 = fs.CreateFileAndStat("/fill3.bin", 0x1A4);
@@ -642,6 +644,8 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
         fs.Flush();
 
         Assert.Null(fs.StickyWriteError);
+        Assert.True(fs.TryStat("/staged_during_nospace_retry.txt", out var stStaged));
+        Assert.Equal(fStaged.Ino, stStaged.Ino);
         Assert.True(fs.ReadFile("/fill3.bin").AsSpan().SequenceEqual(big3));
         AssertDurableImageClean(sim);
     }
@@ -763,6 +767,47 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
         Assert.Equal("FinalSyncedLabel", fs.Superblock.LabelString);
         Assert.True(createdCount > 0);
         AssertDurableImageClean(sim);
+
+        // Verify SetVolumeLabel superblock write failure (including short write) routes through unified PublishUncertain transition,
+        // and equal-generation divergent label mirrors reconcile cleanly on writable reopen.
+        sim.ShortNextSuperblockWrite = true;
+        Assert.Throws<IOException>(() => fs.SetVolumeLabel("ShortSbWrite"));
+        Assert.NotNull(fs.StickyWriteError);
+        Assert.True(fs.IsReadOnly);
+        Assert.True(fs.ReadOnlyForced);
+        AssertDurableImageClean(sim, ro => Assert.Equal("FinalSyncedLabel", ro.Superblock.LabelString));
+
+        // Simulate equal-generation torn relabel across mirror 0 (new label) vs mirror 1 (old label) on an 80 MiB image.
+        using var simLbl = CreateFormattedCrashSim(80L * 1024 * 1024, zeroOnDiscard: false);
+        using (var v1 = simLbl.OpenVolatileView(readOnly: false))
+        using (var fs1 = BtrfsFileSystem.Open(v1))
+        {
+            fs1.SetVolumeLabel("OldLabel");
+        }
+        // Overwrite only mirror 0 with a new label at the EXACT same generation, leaving mirror 1 with "OldLabel".
+        using (var vMut = simLbl.OpenVolatileView(readOnly: false))
+        {
+            byte[] sbRaw = new byte[BtrfsConstants.SuperblockSize];
+            vMut.ReadAt(sbRaw, BtrfsConstants.SuperblockOffset0);
+            var sb0 = Superblock.Parse(sbRaw, (ulong)BtrfsConstants.SuperblockOffset0);
+            Array.Clear(sb0.Label);
+            "NewLabel"u8.CopyTo(sb0.Label);
+            vMut.WriteAt(sb0.Marshal((ulong)BtrfsConstants.SuperblockOffset0), BtrfsConstants.SuperblockOffset0);
+            vMut.Sync();
+        }
+        // Writable reopen must heal mirror 1's divergent equal-generation label to "NewLabel"!
+        using (var vReopen = simLbl.OpenVolatileView(readOnly: false))
+        using (var fsReopen = BtrfsFileSystem.Open(vReopen))
+        {
+            Assert.Equal("NewLabel", fsReopen.Superblock.LabelString);
+        }
+        using (var durable = simLbl.OpenDurableSnapshotReadOnly())
+        {
+            byte[] sb1Raw = new byte[BtrfsConstants.SuperblockSize];
+            durable.ReadAt(sb1Raw, BtrfsConstants.SuperblockOffset1);
+            var sb1 = Superblock.Parse(sb1Raw, (ulong)BtrfsConstants.SuperblockOffset1);
+            Assert.Equal("NewLabel", sb1.LabelString);
+        }
     }
 
     [Fact]

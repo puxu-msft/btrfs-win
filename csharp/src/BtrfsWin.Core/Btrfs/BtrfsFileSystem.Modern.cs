@@ -387,56 +387,10 @@ public sealed partial class BtrfsFileSystem
                         var newSb = snap.Sb.Clone();
                         Array.Clear(newSb.Label);
                         Buffer.BlockCopy(lblBytes, 0, newSb.Label, 0, lblBytes.Length);
-
-                        foreach (var member in Devices.Members)
-                        {
-                            var devSb = newSb.Clone();
-                            if (snap.DevItems.TryGetValue(member.DevId, out var di))
-                                devSb.DevItem = di.Clone();
-                            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
-                            {
-                                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
-                                    continue;
-                                byte[] rawSb = devSb.Marshal((ulong)sbOff);
-                                member.Device.WriteAt(rawSb, sbOff);
-                            }
-                        }
-                        Devices.SyncAll();
-
                         newSb.Bytenr = BtrfsConstants.SuperblockOffset0;
-                        var nextSnap = new FsSnapshot
-                        {
-                            Sb = newSb,
-                            ChunksMap = snap.ChunksMap,
-                            ChunkTreeUuid = snap.ChunkTreeUuid,
-                            ExtentRoot = snap.ExtentRoot,
-                            DevRoot = snap.DevRoot,
-                            CsumRoot = snap.CsumRoot,
-                            FreeSpaceRoot = snap.FreeSpaceRoot,
-                            HasFreeSpace = snap.HasFreeSpace,
-                            BlockGroupRoot = snap.BlockGroupRoot,
-                            HasBlockGroup = snap.HasBlockGroup,
-                            UuidRoot = snap.UuidRoot,
-                            HasUuidTree = snap.HasUuidTree,
-                            QuotaRoot = snap.QuotaRoot,
-                            HasQuotaTree = snap.HasQuotaTree,
-                            HasSimpleQuota = snap.HasSimpleQuota,
-                            RaidStripeRoot = snap.RaidStripeRoot,
-                            HasRaidStripeTree = snap.HasRaidStripeTree,
-                            ExtraRoots = snap.ExtraRoots,
-                            DevItems = snap.DevItems,
-                            Subvols = snap.Subvols,
-                            SubvolLinks = snap.SubvolLinks,
-                            DefaultSubvol = snap.DefaultSubvol,
-                        };
-                        _committedSnap = nextSnap;
-                        _baseForNextTx = nextSnap;
-                        Volatile.Write(ref _snapshot, nextSnap);
-                        ulong minReaderGen = MinActiveReaderGeneration();
-                        AdvanceSyncedSuperblockGenLocked(nextSnap.Sb.Generation, minReaderGen);
-                        Volatile.Write(ref _needsDiskSync, 0);
-                        _persistentAllocator?.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: Volatile.Read(ref _syncedSbGen));
-                        FlushEligibleDiscardsLocked(minReaderGen);
+
+                        var nextSnap = snap with { Sb = newSb, StagedNodes = null };
+                        PublishSuperblockAndAdvanceDurableLocked(newSb, nextSnap);
                         return;
                     }
                 }

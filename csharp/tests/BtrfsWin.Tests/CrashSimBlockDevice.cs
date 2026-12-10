@@ -29,6 +29,7 @@ internal sealed class CrashSimBlockDevice : IBlockDevice
     public bool ZeroOnDiscard { get; set; }
     public bool FailNextWrite { get; set; }
     public bool FailNextSuperblockWrite { get; set; }
+    public bool ShortNextSuperblockWrite { get; set; }
     public bool FailNextSync { get; set; }
     public bool FailNextPreSbSync { get; set; }
     public int SyncDelayMs { get; set; }
@@ -174,6 +175,13 @@ internal sealed class CrashSimBlockDevice : IBlockDevice
             {
                 FailNextSuperblockWrite = false;
                 throw new IOException("crash-sim: injected superblock write failure");
+            }
+            if (ShortNextSuperblockWrite && isSb)
+            {
+                ShortNextSuperblockWrite = false;
+                int partial = Math.Max(1, buffer.Length / 2);
+                buffer[..partial].CopyTo(_volatileImage.AsSpan(checked((int)offset), partial));
+                return partial;
             }
 
             if (isSb)

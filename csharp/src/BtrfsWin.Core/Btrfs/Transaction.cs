@@ -38,12 +38,12 @@ internal sealed class TxSavepoint
     public required ChunkMap ActiveChunks { get; init; }
     public required Dictionary<ulong, TreeNode> DirtyNodes { get; init; }
     public required Dictionary<ulong, (ulong Root, byte Level, ulong BytesUsed, ulong LastSnap, bool Dirty)> TreeStates { get; init; }
-    public required int DelayedRefsCount { get; init; }
-    public required int CsumWritesCount { get; init; }
-    public required int CsumRemovesCount { get; init; }
-    public required int RstWritesCount { get; init; }
-    public required int RstRemovesCount { get; init; }
-    public required int FreedDiscardCount { get; init; }
+    public required DelayedRef[] DelayedRefsSnapshot { get; init; }
+    public required CsumWrite[] CsumWritesSnapshot { get; init; }
+    public required ByteInterval[] CsumRemovesSnapshot { get; init; }
+    public required RstWrite[] RstWritesSnapshot { get; init; }
+    public required ByteInterval[] RstRemovesSnapshot { get; init; }
+    public required (ulong Logical, ulong Length)[] FreedDiscardSnapshot { get; init; }
     public required bool ChunkTreeDirty { get; init; }
     public required ulong ExtraIncompatFlags { get; init; }
     public required ulong ExtraCompatRoFlags { get; init; }
@@ -379,12 +379,12 @@ internal sealed class BtrfsTransaction
             ActiveChunks = ReferenceEquals(ActiveChunks, BaseSnap.ChunksMap) ? ActiveChunks : ActiveChunks.Clone(),
             DirtyNodes = dirtyCopy,
             TreeStates = treeStates,
-            DelayedRefsCount = DelayedRefs.Count,
-            CsumWritesCount = CsumWrites.Count,
-            CsumRemovesCount = CsumRemoves.Count,
-            RstWritesCount = RstWrites.Count,
-            RstRemovesCount = RstRemoves.Count,
-            FreedDiscardCount = FreedDataForDiscard.Count,
+            DelayedRefsSnapshot = DelayedRefs.Count > 0 ? DelayedRefs.ToArray() : [],
+            CsumWritesSnapshot = CsumWrites.Count > 0 ? CsumWrites.ToArray() : [],
+            CsumRemovesSnapshot = CsumRemoves.Count > 0 ? CsumRemoves.ToArray() : [],
+            RstWritesSnapshot = RstWrites.Count > 0 ? RstWrites.ToArray() : [],
+            RstRemovesSnapshot = RstRemoves.Count > 0 ? RstRemoves.ToArray() : [],
+            FreedDiscardSnapshot = FreedDataForDiscard.Count > 0 ? FreedDataForDiscard.ToArray() : [],
             ChunkTreeDirty = ChunkTreeDirty,
             ExtraIncompatFlags = ExtraIncompatFlags,
             ExtraCompatRoFlags = ExtraCompatRoFlags,
@@ -431,18 +431,24 @@ internal sealed class BtrfsTransaction
             }
         }
 
-        if (DelayedRefs.Count > sp.DelayedRefsCount)
-            DelayedRefs.RemoveRange(sp.DelayedRefsCount, DelayedRefs.Count - sp.DelayedRefsCount);
-        if (CsumWrites.Count > sp.CsumWritesCount)
-            CsumWrites.RemoveRange(sp.CsumWritesCount, CsumWrites.Count - sp.CsumWritesCount);
-        if (CsumRemoves.Count > sp.CsumRemovesCount)
-            CsumRemoves.RemoveRange(sp.CsumRemovesCount, CsumRemoves.Count - sp.CsumRemovesCount);
-        if (RstWrites.Count > sp.RstWritesCount)
-            RstWrites.RemoveRange(sp.RstWritesCount, RstWrites.Count - sp.RstWritesCount);
-        if (RstRemoves.Count > sp.RstRemovesCount)
-            RstRemoves.RemoveRange(sp.RstRemovesCount, RstRemoves.Count - sp.RstRemovesCount);
-        if (FreedDataForDiscard.Count > sp.FreedDiscardCount)
-            FreedDataForDiscard.RemoveRange(sp.FreedDiscardCount, FreedDataForDiscard.Count - sp.FreedDiscardCount);
+        DelayedRefs.Clear();
+        if (sp.DelayedRefsSnapshot.Length > 0)
+            DelayedRefs.AddRange(sp.DelayedRefsSnapshot);
+        CsumWrites.Clear();
+        if (sp.CsumWritesSnapshot.Length > 0)
+            CsumWrites.AddRange(sp.CsumWritesSnapshot);
+        CsumRemoves.Clear();
+        if (sp.CsumRemovesSnapshot.Length > 0)
+            CsumRemoves.AddRange(sp.CsumRemovesSnapshot);
+        RstWrites.Clear();
+        if (sp.RstWritesSnapshot.Length > 0)
+            RstWrites.AddRange(sp.RstWritesSnapshot);
+        RstRemoves.Clear();
+        if (sp.RstRemovesSnapshot.Length > 0)
+            RstRemoves.AddRange(sp.RstRemovesSnapshot);
+        FreedDataForDiscard.Clear();
+        if (sp.FreedDiscardSnapshot.Length > 0)
+            FreedDataForDiscard.AddRange(sp.FreedDiscardSnapshot);
 
         ChunkTreeDirty = sp.ChunkTreeDirty;
         ExtraIncompatFlags = sp.ExtraIncompatFlags;
@@ -1457,18 +1463,21 @@ internal sealed class BtrfsTransaction
         public required FsSnapshot NextSnap { get; init; }
     }
 
-    public FsSnapshot Commit(bool syncToDisk)
+    /// <summary>
+    /// Standalone transaction commit helper for internal offline/unit-test transaction drivers.
+    /// Does not mutate the parent <see cref="BtrfsFileSystem"/>'s live committed snapshot, synced-generation
+    /// watermark, or deferred discard queue; production commits always run through <see cref="BtrfsFileSystem"/>.
+    /// </summary>
+    internal FsSnapshot Commit(bool syncToDisk)
     {
         var plan = CommitPhase1PrepareInMemory();
         CommitPhase2PersistToDisk(
             plan,
             onTreeNodesCached: null,
             syncToDisk: syncToDisk,
-            onPreSbSynced: () => Fs.AdvanceSyncedSuperblockGenLocked(BaseSnap.Sb.Generation, Fs.MinActiveReaderGeneration()));
-        ulong maxSyncedGen = syncToDisk ? Gen : BaseSnap.Sb.Generation;
-        ulong minReaderGen = Fs.MinActiveReaderGeneration();
-        Fs.AdvanceSyncedSuperblockGenLocked(maxSyncedGen, minReaderGen);
-        CommitPhase3FinalizeInMemory(Fs.SyncedSuperblockGeneration);
+            onPreSbSynced: null);
+        if (syncToDisk)
+            Alloc.ReleasePinnedForReaders(ulong.MaxValue, maxFreedAtGen: Gen);
         return plan.NextSnap;
     }
 
@@ -1964,19 +1973,7 @@ internal sealed class BtrfsTransaction
         // 5. Write updated superblock mirrors for EVERY member device (each with its own DevItem!).
         long sbWriteT0 = Stopwatch.GetTimestamp();
         SuperblockPublishStarted = true;
-        foreach (var member in Fs.Devices.Members)
-        {
-            var devSb = plan.NewSb.Clone();
-            if (plan.DevItemsSnapshot.TryGetValue(member.DevId, out var di))
-                devSb.DevItem = di.Clone();
-            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
-            {
-                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
-                    continue;
-                byte[] rawSb = devSb.Marshal((ulong)sbOff);
-                member.Device.WriteAt(rawSb, sbOff);
-            }
-        }
+        Fs.WriteSuperblockMirrors(plan.NewSb, plan.DevItemsSnapshot);
         long sbWriteDt = Stopwatch.GetTimestamp() - sbWriteT0;
         Interlocked.Add(ref Fs.Metrics.SbWriteTicks, sbWriteDt);
 
@@ -2011,24 +2008,6 @@ internal sealed class BtrfsTransaction
             preSbDt,
             sbWriteDt,
             postSbDt);
-    }
-
-    /// <summary>
-    /// Phase 3 (microsecond _metaLock): enqueues post-commit discards and releases pinned extents
-    /// ONLY up to <paramref name="maxSyncedGen"/> (the highest superblock generation confirmed durable via SyncAll)
-    /// AND strictly below the minimum active reader generation lease.
-    /// </summary>
-    internal void CommitPhase3FinalizeInMemory(ulong maxSyncedGen)
-    {
-        if (Fs.Options.DiscardOnFree && FreedDataForDiscard.Count > 0)
-        {
-            Fs.EnqueueDeferredDiscards(Gen, ActiveChunks, FreedDataForDiscard);
-            FreedDataForDiscard.Clear();
-        }
-
-        ulong minReaderGen = Fs.MinActiveReaderGeneration();
-        Alloc.ReleasePinnedForReaders(minReaderGen, maxFreedAtGen: maxSyncedGen);
-        Fs.FlushEligibleDiscardsLocked(minReaderGen);
     }
 
     private void UpdateSuperRoots(Superblock sb)
