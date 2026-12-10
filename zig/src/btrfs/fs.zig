@@ -544,6 +544,7 @@ pub const FS = struct {
     staged_max_delayed_refs: usize = 2048,
     dirty_files: std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile) = .empty,
     flushing_files: std.AutoHashMapUnmanaged(wb.FileKey, wb.DirtyFile) = .empty,
+    wb_buf_pool: wb.WritebackBufPool = .{},
     dirty_bytes_total: usize = 0,
     flushing_bytes_total: usize = 0,
     flushing_active: bool = false,
@@ -663,6 +664,7 @@ pub const FS = struct {
             .post_sb_sync = opts.post_sb_sync,
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
             .dirty_backpressure_bytes = effective_bp,
+            .wb_buf_pool = wb.WritebackBufPool.initForBackpressure(effective_bp),
             .flush_interval_ms = opts.flush_interval_ms,
             .staged_max_ops = opts.staged_max_ops,
             .staged_max_dirty_nodes = opts.staged_max_dirty_nodes,
@@ -993,6 +995,7 @@ pub const FS = struct {
         var fit = self.flushing_files.valueIterator();
         while (fit.next()) |df| df.deinit(self.allocator);
         self.flushing_files.deinit(self.allocator);
+        self.wb_buf_pool.deinit(self.allocator);
         self.clearDirCaseCache();
         self.dir_case_cache.deinit(self.allocator);
         if (self.space) |sp| {
@@ -2629,11 +2632,13 @@ pub const FS = struct {
             return .{ .bytes_read = out.len, .eof = eof };
         }
 
-        @memset(out, 0);
-
         const disk_end_off = @min(off + to_read, disk_limit);
-        if (off < disk_end_off) {
-            try self.readDiskExtentsLocked(subvol_id, ino, inode, out[0..@intCast(disk_end_off - off)], off);
+        const disk_len: usize = if (off < disk_end_off) @intCast(disk_end_off - off) else 0;
+        if (disk_len < out.len) {
+            @memset(out[disk_len..], 0);
+        }
+        if (disk_len > 0) {
+            try self.readDiskExtentsIntoLocked(subvol_id, ino, inode, out[0..disk_len], off, true);
         }
 
         if (has_wb_layer) {
@@ -2672,12 +2677,24 @@ pub const FS = struct {
         out: []u8,
         off: u64,
     ) !void {
+        return self.readDiskExtentsIntoLocked(subvol_id, ino, inode, out, off, false);
+    }
+
+    fn readDiskExtentsIntoLocked(
+        self: *FS,
+        subvol_id: u64,
+        ino: u64,
+        inode: ondisk.InodeItem,
+        out: []u8,
+        off: u64,
+        needs_zero_holes: bool,
+    ) !void {
         const ri = self.getSubvolRootLocked(subvol_id) orelse return FsError.NotFound;
         const end_off = off + out.len;
         const verify_data_csum = (inode.flags & c.inode_nodatasum) == 0;
         const sector_size: u64 = self.sb.sectorsize;
 
-        // Zero-allocation single-extent fast path (covers ~99.9% of 4K/64K/256K reads without scanRange or ArrayList!).
+        // Zero-allocation single-extent fast path (covers ~99.9% of 4K/64K/256K/4M reads without scanRange or ArrayList!).
         if (try self.searchLower(ri.bytenr, .{ .objectid = ino, .key_type = c.extent_data_key, .offset = off })) |prev| {
             defer prev.deinit();
             if (prev.key.objectid == ino and prev.key.key_type == c.extent_data_key) {
@@ -2685,7 +2702,10 @@ pub const FS = struct {
                 if (fe.file_offset <= off and fe.file_offset + fe.num_bytes >= end_off) {
                     const in_ext_off = off - fe.file_offset;
                     switch (fe.extent_type) {
-                        c.file_extent_prealloc => return,
+                        c.file_extent_prealloc => {
+                            if (needs_zero_holes) @memset(out, 0);
+                            return;
+                        },
                         c.file_extent_inline => {
                             if (fe.compression != c.compress_none) {
                                 const plain = try compress.decompressExtent(self.allocator, fe.compression, fe.inline_data, @intCast(fe.ram_bytes), @intCast(sector_size));
@@ -2695,11 +2715,17 @@ pub const FS = struct {
                             } else if (in_ext_off < fe.inline_data.len) {
                                 const take = @min(out.len, fe.inline_data.len - @as(usize, @intCast(in_ext_off)));
                                 @memcpy(out[0..take], fe.inline_data[@intCast(in_ext_off) .. @intCast(in_ext_off + take)]);
+                                if (needs_zero_holes and take < out.len) @memset(out[take..], 0);
+                            } else if (needs_zero_holes) {
+                                @memset(out, 0);
                             }
                             return;
                         },
                         c.file_extent_reg => {
-                            if (fe.disk_bytenr == 0) return;
+                            if (fe.disk_bytenr == 0) {
+                                if (needs_zero_holes) @memset(out, 0);
+                                return;
+                            }
                             if (fe.compression != c.compress_none) {
                                 const comp_blk = try self.readCompressedExtentCachedLocked(fe, verify_data_csum);
                                 defer comp_blk.release();
@@ -2781,6 +2807,32 @@ pub const FS = struct {
                 &ctx,
                 Ctx.onItem,
             );
+        }
+
+        // Skip redundant `@memset(out, 0)` when [off, end_off) is completely covered by contiguous
+        // real uncompressed `file_extent_reg` extents (`disk_bytenr != 0 && compression == compress_none`).
+        if (needs_zero_holes) {
+            var covered: u64 = off;
+            var fully_covered = true;
+            for (extents.items) |er| {
+                const fe = er.fe;
+                const ext_start = fe.file_offset;
+                const ext_end = fe.file_offset + fe.num_bytes;
+                if (ext_end <= covered) continue;
+                if (ext_start > covered) {
+                    fully_covered = false;
+                    break;
+                }
+                if (fe.extent_type != c.file_extent_reg or fe.disk_bytenr == 0 or fe.compression != c.compress_none) {
+                    fully_covered = false;
+                    break;
+                }
+                covered = @min(ext_end, end_off);
+                if (covered >= end_off) break;
+            }
+            if (!fully_covered or covered < end_off) {
+                @memset(out, 0);
+            }
         }
 
         for (extents.items) |er| {

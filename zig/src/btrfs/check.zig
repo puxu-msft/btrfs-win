@@ -2073,7 +2073,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 if (seg.count == 1) {
                     const copy = seg.slice()[0];
                     const dev = pool.get(copy.devid);
-                    const ok_read = if (dev) |d| (if (d.readAt(seg_raw, copy.offset)) |_| true else |_| false) else false;
+                    const ok_read = if (dev) |d| (if (d.readAt(seg_raw, copy.offset)) |n| n == seg_raw.len else |_| false) else false;
                     const ok_csum = ok_read and (!has_full_csum or validateDataSegmentCsums(seg_raw, csum_type, sector_size, csum_sz, expected_csums, pos));
                     if (!ok_csum) {
                         try report.record(allocator, 6, false, "DATA extent 0x{x} (+0x{x}, len={d}) checksum/read failure across 1 replica(s)", .{
@@ -2097,7 +2097,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                         bad_mask |= @as(u8, 1) << @intCast(idx);
                         continue;
                     };
-                    const ok_read = if (dev.readAt(seg_raw, copy.offset)) |_| true else |_| false;
+                    const ok_read = if (dev.readAt(seg_raw, copy.offset)) |n| n == seg_raw.len else |_| false;
                     if (!ok_read) {
                         bad_mask |= @as(u8, 1) << @intCast(idx);
                         continue;

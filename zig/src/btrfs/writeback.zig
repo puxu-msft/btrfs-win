@@ -8,8 +8,111 @@ pub const FileKey = struct {
 
 /// Maximum contiguous run size before splitting into a new run (matches 8 MiB extent target).
 pub const max_run_bytes: usize = 8 * 1024 * 1024;
+/// Medium warm-page tier (1 MiB) for sub-8 MiB sequential buffers.
+pub const medium_run_bytes: usize = 1024 * 1024;
+/// Minimum write size for immediate warm-tier allocation on a fresh run (1 MiB prevents sparse 64 KiB amplification).
+pub const direct_large_write_bytes: usize = 1024 * 1024;
+/// Sequential growth watermark where an actively appended run promotes to a warm buffer.
+pub const seq_promote_medium_bytes: usize = 256 * 1024;
 /// Small-file initial buffer allocation (4 KiB, growing dynamically on demand).
 pub const initial_run_capacity: usize = 4096;
+
+/// Bounded warm-page buffer pool for large writeback DirtyRuns.
+/// Eliminates repeated 8 MiB VirtualAlloc/VirtualFree zero-page fault storms & TLB shootdowns across flush batches.
+/// Protected by `FS.wb_lock`; deterministically freed in `deinit()` (zero GPA leaks).
+pub const WritebackBufPool = struct {
+    pub const max_large_slots: usize = 24; // up to 192 MiB warm 8 MiB buffers
+    pub const max_medium_slots: usize = 16; // up to 16 MiB warm 1 MiB buffers
+
+    large: [max_large_slots]?[]u8 = @splat(null),
+    large_len: usize = 0,
+    max_large: usize = max_large_slots,
+
+    medium: [max_medium_slots]?[]u8 = @splat(null),
+    medium_len: usize = 0,
+    max_medium: usize = max_medium_slots,
+
+    hits: usize = 0,
+    misses: usize = 0,
+    recycled: usize = 0,
+
+    pub fn initForBackpressure(backpressure_bytes: usize) WritebackBufPool {
+        const cap_large = @min(max_large_slots, @max(@as(usize, 4), backpressure_bytes / max_run_bytes));
+        const cap_medium = @min(max_medium_slots, @max(@as(usize, 4), backpressure_bytes / (4 * medium_run_bytes)));
+        return .{
+            .max_large = cap_large,
+            .max_medium = cap_medium,
+        };
+    }
+
+    pub fn deinit(self: *WritebackBufPool, allocator: std.mem.Allocator) void {
+        for (0..self.large_len) |i| {
+            if (self.large[i]) |buf| {
+                allocator.free(buf);
+                self.large[i] = null;
+            }
+        }
+        self.large_len = 0;
+        for (0..self.medium_len) |i| {
+            if (self.medium[i]) |buf| {
+                allocator.free(buf);
+                self.medium[i] = null;
+            }
+        }
+        self.medium_len = 0;
+    }
+
+    pub fn acquireExact(self: *WritebackBufPool, allocator: std.mem.Allocator, cap: usize) std.mem.Allocator.Error!std.ArrayList(u8) {
+        if (cap == max_run_bytes) {
+            if (self.large_len > 0) {
+                self.large_len -= 1;
+                const buf = self.large[self.large_len].?;
+                self.large[self.large_len] = null;
+                self.hits += 1;
+                return std.ArrayList(u8).initBuffer(buf);
+            }
+            self.misses += 1;
+            const buf = try allocator.alloc(u8, max_run_bytes);
+            return std.ArrayList(u8).initBuffer(buf);
+        }
+        if (cap == medium_run_bytes) {
+            if (self.medium_len > 0) {
+                self.medium_len -= 1;
+                const buf = self.medium[self.medium_len].?;
+                self.medium[self.medium_len] = null;
+                self.hits += 1;
+                return std.ArrayList(u8).initBuffer(buf);
+            }
+            self.misses += 1;
+            const buf = try allocator.alloc(u8, medium_run_bytes);
+            return std.ArrayList(u8).initBuffer(buf);
+        }
+        var list: std.ArrayList(u8) = .empty;
+        try list.ensureTotalCapacityPrecise(allocator, cap);
+        return list;
+    }
+
+    /// Returns a buffer owned by `list` to the pool if its exact allocation matches a warm tier and space remains;
+    /// otherwise frees it immediately. Always resets `list.* = .empty`.
+    pub fn releaseList(self: *WritebackBufPool, allocator: std.mem.Allocator, list: *std.ArrayList(u8)) void {
+        const alloc_slice = list.allocatedSlice();
+        if (alloc_slice.len == max_run_bytes and self.large_len < self.max_large) {
+            self.large[self.large_len] = alloc_slice;
+            self.large_len += 1;
+            self.recycled += 1;
+            list.* = .empty;
+            return;
+        }
+        if (alloc_slice.len == medium_run_bytes and self.medium_len < self.max_medium) {
+            self.medium[self.medium_len] = alloc_slice;
+            self.medium_len += 1;
+            self.recycled += 1;
+            list.* = .empty;
+            return;
+        }
+        list.deinit(allocator);
+    }
+};
 
 pub const DirtyRun = struct {
     offset: u64,
@@ -21,6 +124,14 @@ pub const DirtyRun = struct {
 
     pub fn deinit(self: *DirtyRun, allocator: std.mem.Allocator) void {
         self.data.deinit(allocator);
+    }
+
+    pub fn deinitWithPool(self: *DirtyRun, allocator: std.mem.Allocator, pool_opt: ?*WritebackBufPool) void {
+        if (pool_opt) |pool| {
+            pool.releaseList(allocator, &self.data);
+        } else {
+            self.data.deinit(allocator);
+        }
     }
 };
 
@@ -95,7 +206,11 @@ pub const DirtyFile = struct {
     }
 
     pub fn deinit(self: *DirtyFile, allocator: std.mem.Allocator) void {
-        for (self.runs.items) |*r| r.deinit(allocator);
+        self.deinitWithPool(allocator, null);
+    }
+
+    pub fn deinitWithPool(self: *DirtyFile, allocator: std.mem.Allocator, pool_opt: ?*WritebackBufPool) void {
+        for (self.runs.items) |*r| r.deinitWithPool(allocator, pool_opt);
         self.runs.deinit(allocator);
         self.buffered_bytes = 0;
     }
@@ -192,6 +307,20 @@ pub const DirtyFile = struct {
 
     /// Buffers `data` at `[off, off + data.len)` and returns the net delta in buffered bytes.
     pub fn write(self: *DirtyFile, allocator: std.mem.Allocator, off: u64, data: []const u8, now: ondisk.Timespec) std.mem.Allocator.Error!isize {
+        return self.writeWithPool(allocator, null, off, data, now);
+    }
+
+    /// Buffers `data` at `[off, off + data.len)` using optional warm-page `pool_opt` for sustained sequential
+    /// runs (promoting to 1 MiB / 8 MiB warm buffers to eliminate realloc & VirtualAlloc page faults),
+    /// while keeping small files and disjoint sparse 64 KiB writes proportional to their payload size.
+    pub fn writeWithPool(
+        self: *DirtyFile,
+        allocator: std.mem.Allocator,
+        pool_opt: ?*WritebackBufPool,
+        off: u64,
+        data: []const u8,
+        now: ondisk.Timespec,
+    ) std.mem.Allocator.Error!isize {
         if (data.len == 0) return 0;
         const old_bytes = self.buffered_bytes;
         const write_end = off + data.len;
@@ -199,20 +328,64 @@ pub const DirtyFile = struct {
         // Fast path 1: sequential append or disjoint write at/after end of last run.
         if (self.runs.items.len == 0) {
             var run: DirtyRun = .{ .offset = off };
-            errdefer run.deinit(allocator);
-            try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+            errdefer run.deinitWithPool(allocator, pool_opt);
+            if (pool_opt) |pool| {
+                if (data.len >= direct_large_write_bytes and data.len <= max_run_bytes) {
+                    const target_cap = if (data.len > medium_run_bytes or pool.max_large > 6 or pool.large_len > 0)
+                        max_run_bytes
+                    else
+                        medium_run_bytes;
+                    run.data = try pool.acquireExact(allocator, target_cap);
+                } else {
+                    try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+                }
+            } else {
+                try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+            }
             run.data.appendSliceAssumeCapacity(data);
             try self.runs.append(allocator, run);
             self.buffered_bytes += data.len;
         } else {
             const last = &self.runs.items[self.runs.items.len - 1];
             if (off == last.end() and last.data.items.len + data.len <= max_run_bytes) {
-                try last.data.appendSlice(allocator, data);
+                const need = last.data.items.len + data.len;
+                if (need <= last.data.capacity) {
+                    last.data.appendSliceAssumeCapacity(data);
+                } else if (pool_opt != null and need >= seq_promote_medium_bytes) {
+                    const pool = pool_opt.?;
+                    const target_cap: usize = if (need > medium_run_bytes)
+                        max_run_bytes
+                    else if (pool.large_len > 0)
+                        max_run_bytes
+                    else
+                        medium_run_bytes;
+                    var grown = try pool.acquireExact(allocator, target_cap);
+                    errdefer pool.releaseList(allocator, &grown);
+                    grown.appendSliceAssumeCapacity(last.data.items);
+                    grown.appendSliceAssumeCapacity(data);
+                    pool.releaseList(allocator, &last.data);
+                    last.data = grown;
+                } else {
+                    try last.data.appendSlice(allocator, data);
+                }
                 self.buffered_bytes += data.len;
             } else if (off >= last.end()) {
                 var run: DirtyRun = .{ .offset = off };
-                errdefer run.deinit(allocator);
-                try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+                errdefer run.deinitWithPool(allocator, pool_opt);
+                const contiguous_stream = (off == last.end() and last.data.items.len >= medium_run_bytes);
+                if (pool_opt) |pool| {
+                    if (data.len <= max_run_bytes and (contiguous_stream or data.len >= direct_large_write_bytes)) {
+                        const target_cap = if (contiguous_stream or data.len > medium_run_bytes or pool.max_large > 6 or pool.large_len > 0)
+                            max_run_bytes
+                        else
+                            medium_run_bytes;
+                        run.data = try pool.acquireExact(allocator, target_cap);
+                    } else {
+                        try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+                    }
+                } else {
+                    try run.data.ensureTotalCapacity(allocator, initialAllocCapacity(data.len));
+                }
                 run.data.appendSliceAssumeCapacity(data);
                 try self.runs.append(allocator, run);
                 self.buffered_bytes += data.len;

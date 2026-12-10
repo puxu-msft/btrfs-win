@@ -21,6 +21,36 @@ const default_file_mode: u32 = c.mode_reg | 0o644;
 const default_dir_mode: u32 = c.mode_dir | 0o755;
 const max_data_extent: u64 = 8 * 1024 * 1024; // 8 MiB per allocated data extent (16x fewer extent items!)
 
+// Anti-starvation backpressure isolation: small interactive/file writes (<= 64 KiB request on a file with
+// <= 256 KiB total buffered bytes) get +16 MiB elastic headroom above `dirty_backpressure_bytes` so streaming
+// bulk writers cannot stall concurrent small-file metadata/data workloads, while still capping RAM safely.
+const small_write_req_limit: usize = 64 * 1024;
+const small_write_file_buffered_limit: usize = 256 * 1024;
+const small_write_bp_headroom: usize = 16 * 1024 * 1024;
+
+inline fn effectiveBackpressureLimit(fs: *const FS, req_len: usize, file_buffered_bytes: usize) usize {
+    if (req_len <= small_write_req_limit and file_buffered_bytes <= small_write_file_buffered_limit) {
+        return fs.dirty_backpressure_bytes +| small_write_bp_headroom;
+    }
+    return fs.dirty_backpressure_bytes;
+}
+
+fn waitBackpressureWbLocked(fs: *FS, bp_limit: usize) !void {
+    if (fs.dirty_bytes_total + fs.flushing_bytes_total < bp_limit) return;
+    fs.metrics.recordTrigger(.backpressure);
+    const bp_t0 = metrics.monotonicNs();
+    while (fs.dirty_bytes_total + fs.flushing_bytes_total >= bp_limit and
+        fs.hasStickyErrorAtomic() == null and !fs.isReadOnlyAtomic() and !fs.bg_flusher_stop.load(.acquire))
+    {
+        fs.bg_flusher_kick = true;
+        fs.wb_cond.broadcast();
+        _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, 100);
+    }
+    _ = fs.metrics.flushing_wait_ns.fetchAdd(metrics.elapsedNs(bp_t0), .monotonic);
+    if (fs.hasStickyErrorAtomic()) |err| return err;
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+}
+
 inline fn maxDirtyFilesLimit(fs: *const FS) usize {
     return @max(fs.staged_max_ops, @as(usize, 256));
 }
@@ -799,7 +829,7 @@ fn finalizeFlushingFilesOnSuccess(fs: *FS, swapped_dirty: bool) void {
     if (!swapped_dirty) return;
     fs.wb_lock.lockExclusive();
     var fit = fs.flushing_files.valueIterator();
-    while (fit.next()) |df| df.deinit(fs.allocator);
+    while (fit.next()) |df| df.deinitWithPool(fs.allocator, &fs.wb_buf_pool);
     fs.flushing_files.clearRetainingCapacity();
     fs.flushing_bytes_total = 0;
     fs.flushing_bytes_atomic.store(0, .release);
@@ -1170,7 +1200,7 @@ pub fn writeFileInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u
             const d1 = df.truncate(fs.allocator, 0, now);
             fs.applyDirtyDeltaWbLocked(d1);
             if (data.len > 0) {
-                const d2 = try df.write(fs.allocator, 0, data, now);
+                const d2 = try df.writeWithPool(fs.allocator, &fs.wb_buf_pool, 0, data, now);
                 fs.applyDirtyDeltaWbLocked(d2);
             }
         }
@@ -1231,7 +1261,7 @@ pub fn writeAtInSubvol(fs: *FS, subvol_id: u64, p: []const u8, data: []const u8,
             fs.wb_lock.lockExclusive();
             defer fs.wb_lock.unlockExclusive();
             const df = try getOrCreateDirtyFileWbLocked(fs, r.subvol_id, r.ino, disk_inode);
-            const delta = try df.write(fs.allocator, off, data, now);
+            const delta = try df.writeWithPool(fs.allocator, &fs.wb_buf_pool, off, data, now);
             fs.applyDirtyDeltaWbLocked(delta);
         }
         try maybeAutoFlushLocked(fs);
@@ -1270,6 +1300,7 @@ pub fn writeAtByInoExt(
         var need_sync_flush = false;
 
         // Try ultra-fast wb_lock-only path when file already has a cached base_inode in dirty/flushing.
+        // Backpressure admission runs BEFORE buffering new bytes so concurrent writers cannot overshoot the hard cap!
         if (fs.wb_ro_subvol_transition.load(.acquire) == 0 and
             (fs.dirty_count_atomic.load(.acquire) > 0 or fs.flushing_count_atomic.load(.acquire) > 0))
         {
@@ -1279,15 +1310,44 @@ pub fn writeAtByInoExt(
             if (wdt > 0) _ = fs.metrics.wb_lock_wait_ns.fetchAdd(wdt, .monotonic);
             defer fs.wb_lock.unlockExclusive();
 
-            if (fs.hasStickyErrorAtomic()) |err| return err;
-            if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+            while (true) {
+                if (fs.hasStickyErrorAtomic()) |err| return err;
+                if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
-            const existing_df = fs.dirty_files.getPtr(key);
-            const existing_fl = fs.flushing_files.getPtr(key);
-            const has_cached = fs.wb_ro_subvol_transition.load(.acquire) == 0 and
-                ((existing_df != null and existing_df.?.has_base_inode) or
-                    (existing_fl != null and existing_fl.?.has_base_inode));
-            if (has_cached) {
+                const existing_df = fs.dirty_files.getPtr(key);
+                const existing_fl = fs.flushing_files.getPtr(key);
+                const has_cached = fs.wb_ro_subvol_transition.load(.acquire) == 0 and
+                    ((existing_df != null and existing_df.?.has_base_inode) or
+                        (existing_fl != null and existing_fl.?.has_base_inode));
+                if (!has_cached) break;
+
+                const cur_vsize: u64 = if (existing_df) |d| d.virtual_size else existing_fl.?.virtual_size;
+                var write_off = off;
+                if (write_to_eof) write_off = cur_vsize;
+                var req_len: usize = data.len;
+                if (constrained_io) {
+                    if (write_off >= cur_vsize) {
+                        var base_zero = if (existing_df) |d| d.base_inode else existing_fl.?.base_inode;
+                        base_zero.size = cur_vsize;
+                        return .{ .written = 0, .stat = fs_mod.statInfoFromInode(subvol_id, ino, base_zero) };
+                    }
+                    if (write_off + req_len > cur_vsize) {
+                        req_len = @intCast(cur_vsize - write_off);
+                    }
+                }
+
+                // Pre-admission backpressure gate BEFORE buffering new bytes!
+                if (req_len > 0 and fs.async_writeback_enabled) {
+                    const prev_buffered = (if (existing_df) |d| d.buffered_bytes else 0) +
+                        (if (existing_fl) |fl| fl.buffered_bytes else 0);
+                    const bp_limit = effectiveBackpressureLimit(fs, req_len, prev_buffered +| req_len);
+                    if (fs.dirty_bytes_total + fs.flushing_bytes_total >= bp_limit) {
+                        try waitBackpressureWbLocked(fs, bp_limit);
+                        // Re-inspect dirty/flushing after waking (a flush may have completed while parked).
+                        continue;
+                    }
+                }
+
                 const df = if (existing_df) |d| d else blk: {
                     const gop = try fs.dirty_files.getOrPut(fs.allocator, key);
                     gop.value_ptr.* = wb.DirtyFile.initLayeredAfterFlushing(existing_fl.?, ondisk.monotonicMillis());
@@ -1297,21 +1357,9 @@ pub fn writeAtByInoExt(
                 if ((base.flags & c.inode_ro_verity) != 0) return fs_mod.FsError.ReadOnlyFs;
                 if (base.isDir()) return fs_mod.FsError.IsDir;
 
-                var write_off = off;
-                if (write_to_eof) write_off = df.virtual_size;
-                var req_len: usize = data.len;
-                if (constrained_io) {
-                    if (write_off >= df.virtual_size) {
-                        base.size = df.virtual_size;
-                        return .{ .written = 0, .stat = fs_mod.statInfoFromInode(subvol_id, ino, base) };
-                    }
-                    if (write_off + req_len > df.virtual_size) {
-                        req_len = @intCast(df.virtual_size - write_off);
-                    }
-                }
                 if (req_len > 0) {
                     const now = ondisk.Timespec.nowUtc();
-                    const delta = try df.write(fs.allocator, write_off, data[0..req_len], now);
+                    const delta = try df.writeWithPool(fs.allocator, &fs.wb_buf_pool, write_off, data[0..req_len], now);
                     fs.applyDirtyDeltaWbLocked(delta);
                 }
 
@@ -1323,30 +1371,16 @@ pub fn writeAtByInoExt(
                 fast_res = .{ .written = req_len, .stat = fs_mod.statInfoFromInode(subvol_id, ino, base) };
                 fast_done = true;
 
-                // Threshold & backpressure check under wb_lock.
                 const hit_threshold = fs.dirty_bytes_total >= fs.dirty_threshold_bytes or fs.dirty_files.count() >= maxDirtyFilesLimit(fs);
                 if (fs.async_writeback_enabled) {
                     if (hit_threshold) {
                         fs.bg_flusher_kick = true;
                         fs.wb_cond.broadcast();
                     }
-                    if (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes) {
-                        fs.metrics.recordTrigger(.backpressure);
-                        const bp_t0 = metrics.monotonicNs();
-                        while (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes and
-                            fs.hasStickyErrorAtomic() == null and !fs.isReadOnlyAtomic() and !fs.bg_flusher_stop.load(.acquire))
-                        {
-                            fs.bg_flusher_kick = true;
-                            fs.wb_cond.broadcast();
-                            _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, 100);
-                        }
-                        _ = fs.metrics.flushing_wait_ns.fetchAdd(metrics.elapsedNs(bp_t0), .monotonic);
-                        if (fs.hasStickyErrorAtomic()) |err| return err;
-                        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
-                    }
                 } else if (hit_threshold) {
                     need_sync_flush = true;
                 }
+                break;
             }
         }
         if (fast_done) {
@@ -1355,12 +1389,11 @@ pub fn writeAtByInoExt(
         }
 
         // Cold path (first write to this inode): keep fs.lock (shared) held across wb_lock acquisition,
-        // DirtyFile installation, and EOF offset resolution (strict lock order: fs.lock -> wb_lock) so
-        // concurrent appends/truncates/flushes cannot race with a stale disk_inode.size!
-        // Release fs.lock BEFORE entering any backpressure wait so background flusher never deadlocks.
+        // pre-admission backpressure check, DirtyFile installation, and EOF offset resolution.
+        // If backpressured, drop fs.lock BEFORE waiting and re-validate inode state on retry!
         var res_stat: fs_mod.StatInfo = undefined;
         var req_len: usize = data.len;
-        {
+        while (true) {
             fs.lock.lockShared();
             var fs_locked = true;
             defer if (fs_locked) fs.lock.unlockShared();
@@ -1379,22 +1412,41 @@ pub fn writeAtByInoExt(
             if (fs.hasStickyErrorAtomic()) |err| return err;
             if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
-            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
+            const existing_df = fs.dirty_files.getPtr(key);
+            const existing_fl = if (fs.flushing_files.count() > 0) fs.flushing_files.getPtr(key) else null;
+            const cur_vsize: u64 = if (existing_df) |d| d.virtual_size else if (existing_fl) |fl| fl.virtual_size else disk_inode.size;
             var write_off = off;
-            if (write_to_eof) write_off = df.virtual_size;
+            if (write_to_eof) write_off = cur_vsize;
+            req_len = data.len;
             if (constrained_io) {
-                if (write_off >= df.virtual_size) {
+                if (write_off >= cur_vsize) {
                     var eff = disk_inode;
-                    eff.size = df.virtual_size;
+                    eff.size = cur_vsize;
                     return .{ .written = 0, .stat = fs_mod.statInfoFromInode(subvol_id, ino, eff) };
                 }
-                if (write_off + req_len > df.virtual_size) {
-                    req_len = @intCast(df.virtual_size - write_off);
+                if (write_off + req_len > cur_vsize) {
+                    req_len = @intCast(cur_vsize - write_off);
                 }
             }
+
+            if (req_len > 0 and fs.async_writeback_enabled) {
+                const prev_buffered = (if (existing_df) |d| d.buffered_bytes else 0) +
+                    (if (existing_fl) |fl| fl.buffered_bytes else 0);
+                const bp_limit = effectiveBackpressureLimit(fs, req_len, prev_buffered +| req_len);
+                if (fs.dirty_bytes_total + fs.flushing_bytes_total >= bp_limit) {
+                    // Drop fs.lock BEFORE sleeping on wb_cond so background flusher never deadlocks,
+                    // then retry the loop to re-validate subvol/inode state cleanly!
+                    fs.lock.unlockShared();
+                    fs_locked = false;
+                    try waitBackpressureWbLocked(fs, bp_limit);
+                    continue;
+                }
+            }
+
+            const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
             if (req_len > 0) {
                 const now = ondisk.Timespec.nowUtc();
-                const delta = try df.write(fs.allocator, write_off, data[0..req_len], now);
+                const delta = try df.writeWithPool(fs.allocator, &fs.wb_buf_pool, write_off, data[0..req_len], now);
                 fs.applyDirtyDeltaWbLocked(delta);
             }
             var updated = disk_inode;
@@ -1405,33 +1457,16 @@ pub fn writeAtByInoExt(
             if (df.perm) |p| updated.mode = (updated.mode & c.mode_type_mask) | (p & 0o7777);
             res_stat = fs_mod.statInfoFromInode(subvol_id, ino, updated);
 
-            // Release fs.lock BEFORE any backpressure wait so background flusher can acquire fs.lock exclusively.
-            fs.lock.unlockShared();
-            fs_locked = false;
-
             const hit_threshold = fs.dirty_bytes_total >= fs.dirty_threshold_bytes or fs.dirty_files.count() >= maxDirtyFilesLimit(fs);
             if (fs.async_writeback_enabled) {
                 if (hit_threshold) {
                     fs.bg_flusher_kick = true;
                     fs.wb_cond.broadcast();
                 }
-                if (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes) {
-                    fs.metrics.recordTrigger(.backpressure);
-                    const bp_t0 = metrics.monotonicNs();
-                    while (fs.dirty_bytes_total + fs.flushing_bytes_total >= fs.dirty_backpressure_bytes and
-                        fs.hasStickyErrorAtomic() == null and !fs.isReadOnlyAtomic() and !fs.bg_flusher_stop.load(.acquire))
-                    {
-                        fs.bg_flusher_kick = true;
-                        fs.wb_cond.broadcast();
-                        _ = fs.wb_cond.timedWaitMs(&fs.wb_lock, 100);
-                    }
-                    _ = fs.metrics.flushing_wait_ns.fetchAdd(metrics.elapsedNs(bp_t0), .monotonic);
-                    if (fs.hasStickyErrorAtomic()) |err| return err;
-                    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
-                }
             } else if (hit_threshold) {
                 need_sync_flush = true;
             }
+            break;
         }
         if (need_sync_flush) try flushWithTrigger(fs, false, .threshold);
         return .{ .written = req_len, .stat = res_stat };
@@ -1473,7 +1508,7 @@ pub fn writeAtByInoExt(
             fs.wb_lock.lockExclusive();
             defer fs.wb_lock.unlockExclusive();
             const df = try getOrCreateDirtyFileWbLocked(fs, subvol_id, ino, disk_inode);
-            const delta = try df.write(fs.allocator, write_off, slice, now);
+            const delta = try df.writeWithPool(fs.allocator, &fs.wb_buf_pool, write_off, slice, now);
             fs.applyDirtyDeltaWbLocked(delta);
         }
 

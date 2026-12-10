@@ -286,11 +286,16 @@ pub const ChunkMap = struct {
                 failed_mask |= @as(u8, 1) << @intCast(idx);
                 continue;
             };
-            _ = dev.readAt(seg_buf, copy.offset) catch |err| {
+            const n_read = dev.readAt(seg_buf, copy.offset) catch |err| {
                 last_err = err;
                 failed_mask |= @as(u8, 1) << @intCast(idx);
                 continue;
             };
+            if (n_read != seg_buf.len) {
+                last_err = blockdev.Error.IoFailed;
+                failed_mask |= @as(u8, 1) << @intCast(idx);
+                continue;
+            }
             if (validateFn) |vf| {
                 vf(ctx, rel_off, seg_buf) catch |err| {
                     last_err = err;

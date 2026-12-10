@@ -14,6 +14,7 @@ const write_ops = @import("write.zig");
 const mkfs = @import("mkfs.zig");
 const check = @import("check.zig");
 const metrics = @import("metrics.zig");
+const crash_sim = @import("crash_sim.zig");
 
 test "parity: SpaceAllocator FST-first init, cross-boundary bitmap merge, and corrupt FST fallback" {
     const alloc = std.testing.allocator;
@@ -732,6 +733,505 @@ test "Parity: parallel BLAKE2b check -data and readExtentVerifiedLocked single-b
         defer chk_rep.deinit(alloc);
         try std.testing.expect(chk_rep.repaired >= 1);
         try std.testing.expectEqual(@as(usize, 0), chk_rep.remaining);
+    }
+}
+
+test "Parity: WritebackBufPool 8 MiB warm reuse, small-file compact alloc, rollback safety & zero leaks" {
+    const alloc = std.testing.allocator;
+    var sim = try crash_sim.CrashSimDevice.init(alloc, 128 * 1024 * 1024, 512);
+    defer sim.deinit();
+    _ = try mkfs.format(alloc, &.{sim.device()}, .{
+        .label = "wb-pool",
+        .free_space_tree = true,
+        .csum_type = c.csum_type_crc32c,
+    });
+    sim.markCurrentDurable();
+
+    const fs = try fs_mod.FS.openWithOptions(alloc, sim.device(), .{
+        .writeback = true,
+        .async_writeback = false,
+        .dirty_threshold_bytes = 32 * 1024 * 1024,
+        .dirty_backpressure_bytes = 64 * 1024 * 1024,
+    });
+    defer fs.close();
+
+    const chunk_1m = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(chunk_1m);
+    for (chunk_1m, 0..) |*b, i| b.* = @truncate((i *% 31) +% 7);
+
+    // 1. Small file (< 64 KiB) AND disjoint sparse 64 KiB writes MUST stay proportional (never allocate 8 MiB!).
+    const st_small = try write_ops.createFileReturningStat(fs, "/small.txt", 0o644);
+    _ = try write_ops.writeAtByInoExt(fs, st_small.subvol_id, st_small.ino, "tiny-payload", 0, false, false);
+    const chunk_64k = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(chunk_64k);
+    @memset(chunk_64k, 0x3C);
+    const st_sparse64 = try write_ops.createFileReturningStat(fs, "/sparse64.bin", 0o644);
+    _ = try write_ops.writeAtByInoExt(fs, st_sparse64.subvol_id, st_sparse64.ino, chunk_64k, 0, false, false);
+    _ = try write_ops.writeAtByInoExt(fs, st_sparse64.subvol_id, st_sparse64.ino, chunk_64k, 512 * 1024, false, false);
+    {
+        fs.wb_lock.lockShared();
+        defer fs.wb_lock.unlockShared();
+        const df = fs.dirty_files.getPtr(.{ .subvol_id = st_small.subvol_id, .ino = st_small.ino }).?;
+        try std.testing.expect(df.runs.items[0].data.capacity <= wb.initial_run_capacity);
+        const df_sp = fs.dirty_files.getPtr(.{ .subvol_id = st_sparse64.subvol_id, .ino = st_sparse64.ino }).?;
+        try std.testing.expectEqual(@as(usize, 2), df_sp.runs.items.len);
+        try std.testing.expect(df_sp.runs.items[0].data.capacity <= 128 * 1024);
+        try std.testing.expect(df_sp.runs.items[1].data.capacity <= 128 * 1024);
+        try std.testing.expectEqual(@as(usize, 0), fs.wb_buf_pool.misses);
+    }
+
+    // 2. Batch 1: stream 16 MiB (2 x 8 MiB runs) -> misses 2 large buffers, flush recycles both into pool!
+    const st_big = try write_ops.createFileReturningStat(fs, "/stream.bin", 0o644);
+    for (0..16) |mi| {
+        _ = try write_ops.writeAtByInoExt(fs, st_big.subvol_id, st_big.ino, chunk_1m, @as(u64, mi) * chunk_1m.len, false, false);
+    }
+    try std.testing.expectEqual(@as(usize, 2), fs.wb_buf_pool.misses);
+    try write_ops.flush(fs, true);
+    try std.testing.expect(fs.wb_buf_pool.recycled >= 2);
+    try std.testing.expect(fs.wb_buf_pool.large_len >= 2);
+
+    // 3. Batch 2: overwrite 16 MiB -> MUST hit warm pool buffers with zero new misses!
+    const hits_before = fs.wb_buf_pool.hits;
+    const misses_before = fs.wb_buf_pool.misses;
+    for (0..16) |mi| {
+        _ = try write_ops.writeAtByInoExt(fs, st_big.subvol_id, st_big.ino, chunk_1m, @as(u64, mi) * chunk_1m.len, false, false);
+    }
+    try std.testing.expectEqual(misses_before, fs.wb_buf_pool.misses);
+    try std.testing.expect(fs.wb_buf_pool.hits >= hits_before + 2);
+    try write_ops.flush(fs, true);
+
+    // 4. Failed flush rollback MUST preserve distinct new bytes and NOT recycle buffers into pool!
+    const distinct_1m = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(distinct_1m);
+    @memset(distinct_1m, 0xE5);
+    const recycled_before_fail = fs.wb_buf_pool.recycled;
+    _ = try write_ops.writeAtByInoExt(fs, st_big.subvol_id, st_big.ino, distinct_1m, 0, false, false);
+    const next_sync = sim.sync_calls.load(.acquire) + 1;
+    sim.fail_sync_on_call.store(next_sync, .release);
+    try std.testing.expectError(blockdev.Error.IoFailed, write_ops.flush(fs, true));
+    try std.testing.expectEqual(recycled_before_fail, fs.wb_buf_pool.recycled);
+
+    var verify_buf: [4096]u8 = undefined;
+    const r = try fs.readAtByIno(st_big.subvol_id, st_big.ino, &verify_buf, 0);
+    try std.testing.expectEqual(@as(usize, 4096), r.bytes_read);
+    try std.testing.expect(std.mem.allEqual(u8, &verify_buf, 0xE5));
+}
+
+test "Parity: skip redundant zero-fill on full-coverage reads while strictly zeroing holes, truncates & inline tails" {
+    const alloc = std.testing.allocator;
+    const raw = try alloc.alloc(u8, 128 * 1024 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    var mem = blockdev.MemoryDevice.init(raw, 512, false);
+    _ = try mkfs.format(alloc, &.{mem.device()}, .{
+        .label = "read-nozero",
+        .free_space_tree = true,
+        .csum_type = c.csum_type_crc32c,
+    });
+
+    const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{
+        .writeback = true,
+        .async_writeback = false,
+    });
+    defer fs.close();
+
+    // 1. Multi-extent full coverage across 8 MiB boundary (10 MiB = 8 MiB + 2 MiB extents) with 0xAA sentinel dst!
+    const sz_10m: usize = 10 * 1024 * 1024;
+    const big_src = try alloc.alloc(u8, sz_10m);
+    defer alloc.free(big_src);
+    for (big_src, 0..) |*b, i| b.* = @truncate((i *% 53) +% 19);
+    try write_ops.writeFile(fs, "/full10m.bin", big_src, 0o644);
+    try write_ops.flush(fs, true);
+
+    // Read across the 8 MiB boundary [7 MiB .. 9 MiB) into a buffer pre-filled with 0xAA!
+    const span_dst = try alloc.alloc(u8, 2 * 1024 * 1024);
+    defer alloc.free(span_dst);
+    @memset(span_dst, 0xAA);
+    const rr_span = try fs.readAt("/full10m.bin", span_dst, 7 * 1024 * 1024);
+    try std.testing.expectEqual(span_dst.len, rr_span.bytes_read);
+    try std.testing.expectEqualSlices(u8, big_src[7 * 1024 * 1024 .. 9 * 1024 * 1024], span_dst);
+
+    // Single-extent full-coverage read [1 MiB .. 2 MiB) into 0xAA sentinel buffer!
+    const single_dst = try alloc.alloc(u8, 1024 * 1024);
+    defer alloc.free(single_dst);
+    @memset(single_dst, 0xAA);
+    const rr_single = try fs.readAt("/full10m.bin", single_dst, 1024 * 1024);
+    try std.testing.expectEqual(single_dst.len, rr_single.bytes_read);
+    try std.testing.expectEqualSlices(u8, big_src[1024 * 1024 .. 2 * 1024 * 1024], single_dst);
+
+    // 2. Sparse hole file: 64 KiB data + 64 KiB hole + 64 KiB data -> hole MUST be zeroed over 0xAA sentinel!
+    const seg64 = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(seg64);
+    @memset(seg64, 0x5B);
+    const st_sp = try write_ops.createFileReturningStat(fs, "/sparse.bin", 0o644);
+    _ = try write_ops.writeAtByInoExt(fs, st_sp.subvol_id, st_sp.ino, seg64, 0, false, false);
+    _ = try write_ops.writeAtByInoExt(fs, st_sp.subvol_id, st_sp.ino, seg64, 128 * 1024, false, false);
+    try write_ops.flush(fs, true);
+
+    const sp_dst = try alloc.alloc(u8, 192 * 1024);
+    defer alloc.free(sp_dst);
+    @memset(sp_dst, 0xAA);
+    const rr_sp = try fs.readAt("/sparse.bin", sp_dst, 0);
+    try std.testing.expectEqual(sp_dst.len, rr_sp.bytes_read);
+    try std.testing.expect(std.mem.allEqual(u8, sp_dst[0 .. 64 * 1024], 0x5B));
+    try std.testing.expect(std.mem.allEqual(u8, sp_dst[64 * 1024 .. 128 * 1024], 0x00));
+    try std.testing.expect(std.mem.allEqual(u8, sp_dst[128 * 1024 .. 192 * 1024], 0x5B));
+
+    // 3. Truncate-grow (both dirty uncommitted and flushed on-disk) MUST zero extended tail over 0xAA sentinel!
+    const st_tr = try write_ops.createFileReturningStat(fs, "/grow.bin", 0o644);
+    var head4k: [4096]u8 = @splat(0x7C);
+    _ = try write_ops.writeAtByInoExt(fs, st_tr.subvol_id, st_tr.ino, &head4k, 0, false, false);
+    try write_ops.flush(fs, true);
+    _ = try write_ops.truncateByIno(fs, st_tr.subvol_id, st_tr.ino, 16384, false);
+
+    // Dirty truncate-grow read (disk_len < out.len)
+    var grow_dst: [16384]u8 = @splat(0xAA);
+    const rr_g1 = try fs.readAt("/grow.bin", &grow_dst, 0);
+    try std.testing.expectEqual(@as(usize, 16384), rr_g1.bytes_read);
+    try std.testing.expect(std.mem.allEqual(u8, grow_dst[0..4096], 0x7C));
+    try std.testing.expect(std.mem.allEqual(u8, grow_dst[4096..16384], 0x00));
+
+    // Flushed truncate-grow read
+    try write_ops.flush(fs, true);
+    @memset(&grow_dst, 0xAA);
+    const rr_g2 = try fs.readAt("/grow.bin", &grow_dst, 0);
+    try std.testing.expectEqual(@as(usize, 16384), rr_g2.bytes_read);
+    try std.testing.expect(std.mem.allEqual(u8, grow_dst[0..4096], 0x7C));
+    try std.testing.expect(std.mem.allEqual(u8, grow_dst[4096..16384], 0x00));
+
+    // 4. Inline extent whose recorded ram_bytes (512) exceeds stored inline_data payload (100):
+    //    uncovered inline tail [100..512) MUST be strictly zeroed over 0xAA sentinel!
+    {
+        const st_in = try write_ops.createFileReturningStat(fs, "/inline_tail.bin", 0o644);
+        var payload100: [100]u8 = @splat(0x4D);
+        _ = try write_ops.writeAtByInoExt(fs, st_in.subvol_id, st_in.ino, &payload100, 0, false, false);
+        try write_ops.flush(fs, true);
+
+        {
+            fs.lock.lockExclusive();
+            defer fs.lock.unlockExclusive();
+            const t = try tx_mod.Tx.begin(fs);
+            defer t.deinit();
+            const ct = try t.tree(st_in.subvol_id);
+            const short_inline: ondisk.FileExtent = .{
+                .file_offset = 0,
+                .generation = t.gen,
+                .ram_bytes = 512,
+                .compression = c.compress_none,
+                .extent_type = c.file_extent_inline,
+                .inline_data = &payload100,
+            };
+            const feb = try short_inline.marshal(t.allocator);
+            try ct.put(.{ .objectid = st_in.ino, .key_type = c.extent_data_key, .offset = 0 }, feb);
+            var ino_item = try write_ops.getInodeTx(ct, st_in.ino);
+            ino_item.size = 512;
+            ino_item.nbytes = 512;
+            const ib = ino_item.toBytes();
+            try ct.put(.{ .objectid = st_in.ino, .key_type = c.inode_item_key, .offset = 0 }, &ib);
+            try t.commit(true);
+        }
+
+        var in_dst: [512]u8 = @splat(0xAA);
+        const rr_in = try fs.readAt("/inline_tail.bin", &in_dst, 0);
+        try std.testing.expectEqual(@as(usize, 512), rr_in.bytes_read);
+        try std.testing.expect(std.mem.allEqual(u8, in_dst[0..100], 0x4D));
+        try std.testing.expect(std.mem.allEqual(u8, in_dst[100..512], 0x00));
+    }
+
+    // 5. Aligned NODATASUM read against a short-reading block device MUST fail with IoFailed
+    //    rather than silently returning untouched caller sentinel bytes!
+    {
+        const ShortReadDev = struct {
+            const Self = @This();
+            inner: blockdev.Device,
+            short_reads_on: std.atomic.Value(bool) = .init(false),
+            fn device(self: *Self) blockdev.Device {
+                return .{ .ptr = self, .vtable = &vt };
+            }
+            fn readAtImpl(p: *anyopaque, b: []u8, o: u64) blockdev.Error!usize {
+                const s: *Self = @ptrCast(@alignCast(p));
+                const n = try s.inner.readAt(b, o);
+                if (s.short_reads_on.load(.acquire) and b.len == 8192) {
+                    return 4096;
+                }
+                return n;
+            }
+            fn writeAtImpl(p: *anyopaque, d: []const u8, o: u64) blockdev.Error!usize {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.writeAt(d, o);
+            }
+            fn discardImpl(p: *anyopaque, o: u64, l: u64) blockdev.Error!void {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.discard(o, l);
+            }
+            fn sizeImpl(p: *anyopaque) u64 {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.size();
+            }
+            fn sectorSizeImpl(p: *anyopaque) usize {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.sectorSize();
+            }
+            fn readOnlyImpl(p: *anyopaque) bool {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.readOnly();
+            }
+            fn syncImpl(p: *anyopaque) blockdev.Error!void {
+                const s: *Self = @ptrCast(@alignCast(p));
+                return s.inner.sync();
+            }
+            fn closeImpl(_: *anyopaque) void {}
+            const vt: blockdev.Device.VTable = .{
+                .readAt = readAtImpl,
+                .writeAt = writeAtImpl,
+                .discard = discardImpl,
+                .size = sizeImpl,
+                .sectorSize = sectorSizeImpl,
+                .readOnly = readOnlyImpl,
+                .sync = syncImpl,
+                .close = closeImpl,
+            };
+        };
+
+        const raw2 = try alloc.alloc(u8, 64 * 1024 * 1024);
+        defer alloc.free(raw2);
+        @memset(raw2, 0);
+        var md2 = blockdev.MemoryDevice.init(raw2, 512, false);
+        _ = try mkfs.format(alloc, &.{md2.device()}, .{
+            .label = "short-read",
+            .free_space_tree = true,
+            .csum_type = c.csum_type_crc32c,
+        });
+        var sdev: ShortReadDev = .{ .inner = md2.device() };
+        const fs_sr = try fs_mod.FS.openWithOptions(alloc, sdev.device(), .{ .writeback = false });
+        defer fs_sr.close();
+
+        try write_ops.createFile(fs_sr, "/nodatasum.bin", 0o644);
+        try write_ops.chattr(fs_sr, "/nodatasum.bin", "+C");
+        var buf8k: [8192]u8 = @splat(0x2A);
+        _ = try write_ops.writeAt(fs_sr, "/nodatasum.bin", &buf8k, 0);
+
+        sdev.short_reads_on.store(true, .release);
+        var dst8k: [8192]u8 = @splat(0xAA);
+        try std.testing.expectError(blockdev.Error.IoFailed, fs_sr.readAt("/nodatasum.bin", &dst8k, 0));
+    }
+}
+
+test "Parity: small-file anti-starvation backpressure isolation (+16 MiB elastic cap, hard cap still blocks)" {
+    const alloc = std.testing.allocator;
+    const raw = try alloc.alloc(u8, 64 * 1024 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    var mem = blockdev.MemoryDevice.init(raw, 512, false);
+    _ = try mkfs.format(alloc, &.{mem.device()}, .{
+        .label = "bp-iso",
+        .free_space_tree = true,
+        .csum_type = c.csum_type_crc32c,
+    });
+
+    const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{
+        .writeback = true,
+        .async_writeback = false,
+        .dirty_threshold_bytes = 2 * 1024 * 1024,
+        .dirty_backpressure_bytes = 4 * 1024 * 1024,
+    });
+    defer {
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 0;
+        var fit = fs.flushing_files.valueIterator();
+        while (fit.next()) |df| df.deinit(fs.allocator);
+        fs.flushing_files.clearRetainingCapacity();
+        fs.flushing_count_atomic.store(0, .release);
+        fs.async_writeback_enabled = false;
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+        fs.close();
+    }
+
+    const st_small = try write_ops.createFileReturningStat(fs, "/small_iso.txt", 0o644);
+    const st_bulk = try write_ops.createFileReturningStat(fs, "/bulk_iso.bin", 0o644);
+    const st_cross = try write_ops.createFileReturningStat(fs, "/cross_layer.bin", 0o644);
+    fs.async_writeback_enabled = true;
+
+    const WriteWorker = struct {
+        fs: *fs_mod.FS,
+        sv: u64,
+        ino: u64,
+        off: u64,
+        data: []const u8,
+        done: std.atomic.Value(bool) = .init(false),
+        err: ?anyerror = null,
+        written: usize = 0,
+
+        fn run(ctx: *@This()) void {
+            if (write_ops.writeAtByInoExt(ctx.fs, ctx.sv, ctx.ino, ctx.data, ctx.off, false, false)) |res| {
+                ctx.written = res.written;
+            } else |e| {
+                ctx.err = e;
+            }
+            ctx.done.store(true, .release);
+        }
+    };
+
+    const waitUntilBpTriggerExceeds = struct {
+        fn wait(f: *const fs_mod.FS, prev: u64) bool {
+            for (0..200) |_| {
+                if (f.metrics.trigger_backpressure.load(.acquire) > prev) return true;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+            }
+            return false;
+        }
+    }.wait;
+
+    // 1. Simulate streaming bulk writers saturating dirty_backpressure_bytes (2 MiB dirty + 2 MiB flushing = 4 MiB):
+    //    4 KiB small-file write MUST complete immediately without blocking and MUST kick background flusher!
+    const bulk_2m = try alloc.alloc(u8, 2 * 1024 * 1024);
+    defer alloc.free(bulk_2m);
+    @memset(bulk_2m, 'M');
+    _ = try write_ops.writeAtByInoExt(fs, st_bulk.subvol_id, st_bulk.ino, bulk_2m, 0, false, false);
+    {
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 2 * 1024 * 1024;
+        fs.bg_flusher_kick = false;
+        fs.wb_lock.unlockExclusive();
+    }
+    var buf4k: [4096]u8 = @splat('S');
+    const sm_res = try write_ops.writeAtByInoExt(fs, st_small.subvol_id, st_small.ino, &buf4k, 0, false, false);
+    try std.testing.expectEqual(@as(usize, 4096), sm_res.written);
+    try std.testing.expectEqual(@as(u64, 0), fs.metrics.trigger_backpressure.load(.acquire));
+    {
+        fs.wb_lock.lockShared();
+        defer fs.wb_lock.unlockShared();
+        try std.testing.expect(fs.bg_flusher_kick);
+    }
+
+    // 2. Bulk write (> 64 KiB) at >= 4 MiB watermark MUST block BEFORE buffering until watermark drops!
+    {
+        const bulk_128k = try alloc.alloc(u8, 128 * 1024);
+        defer alloc.free(bulk_128k);
+        @memset(bulk_128k, 'B');
+        const dirty_before = fs.dirty_bytes_atomic.load(.acquire);
+        const bp_before = fs.metrics.trigger_backpressure.load(.acquire);
+
+        var wctx: WriteWorker = .{ .fs = fs, .sv = st_bulk.subvol_id, .ino = st_bulk.ino, .off = 2 * 1024 * 1024, .data = bulk_128k };
+        const bth = try std.Thread.spawn(.{}, WriteWorker.run, .{&wctx});
+        var joined = false;
+        defer if (!joined) {
+            fs.wb_lock.lockExclusive();
+            fs.flushing_bytes_total = 0;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+            bth.join();
+        };
+
+        try std.testing.expect(waitUntilBpTriggerExceeds(fs, bp_before));
+        try std.testing.expect(!wctx.done.load(.acquire));
+        // Pre-admission gate: bytes MUST NOT be buffered while blocked on backpressure!
+        try std.testing.expectEqual(dirty_before, fs.dirty_bytes_atomic.load(.acquire));
+
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 0;
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+        bth.join();
+        joined = true;
+        try std.testing.expect(wctx.err == null);
+        try std.testing.expectEqual(bulk_128k.len, wctx.written);
+    }
+
+    // 3. 64 KiB write on an inode that ALREADY spans dirty + flushing > 256 KiB MUST lose small-file exemption
+    //    and block at standard `dirty_backpressure_bytes` (4 MiB)!
+    {
+        const buf_64k = try alloc.alloc(u8, 64 * 1024);
+        defer alloc.free(buf_64k);
+        @memset(buf_64k, 'C');
+        // Put 224 KiB into flushing_files for st_cross; adding 64 KiB crosses 256 KiB across both layers!
+        {
+            const buf_224k = try alloc.alloc(u8, 224 * 1024);
+            defer alloc.free(buf_224k);
+            @memset(buf_224k, 'F');
+            const disk_in = blk: {
+                fs.lock.lockShared();
+                defer fs.lock.unlockShared();
+                break :blk try fs.getInodeLocked(st_cross.subvol_id, st_cross.ino);
+            };
+            var fl_df = wb.DirtyFile.initWithInode(st_cross.subvol_id, st_cross.ino, disk_in, 0);
+            errdefer fl_df.deinit(alloc);
+            _ = try fl_df.write(alloc, 0, buf_224k, .{});
+            fs.wb_lock.lockExclusive();
+            try fs.flushing_files.put(alloc, .{ .subvol_id = st_cross.subvol_id, .ino = st_cross.ino }, fl_df);
+            fs.flushing_count_atomic.store(fs.flushing_files.count(), .release);
+            fs.flushing_bytes_total = 2 * 1024 * 1024;
+            fs.wb_lock.unlockExclusive();
+        }
+        defer {
+            fs.wb_lock.lockExclusive();
+            if (fs.flushing_files.fetchRemove(.{ .subvol_id = st_cross.subvol_id, .ino = st_cross.ino })) |kv| {
+                var old = kv.value;
+                old.deinit(alloc);
+            }
+            fs.flushing_count_atomic.store(fs.flushing_files.count(), .release);
+            fs.flushing_bytes_total = 0;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+        }
+
+        const bp_before = fs.metrics.trigger_backpressure.load(.acquire);
+        var wctx: WriteWorker = .{ .fs = fs, .sv = st_cross.subvol_id, .ino = st_cross.ino, .off = 224 * 1024, .data = buf_64k };
+        const cth = try std.Thread.spawn(.{}, WriteWorker.run, .{&wctx});
+        var joined = false;
+        defer if (!joined) {
+            fs.wb_lock.lockExclusive();
+            fs.flushing_bytes_total = 0;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+            cth.join();
+        };
+
+        try std.testing.expect(waitUntilBpTriggerExceeds(fs, bp_before));
+        try std.testing.expect(!wctx.done.load(.acquire));
+
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 0;
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+        cth.join();
+        joined = true;
+        try std.testing.expect(wctx.err == null);
+        try std.testing.expectEqual(buf_64k.len, wctx.written);
+    }
+
+    // 4. Hard elastic cap (bp + 16 MiB = 20 MiB): even 4 KiB small-file write MUST block BEFORE buffering!
+    {
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 18 * 1024 * 1024;
+        fs.wb_lock.unlockExclusive();
+        const dirty_before = fs.dirty_bytes_atomic.load(.acquire);
+        const bp_before = fs.metrics.trigger_backpressure.load(.acquire);
+
+        var wctx: WriteWorker = .{ .fs = fs, .sv = st_small.subvol_id, .ino = st_small.ino, .off = 4096, .data = &buf4k };
+        const sth = try std.Thread.spawn(.{}, WriteWorker.run, .{&wctx});
+        var joined = false;
+        defer if (!joined) {
+            fs.wb_lock.lockExclusive();
+            fs.flushing_bytes_total = 0;
+            fs.wb_cond.broadcast();
+            fs.wb_lock.unlockExclusive();
+            sth.join();
+        };
+
+        try std.testing.expect(waitUntilBpTriggerExceeds(fs, bp_before));
+        try std.testing.expect(!wctx.done.load(.acquire));
+        try std.testing.expectEqual(dirty_before, fs.dirty_bytes_atomic.load(.acquire));
+
+        fs.wb_lock.lockExclusive();
+        fs.flushing_bytes_total = 0;
+        fs.wb_cond.broadcast();
+        fs.wb_lock.unlockExclusive();
+        sth.join();
+        joined = true;
+        try std.testing.expect(wctx.err == null);
+        try std.testing.expectEqual(@as(usize, 4096), wctx.written);
     }
 }
 
