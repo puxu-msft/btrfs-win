@@ -32,6 +32,176 @@ internal readonly record struct DelayedRef(
 
 internal readonly record struct CsumWrite(ulong Logical, byte[] Csums);
 internal readonly record struct RstWrite(ulong Logical, ulong Length, byte[] Raw);
+internal readonly record struct PendingDataWrite(ulong Logical, byte[] Buffer, int Offset, int Length, bool ReturnToPool);
+
+/// <summary>
+/// Tracks whether Phase-3 deferred data writes referenced by an <see cref="FsSnapshot"/> (and any subsequent
+/// <c>with</c>-derived staged snapshots) reached the OS page cache or failed prior to disk persistence.
+/// Prevents readers of a failed or indeterminate snapshot from ever falling back to unwritten disk bytes
+/// after <see cref="InFlightDataState"/> is retired.
+/// </summary>
+internal sealed class CommitDataFence
+{
+    private int _state; // 0 = pending, 1 = flushed, 2 = failed
+    private Exception? _error;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void MarkFlushed() => Volatile.Write(ref _state, 1);
+
+    public void MarkFailed(Exception ex)
+    {
+        Volatile.Write(ref _error, ex);
+        Interlocked.CompareExchange(ref _state, 2, 0);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void ThrowIfFailed()
+    {
+        if (Volatile.Read(ref _state) == 2)
+            ThrowFailedSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ThrowFailedSlow()
+    {
+        var err = Volatile.Read(ref _error);
+        throw new BtrfsException(
+            BtrfsErrorKind.Internal,
+            $"btrfs: cannot read uncommitted snapshot after Phase-3 data write failure: {err?.Message}",
+            err);
+    }
+}
+
+internal sealed class InFlightDataState(ulong generation, PendingDataWrite[] entries)
+{
+    public readonly ulong Generation = generation;
+    public readonly PendingDataWrite[] Entries = entries;
+    private int _refCount = 1; // 1 held by the committing thread until RetireAndWaitForReaders()
+    private int _retired;
+    private readonly object _waitLock = new();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryAcquire()
+    {
+        while (true)
+        {
+            int c = Volatile.Read(ref _refCount);
+            if (c <= 0)
+                return false;
+            if (Interlocked.CompareExchange(ref _refCount, c + 1, c) == c)
+                return true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Release()
+    {
+        if (Interlocked.Decrement(ref _refCount) == 0)
+            SignalZeroSlow();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SignalZeroSlow()
+    {
+        lock (_waitLock)
+            Monitor.PulseAll(_waitLock);
+    }
+
+    /// <summary>
+    /// Idempotently releases the committing thread's reference and waits for any active lock-free
+    /// readers copying from <see cref="Entries"/> to finish before returning pooled buffers.
+    /// Readers never acquire any filesystem lock while holding a ref, so waiting cannot deadlock.
+    /// </summary>
+    public void RetireAndWaitForReaders()
+    {
+        if (Interlocked.Exchange(ref _retired, 1) != 0)
+            return;
+        if (Interlocked.Decrement(ref _refCount) == 0)
+            return;
+        lock (_waitLock)
+        {
+            while (Volatile.Read(ref _refCount) > 0)
+                Monitor.Wait(_waitLock);
+        }
+    }
+
+    /// <summary>
+    /// Attempts to satisfy a read of <c>[logical, logical + dst.Length)</c> entirely from uncommitted
+    /// in-flight Phase-3 data buffers. Returns true when every requested byte was covered and copied.
+    /// </summary>
+    public bool TryReadFull(ulong logical, Span<byte> dst)
+    {
+        if (dst.Length == 0 || Entries.Length == 0)
+            return false;
+
+        ulong reqEnd = logical + (ulong)dst.Length;
+        // Entries are sorted by Logical ascending and non-overlapping.
+        int lo = 0, hi = Entries.Length;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            ref readonly var e = ref Entries[mid];
+            if (e.Logical + (ulong)e.Length <= logical)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (lo >= Entries.Length || Entries[lo].Logical > logical)
+            return false;
+
+        // First verify full contiguous coverage before copying into dst.
+        ulong cursor = logical;
+        int idx = lo;
+        while (cursor < reqEnd && idx < Entries.Length)
+        {
+            ref readonly var e = ref Entries[idx];
+            if (e.Logical > cursor)
+                return false;
+            ulong eEnd = e.Logical + (ulong)e.Length;
+            if (eEnd > cursor)
+                cursor = Math.Min(eEnd, reqEnd);
+            idx++;
+        }
+        if (cursor < reqEnd)
+            return false;
+
+        cursor = logical;
+        idx = lo;
+        while (cursor < reqEnd)
+        {
+            ref readonly var e = ref Entries[idx++];
+            ulong eEnd = e.Logical + (ulong)e.Length;
+            ulong takeEnd = Math.Min(eEnd, reqEnd);
+            int copyLen = (int)(takeEnd - cursor);
+            int srcOff = e.Offset + (int)(cursor - e.Logical);
+            int dstOff = (int)(cursor - logical);
+            e.Buffer.AsSpan(srcOff, copyLen).CopyTo(dst.Slice(dstOff, copyLen));
+            cursor = takeEnd;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Returns true if <c>[logical, logical + length)</c> has any overlap with <see cref="Entries"/>.
+    /// </summary>
+    public bool Intersects(ulong logical, ulong length)
+    {
+        if (length == 0 || Entries.Length == 0)
+            return false;
+        ulong reqEnd = logical + length;
+        int lo = 0, hi = Entries.Length;
+        while (lo < hi)
+        {
+            int mid = lo + ((hi - lo) >> 1);
+            ref readonly var e = ref Entries[mid];
+            if (e.Logical + (ulong)e.Length <= logical)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        return lo < Entries.Length && Entries[lo].Logical < reqEnd;
+    }
+}
 
 internal sealed class TxSavepoint
 {
@@ -44,6 +214,7 @@ internal sealed class TxSavepoint
     public required RstWrite[] RstWritesSnapshot { get; init; }
     public required ByteInterval[] RstRemovesSnapshot { get; init; }
     public required (ulong Logical, ulong Length)[] FreedDiscardSnapshot { get; init; }
+    public required int PendingDataIoCount { get; init; }
     public required bool ChunkTreeDirty { get; init; }
     public required ulong ExtraIncompatFlags { get; init; }
     public required ulong ExtraCompatRoFlags { get; init; }
@@ -78,6 +249,8 @@ internal sealed class BtrfsTransaction
     public List<RstWrite> RstWrites { get; } = [];
     public List<ByteInterval> RstRemoves { get; } = [];
     public List<(ulong Logical, ulong Length)> FreedDataForDiscard { get; } = [];
+    public List<PendingDataWrite> PendingDataIo { get; } = [];
+    public bool DeferDataWrites { get; set; }
     public bool ChunkTreeDirty { get; set; }
     public ulong ExtraIncompatFlags { get; set; }
     public ulong ExtraCompatRoFlags { get; set; }
@@ -149,6 +322,7 @@ internal sealed class BtrfsTransaction
     private int _opUndoRstWritesCount;
     private int _opUndoRstRemovesCount;
     private int _opUndoFreedDiscardCount;
+    private int _opUndoPendingDataIoCount;
     private int _opUndoAddedSubvolLinksCount;
     private int _opUndoRemovedSubvolLinksCount;
     private bool _opUndoChunkTreeDirty;
@@ -178,6 +352,7 @@ internal sealed class BtrfsTransaction
         _opUndoRstWritesCount = RstWrites.Count;
         _opUndoRstRemovesCount = RstRemoves.Count;
         _opUndoFreedDiscardCount = FreedDataForDiscard.Count;
+        _opUndoPendingDataIoCount = PendingDataIo.Count;
         _opUndoAddedSubvolLinksCount = _addedSubvolLinks.Count;
         _opUndoRemovedSubvolLinksCount = _removedSubvolLinks.Count;
         _opUndoChunkTreeDirty = ChunkTreeDirty;
@@ -277,6 +452,7 @@ internal sealed class BtrfsTransaction
             RstRemoves.RemoveRange(_opUndoRstRemovesCount, RstRemoves.Count - _opUndoRstRemovesCount);
         if (FreedDataForDiscard.Count > _opUndoFreedDiscardCount)
             FreedDataForDiscard.RemoveRange(_opUndoFreedDiscardCount, FreedDataForDiscard.Count - _opUndoFreedDiscardCount);
+        DiscardPendingDataIoFrom(_opUndoPendingDataIoCount);
 
         ChunkTreeDirty = _opUndoChunkTreeDirty;
         ExtraIncompatFlags = _opUndoExtraIncompatFlags;
@@ -385,6 +561,7 @@ internal sealed class BtrfsTransaction
             RstWritesSnapshot = RstWrites.Count > 0 ? RstWrites.ToArray() : [],
             RstRemovesSnapshot = RstRemoves.Count > 0 ? RstRemoves.ToArray() : [],
             FreedDiscardSnapshot = FreedDataForDiscard.Count > 0 ? FreedDataForDiscard.ToArray() : [],
+            PendingDataIoCount = PendingDataIo.Count,
             ChunkTreeDirty = ChunkTreeDirty,
             ExtraIncompatFlags = ExtraIncompatFlags,
             ExtraCompatRoFlags = ExtraCompatRoFlags,
@@ -449,6 +626,7 @@ internal sealed class BtrfsTransaction
         FreedDataForDiscard.Clear();
         if (sp.FreedDiscardSnapshot.Length > 0)
             FreedDataForDiscard.AddRange(sp.FreedDiscardSnapshot);
+        DiscardPendingDataIoFrom(sp.PendingDataIoCount);
 
         ChunkTreeDirty = sp.ChunkTreeDirty;
         ExtraIncompatFlags = sp.ExtraIncompatFlags;
@@ -627,15 +805,119 @@ internal sealed class BtrfsTransaction
         }
     }
 
-    internal void WriteDataLogicalWithMetrics(ulong logical, ReadOnlySpan<byte> data)
+    internal void WriteDataLogicalWithMetrics(ulong logical, ReadOnlySpan<byte> data, ChunkMap? chunks = null)
     {
         long t0 = Stopwatch.GetTimestamp();
-        ActiveChunks.WriteLogical(Fs.Devices, logical, data);
+        (chunks ?? ActiveChunks).WriteLogical(Fs.Devices, logical, data);
         long dt = Stopwatch.GetTimestamp() - t0;
         Interlocked.Add(ref Fs.Metrics.DataWriteTicks, dt);
         Interlocked.Increment(ref Fs.Metrics.DataWriteCalls);
         Interlocked.Add(ref Fs.Metrics.DataWriteBytes, data.Length);
     }
+
+    internal void EnqueueOrWriteData(ulong logical, byte[] buffer, int offset, int length, bool bufferLivesUntilPhase3)
+    {
+        if (!DeferDataWrites)
+        {
+            WriteDataLogicalWithMetrics(logical, buffer.AsSpan(offset, length));
+            return;
+        }
+        if (bufferLivesUntilPhase3)
+        {
+            PendingDataIo.Add(new PendingDataWrite(logical, buffer, offset, length, ReturnToPool: false));
+            return;
+        }
+        byte[] owned = ArrayPool<byte>.Shared.Rent(length);
+        Buffer.BlockCopy(buffer, offset, owned, 0, length);
+        PendingDataIo.Add(new PendingDataWrite(logical, owned, 0, length, ReturnToPool: true));
+    }
+
+    internal void EnqueueOrWriteOwnedPooledData(ulong logical, byte[] rentedBuffer, int length)
+    {
+        if (!DeferDataWrites)
+        {
+            try
+            {
+                WriteDataLogicalWithMetrics(logical, rentedBuffer.AsSpan(0, length));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rentedBuffer);
+            }
+            return;
+        }
+        PendingDataIo.Add(new PendingDataWrite(logical, rentedBuffer, 0, length, ReturnToPool: true));
+    }
+
+    internal void EnqueueOrWriteSpan(ulong logical, ReadOnlySpan<byte> data)
+    {
+        if (!DeferDataWrites)
+        {
+            WriteDataLogicalWithMetrics(logical, data);
+            return;
+        }
+        byte[] owned = ArrayPool<byte>.Shared.Rent(data.Length);
+        data.CopyTo(owned);
+        PendingDataIo.Add(new PendingDataWrite(logical, owned, 0, data.Length, ReturnToPool: true));
+    }
+
+    internal bool TryReadPendingData(ulong logical, Span<byte> dst)
+    {
+        if (PendingDataIo.Count == 0 || dst.Length == 0)
+            return false;
+
+        ulong reqEnd = logical + (ulong)dst.Length;
+        // Fast single-entry reverse scan (handles same-tx PromoteInlineToRegularTx & single-extent RMW).
+        for (int i = PendingDataIo.Count - 1; i >= 0; i--)
+        {
+            var e = PendingDataIo[i];
+            ulong eEnd = e.Logical + (ulong)e.Length;
+            if (e.Logical <= logical && eEnd >= reqEnd)
+            {
+                e.Buffer.AsSpan(e.Offset + (int)(logical - e.Logical), dst.Length).CopyTo(dst);
+                return true;
+            }
+        }
+
+        // Multi-segment fallback: walk matching segments to see if [logical, reqEnd) is fully covered.
+        ulong cursor = logical;
+        while (cursor < reqEnd)
+        {
+            bool advanced = false;
+            for (int i = PendingDataIo.Count - 1; i >= 0; i--)
+            {
+                var e = PendingDataIo[i];
+                ulong eEnd = e.Logical + (ulong)e.Length;
+                if (e.Logical <= cursor && eEnd > cursor)
+                {
+                    ulong takeEnd = Math.Min(eEnd, reqEnd);
+                    int copyLen = (int)(takeEnd - cursor);
+                    e.Buffer.AsSpan(e.Offset + (int)(cursor - e.Logical), copyLen).CopyTo(dst.Slice((int)(cursor - logical), copyLen));
+                    cursor = takeEnd;
+                    advanced = true;
+                    break;
+                }
+            }
+            if (!advanced)
+                return false;
+        }
+        return true;
+    }
+
+    internal void DiscardPendingDataIoFrom(int keepCount)
+    {
+        if (PendingDataIo.Count <= keepCount)
+            return;
+        for (int i = PendingDataIo.Count - 1; i >= keepCount; i--)
+        {
+            var e = PendingDataIo[i];
+            if (e.ReturnToPool)
+                ArrayPool<byte>.Shared.Return(e.Buffer);
+        }
+        PendingDataIo.RemoveRange(keepCount, PendingDataIo.Count - keepCount);
+    }
+
+    internal void DisposePendingDataIo() => DiscardPendingDataIoFrom(0);
 
     /// <summary>
     /// Allocates a new uncommitted COW data extent from a sector-aligned managed byte array using optional
@@ -649,7 +931,8 @@ internal sealed class BtrfsTransaction
         ulong ino,
         ulong origOffset,
         bool withCsum,
-        byte[]? precomputedCsums = null)
+        byte[]? precomputedCsums = null,
+        bool bufferLivesUntilPhase3 = false)
     {
         uint sectorSize = BaseSnap.Sb.SectorSize;
         ulong alignedLen = SpaceAllocator.AlignUp((ulong)length, sectorSize);
@@ -665,7 +948,7 @@ internal sealed class BtrfsTransaction
                 QueueCsumsParallel(addr, buffer, offset, length, (int)sectorSize);
         }
 
-        WriteDataLogicalWithMetrics(addr, buffer.AsSpan(offset, length));
+        EnqueueOrWriteData(addr, buffer, offset, length, bufferLivesUntilPhase3);
         QueueRstWriteIfNeeded(addr, alignedLen);
         DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, addr, alignedLen, owner, DataObjId: ino, DataOffset: origOffset));
         return addr;
@@ -719,26 +1002,35 @@ internal sealed class BtrfsTransaction
         int lenInt = checked((int)length);
         if (data.Length == lenInt)
         {
-            // Zero-copy direct write to uncommitted COW logical address!
-            WriteDataLogicalWithMetrics(addr, data);
+            // Zero-copy direct write (or deferred Phase-3 write when DeferDataWrites is active).
             if (withCsum)
                 QueueCsums(addr, data, (int)sectorSize);
+            EnqueueOrWriteSpan(addr, data);
         }
         else
         {
-            byte[] padded = ArrayPool<byte>.Shared.Rent(lenInt);
+            byte[]? padded = ArrayPool<byte>.Shared.Rent(lenInt);
             try
             {
                 Span<byte> padSpan = padded.AsSpan(0, lenInt);
                 data.CopyTo(padSpan);
                 padSpan[data.Length..].Clear();
-                WriteDataLogicalWithMetrics(addr, padSpan);
                 if (withCsum)
                     QueueCsumsParallel(addr, padded, 0, lenInt, (int)sectorSize);
+                if (DeferDataWrites)
+                {
+                    PendingDataIo.Add(new PendingDataWrite(addr, padded, 0, lenInt, ReturnToPool: true));
+                    padded = null;
+                }
+                else
+                {
+                    WriteDataLogicalWithMetrics(addr, padSpan);
+                }
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(padded);
+                if (padded is not null)
+                    ArrayPool<byte>.Shared.Return(padded);
             }
         }
 
@@ -762,14 +1054,15 @@ internal sealed class BtrfsTransaction
         ulong ino,
         ulong origOffset,
         bool withCsum,
-        byte[]? precomputedCsums = null)
+        byte[]? precomputedCsums = null,
+        bool bufferLivesUntilPhase3 = false)
     {
         uint sectorSize = BaseSnap.Sb.SectorSize;
         int sectorSizeInt = (int)sectorSize;
         if (endIdx - startIdx == 1)
         {
             var only = segments[startIdx];
-            return AllocDataExtentFromArray(only.Buffer, 0, only.Length, owner, ino, origOffset, withCsum, precomputedCsums);
+            return AllocDataExtentFromArray(only.Buffer, 0, only.Length, owner, ino, origOffset, withCsum, precomputedCsums, bufferLivesUntilPhase3);
         }
 
         ulong addr = AllocDataRange(totalLength);
@@ -804,7 +1097,7 @@ internal sealed class BtrfsTransaction
         for (int i = startIdx; i < endIdx; i++)
         {
             var seg = segments[i];
-            WriteDataLogicalWithMetrics(curLogical, seg.Buffer.AsSpan(0, seg.Length));
+            EnqueueOrWriteData(curLogical, seg.Buffer, 0, seg.Length, bufferLivesUntilPhase3);
             curLogical += (ulong)seg.Length;
         }
 
@@ -838,7 +1131,7 @@ internal sealed class BtrfsTransaction
             }
             else
             {
-                byte[] compBuf = ArrayPool<byte>.Shared.Rent(uncompAligned.Length);
+                byte[]? compBuf = ArrayPool<byte>.Shared.Rent(uncompAligned.Length);
                 try
                 {
                     long t0 = Stopwatch.GetTimestamp();
@@ -854,9 +1147,17 @@ internal sealed class BtrfsTransaction
                         ulong addr = AllocDataRange(cLen);
 
                         ReadOnlySpan<byte> compSpan = compBuf.AsSpan(0, compDiskLen);
-                        WriteDataLogicalWithMetrics(addr, compSpan);
                         if (withCsum)
                             QueueCsums(addr, compSpan, (int)sectorSize);
+                        if (DeferDataWrites)
+                        {
+                            PendingDataIo.Add(new PendingDataWrite(addr, compBuf, 0, compDiskLen, ReturnToPool: true));
+                            compBuf = null;
+                        }
+                        else
+                        {
+                            WriteDataLogicalWithMetrics(addr, compSpan);
+                        }
 
                         QueueRstWriteIfNeeded(addr, cLen);
                         DelayedRefs.Add(new DelayedRef(DelayedRefKind.DataAlloc, addr, cLen, owner, DataObjId: ino, DataOffset: origOffset));
@@ -873,7 +1174,8 @@ internal sealed class BtrfsTransaction
                 }
                 finally
                 {
-                    ArrayPool<byte>.Shared.Return(compBuf);
+                    if (compBuf is not null)
+                        ArrayPool<byte>.Shared.Return(compBuf);
                 }
             }
         }
@@ -1456,11 +1758,34 @@ internal sealed class BtrfsTransaction
         public required long CommitT0 { get; init; }
         public required long ConvergeDt { get; init; }
         public required long TotalDelayedRefs { get; init; }
+        public required PendingDataWrite[] PendingDataWrites { get; init; }
+        public required InFlightDataState? InFlightData { get; init; }
+        public required CommitDataFence? DataFence { get; init; }
         public required (ulong Bytenr, TreeNode Node)[] SortedNodes { get; init; }
         public required StagedNodeMap InFlightNodes { get; init; }
         public required Superblock NewSb { get; init; }
         public required Dictionary<ulong, DevItem> DevItemsSnapshot { get; init; }
         public required FsSnapshot NextSnap { get; init; }
+        private int _buffersReturned;
+
+        /// <summary>
+        /// Idempotently returns all pooled buffers owned by <see cref="PendingDataWrites"/>.
+        /// Caller MUST have already cleared <c>_inFlightData</c> and awaited <see cref="InFlightDataState.RetireAndWaitForReaders"/>.
+        /// </summary>
+        public void ReturnOwnedDataBuffers()
+        {
+            if (Interlocked.Exchange(ref _buffersReturned, 1) != 0)
+                return;
+            var writes = PendingDataWrites;
+            for (int i = 0; i < writes.Length; i++)
+            {
+                if (writes[i].ReturnToPool && writes[i].Buffer is { } buf)
+                {
+                    writes[i] = default;
+                    ArrayPool<byte>.Shared.Return(buf);
+                }
+            }
+        }
     }
 
     /// <summary>
@@ -1470,12 +1795,34 @@ internal sealed class BtrfsTransaction
     /// </summary>
     internal FsSnapshot Commit(bool syncToDisk)
     {
-        var plan = CommitPhase1PrepareInMemory();
-        CommitPhase2PersistToDisk(
-            plan,
-            onTreeNodesCached: null,
-            syncToDisk: syncToDisk,
-            onPreSbSynced: null);
+        PreparedCommitPlan? plan = null;
+        try
+        {
+            plan = CommitPhase1PrepareInMemory();
+            CommitPhase2PersistToDisk(
+                plan,
+                onTreeNodesCached: null,
+                syncToDisk: syncToDisk,
+                onPreSbSynced: null,
+                onDataIoFlushed: () => plan.DataFence?.MarkFlushed());
+        }
+        catch (Exception ex)
+        {
+            plan?.DataFence?.MarkFailed(ex);
+            throw;
+        }
+        finally
+        {
+            if (plan is not null)
+            {
+                plan.InFlightData?.RetireAndWaitForReaders();
+                plan.ReturnOwnedDataBuffers();
+            }
+            else
+            {
+                DisposePendingDataIo();
+            }
+        }
         if (syncToDisk)
             Alloc.ReleasePinnedForReaders(ulong.MaxValue, maxFreedAtGen: Gen);
         return plan.NextSnap;
@@ -1834,6 +2181,14 @@ internal sealed class BtrfsTransaction
                 nextSubvolLinks[k] = id;
         }
 
+        // Transfer ownership of deferred Phase-3 data writes into the immutable commit plan, sorted by logical offset.
+        PendingDataWrite[] pendingDataWrites = PendingDataIo.Count > 0 ? PendingDataIo.ToArray() : [];
+        if (pendingDataWrites.Length > 1)
+            Array.Sort(pendingDataWrites, static (a, b) => a.Logical.CompareTo(b.Logical));
+        PendingDataIo.Clear();
+        InFlightDataState? inFlightData = pendingDataWrites.Length > 0 ? new InFlightDataState(Gen, pendingDataWrites) : null;
+        CommitDataFence? dataFence = inFlightData is not null ? new CommitDataFence() : null;
+
         var nextSnap = new FsSnapshot
         {
             Sb = snapSb,
@@ -1858,6 +2213,7 @@ internal sealed class BtrfsTransaction
             Subvols = nextSubvols,
             SubvolLinks = nextSubvolLinks,
             DefaultSubvol = UpdatedDefaultSubvol ?? BaseSnap.DefaultSubvol,
+            UnflushedDataFence = dataFence,
         };
 
         // Clear BG Dirty flags now that this generation's BGT/FST updates are converged,
@@ -1869,6 +2225,9 @@ internal sealed class BtrfsTransaction
             CommitT0 = commitT0,
             ConvergeDt = convergeDt,
             TotalDelayedRefs = totalDelayedRefs,
+            PendingDataWrites = pendingDataWrites,
+            InFlightData = inFlightData,
+            DataFence = dataFence,
             SortedNodes = sortedNodes,
             InFlightNodes = inFlightNodes,
             NewSb = newSb,
@@ -1879,17 +2238,25 @@ internal sealed class BtrfsTransaction
 
     /// <summary>
     /// Phase 2 (runs COMPLETELY OUTSIDE _metaLock under _commitLock):
+    /// flushes deferred data extents (zero-copy for large segments, coalesced for adjacent small writes),
     /// parallel non-mutating tree serialization, coalesced tree writes + NodeCache warming,
     /// mandatory pre-superblock SyncAll (never skipped!), superblock mirror writes, and
     /// optional post-superblock SyncAll (controlled by <paramref name="syncToDisk"/>).
-    /// Concurrent RunMetadataTx operations can stage Gen+1 in memory while pre_sb_sync/post_sb_sync run!
+    /// Concurrent RunMetadataTx operations can stage Gen+1 in memory while data/tree/sync I/O runs!
     /// </summary>
     internal void CommitPhase2PersistToDisk(
         PreparedCommitPlan plan,
         Action? onTreeNodesCached,
         bool syncToDisk = true,
-        Action? onPreSbSynced = null)
+        Action? onPreSbSynced = null,
+        Action? onDataIoFlushed = null)
     {
+        // 2.5. Flush deferred file data writes outside _metaLock BEFORE tree writes & pre_sb_sync.
+        // Large segments (>= 256 KiB, e.g. 1 MiB DirtySegments) stream directly with ZERO extra copy;
+        // adjacent small writes (< 256 KiB) within the same chunk coalesce up to 1 MiB to minimize syscalls.
+        FlushPendingDataIo(plan.PendingDataWrites, plan.NextSnap.ChunksMap);
+        onDataIoFlushed?.Invoke();
+
         // 3. Serialize (non-mutating), write all dirty tree blocks in sorted coalesced runs, and warm NodeCache.
         long treeWriteT0 = Stopwatch.GetTimestamp();
         int nodeSizeInt = (int)BaseSnap.Sb.NodeSize;
@@ -2008,6 +2375,76 @@ internal sealed class BtrfsTransaction
             preSbDt,
             sbWriteDt,
             postSbDt);
+    }
+
+    private void FlushPendingDataIo(PendingDataWrite[] writes, ChunkMap chunks)
+    {
+        if (writes.Length == 0)
+            return;
+
+        // Test hook to deterministically observe/synchronize concurrent reads while Phase-3 data I/O is in flight.
+        Fs.OnBeforePhase3DataWriteForTest?.Invoke();
+
+        const int smallWriteThreshold = 256 * 1024;
+        const int maxCoalesceBytes = 1024 * 1024;
+        int i = 0;
+        while (i < writes.Length)
+        {
+            ref readonly var first = ref writes[i];
+            if (first.Length >= smallWriteThreshold || i + 1 >= writes.Length)
+            {
+                WriteDataLogicalWithMetrics(first.Logical, first.Buffer.AsSpan(first.Offset, first.Length), chunks);
+                i++;
+                continue;
+            }
+
+            // Coalesce contiguous small data writes (< 256 KiB) inside the same chunk up to 1 MiB.
+            ulong runStart = first.Logical;
+            var runChunk = chunks.FindChunk(runStart, (ulong)first.Length);
+            ulong runChunkEnd = runChunk.Logical + runChunk.Length;
+            ulong runEnd = runStart + (ulong)first.Length;
+            int runBytes = first.Length;
+            int j = i + 1;
+            while (j < writes.Length)
+            {
+                ref readonly var next = ref writes[j];
+                if (next.Length >= smallWriteThreshold ||
+                    next.Logical != runEnd ||
+                    runEnd + (ulong)next.Length > runChunkEnd ||
+                    runBytes + next.Length > maxCoalesceBytes)
+                {
+                    break;
+                }
+                runEnd += (ulong)next.Length;
+                runBytes += next.Length;
+                j++;
+            }
+
+            if (j == i + 1)
+            {
+                WriteDataLogicalWithMetrics(first.Logical, first.Buffer.AsSpan(first.Offset, first.Length), chunks);
+            }
+            else
+            {
+                byte[] coalesced = ArrayPool<byte>.Shared.Rent(runBytes);
+                try
+                {
+                    int dst = 0;
+                    for (int k = i; k < j; k++)
+                    {
+                        ref readonly var w = ref writes[k];
+                        Buffer.BlockCopy(w.Buffer, w.Offset, coalesced, dst, w.Length);
+                        dst += w.Length;
+                    }
+                    WriteDataLogicalWithMetrics(runStart, coalesced.AsSpan(0, runBytes), chunks);
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(coalesced);
+                }
+            }
+            i = j;
+        }
     }
 
     private void UpdateSuperRoots(Superblock sb)

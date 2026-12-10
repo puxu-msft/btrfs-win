@@ -1117,4 +1117,476 @@ public sealed class CrashAndDurabilityMatrixTests : IDisposable
 
         AssertDurableImageClean(sim, ro => Assert.True(ro.ReadFile("/zero_copy_24m.bin").AsSpan().SequenceEqual(payload)));
     }
+
+    [Fact]
+    public async Task Tier4_Phase3PendingDataIo_ConcurrentReadsAndMetaUnblocked_BeforeDiskWrite()
+    {
+        using var sim = CreateFormattedCrashSim(128L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = false,
+            Compression = BtrfsConstants.CompressZstd,
+            PostSbSync = PostSbSyncMode.Always,
+            DirtyFlushThresholdBytes = 64L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        // Seed an inline small file (< maxInline) to exercise inline->regular promotion + same-tx RMW under PendingDataIo!
+        var inlineFi = fs.CreateFileAndStat("/promote_rmw.bin", 0x1A4);
+        byte[] inlineSeed = new byte[128];
+        for (int i = 0; i < inlineSeed.Length; i++) inlineSeed[i] = (byte)(0xA0 + (i & 0x3F));
+        fs.WriteAtByIno(inlineFi.SubvolId, inlineFi.Ino, inlineSeed, 0);
+        fs.Flush();
+
+        // Prepare 3 distinct Phase-3 deferred-data workloads in a single commit batch:
+        // 1) 4 MiB incompressible multi-segment extent (zero-copy DirtySegment refs)
+        // 2) 512 KiB compressible zstd extents (PreparedBatch CompBuf + coalesced owned pooled buffer)
+        // 3) Inline->regular promoted file with RMW at offset 2048..6144 (reads promoted extent from PendingDataIo!)
+        var bigFi = fs.CreateFileAndStat("/big_uncomp.bin", 0x1A4);
+        byte[] bigPayload = new byte[4 * 1024 * 1024];
+        new Random(5101).NextBytes(bigPayload);
+        for (int off = 0; off < bigPayload.Length; off += 64 * 1024)
+            fs.WriteAtByIno(bigFi.SubvolId, bigFi.Ino, bigPayload.AsSpan(off, 64 * 1024), off);
+
+        var compFi = fs.CreateFileAndStat("/comp_zstd.bin", 0x1A4);
+        byte[] compPayload = new byte[512 * 1024];
+        byte[] pat = "Phase3-PendingDataIo-Zstd-Coalesced-Verification-Payload-0123456789!\n"u8.ToArray();
+        for (int i = 0; i < compPayload.Length; i++) compPayload[i] = pat[i % pat.Length];
+        fs.WriteAtByIno(compFi.SubvolId, compFi.Ino, compPayload, 0);
+
+        byte[] promoteTail = new byte[4096];
+        for (int i = 0; i < promoteTail.Length; i++) promoteTail[i] = (byte)(0x33 ^ (i & 0xFF));
+        fs.WriteAtByIno(inlineFi.SubvolId, inlineFi.Ino, promoteTail, 2048);
+
+        byte[] expectedPromote = new byte[6144];
+        inlineSeed.CopyTo(expectedPromote, 0);
+        promoteTail.CopyTo(expectedPromote, 2048);
+
+        using var enteredPhase3 = new ManualResetEventSlim(false);
+        using var allowDataWrite = new ManualResetEventSlim(false);
+        fs.OnBeforePhase3DataWriteForTest = () =>
+        {
+            enteredPhase3.Set();
+            Assert.True(allowDataWrite.Wait(TimeSpan.FromSeconds(15)), "Timed out waiting to release Phase-3 data I/O");
+        };
+
+        var flushTask = Task.Run(() => fs.Flush());
+        Assert.True(enteredPhase3.Wait(TimeSpan.FromSeconds(10)), "Flush did not enter Phase-3 PendingDataIo");
+
+        try
+        {
+            // While ZERO new data bytes have hit disk yet, concurrent multi-threaded reads of NextSnap MUST
+            // observe 100% byte-exact data across uncompressed multi-segment, zstd compressed, and promoted RMW files!
+            Parallel.For(0, 8, new ParallelOptions { MaxDegreeOfParallelism = 8 }, t =>
+            {
+                byte[] bigRead = new byte[bigPayload.Length];
+                int nBig = fs.ReadAtByIno(bigFi.SubvolId, bigFi.Ino, bigRead, 0, out _);
+                Assert.Equal(bigPayload.Length, nBig);
+                Assert.True(bigRead.AsSpan().SequenceEqual(bigPayload));
+
+                byte[] compRead = new byte[compPayload.Length];
+                int nComp = fs.ReadAtByIno(compFi.SubvolId, compFi.Ino, compRead, 0, out _);
+                Assert.Equal(compPayload.Length, nComp);
+                Assert.True(compRead.AsSpan().SequenceEqual(compPayload));
+
+                byte[] promRead = new byte[expectedPromote.Length];
+                int nProm = fs.ReadAtByIno(inlineFi.SubvolId, inlineFi.Ino, promRead, 0, out _);
+                Assert.Equal(expectedPromote.Length, nProm);
+                Assert.True(promRead.AsSpan().SequenceEqual(expectedPromote));
+            });
+
+            // Concurrent metadata operations (CreateFile + Stat) MUST NOT block while Phase-3 data I/O is paused!
+            var swMeta = Stopwatch.StartNew();
+            for (int i = 0; i < 20; i++)
+            {
+                fs.CreateFile($"/unblocked_meta_{i:D2}.txt");
+                Assert.True(fs.TryStat($"/unblocked_meta_{i:D2}.txt", out _));
+            }
+            swMeta.Stop();
+            Assert.True(swMeta.Elapsed < TimeSpan.FromSeconds(5), $"Metadata blocked during Phase-3 data write: {swMeta.Elapsed}");
+
+            // Appending newer dirty data to the SAME file while its prior batch is still in Phase-3 PendingDataIo
+            // must seamlessly overlay newer _dirtyFiles bytes on top of in-flight Phase-3 data!
+            byte[] overlayPatch = new byte[8192];
+            overlayPatch.AsSpan().Fill(0xEE);
+            fs.WriteAtByIno(bigFi.SubvolId, bigFi.Ino, overlayPatch, 4096);
+            byte[] checkWindow = new byte[16384];
+            Assert.Equal(16384, fs.ReadAtByIno(bigFi.SubvolId, bigFi.Ino, checkWindow, 0, out _));
+            Assert.True(checkWindow.AsSpan(0, 4096).SequenceEqual(bigPayload.AsSpan(0, 4096)));
+            Assert.True(checkWindow.AsSpan(4096, 8192).SequenceEqual(overlayPatch));
+            Assert.True(checkWindow.AsSpan(12288, 4096).SequenceEqual(bigPayload.AsSpan(12288, 4096)));
+
+            // Apply expected patch for post-flush verification.
+            overlayPatch.CopyTo(bigPayload, 4096);
+        }
+        finally
+        {
+            allowDataWrite.Set();
+        }
+
+        await flushTask;
+        fs.OnBeforePhase3DataWriteForTest = null;
+        fs.Flush();
+
+        AssertDurableImageClean(sim, ro =>
+        {
+            Assert.True(ro.ReadFile("/big_uncomp.bin").AsSpan().SequenceEqual(bigPayload));
+            Assert.True(ro.ReadFile("/comp_zstd.bin").AsSpan().SequenceEqual(compPayload));
+            Assert.True(ro.ReadFile("/promote_rmw.bin").AsSpan().SequenceEqual(expectedPromote));
+            for (int i = 0; i < 20; i++)
+                Assert.True(ro.TryStat($"/unblocked_meta_{i:D2}.txt", out _));
+        });
+    }
+
+    [Fact]
+    public async Task Tier4_Phase3PendingDataIo_PrePublishFailureRollback_And_NoSpaceRetryCleanup()
+    {
+        // 1. Pre-publish Phase-3 data write failure: reverts snapshot cleanly, retires _inFlightData without
+        //    deadlocking concurrent readers, restores batch back to _dirtyFiles, and preserves durable image!
+        using var sim = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = false,
+            Compression = BtrfsConstants.CompressZstd,
+            PostSbSync = PostSbSyncMode.Always,
+            DirtyFlushThresholdBytes = 32L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        var f = fs.CreateFileAndStat("/rollback_target.bin", 0x1A4);
+        byte[] v1 = new byte[256 * 1024];
+        new Random(5201).NextBytes(v1);
+        fs.WriteAtByIno(f.SubvolId, f.Ino, v1, 0);
+        fs.Flush();
+
+        byte[] v2 = new byte[2 * 1024 * 1024];
+        for (int i = 0; i < v2.Length; i++) v2[i] = (byte)(i & 0x7F);
+        fs.WriteAtByIno(f.SubvolId, f.Ino, v2, 0);
+
+        using var cts = new CancellationTokenSource();
+        var readerTask = Task.Run(() =>
+        {
+            byte[] rbuf = new byte[64 * 1024];
+            while (!cts.IsCancellationRequested)
+            {
+                try { _ = fs.ReadAtByIno(f.SubvolId, f.Ino, rbuf, 0, out _); }
+                catch { /* transient error allowed only after fault injection */ }
+            }
+        });
+
+        fs.OnBeforePhase3DataWriteForTest = () => throw new IOException("injected phase-3 data I/O failure");
+        Assert.Throws<IOException>(() => fs.Flush());
+        fs.OnBeforePhase3DataWriteForTest = null;
+
+        cts.Cancel();
+        await readerTask;
+
+        // Pre-publish failure must not force ReadOnly and must preserve v2 in _dirtyFiles while durable disk holds v1!
+        Assert.NotNull(fs.StickyWriteError);
+        Assert.False(fs.ReadOnlyForced);
+        byte[] readAfterRollback = new byte[v2.Length];
+        Assert.Equal(v2.Length, fs.ReadAtByIno(f.SubvolId, f.Ino, readAfterRollback, 0, out _));
+        Assert.True(readAfterRollback.AsSpan().SequenceEqual(v2));
+        AssertDurableImageClean(sim, ro => Assert.True(ro.ReadFile("/rollback_target.bin").AsSpan().SequenceEqual(v1)));
+
+        // 2. NoSpace pin-sync retry with deferred PendingDataIo: first attempt allocates + queues PendingDataIo
+        //    then hits NoSpace, rolls back savepoint & discards PendingDataIo, syncs prior SB, and retries cleanly!
+        using var simRetry = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false);
+        using var viewRetry = simRetry.OpenVolatileView(readOnly: false);
+        using var fsRetry = BtrfsFileSystem.Open(viewRetry, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = false,
+            PostSbSync = PostSbSyncMode.OnFlush,
+            DirtyFlushThresholdBytes = 256L * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        var fGrow = fsRetry.CreateFileAndStat("/fill_retry.bin", 0x1A4);
+        byte[] chunk4M = new byte[4 * 1024 * 1024];
+        new Random(5202).NextBytes(chunk4M);
+        for (int i = 0; i < 6; i++)
+        {
+            fsRetry.WriteAtByIno(fGrow.SubvolId, fGrow.Ino, chunk4M, (long)i * chunk4M.Length);
+            fsRetry.Flush();
+        }
+        // Overwrite with un-synced commits to pin space, then overwrite again triggering pin-sync reclaim retry.
+        for (int round = 0; round < 4; round++)
+        {
+            chunk4M[0] = (byte)(round + 1);
+            fsRetry.WriteAtByIno(fGrow.SubvolId, fGrow.Ino, chunk4M, 0);
+            fsRetry.CreateFile($"/retry_meta_{round}.txt");
+            fsRetry.WriteAtByIno(fGrow.SubvolId, fGrow.Ino, chunk4M, 4 * 1024 * 1024);
+        }
+        fsRetry.Flush();
+        AssertDurableImageClean(simRetry, ro =>
+        {
+            byte[] got = new byte[4096];
+            var st = ro.Stat("/fill_retry.bin");
+            Assert.Equal(4096, ro.ReadAtByIno(st.SubvolId, st.Ino, got, 0, out _));
+            Assert.Equal((byte)4, got[0]);
+            for (int round = 0; round < 4; round++)
+                Assert.True(ro.TryStat($"/retry_meta_{round}.txt", out _));
+        });
+    }
+
+    [Theory]
+    [InlineData(BtrfsConstants.CsumTypeBlake2)]
+    [InlineData(BtrfsConstants.CsumTypeSha256)]
+    public void Tier4_ParallelCheckData_DetectsMultipleBadSectorsDeterministically_And_RepairsReplicas(ushort csumType)
+    {
+        // 1. Single-replica >= 512 sectors (2 MiB, well above 64-sector parallel threshold):
+        //    corrupt 4 sectors spanning multiple parallel tasks and verify deterministic ascending findings!
+        using var sim = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: csumType, zeroOnDiscard: false);
+        const int fileBytes = 2 * 1024 * 1024; // 512 sectors
+        byte[] payload = new byte[fileBytes];
+        new Random(6101 + csumType).NextBytes(payload);
+
+        ulong extLogical;
+        using (var v = sim.OpenVolatileView(readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(v, new BtrfsOptions { SyncMode = true, BackgroundFlushInterval = Timeout.InfiniteTimeSpan }))
+        {
+            var fi = fs.CreateFileAndStat("/par_check_single.bin", 0x1A4);
+            fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 0);
+            fs.Flush();
+            var exts = GetFileExtents(fs, fi.SubvolId, fi.Ino);
+            Assert.Single(exts);
+            extLogical = exts[0].DiskBytenr;
+
+            var snap = fs.CurrentSnapshot();
+            var chunk = snap.ChunksMap.FindChunk(extLogical, (ulong)fileBytes);
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            Assert.Equal(1, ChunkMap.MapStripeSegment(chunk, extLogical, (ulong)fileBytes, reps, out _));
+
+            int[] badSectors = [0, 73, 255, 511];
+            foreach (int sec in badSectors)
+                sim.CorruptByte(reps[0].PhysOffset + (long)sec * 4096 + 17);
+
+            var rep = fs.Check(checkData: true, repair: false);
+            var dataFindings = rep.Findings.Where(f => f.Category == "data_csum").ToList();
+            Assert.Equal(badSectors.Length, dataFindings.Count);
+            for (int i = 0; i < badSectors.Length; i++)
+            {
+                ulong wantLogical = extLogical + (ulong)badSectors[i] * 4096UL;
+                Assert.Contains($"0x{wantLogical:x}", dataFindings[i].Message);
+            }
+        }
+
+        // 2. Multi-replica (DUP data) >= 512 sectors: corrupt different sectors on replica 0 & replica 1,
+        //    verify parallel check -data -repair heals BOTH replicas and re-check passes with 0 errors!
+        using var simDup = new CrashSimBlockDevice(96L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: false);
+        var mkDup = MkfsOptions.Default();
+        mkDup.CsumType = csumType;
+        mkDup.DataProfile = BtrfsConstants.BlockGroupDup;
+        mkDup.HasDataProfile = true;
+        mkDup.MetadataProfile = BtrfsConstants.BlockGroupDup;
+        mkDup.HasMetadataProfile = true;
+        BtrfsMkfs.Format([simDup], mkDup);
+        simDup.Sync();
+
+        using (var v = simDup.OpenVolatileView(readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(v, new BtrfsOptions { SyncMode = true, BackgroundFlushInterval = Timeout.InfiniteTimeSpan }))
+        {
+            var fi = fs.CreateFileAndStat("/par_check_dup.bin", 0x1A4);
+            fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 0);
+            fs.Flush();
+            var exts = GetFileExtents(fs, fi.SubvolId, fi.Ino);
+            Assert.Single(exts);
+            ulong dupLogical = exts[0].DiskBytenr;
+
+            var snap = fs.CurrentSnapshot();
+            var chunk = snap.ChunksMap.FindChunk(dupLogical, (ulong)fileBytes);
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            Assert.Equal(2, ChunkMap.MapStripeSegment(chunk, dupLogical, (ulong)fileBytes, reps, out _));
+
+            simDup.CorruptByte(reps[0].PhysOffset + 73L * 4096 + 9);
+            simDup.CorruptByte(reps[1].PhysOffset + 300L * 4096 + 13);
+
+            var repRepair = fs.Check(checkData: true, repair: true);
+            var healed = repRepair.Findings.Where(f => f.Category == "data_csum").ToList();
+            Assert.Equal(2, healed.Count);
+            Assert.All(healed, f => Assert.True(f.Repaired));
+
+            var repAfter = fs.Check(checkData: true, repair: false);
+            Assert.Equal(0, repAfter.Errors);
+            Assert.True(fs.ReadFile("/par_check_dup.bin").AsSpan().SequenceEqual(payload));
+        }
+    }
+
+    [Theory]
+    [InlineData(BtrfsConstants.CsumTypeBlake2)]
+    [InlineData(BtrfsConstants.CsumTypeSha256)]
+    public void Tier4_ParallelReadExtentVerified_DetectsLowestBadSector_And_SelfHealsReplicas(ushort csumType)
+    {
+        const int fileBytes = 2 * 1024 * 1024; // 512 sectors
+        byte[] payload = new byte[fileBytes];
+        new Random(6201 + csumType).NextBytes(payload);
+
+        // 1. Single replica: corrupt sectors 199 and 310 -> parallel VerifySectorsFirstBad deterministically reports sector 199!
+        using var sim = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: csumType, zeroOnDiscard: false);
+        using (var v = sim.OpenVolatileView(readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(v, new BtrfsOptions { SyncMode = true, BackgroundFlushInterval = Timeout.InfiniteTimeSpan }))
+        {
+            var fi = fs.CreateFileAndStat("/par_read_single.bin", 0x1A4);
+            fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 0);
+            fs.Flush();
+            var exts = GetFileExtents(fs, fi.SubvolId, fi.Ino);
+            ulong extLogical = exts[0].DiskBytenr;
+            var snap = fs.CurrentSnapshot();
+            var chunk = snap.ChunksMap.FindChunk(extLogical, (ulong)fileBytes);
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            Assert.Equal(1, ChunkMap.MapStripeSegment(chunk, extLogical, (ulong)fileBytes, reps, out _));
+
+            sim.CorruptByte(reps[0].PhysOffset + 199L * 4096 + 5);
+            sim.CorruptByte(reps[0].PhysOffset + 310L * 4096 + 5);
+
+            byte[] readBuf = new byte[fileBytes];
+            var ex = Assert.Throws<BtrfsException>(() => fs.ReadAtByIno(fi.SubvolId, fi.Ino, readBuf, 0, out _));
+            Assert.Equal(BtrfsErrorKind.CorruptData, ex.Kind);
+            Assert.Contains($"0x{extLogical + 199UL * 4096UL:x}", ex.Message);
+        }
+
+        // 2. Multi-replica DUP: corrupt replica 0 sector 150 -> parallel read detects mismatch, falls back to
+        //    per-sector failover & online self-healing, returns 100% intact data, and increments SelfHealedBlocks!
+        using var simDup = new CrashSimBlockDevice(96L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: false);
+        var mkDup = MkfsOptions.Default();
+        mkDup.CsumType = csumType;
+        mkDup.DataProfile = BtrfsConstants.BlockGroupDup;
+        mkDup.HasDataProfile = true;
+        mkDup.MetadataProfile = BtrfsConstants.BlockGroupDup;
+        mkDup.HasMetadataProfile = true;
+        BtrfsMkfs.Format([simDup], mkDup);
+        simDup.Sync();
+
+        using (var v = simDup.OpenVolatileView(readOnly: false))
+        using (var fs = BtrfsFileSystem.Open(v, new BtrfsOptions { SyncMode = true, BackgroundFlushInterval = Timeout.InfiniteTimeSpan }))
+        {
+            var fi = fs.CreateFileAndStat("/par_read_dup.bin", 0x1A4);
+            fs.WriteAtByIno(fi.SubvolId, fi.Ino, payload, 0);
+            fs.Flush();
+            var exts = GetFileExtents(fs, fi.SubvolId, fi.Ino);
+            ulong dupLogical = exts[0].DiskBytenr;
+            var snap = fs.CurrentSnapshot();
+            var chunk = snap.ChunksMap.FindChunk(dupLogical, (ulong)fileBytes);
+            Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+            Assert.Equal(2, ChunkMap.MapStripeSegment(chunk, dupLogical, (ulong)fileBytes, reps, out _));
+
+            simDup.CorruptByte(reps[0].PhysOffset + 150L * 4096 + 11);
+
+            byte[] readBuf = new byte[fileBytes];
+            int n = fs.ReadAtByIno(fi.SubvolId, fi.Ino, readBuf, 0, out _);
+            Assert.Equal(fileBytes, n);
+            Assert.True(readBuf.AsSpan().SequenceEqual(payload));
+            Assert.True(fs.SelfHealedBlocks >= 1);
+
+            // Replica 0 was healed in place; full offline check -data must now report 0 errors!
+            Assert.Equal(0, fs.Check(checkData: true, repair: false).Errors);
+        }
+    }
+
+    [Fact]
+    public async Task Tier4_Phase3PendingDataIo_NoCowReflinkTruncateOverwrite_And_FailedDataFenceBlocksNoDataSumRead()
+    {
+        // 1. Regression: +C (NOCOW) reflinked file truncated + overwritten in the same writeback batch.
+        //    Truncate COW-splits the shared tail sector into PendingDataIo; subsequent write to that sector
+        //    MUST NOT bypass PendingDataIo and be overwritten back by Phase-3 FlushPendingDataIo!
+        using (var sim = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false))
+        {
+            using var v = sim.OpenVolatileView(readOnly: false);
+            using var fs = BtrfsFileSystem.Open(v, new BtrfsOptions
+            {
+                SyncMode = false,
+                AsyncWriteback = false,
+                PostSbSync = PostSbSyncMode.Always,
+                DirtyFlushThresholdBytes = 32L * 1024 * 1024,
+                BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+            });
+
+            var src = fs.CreateFileAndStat("/nocow_src.bin", 0x1A4);
+            fs.ApplyChattrSpec("/nocow_src.bin", "+C");
+            byte[] initial16K = new byte[16 * 1024];
+            initial16K.AsSpan().Fill(0x41);
+            fs.WriteAtByIno(src.SubvolId, src.Ino, initial16K, 0);
+            fs.Flush();
+
+            fs.CloneFile("/nocow_src.bin", "/nocow_clone.bin");
+
+            // Buffer BOTH shrink-truncate to 8191 (COWs shared tail sector [4096..8192)) AND overwrite at offset 5000!
+            fs.TruncateByIno(src.SubvolId, src.Ino, 8191);
+            byte[] patch = [0x99, 0x88, 0x77, 0x66];
+            fs.WriteAtByIno(src.SubvolId, src.Ino, patch, 5000);
+            fs.Flush();
+
+            AssertDurableImageClean(sim, ro =>
+            {
+                byte[] gotSrc = ro.ReadFile("/nocow_src.bin");
+                Assert.Equal(8191, gotSrc.Length);
+                Assert.True(gotSrc.AsSpan(5000, 4).SequenceEqual(patch));
+                Assert.Equal((byte)0x41, gotSrc[0]);
+                Assert.Equal((byte)0x41, gotSrc[8190]);
+
+                // Clone must remain completely untouched at 16 KiB of 0x41!
+                byte[] gotClone = ro.ReadFile("/nocow_clone.bin");
+                Assert.Equal(16 * 1024, gotClone.Length);
+                Assert.All(gotClone, b => Assert.Equal((byte)0x41, b));
+            });
+        }
+
+        // 2. Regression: Phase-3 data write failure with dependent staged metadata (PublishUncertain freeze) on a
+        //    +C (NODATASUM) file MUST fail reads explicitly via CommitDataFence instead of falling back to unwritten disk!
+        using (var sim2 = CreateFormattedCrashSim(64L * 1024 * 1024, csumType: BtrfsConstants.CsumTypeBlake2, zeroOnDiscard: false))
+        {
+            using var v2 = sim2.OpenVolatileView(readOnly: false);
+            using var fs2 = BtrfsFileSystem.Open(v2, new BtrfsOptions
+            {
+                SyncMode = false,
+                AsyncWriteback = false,
+                PostSbSync = PostSbSyncMode.Always,
+                DirtyFlushThresholdBytes = 32L * 1024 * 1024,
+                BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+            });
+
+            var nc = fs2.CreateFileAndStat("/nodatasum_append.bin", 0x1A4);
+            fs2.ApplyChattrSpec("/nodatasum_append.bin", "+C");
+            byte[] baseData = new byte[4096];
+            baseData.AsSpan().Fill(0x22);
+            fs2.WriteAtByIno(nc.SubvolId, nc.Ino, baseData, 0);
+            fs2.Flush();
+
+            byte[] appended = new byte[8192];
+            appended.AsSpan().Fill(0x55);
+            fs2.WriteAtByIno(nc.SubvolId, nc.Ino, appended, 4096);
+
+            using var enteredPhase3 = new ManualResetEventSlim(false);
+            using var allowFail = new ManualResetEventSlim(false);
+            fs2.OnBeforePhase3DataWriteForTest = () =>
+            {
+                enteredPhase3.Set();
+                Assert.True(allowFail.Wait(TimeSpan.FromSeconds(10)));
+                throw new IOException("injected phase-3 data failure before disk write");
+            };
+
+            var flushTask = Task.Run(() => fs2.Flush());
+            Assert.True(enteredPhase3.Wait(TimeSpan.FromSeconds(10)));
+
+            // Stage an unrelated CreateFile on top of plan.NextSnap (deriving stagedSnap via `with`),
+            // then fail Phase-3 data write so PublishUncertain freezes the dependent snapshot!
+            fs2.CreateFile("/dependent_staged.txt");
+            allowFail.Set();
+            await Assert.ThrowsAsync<IOException>(async () => await flushTask);
+            fs2.OnBeforePhase3DataWriteForTest = null;
+
+            Assert.True(fs2.ReadOnlyForced);
+            // Reading the uncommitted NODATASUM append from the frozen dependent snapshot MUST fail explicitly,
+            // NEVER silently return unwritten zeros/garbage from disk!
+            byte[] probe = new byte[8192];
+            var readEx = Assert.Throws<BtrfsException>(() => fs2.ReadAtByIno(nc.SubvolId, nc.Ino, probe, 4096, out _));
+            Assert.Equal(BtrfsErrorKind.Internal, readEx.Kind);
+            Assert.Contains("Phase-3 data write failure", readEx.Message);
+        }
+    }
 }

@@ -455,6 +455,133 @@ public static class Checksums
     }
 
     /// <summary>
+    /// Exception-free, zero-allocation sector checksum verifier for hot read and offline check paths.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryVerifySectorCsum(ushort csumType, ReadOnlySpan<byte> data, ReadOnlySpan<byte> expected)
+    {
+        if (csumType == BtrfsConstants.CsumTypeCrc32c)
+            return expected.Length >= 4 && Crc32c(data) == BinaryPrimitives.ReadUInt32LittleEndian(expected);
+        if (csumType == BtrfsConstants.CsumTypeXxHash)
+            return expected.Length >= 8 && XxHash64(data) == BinaryPrimitives.ReadUInt64LittleEndian(expected);
+
+        Span<byte> got = stackalloc byte[32];
+        int sz = ComputeCsum(csumType, data, got);
+        return expected.Length >= sz && got[..sz].SequenceEqual(expected[..sz]);
+    }
+
+    /// <summary>
+    /// Verifies a contiguous sector range against packed expected checksums and returns the lowest failing
+    /// sector index (or -1 when all sectors match). Uses multi-core <see cref="Parallel.For"/> for large
+    /// cryptographic-checksum extents while keeping zero-copy <see cref="ReadOnlySpan{T}"/> compatibility
+    /// (including native WinFsp buffers) and deterministic first-bad reporting.
+    /// </summary>
+    public static unsafe int VerifySectorsFirstBad(
+        ushort csumType,
+        ReadOnlySpan<byte> data,
+        ReadOnlySpan<byte> expectedCsums,
+        int sectorSize,
+        int csumSz)
+    {
+        if (data.Length == 0)
+            return -1;
+        if (sectorSize <= 0)
+            throw new ArgumentOutOfRangeException(nameof(sectorSize));
+        if (csumSz <= 0)
+            throw new ArgumentOutOfRangeException(nameof(csumSz));
+        long numSectorsLong = ((long)data.Length + sectorSize - 1) / sectorSize;
+        if ((long)expectedCsums.Length < numSectorsLong * csumSz)
+            return 0;
+        int numSectors = checked((int)numSectorsLong);
+
+        int minParallelSectors = (csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256) ? 64 : 512;
+        int maxDop = Math.Min(Environment.ProcessorCount, 16);
+        if (maxDop <= 1 || numSectors < minParallelSectors)
+            return VerifySectorRangeFirstBad(csumType, data, expectedCsums, 0, numSectors, sectorSize, csumSz);
+
+        const int sectorsPerTask = 64;
+        int numTasks = (numSectors + sectorsPerTask - 1) / sectorsPerTask;
+        int dataLen = data.Length;
+        int expLen = expectedCsums.Length;
+        int firstBad = int.MaxValue;
+
+        fixed (byte* pData = data)
+        fixed (byte* pExp = expectedCsums)
+        {
+            nint dataPtr = (nint)pData;
+            nint expPtr = (nint)pExp;
+            Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
+            {
+                int startSec = t * sectorsPerTask;
+                if (startSec >= Volatile.Read(ref firstBad))
+                    return;
+                int count = Math.Min(sectorsPerTask, numSectors - startSec);
+                var dataSpan = new ReadOnlySpan<byte>((byte*)dataPtr, dataLen);
+                var expSpan = new ReadOnlySpan<byte>((byte*)expPtr, expLen);
+                int bad = VerifySectorRangeFirstBad(csumType, dataSpan, expSpan, startSec, count, sectorSize, csumSz);
+                if (bad >= 0)
+                {
+                    int cur;
+                    do
+                    {
+                        cur = Volatile.Read(ref firstBad);
+                        if (bad >= cur) break;
+                    }
+                    while (Interlocked.CompareExchange(ref firstBad, bad, cur) != cur);
+                }
+            });
+        }
+
+        return firstBad == int.MaxValue ? -1 : firstBad;
+    }
+
+    private static int VerifySectorRangeFirstBad(
+        ushort csumType,
+        ReadOnlySpan<byte> data,
+        ReadOnlySpan<byte> expectedCsums,
+        int startSec,
+        int count,
+        int sectorSize,
+        int csumSz)
+    {
+        int endSec = startSec + count;
+        int s = startSec;
+
+        if (csumType == BtrfsConstants.CsumTypeSha256 && sectorSize == 4096)
+        {
+            int fullEndSec = Math.Min(endSec, data.Length / 4096);
+            if (fullEndSec - s >= 8)
+            {
+                Span<byte> batchOut = stackalloc byte[16 * 32];
+                while (s + 8 <= fullEndSec)
+                {
+                    int batchCount = Math.Min(16, fullEndSec - s);
+                    ActiveHashBackend.Sha256Batch4K(data.Slice(s * 4096, batchCount * 4096), batchCount, batchOut[..(batchCount * 32)]);
+                    ReadOnlySpan<byte> expBatch = expectedCsums.Slice(s * 32, batchCount * 32);
+                    if (!batchOut[..(batchCount * 32)].SequenceEqual(expBatch))
+                    {
+                        for (int k = 0; k < batchCount; k++)
+                        {
+                            if (!batchOut.Slice(k * 32, 32).SequenceEqual(expBatch.Slice(k * 32, 32)))
+                                return s + k;
+                        }
+                    }
+                    s += batchCount;
+                }
+            }
+        }
+
+        for (; s < endSec; s++)
+        {
+            int off = s * sectorSize;
+            int secLen = Math.Min(sectorSize, data.Length - off);
+            if (!TryVerifySectorCsum(csumType, data.Slice(off, secLen), expectedCsums.Slice(s * csumSz, csumSz)))
+                return s;
+        }
+        return -1;
+    }
+
+    /// <summary>
     /// Zero-allocation sector checksum verifier (defers hex formatting to the cold mismatch throw path).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

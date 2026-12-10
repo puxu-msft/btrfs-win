@@ -826,61 +826,169 @@ public sealed partial class BtrfsFileSystem
 
                         try
                         {
-                            for (int s = 0; s < segSectors; s++)
+                            int minParallelSectors = (csumType is BtrfsConstants.CsumTypeBlake2 or BtrfsConstants.CsumTypeSha256) ? 64 : 512;
+                            int maxDop = Math.Min(Environment.ProcessorCount, 16);
+                            if (maxDop > 1 && segSectors >= minParallelSectors)
                             {
-                                int secOff = s * sectorSizeInt;
-                                ReadOnlySpan<byte> exp = expectedCsums.Slice((startSec + s) * csumSz, csumSz);
-
-                                int goodIdx = -1;
-                                int badMask = 0;
-                                for (int r = 0; r < repCount; r++)
+                                // Pack per-sector status in 1 byte: low 4 bits = badMask, high 4 bits = goodIdx + 1 (0 = none).
+                                byte[] secStatus = ArrayPool<byte>.Shared.Rent(segSectors);
+                                int anyBad = 0;
+                                try
                                 {
-                                    bool valid = false;
-                                    if (repIoOk[r])
+                                    const int sectorsPerTask = 64;
+                                    int numTasks = (segSectors + sectorsPerTask - 1) / sectorsPerTask;
+                                    int segStartSec = startSec;
+                                    Parallel.For(0, numTasks, new ParallelOptions { MaxDegreeOfParallelism = maxDop }, t =>
                                     {
-                                        try
+                                        int sStart = t * sectorsPerTask;
+                                        int sEnd = Math.Min(sStart + sectorsPerTask, segSectors);
+                                        if (repCount == 1)
                                         {
-                                            Checksums.VerifySectorCsum(
-                                                csumType,
-                                                repBufs[r].AsSpan(secOff, sectorSizeInt),
-                                                exp,
-                                                extStart + pos + (ulong)secOff);
-                                            valid = true;
+                                            if (!repIoOk[0])
+                                            {
+                                                secStatus.AsSpan(sStart, sEnd - sStart).Fill(1);
+                                                Volatile.Write(ref anyBad, 1);
+                                                return;
+                                            }
+                                            byte[] rep0 = repBufs[0];
+                                            bool localBad = false;
+                                            for (int s = sStart; s < sEnd; s++)
+                                            {
+                                                bool valid = Checksums.TryVerifySectorCsum(
+                                                    csumType,
+                                                    rep0.AsSpan(s * sectorSizeInt, sectorSizeInt),
+                                                    csumRented.AsSpan((segStartSec + s) * csumSz, csumSz));
+                                                if (valid)
+                                                {
+                                                    secStatus[s] = 0;
+                                                }
+                                                else
+                                                {
+                                                    secStatus[s] = 1;
+                                                    localBad = true;
+                                                }
+                                            }
+                                            if (localBad)
+                                                Volatile.Write(ref anyBad, 1);
+                                            return;
                                         }
-                                        catch
+
+                                        bool multiBad = false;
+                                        for (int s = sStart; s < sEnd; s++)
                                         {
-                                            valid = false;
+                                            int secOff = s * sectorSizeInt;
+                                            ReadOnlySpan<byte> exp = csumRented.AsSpan((segStartSec + s) * csumSz, csumSz);
+                                            int goodIdx = -1;
+                                            int badMask = 0;
+                                            for (int r = 0; r < repCount; r++)
+                                            {
+                                                bool valid = repIoOk[r] && Checksums.TryVerifySectorCsum(
+                                                    csumType,
+                                                    repBufs[r].AsSpan(secOff, sectorSizeInt),
+                                                    exp);
+                                                if (valid)
+                                                {
+                                                    if (goodIdx < 0) goodIdx = r;
+                                                }
+                                                else
+                                                {
+                                                    badMask |= 1 << r;
+                                                }
+                                            }
+                                            if (badMask == 0)
+                                            {
+                                                secStatus[s] = 0;
+                                            }
+                                            else
+                                            {
+                                                secStatus[s] = (byte)(badMask | ((goodIdx + 1) << 4));
+                                                multiBad = true;
+                                            }
                                         }
-                                    }
-                                    if (valid)
+                                        if (multiBad)
+                                            Volatile.Write(ref anyBad, 1);
+                                    });
+
+                                    if (Volatile.Read(ref anyBad) != 0)
                                     {
-                                        if (goodIdx < 0) goodIdx = r;
-                                    }
-                                    else
-                                    {
-                                        badMask |= 1 << r;
+                                        for (int s = 0; s < segSectors; s++)
+                                        {
+                                            byte packed = secStatus[s];
+                                            int badMask = packed & 0x0F;
+                                            if (badMask == 0) continue;
+                                            int goodIdx = (packed >> 4) - 1;
+                                            int secOff = s * sectorSizeInt;
+                                            ulong badLogical = extStart + pos + (ulong)secOff;
+                                            for (int r = 0; r < repCount; r++)
+                                            {
+                                                if ((badMask & (1 << r)) == 0) continue;
+                                                bool canHeal = repair && goodIdx >= 0;
+                                                if (canHeal)
+                                                {
+                                                    Devices.GetDevice(reps[r].DevId).WriteAt(
+                                                        repBufs[goodIdx].AsSpan(secOff, sectorSizeInt),
+                                                        reps[r].PhysOffset + secOff);
+                                                    dirtyPhysDevs.Add(reps[r].DevId);
+                                                }
+                                                report.AddFinding(
+                                                    6,
+                                                    "data_csum",
+                                                    $"data checksum mismatch at logical 0x{badLogical:x} replica#{r} (devid={reps[r].DevId})",
+                                                    repaired: canHeal);
+                                            }
+                                        }
                                     }
                                 }
-
-                                if (badMask != 0)
+                                finally
                                 {
-                                    ulong badLogical = extStart + pos + (ulong)secOff;
+                                    ArrayPool<byte>.Shared.Return(secStatus);
+                                }
+                            }
+                            else
+                            {
+                                for (int s = 0; s < segSectors; s++)
+                                {
+                                    int secOff = s * sectorSizeInt;
+                                    ReadOnlySpan<byte> exp = expectedCsums.Slice((startSec + s) * csumSz, csumSz);
+
+                                    int goodIdx = -1;
+                                    int badMask = 0;
                                     for (int r = 0; r < repCount; r++)
                                     {
-                                        if ((badMask & (1 << r)) == 0) continue;
-                                        bool canHeal = repair && goodIdx >= 0;
-                                        if (canHeal)
+                                        bool valid = repIoOk[r] && Checksums.TryVerifySectorCsum(
+                                            csumType,
+                                            repBufs[r].AsSpan(secOff, sectorSizeInt),
+                                            exp);
+                                        if (valid)
                                         {
-                                            Devices.GetDevice(reps[r].DevId).WriteAt(
-                                                repBufs[goodIdx].AsSpan(secOff, sectorSizeInt),
-                                                reps[r].PhysOffset + secOff);
-                                            dirtyPhysDevs.Add(reps[r].DevId);
+                                            if (goodIdx < 0) goodIdx = r;
                                         }
-                                        report.AddFinding(
-                                            6,
-                                            "data_csum",
-                                            $"data checksum mismatch at logical 0x{badLogical:x} replica#{r} (devid={reps[r].DevId})",
-                                            repaired: canHeal);
+                                        else
+                                        {
+                                            badMask |= 1 << r;
+                                        }
+                                    }
+
+                                    if (badMask != 0)
+                                    {
+                                        ulong badLogical = extStart + pos + (ulong)secOff;
+                                        for (int r = 0; r < repCount; r++)
+                                        {
+                                            if ((badMask & (1 << r)) == 0) continue;
+                                            bool canHeal = repair && goodIdx >= 0;
+                                            if (canHeal)
+                                            {
+                                                Devices.GetDevice(reps[r].DevId).WriteAt(
+                                                    repBufs[goodIdx].AsSpan(secOff, sectorSizeInt),
+                                                    reps[r].PhysOffset + secOff);
+                                                dirtyPhysDevs.Add(reps[r].DevId);
+                                            }
+                                            report.AddFinding(
+                                                6,
+                                                "data_csum",
+                                                $"data checksum mismatch at logical 0x{badLogical:x} replica#{r} (devid={reps[r].DevId})",
+                                                repaired: canHeal);
+                                        }
                                     }
                                 }
                             }

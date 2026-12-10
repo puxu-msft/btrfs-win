@@ -121,6 +121,14 @@ public sealed partial class BtrfsFileSystem
         return outcome;
     }
 
+    private void RetireInFlightData(InFlightDataState? inFlight)
+    {
+        if (inFlight is null)
+            return;
+        Interlocked.CompareExchange(ref _inFlightData, null, inFlight);
+        inFlight.RetireAndWaitForReaders();
+    }
+
     /// <summary>
     /// Single source of truth for commit failure adjudication between <see cref="CommitLifecycleOutcome.PrePublishFailed"/>
     /// and <see cref="CommitLifecycleOutcome.PublishUncertain"/>. Enforces strict lock hierarchy
@@ -129,6 +137,7 @@ public sealed partial class BtrfsFileSystem
     private CommitLifecycleOutcome HandleCommitFailureLocked(
         Exception ex,
         BtrfsTransaction? tx,
+        BtrfsTransaction.PreparedCommitPlan? plan,
         bool publishStarted,
         bool enteredPhase2,
         bool phase1Published,
@@ -157,11 +166,17 @@ public sealed partial class BtrfsFileSystem
             ForceReadOnly(reason);
             // Always synchronize on _wbLock (even when batch is null) so concurrent WriteAtByIno/TruncateByIno/SetTimesByIno
             // re-checking ReadOnly & StickyWriteError under _wbLock can never enqueue new dirty buffers after a freeze!
+            // Mark DataFence failed BEFORE retiring _inFlightData (no-op if Phase-3 data already flushed) so readers
+            // of this snapshot (or dependent staged snaps) never fall back to unwritten disk bytes!
+            plan?.DataFence?.MarkFailed(ex);
             lock (_wbLock)
             {
+                RetireInFlightData(plan?.InFlightData);
                 if (batch is not null)
                     RestoreOrDisposeBatchLocked(batch, restoreToDirty: false);
             }
+            plan?.ReturnOwnedDataBuffers();
+            tx?.DisposePendingDataIo();
             return CommitLifecycleOutcome.PublishUncertain;
         }
 
@@ -182,13 +197,15 @@ public sealed partial class BtrfsFileSystem
         if (phase1Published)
         {
             // Reverse forward publication atomically under _metaLock -> _wbLock so concurrent readers see no gap.
+            // Mark DataFence failed BEFORE retiring _inFlightData so any reader still holding a lease on plan.NextSnap
+            // fails explicitly rather than reading unwritten disk bytes!
+            plan?.DataFence?.MarkFailed(ex);
             _compressedExtentCache.Clear();
             lock (_wbLock)
             {
-                if (batch is not null)
-                    RestoreOrDisposeBatchLocked(batch, restoreToDirty: true);
                 if (hadStaged && tx is not null && preBatchSp is not null && prevStagedSnap is not null)
                 {
+                    tx.DeferDataWrites = false;
                     tx.RestoreSavepoint(preBatchSp);
                     _stagedTx = tx;
                     _stagedNodeMap = prevStagedNodeMap;
@@ -199,11 +216,18 @@ public sealed partial class BtrfsFileSystem
                 }
                 else
                 {
+                    tx?.DisposePendingDataIo();
                     _baseForNextTx = _committedSnap;
                     Volatile.Write(ref _snapshot, _committedSnap);
                     ResetAllocatorPreservingPinsLocked();
                 }
+                // Snapshot has reverted so no new reader will look up plan.NextSnap's uncommitted extents.
+                // Drain any active lock-free reader copying from in-flight buffers BEFORE restoring batch to _dirtyFiles!
+                RetireInFlightData(plan?.InFlightData);
+                if (batch is not null)
+                    RestoreOrDisposeBatchLocked(batch, restoreToDirty: true);
             }
+            plan?.ReturnOwnedDataBuffers();
             if (tx is not null && MinActiveReaderGeneration() > tx.Gen)
                 Volatile.Write(ref _inFlightNodes, null);
             return CommitLifecycleOutcome.PrePublishFailed;
@@ -211,10 +235,12 @@ public sealed partial class BtrfsFileSystem
 
         if (hadStaged && tx is not null && preBatchSp is not null)
         {
+            tx.DeferDataWrites = false;
             tx.RestoreSavepoint(preBatchSp);
         }
         else if (!hadStaged)
         {
+            tx?.DisposePendingDataIo();
             _stagedTx = null;
             _stagedNodeMap = null;
             _stagedOps = 0;
@@ -223,6 +249,8 @@ public sealed partial class BtrfsFileSystem
             Volatile.Write(ref _snapshot, _committedSnap);
             ResetAllocatorPreservingPinsLocked();
         }
+        RetireInFlightData(plan?.InFlightData);
+        plan?.ReturnOwnedDataBuffers();
         if (batch is not null)
         {
             lock (_wbLock)
@@ -286,6 +314,7 @@ public sealed partial class BtrfsFileSystem
             _ = HandleCommitFailureLocked(
                 ex,
                 tx: null,
+                plan: null,
                 publishStarted: publishStarted,
                 enteredPhase2: true,
                 phase1Published: false,
@@ -574,6 +603,7 @@ public sealed partial class BtrfsFileSystem
                         tx = _stagedTx ?? new BtrfsTransaction(this, _baseForNextTx, GetOrCreateAllocatorLocked(_baseForNextTx));
                         if (hadStaged)
                             preBatchSp = tx.CreateSavepoint();
+                        tx.DeferDataWrites = true;
 
                         try
                         {
@@ -586,10 +616,14 @@ public sealed partial class BtrfsFileSystem
                                                         !retriedAfterPinSync &&
                                                         Volatile.Read(ref _needsDiskSync) != 0)
                         {
+                            tx.DeferDataWrites = false;
                             if (hadStaged && preBatchSp is not null)
                                 tx.RestoreSavepoint(preBatchSp);
                             else
+                            {
+                                tx.DisposePendingDataIo();
                                 ResetAllocatorPreservingPinsLocked();
+                            }
                             syncTargetGenForRetry = _committedSnap.Sb.Generation;
                             // Disarm attempt rollback state BEFORE releasing _metaLock for the sync barrier:
                             // if CompletePendingDiskSyncOutsideMetaLock throws while a concurrent CreateFile
@@ -607,11 +641,13 @@ public sealed partial class BtrfsFileSystem
 
                         if (!retryAfterPinSync)
                         {
-                            // Atomically swap snapshot + _inFlightNodes + clear _flushingFiles inside _wbLock so concurrent
-                            // ReadAtByIno/StatByIno never observe a gap between _flushingFiles and plan.NextSnap.
+                            // Atomically publish _inFlightData + _inFlightNodes + snapshot + clear _flushingFiles inside _wbLock
+                            // so concurrent ReadAtByIno/StatByIno never observe a gap between _flushingFiles and plan.NextSnap,
+                            // and any reader observing plan.NextSnap sees _inFlightData before Phase-3 data I/O completes.
                             lock (_wbLock)
                             {
-                                Volatile.Write(ref _inFlightNodes, new InFlightNodeState(tx!.Gen, plan!.InFlightNodes));
+                                Volatile.Write(ref _inFlightData, plan!.InFlightData);
+                                Volatile.Write(ref _inFlightNodes, new InFlightNodeState(tx!.Gen, plan.InFlightNodes));
                                 _stagedTx = null;
                                 _stagedNodeMap = null;
                                 _stagedOps = 0;
@@ -650,9 +686,9 @@ public sealed partial class BtrfsFileSystem
             }
 
             // Phase 3 (COMPLETELY OUTSIDE _metaLock):
-            // Parallel non-mutating tree serialization, tree writes + NodeCache warming,
-            // mandatory pre_sb_sync (never skipped), superblock writes, and optional post_sb_sync.
-            // Concurrent RunMetadataTx operations run completely unblocked in parallel!
+            // Deferred file data writes (zero-copy for large segments), parallel non-mutating tree serialization,
+            // tree writes + NodeCache warming, mandatory pre_sb_sync (never skipped), superblock writes, and
+            // optional post_sb_sync. Concurrent RunMetadataTx operations run completely unblocked in parallel!
             ulong preSbFlushedGen = tx.BaseSnap.Sb.Generation;
             tx.CommitPhase2PersistToDisk(
                 plan,
@@ -662,6 +698,12 @@ public sealed partial class BtrfsFileSystem
                 {
                     lock (_metaLock)
                         AdvanceDurableWatermarkLocked(preSbFlushedGen, releasePinsAndDiscards: false);
+                },
+                onDataIoFlushed: () =>
+                {
+                    plan.DataFence?.MarkFlushed();
+                    RetireInFlightData(plan.InFlightData);
+                    plan.ReturnOwnedDataBuffers();
                 });
 
             // Phase 4 (MICROSECOND _metaLock): transition to Durable or WrittenUnsynced via unified commit state machine.
@@ -707,6 +749,7 @@ public sealed partial class BtrfsFileSystem
                 _ = HandleCommitFailureLocked(
                     ex,
                     tx: tx,
+                    plan: plan,
                     publishStarted: tx is not null && tx.SuperblockPublishStarted,
                     enteredPhase2: enteredPhase2,
                     phase1Published: phase1Published,
@@ -722,6 +765,11 @@ public sealed partial class BtrfsFileSystem
         }
         finally
         {
+            // Guarantee zero in-flight readers before returning any preparedBatch, plan, or batch pooled buffers!
+            RetireInFlightData(plan?.InFlightData);
+            plan?.ReturnOwnedDataBuffers();
+            if (tx is not null && !hadStaged)
+                tx.DisposePendingDataIo();
             preparedBatch?.Dispose();
             if (committed && batch is not null)
             {
@@ -786,6 +834,7 @@ public sealed partial class BtrfsFileSystem
                         _ = HandleCommitFailureLocked(
                             ex,
                             tx: tx,
+                            plan: null,
                             publishStarted: tx.SuperblockPublishStarted,
                             enteredPhase2: true,
                             phase1Published: false,
@@ -2066,11 +2115,11 @@ public sealed partial class BtrfsFileSystem
             if (groupEnd - groupStart == 1)
             {
                 var seg = segments[groupStart];
-                EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, preCsums);
+                EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, preCsums, bufferLivesUntilPhase3: true);
             }
             else
             {
-                ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, preCsums);
+                ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, preCsums, bufferLivesUntilPhase3: true);
                 var fe = new FileExtent
                 {
                     FileOffset = winStart,
@@ -2103,11 +2152,11 @@ public sealed partial class BtrfsFileSystem
                 if (groupEnd - groupStart == 1)
                 {
                     var seg = segments[groupStart];
-                    EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, prepWin.PrecomputedUncompCsums);
+                    EmitRegularExtentsFromArrayTx(tx, subvolId, ct, ino, seg.Buffer, 0, seg.Length, winStart, withCsum, maxExt, BtrfsConstants.CompressNone, prepWin.PrecomputedUncompCsums, bufferLivesUntilPhase3: true);
                 }
                 else
                 {
-                    ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, prepWin.PrecomputedUncompCsums);
+                    ulong addr = tx.AllocMultiSegmentDataExtent(segments, groupStart, groupEnd, winLen, subvolId, ino, winStart, withCsum, prepWin.PrecomputedUncompCsums, bufferLivesUntilPhase3: true);
                     var fe = new FileExtent
                     {
                         FileOffset = winStart,
@@ -2130,7 +2179,7 @@ public sealed partial class BtrfsFileSystem
                     ? TrimOverlappingExtentsTx(tx, subvolId, ct, ino, overlappingExts, winStart, winEnd)
                     : 0;
                 byte[] uncompSrc = prepWin.PooledWinBuf ?? segments[groupStart].Buffer;
-                EmitPreparedCompressedChunksTx(tx, subvolId, ct, ino, uncompSrc, preChunks, withCsum, maxExt, compAlgo);
+                EmitPreparedCompressedChunksTx(tx, subvolId, ct, ino, uncompSrc, preChunks, withCsum, maxExt, compAlgo, bufferLivesUntilPhase3: true);
                 return trimDelta + (long)winLen;
             }
         }
@@ -2211,6 +2260,12 @@ public sealed partial class BtrfsFileSystem
             if (extEnd <= cursor) continue;
             if (extStart > cursor) return false; // Gap/hole -> must allocate via COW.
             if (fe.Type != BtrfsConstants.FileExtentReg || fe.DiskBytenr == 0 || fe.Compression != BtrfsConstants.CompressNone)
+                return false;
+
+            // Never write directly to disk beneath an uncommitted deferred PendingDataIo write from this same tx
+            // (e.g., buffered truncate COW-split a shared NOCOW tail sector into PendingDataIo, followed by a dirty write
+            // to the same sector): force COW so Phase-3 FlushPendingDataIo cannot overwrite the newer bytes!
+            if (fe.Generation == tx.Gen && tx.DeferDataWrites)
                 return false;
 
             // SNAP-NOCOW-ALIAS: prove the ENTIRE root-to-leaf ancestor path AND leaf AND data extent are strictly exclusive!
@@ -2607,7 +2662,8 @@ public sealed partial class BtrfsFileSystem
         PreparedCompChunk[] chunks,
         bool withCsum,
         ulong maxExt,
-        byte compressionAlgo)
+        byte compressionAlgo,
+        bool bufferLivesUntilPhase3 = false)
     {
         int numChunks = chunks.Length;
         int maxExtInt = checked((int)Math.Min(maxExt, (ulong)int.MaxValue));
@@ -2627,7 +2683,7 @@ public sealed partial class BtrfsFileSystem
                     nextIdx++;
                 }
 
-                ulong addr = tx.AllocDataExtentFromArray(buf, runStartBufOff, runLen, subvolId, ino, runFileOff, withCsum);
+                ulong addr = tx.AllocDataExtentFromArray(buf, runStartBufOff, runLen, subvolId, ino, runFileOff, withCsum, bufferLivesUntilPhase3: bufferLivesUntilPhase3);
                 var fe = new FileExtent
                 {
                     FileOffset = runFileOff,
@@ -2692,11 +2748,12 @@ public sealed partial class BtrfsFileSystem
 
                 if (q - p == 1)
                 {
-                    tx.WriteDataLogicalWithMetrics(runLogical, chunks[p].CompBuf!.AsSpan(0, chunks[p].CompDiskLen));
+                    tx.EnqueueOrWriteData(runLogical, chunks[p].CompBuf!, 0, chunks[p].CompDiskLen, bufferLivesUntilPhase3);
                 }
                 else
                 {
                     byte[] batchBuf = ArrayPool<byte>.Shared.Rent(runWriteBytes);
+                    bool handedOff = false;
                     try
                     {
                         int dst = 0;
@@ -2705,11 +2762,13 @@ public sealed partial class BtrfsFileSystem
                             Buffer.BlockCopy(chunks[k].CompBuf!, 0, batchBuf, dst, chunks[k].CompDiskLen);
                             dst += chunks[k].CompDiskLen;
                         }
-                        tx.WriteDataLogicalWithMetrics(runLogical, batchBuf.AsSpan(0, runWriteBytes));
+                        handedOff = true;
+                        tx.EnqueueOrWriteOwnedPooledData(runLogical, batchBuf, runWriteBytes);
                     }
                     finally
                     {
-                        ArrayPool<byte>.Shared.Return(batchBuf);
+                        if (!handedOff)
+                            ArrayPool<byte>.Shared.Return(batchBuf);
                     }
                 }
                 p = q;
@@ -2738,7 +2797,8 @@ public sealed partial class BtrfsFileSystem
         bool withCsum,
         ulong maxExt,
         byte compressionAlgo = BtrfsConstants.CompressNone,
-        byte[]? precomputedUncompCsums = null)
+        byte[]? precomputedUncompCsums = null,
+        bool bufferLivesUntilPhase3 = false)
     {
         if (winLenInt <= 0)
             return;
@@ -2751,7 +2811,7 @@ public sealed partial class BtrfsFileSystem
                 int chunkLen = Math.Min(maxExtInt, winLenInt - pos);
                 ulong fileOff = winStart + (ulong)pos;
                 byte[]? chunkCsums = (pos == 0 && chunkLen == winLenInt) ? precomputedUncompCsums : null;
-                ulong addr = tx.AllocDataExtentFromArray(buf, bufOffset + pos, chunkLen, subvolId, ino, fileOff, withCsum, chunkCsums);
+                ulong addr = tx.AllocDataExtentFromArray(buf, bufOffset + pos, chunkLen, subvolId, ino, fileOff, withCsum, chunkCsums, bufferLivesUntilPhase3);
                 var fe = new FileExtent
                 {
                     FileOffset = fileOff,
@@ -3265,11 +3325,16 @@ public sealed partial class BtrfsFileSystem
 
         void ReadExtentBuf(ulong logical, ulong extentGen, Span<byte> buf)
         {
-            // Extents written earlier in this same tx are already on disk but their csums are not yet in BaseSnap.CsumRoot.
+            // Extents written earlier in this same tx may still be queued in PendingDataIo (or on disk without BaseSnap csums).
             if (extentGen == tx.Gen)
-                tx.ActiveChunks.ReadLogical(Devices, logical, buf);
+            {
+                if (!tx.TryReadPendingData(logical, buf))
+                    tx.ActiveChunks.ReadLogical(Devices, logical, buf);
+            }
             else
+            {
                 ReadExtentVerifiedSnap(tx.BaseSnap, logical, buf, verifyCsum);
+            }
         }
 
         foreach (var fe in extents)
@@ -3344,7 +3409,8 @@ public sealed partial class BtrfsFileSystem
         try
         {
             Span<byte> s = rented.AsSpan(0, len);
-            tx.ActiveChunks.ReadLogical(Devices, fe.DiskBytenr, s);
+            if (!tx.TryReadPendingData(fe.DiskBytenr, s))
+                tx.ActiveChunks.ReadLogical(Devices, fe.DiskBytenr, s);
             return Compression.DecompressExtent(fe.Compression, s, checked((int)fe.RamBytes), (int)tx.BaseSnap.Sb.SectorSize);
         }
         finally

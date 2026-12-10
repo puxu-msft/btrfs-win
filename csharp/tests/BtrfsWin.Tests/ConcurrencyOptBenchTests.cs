@@ -566,4 +566,109 @@ public sealed class ConcurrencyOptBenchTests : IDisposable
         var report = fs.Check(checkData: true);
         Assert.Equal(0, report.Errors);
     }
+
+    [Fact]
+    public async Task Bench7_Phase3PendingDataIo_W3MetaTailLatency_And_ParallelCheckReadThroughput()
+    {
+        // Part A: W3-style concurrent large write (slow VHDX/disk data writes) + concurrent CreateFile/Stat.
+        // Because data I/O now executes in Phase 3 outside _metaLock, metadata P99 stays sub-millisecond!
+        using var sim = new CrashSimBlockDevice(128L * 1024 * 1024, sectorSize: 512, zeroOnDiscard: false);
+        var mkOpts = MkfsOptions.Default();
+        mkOpts.CsumType = BtrfsConstants.CsumTypeBlake2;
+        BtrfsMkfs.Format([sim], mkOpts);
+        sim.Sync();
+
+        using var view = sim.OpenVolatileView(readOnly: false);
+        using var fs = BtrfsFileSystem.Open(view, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = false,
+            Compression = BtrfsConstants.CompressNone,
+            PostSbSync = PostSbSyncMode.OnFlush,
+            DirtyFlushThresholdBytes = 64L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+
+        fs.CreateFile("/stat_anchor.txt");
+        var bigFi = fs.CreateFileAndStat("/w3_stream.bin", 0x1A4);
+        fs.Flush();
+
+        byte[] payload16M = new byte[16 * 1024 * 1024];
+        new Random(7001).NextBytes(payload16M);
+        for (int off = 0; off < payload16M.Length; off += 64 * 1024)
+            fs.WriteAtByIno(bigFi.SubvolId, bigFi.Ino, payload16M.AsSpan(off, 64 * 1024), off);
+
+        using var enteredPhase3 = new ManualResetEventSlim(false);
+        fs.OnBeforePhase3DataWriteForTest = () =>
+        {
+            enteredPhase3.Set();
+            Thread.Sleep(180); // Simulate slow 180 ms dynamic-VHDX data write burst in Phase 3!
+        };
+
+        var flushTask = Task.Run(() => fs.Flush());
+        Assert.True(enteredPhase3.Wait(TimeSpan.FromSeconds(10)));
+
+        const int metaOps = 60;
+        var createTicks = new long[metaOps];
+        var statTicks = new long[metaOps];
+        for (int i = 0; i < metaOps; i++)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            fs.CreateFile($"/w3_meta_{i:D3}.txt");
+            createTicks[i] = Stopwatch.GetTimestamp() - t0;
+
+            long t1 = Stopwatch.GetTimestamp();
+            _ = fs.Stat("/stat_anchor.txt");
+            statTicks[i] = Stopwatch.GetTimestamp() - t1;
+        }
+        await flushTask;
+        fs.OnBeforePhase3DataWriteForTest = null;
+        fs.Flush();
+
+        var (cP50, cP99, cMax) = ComputePercentilesUs(createTicks);
+        var (sP50, sP99, sMax) = ComputePercentilesUs(statTicks);
+        Assert.True(cP99 < 50_000, $"Expected CreateFile P99 < 50 ms during 180 ms Phase-3 data write, got {cP99 / 1000.0:F2} ms");
+
+        // Part B: 64 MiB BLAKE2b offline check -data + 4 MiB direct read throughput.
+        const int benchBytes = 64 * 1024 * 1024;
+        var mem = new byte[160 * 1024 * 1024];
+        using var memDev = new MemoryBlockDevice(mem, 512, readOnly: false);
+        BtrfsMkfs.Format([memDev], mkOpts);
+        using var fsBench = BtrfsFileSystem.Open(memDev, new BtrfsOptions
+        {
+            SyncMode = false,
+            AsyncWriteback = false,
+            Compression = BtrfsConstants.CompressNone,
+            DirtyFlushThresholdBytes = 64L * 1024 * 1024,
+            BackgroundFlushInterval = Timeout.InfiniteTimeSpan,
+        });
+        var f64 = fsBench.CreateFileAndStat("/seq_64m.bin", 0x1A4);
+        byte[] chunk4M = new byte[4 * 1024 * 1024];
+        new Random(7002).NextBytes(chunk4M);
+        for (int off = 0; off < benchBytes; off += chunk4M.Length)
+            fsBench.WriteAtByIno(f64.SubvolId, f64.Ino, chunk4M, off);
+        fsBench.Flush();
+
+        // Warmup once, then measure check -data & 4 MiB direct read
+        Assert.Equal(0, fsBench.Check(checkData: true).Errors);
+        var swCheck = Stopwatch.StartNew();
+        var rep = fsBench.Check(checkData: true);
+        swCheck.Stop();
+        Assert.Equal(0, rep.Errors);
+        double checkMbps = (benchBytes / (1024.0 * 1024.0)) / swCheck.Elapsed.TotalSeconds;
+
+        byte[] readBuf = new byte[4 * 1024 * 1024];
+        // Warmup read
+        _ = fsBench.ReadAtByIno(f64.SubvolId, f64.Ino, readBuf, 0, out _);
+        var swRead = Stopwatch.StartNew();
+        for (int off = 0; off < benchBytes; off += readBuf.Length)
+        {
+            int n = fsBench.ReadAtByIno(f64.SubvolId, f64.Ino, readBuf, off, out _);
+            Assert.Equal(readBuf.Length, n);
+        }
+        swRead.Stop();
+        double readMbps = (benchBytes / (1024.0 * 1024.0)) / swRead.Elapsed.TotalSeconds;
+
+        _output.WriteLine($"[BENCH7 Phase3+ParVerify] W3Create(180ms data IO): p50={cP50:F1} us p99={cP99:F1} us max={cMax / 1000.0:F2} ms | Stat p99={sP99:F1} us | CheckData(64M BLAKE2b)={swCheck.Elapsed.TotalMilliseconds:F1} ms ({checkMbps:F0} MiB/s) | DirectRead(64M BLAKE2b 4M chunks)={swRead.Elapsed.TotalMilliseconds:F1} ms ({readMbps:F0} MiB/s)");
+    }
 }

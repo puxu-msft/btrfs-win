@@ -99,6 +99,7 @@ internal sealed record FsSnapshot
     public required Dictionary<BtrfsFileSystem.SubvolLinkKey, ulong> SubvolLinks { get; init; }
     public required ulong DefaultSubvol { get; init; }
     public StagedNodeMap? StagedNodes { get; init; }
+    public CommitDataFence? UnflushedDataFence { get; init; }
 }
 
 internal readonly record struct DirStamp(ulong InodeGen, ulong Sequence, ulong Size, long MTimeSec, uint MTimeNsec)
@@ -423,8 +424,12 @@ public sealed partial class BtrfsFileSystem : IDisposable
     private BtrfsTransaction? _stagedTx;
     private StagedNodeMap? _stagedNodeMap;
     private InFlightNodeState? _inFlightNodes;
+    private InFlightDataState? _inFlightData;
     private int _stagedOps;
     private int _hasStagedTx;
+
+    // Test-only hook invoked right before Phase-3 deferred data writes hit disk (outside _metaLock).
+    internal Action? OnBeforePhase3DataWriteForTest { get; set; }
 
     internal ulong CommittedSuperblockGeneration => Volatile.Read(ref _committedSnap).Sb.Generation;
     internal ulong SyncedSuperblockGeneration => Volatile.Read(ref _syncedSbGen);
@@ -2935,6 +2940,71 @@ public sealed partial class BtrfsFileSystem : IDisposable
         if (buf.Length == 0)
             return;
 
+        // Lock-free Phase-3 coherence check: when a decoupled commit has published NextSnap while its
+        // newly allocated COW data extents are still streaming to disk outside _metaLock, serve any
+        // matching in-flight logical range directly from the pinned Phase-3 memory buffers.
+        if (Volatile.Read(ref _inFlightData) is { } inFlight && inFlight.TryAcquire())
+        {
+            bool partialOverlap = false;
+            try
+            {
+                if (inFlight.TryReadFull(logical, buf))
+                    return;
+                partialOverlap = inFlight.Intersects(logical, (ulong)buf.Length);
+                if (partialOverlap)
+                {
+                    ReadExtentWithPartialInFlightOverlay(snap, logical, buf, verifyCsum, inFlight);
+                    return;
+                }
+            }
+            finally
+            {
+                inFlight.Release();
+            }
+        }
+
+        // If this snapshot (or an ancestor snapshot it was derived from via `with`) had deferred Phase-3 data
+        // writes that FAILED before reaching disk, fail explicitly instead of reading unwritten disk bytes!
+        snap.UnflushedDataFence?.ThrowIfFailed();
+
+        ReadExtentVerifiedFromDiskSnap(snap, logical, buf, verifyCsum);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void ReadExtentWithPartialInFlightOverlay(
+        FsSnapshot snap,
+        ulong logical,
+        Span<byte> buf,
+        bool verifyCsum,
+        InFlightDataState inFlight)
+    {
+        // Defensive fallback for synthetic reads spanning committed + in-flight COW extents.
+        ulong reqEnd = logical + (ulong)buf.Length;
+        ulong cursor = logical;
+        var entries = inFlight.Entries;
+        for (int i = 0; i < entries.Length && cursor < reqEnd; i++)
+        {
+            ref readonly var e = ref entries[i];
+            ulong eEnd = e.Logical + (ulong)e.Length;
+            if (eEnd <= cursor) continue;
+            if (e.Logical >= reqEnd) break;
+            if (e.Logical > cursor)
+            {
+                ulong gapLen = e.Logical - cursor;
+                ReadExtentVerifiedFromDiskSnap(snap, cursor, buf.Slice((int)(cursor - logical), (int)gapLen), verifyCsum);
+                cursor = e.Logical;
+            }
+            ulong takeEnd = Math.Min(eEnd, reqEnd);
+            int copyLen = (int)(takeEnd - cursor);
+            e.Buffer.AsSpan(e.Offset + (int)(cursor - e.Logical), copyLen).CopyTo(buf.Slice((int)(cursor - logical), copyLen));
+            cursor = takeEnd;
+        }
+        if (cursor < reqEnd)
+            ReadExtentVerifiedFromDiskSnap(snap, cursor, buf.Slice((int)(cursor - logical), (int)(reqEnd - cursor)), verifyCsum);
+    }
+
+    private void ReadExtentVerifiedFromDiskSnap(FsSnapshot snap, ulong logical, Span<byte> buf, bool verifyCsum)
+    {
         ulong sectorSize = snap.Sb.SectorSize;
         var chunk = snap.ChunksMap.FindChunk(logical, (ulong)buf.Length);
 
@@ -2976,6 +3046,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
             Span<byte> expectedCsums = csumRented is not null ? csumRented.AsSpan(0, totalCsumBytes) : stackalloc byte[totalCsumBytes];
             LookupDataCsumsSnap(snap, logical, numSectors, csumSz, expectedCsums);
             ushort csumType = snap.Sb.CsumType;
+            int sectorSizeInt = (int)sectorSize;
 
             Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
             ulong pos = 0;
@@ -2985,28 +3056,42 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 int count = ResolveDataSegmentSnap(snap, chunk, logical + pos, total - pos, reps, out ulong segLen);
                 Span<byte> segBuf = buf.Slice((int)pos, (int)segLen);
                 int startSec = (int)(pos / sectorSize);
+                int segSectors = checked((int)((segLen + sectorSize - 1) / sectorSize));
+                ReadOnlySpan<byte> segExpected = expectedCsums.Slice(startSec * csumSz, segSectors * csumSz);
 
-                // Fast path: read entire segment from replica 0 and verify all sectors in place.
-                bool fastOk = true;
+                // Fast path: read entire segment from replica 0 and verify sectors (multi-core for large crypto extents).
+                bool readOk = true;
                 Exception? firstErr = null;
                 try
                 {
                     Devices.GetDevice(reps[0].DevId).ReadAt(segBuf, reps[0].PhysOffset);
-                    for (ulong off = 0; off < segLen; off += sectorSize)
-                    {
-                        int secIdx = startSec + (int)(off / sectorSize);
-                        ReadOnlySpan<byte> exp = expectedCsums.Slice(secIdx * csumSz, csumSz);
-                        ulong end = Math.Min(off + sectorSize, segLen);
-                        Checksums.VerifySectorCsum(csumType, segBuf.Slice((int)off, (int)(end - off)), exp, logical + pos + off);
-                    }
                 }
                 catch (Exception ex)
                 {
-                    fastOk = false;
+                    readOk = false;
                     firstErr = ex;
                 }
 
-                if (!fastOk)
+                if (readOk)
+                {
+                    int firstBad = Checksums.VerifySectorsFirstBad(csumType, segBuf, segExpected, sectorSizeInt, csumSz);
+                    if (firstBad >= 0)
+                    {
+                        if (count <= 1)
+                        {
+                            int badOff = firstBad * sectorSizeInt;
+                            int badLen = Math.Min(sectorSizeInt, segBuf.Length - badOff);
+                            Checksums.VerifySectorCsum(
+                                csumType,
+                                segBuf.Slice(badOff, badLen),
+                                segExpected.Slice(firstBad * csumSz, csumSz),
+                                logical + pos + (ulong)badOff);
+                        }
+                        readOk = false;
+                    }
+                }
+
+                if (!readOk)
                 {
                     if (count <= 1)
                         throw firstErr!;
@@ -3015,8 +3100,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
                         logical + pos,
                         segBuf,
                         reps[..count],
-                        expectedCsums.Slice(startSec * csumSz),
-                        (int)sectorSize,
+                        segExpected,
+                        sectorSizeInt,
                         csumSz,
                         csumType);
                 }
