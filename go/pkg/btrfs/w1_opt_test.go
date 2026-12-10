@@ -1755,6 +1755,299 @@ func TestPooledZstdCompressionConcurrentAndRollbackIntegrity(t *testing.T) {
 	putCompressBuf(p2)
 }
 
+// TestSmallWriteAntiStarvationBackpressureHeadroom verifies the anti-starvation backpressure policy:
+//   1. When bulk streams saturate bpBytes (with commitMu busy flushing), a 4 KiB small/interactive
+//      write on a small file (<= 64 KiB write, file dirtyBytes <= 256 KiB) bypasses bpBytes using
+//      the +16 MiB headroom without stalling on commitMu;
+//   2. A large write (> 64 KiB) blocks immediately at bpBytes;
+//   3. A 4 KiB write to a file whose own buffered dirtyBytes > 256 KiB is throttled at bpBytes;
+//   4. Once total in-flight dirty bytes reach bpBytes + 16 MiB, even a 4 KiB small write blocks
+//      on commitMu (enforcing the OOM hard cap);
+//   5. Even when a full bpBytes + 16 MiB batch has been swapped into flushingFiles (dirty == 0)
+//      and is stalled in disk I/O, an incoming 4 KiB write MUST still block at the hard cap!
+func TestSmallWriteAntiStarvationBackpressureHeadroom(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         2,
+		BackpressureMB:  4,
+		FlushIntervalMs: 60000, // enables asyncWb without timer noise during deterministic setup
+	})
+	fs, cdev := makeCrashSimTestFS(t, 128*1024*1024, opts)
+
+	fiBulk, err := fs.CreateFileReturnInfo("/bulk.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiBulk2, err := fs.CreateFileReturnInfo("/bulk2.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiSmall, err := fs.CreateFileReturnInfo("/small.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fiGrow, err := fs.CreateFileReturnInfo("/grow.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Helper: run a write expected NOT to block with a bounded timeout so any regression
+	// fails cleanly instead of hanging until test timeout.
+	mustNotBlockWrite := func(desc string, unlockGate func(), fi FileInfo, name string, payload []byte, off int64) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, name, payload, off)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				if unlockGate != nil {
+					unlockGate()
+				}
+				t.Fatalf("%s failed: %v", desc, err)
+			}
+		case <-time.After(2 * time.Second):
+			if unlockGate != nil {
+				unlockGate()
+			}
+			<-done
+			t.Fatalf("%s unexpectedly blocked on backpressure!", desc)
+		}
+	}
+
+	// Helper: launch a write expected TO block on backpressure, verify TriggerBackpressure advances
+	// AND the goroutine remains blocked while gate is held, then release gate and verify clean completion.
+	mustBlockUntilRelease := func(desc string, releaseGate func(), fi FileInfo, name string, payload []byte, off int64) {
+		t.Helper()
+		bpBefore := fs.Metrics().TriggerBackpressure.Load()
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, name, payload, off)
+			done <- err
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for fs.Metrics().TriggerBackpressure.Load() == bpBefore && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		if fs.Metrics().TriggerBackpressure.Load() == bpBefore {
+			releaseGate()
+			<-done
+			t.Fatalf("%s did not trigger backpressure", desc)
+		}
+		select {
+		case err := <-done:
+			releaseGate()
+			t.Fatalf("%s completed prematurely while gate was held (err=%v)", desc, err)
+		default:
+		}
+		releaseGate()
+		if err := <-done; err != nil {
+			t.Fatalf("%s failed after releasing gate: %v", desc, err)
+		}
+	}
+
+	fillToBackpressure := func(targetBytes int64, unlockGate func()) {
+		t.Helper()
+		chunk1M := bytes.Repeat([]byte{0xAB}, 1024*1024)
+		for off := int64(0); off < targetBytes; off += int64(len(chunk1M)) {
+			mustNotBlockWrite(fmt.Sprintf("fillToBackpressure(off=%d)", off), unlockGate, fiBulk, "bulk.bin", chunk1M, off)
+		}
+	}
+
+	// Case 1 & 2: Hold commitMu -> fill dirty to bpBytes (4 MiB) -> 4 KiB small write bypasses, 128 KiB bulk blocks.
+	fs.commitMu.Lock()
+	fillToBackpressure(4*1024*1024, fs.commitMu.Unlock)
+	if got := fs.CurrentDirtyBytes(); got < 4*1024*1024 {
+		fs.commitMu.Unlock()
+		t.Fatalf("expected dirty >= 4 MiB, got %d", got)
+	}
+
+	mustNotBlockWrite("Case 1 small 4 KiB write", fs.commitMu.Unlock, fiSmall, "small.bin", bytes.Repeat([]byte{0x42}, 4096), 0)
+	gotSmall := make([]byte, 4096)
+	if n, err := fs.ReadAtByIno(fiSmall.SubvolID, fiSmall.Ino, gotSmall, 0); err != nil || n != 4096 || gotSmall[0] != 0x42 {
+		fs.commitMu.Unlock()
+		t.Fatalf("Case 1 small write readback mismatch: n=%d err=%v b0=0x%x", n, err, gotSmall[0])
+	}
+
+	mustBlockUntilRelease("Case 2 large 128 KiB write", fs.commitMu.Unlock, fiBulk2, "bulk2.bin", bytes.Repeat([]byte{0x77}, 128*1024), 0)
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 3: Small 4 KiB write on a file whose own dirtyBytes > 256 KiB MUST block at bpBytes!
+	fs.commitMu.Lock()
+	fillToBackpressure(4*1024*1024, fs.commitMu.Unlock)
+	chunk64K := bytes.Repeat([]byte{0x55}, 64*1024)
+	for i := 0; i < 5; i++ {
+		mustNotBlockWrite(fmt.Sprintf("Case 3 grow write %d", i), fs.commitMu.Unlock, fiGrow, "grow.bin", chunk64K, int64(i)*64*1024)
+	}
+	mustBlockUntilRelease("Case 3 small write on >256 KiB dirty file", fs.commitMu.Unlock, fiGrow, "grow.bin", bytes.Repeat([]byte{0x56}, 4096), 5*64*1024)
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 4: Hard OOM cap at bpBytes + 16 MiB (= 20 MiB) with bytes in dirtyFiles.
+	const numHardCapFiles = 260
+	hardFiles := make([]FileInfo, numHardCapFiles+1)
+	for i := range hardFiles {
+		fi, err := fs.CreateFileReturnInfo(fmt.Sprintf("/hc_%03d.bin", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hardFiles[i] = fi
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.commitMu.Lock()
+	fillToBackpressure(4*1024*1024, fs.commitMu.Unlock)
+	for i := 0; i < 256; i++ {
+		mustNotBlockWrite(fmt.Sprintf("Case 4 headroom fill %d", i), fs.commitMu.Unlock, hardFiles[i], fmt.Sprintf("hc_%03d.bin", i), chunk64K, 0)
+	}
+	if got := fs.CurrentDirtyBytes(); got < 20*1024*1024 {
+		fs.commitMu.Unlock()
+		t.Fatalf("Case 4 expected dirty >= 20 MiB, got %d", got)
+	}
+	mustBlockUntilRelease("Case 4 small write at dirty hard cap", fs.commitMu.Unlock, hardFiles[numHardCapFiles], "hc_last.bin", bytes.Repeat([]byte{0x99}, 4096), 0)
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 5: Hard OOM cap enforced even when the full 20 MiB batch is swapped into flushingFiles
+	// (dirtyAtomic == 0, flushingAtomic == 20 MiB) and stalled inside disk Sync()!
+	fs.commitMu.Lock()
+	fillToBackpressure(4*1024*1024, fs.commitMu.Unlock)
+	for i := 0; i < 256; i++ {
+		mustNotBlockWrite(fmt.Sprintf("Case 5 headroom fill %d", i), fs.commitMu.Unlock, hardFiles[i], fmt.Sprintf("hc_%03d.bin", i), chunk64K, 0)
+	}
+	enteredSync := make(chan struct{})
+	releaseSync := make(chan struct{})
+	cdev.SetSyncGate(enteredSync, releaseSync)
+	// Release commitMu so bgFlusher (or explicit Flush) swaps the 20 MiB batch into flushingFiles and stalls at pre_sb_sync.
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- fs.FlushInternal(TriggerThreshold)
+	}()
+	fs.commitMu.Unlock()
+
+	select {
+	case <-enteredSync:
+	case <-time.After(5 * time.Second):
+		close(releaseSync)
+		<-flushDone
+		t.Fatal("Case 5 timed out waiting for stalled flush to enter Sync()")
+	}
+	if fs.CurrentDirtyBytes() != 0 || fs.CurrentFlushingBytes() < 20*1024*1024 {
+		close(releaseSync)
+		<-flushDone
+		t.Fatalf("Case 5 expected dirty==0 and flushing>=20 MiB while stalled, got dirty=%d flushing=%d",
+			fs.CurrentDirtyBytes(), fs.CurrentFlushingBytes())
+	}
+	var releaseOnce sync.Once
+	releaseFlush := func() { releaseOnce.Do(func() { close(releaseSync) }) }
+	mustBlockUntilRelease("Case 5 small write while 20 MiB flushing stalled (dirty==0)", releaseFlush, hardFiles[numHardCapFiles], "hc_last.bin", bytes.Repeat([]byte{0x7A}, 4096), 0)
+	if err := <-flushDone; err != nil {
+		t.Fatalf("Case 5 stalled flush failed: %v", err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := fs.Check(CheckOptions{CheckData: true})
+	if err != nil || rep.Errors != 0 {
+		t.Fatalf("Check -data failed: err=%v errors=%d", err, rep.Errors)
+	}
+}
+
+// TestDirtySegDirect8MiBPoolPromotion verifies dirtySeg pool tier selection:
+// small/medium/sparse high-offset writes stay compact (no 8 MiB RAM amplification), while
+// bulk >= 2 MiB writes, confirmed double-buffered stream continuations, > 1 MiB tail growth,
+// and < 2 MiB sequential segment overflows borrow warm 8 MiB pooled buffers directly.
+func TestDirtySegDirect8MiBPoolPromotion(t *testing.T) {
+	now := TimespecFromTime(time.Now().UTC())
+
+	// 1. Small 4 KiB write at offset 0 -> 4 KiB tier.
+	dfSmall := newDirtyFile(InodeItem{})
+	dfSmall.write(0, make([]byte, 4096), now)
+	if got := cap(dfSmall.segs[0].data); got != 4096 {
+		t.Fatalf("4 KiB file expected cap=4096, got %d", got)
+	}
+	dfSmall.release()
+
+	// 2. First sparse 64 KiB write at high offset (10 MiB) on an empty or committed file ->
+	//    MUST stay compact at 64 KiB tier (never 8 MiB!).
+	dfSparse := newDirtyFile(InodeItem{})
+	dfSparse.write(10*1024*1024, make([]byte, 64*1024), now)
+	if got := cap(dfSparse.segs[0].data); got != 64*1024 {
+		t.Fatalf("sparse 64 KiB write at 10 MiB expected cap=65536 (no RAM bloat), got %d", got)
+	}
+	dfSparse.release()
+
+	dfRand := newDirtyFile(InodeItem{Size: 32 * 1024 * 1024})
+	dfRand.write(10*1024*1024, make([]byte, 64*1024), now)
+	if got := cap(dfRand.segs[0].data); got != 64*1024 {
+		t.Fatalf("random 64 KiB overwrite at 10 MiB expected cap=65536, got %d", got)
+	}
+	dfRand.release()
+
+	// 3. Medium 64 KiB write at offset 0 -> stays compact at 64 KiB tier; growing sequentially past 1 MiB jumps to 8 MiB.
+	dfMed := newDirtyFile(InodeItem{})
+	dfMed.write(0, make([]byte, 64*1024), now)
+	if got := cap(dfMed.segs[0].data); got != 64*1024 {
+		t.Fatalf("64 KiB new file expected cap=65536, got %d", got)
+	}
+	for i := 1; i < 17; i++ {
+		dfMed.write(uint64(i)*64*1024, make([]byte, 64*1024), now)
+	}
+	if got := cap(dfMed.segs[0].data); got != int(maxDataExtent) {
+		t.Fatalf("sequential stream > 1 MiB expected jump to 8 MiB pool, got cap=%d", got)
+	}
+	// Isolate sequential overflow with a chunk STRICTLY < 2 MiB (1 MiB) crossing the 8 MiB boundary:
+	// Fill segment 0 to 7.5 MiB, then append 1 MiB (7.5 + 1.0 = 8.5 > 8.0 MiB).
+	for i := 17; i < 120; i++ { // 120 * 64 KiB = 7.5 MiB
+		dfMed.write(uint64(i)*64*1024, make([]byte, 64*1024), now)
+	}
+	if len(dfMed.segs) != 1 || len(dfMed.segs[0].data) != 120*64*1024 {
+		t.Fatalf("expected 1 segment of 7.5 MiB, got segs=%d len0=%d", len(dfMed.segs), len(dfMed.segs[0].data))
+	}
+	dfMed.write(120*64*1024, make([]byte, 1024*1024), now) // 1 MiB < 2 MiB bulk threshold!
+	if len(dfMed.segs) != 2 {
+		dfMed.release()
+		t.Fatalf("expected overflow into 2nd segment, got %d segments", len(dfMed.segs))
+	}
+	if got := cap(dfMed.segs[1].data); got != int(maxDataExtent) {
+		dfMed.release()
+		t.Fatalf("1 MiB sequential overflow segment expected direct 8 MiB pool, got cap=%d", got)
+	}
+	dfMed.release()
+
+	// 4. Bulk 2.67 MiB WinFsp-style first write -> borrows warm 8 MiB pool directly.
+	dfBulk := newDirtyFile(InodeItem{})
+	bulkChunk := make([]byte, 2*1024*1024+700*1024)
+	dfBulk.write(0, bulkChunk, now)
+	if got := cap(dfBulk.segs[0].data); got != int(maxDataExtent) {
+		dfBulk.release()
+		t.Fatalf("2.67 MiB bulk write expected direct 8 MiB pool, got cap=%d", got)
+	}
+	dfBulk.release()
+
+	// 5. Confirmed double-buffered stream continuation (streamContinuation==true, off==EOF, 64 KiB chunk) -> 8 MiB pool!
+	dfPostSwap := newDirtyFile(InodeItem{Size: 32 * 1024 * 1024})
+	dfPostSwap.streamContinuation = true
+	dfPostSwap.write(32*1024*1024, make([]byte, 64*1024), now)
+	if got := cap(dfPostSwap.segs[0].data); got != int(maxDataExtent) {
+		dfPostSwap.release()
+		t.Fatalf("confirmed post-swap stream continuation expected direct 8 MiB pool, got cap=%d", got)
+	}
+	dfPostSwap.release()
+}
+
+
 
 
 

@@ -37,6 +37,10 @@ type crashSimDevice struct {
 	failNextSync  atomic.Bool
 	failWriteFrom int64
 	failWriteTo   int64
+
+	syncGateMu    sync.Mutex
+	syncEnteredCh chan struct{} // optional test hook: closed once when Sync() enters
+	syncReleaseCh chan struct{} // optional test hook: Sync() waits until closed
 }
 
 func newCrashSimDevice(sizeBytes int64) *crashSimDevice {
@@ -102,8 +106,27 @@ func (d *crashSimDevice) WriteAt(p []byte, off int64) (int, error) {
 	return len(p), nil
 }
 
+func (d *crashSimDevice) SetSyncGate(enteredCh, releaseCh chan struct{}) {
+	d.syncGateMu.Lock()
+	d.syncEnteredCh = enteredCh
+	d.syncReleaseCh = releaseCh
+	d.syncGateMu.Unlock()
+}
+
 func (d *crashSimDevice) Sync() error {
 	d.syncCalls.Add(1)
+	d.syncGateMu.Lock()
+	enteredCh := d.syncEnteredCh
+	releaseCh := d.syncReleaseCh
+	d.syncEnteredCh = nil
+	d.syncReleaseCh = nil
+	d.syncGateMu.Unlock()
+	if enteredCh != nil {
+		close(enteredCh)
+	}
+	if releaseCh != nil {
+		<-releaseCh
+	}
 	if d.failNextSync.Swap(false) {
 		return errors.New("injected sync failure")
 	}

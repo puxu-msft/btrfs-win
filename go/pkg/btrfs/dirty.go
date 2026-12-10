@@ -115,6 +115,7 @@ type dirtyFile struct {
 	hasExplicitMTime    bool
 	hasCompressOverride bool
 	compressOverride    uint8
+	streamContinuation  bool // true only when created via double-buffering from an in-flight >= 1 MiB stream
 }
 
 func newDirtyFile(in InodeItem) *dirtyFile {
@@ -158,8 +159,12 @@ func (df *dirtyFile) liveInode() InodeItem {
 }
 
 const (
-	initialSmallSegCap = 4 * 1024
-	appendGrowMinCap   = 64 * 1024
+	initialSmallSegCap        = 4 * 1024
+	appendGrowMinCap          = 64 * 1024
+	directMaxExtentWriteLen   = 2 * 1024 * 1024 // bulk writes >= 2 MiB (e.g. WinFsp 2.67/4 MiB) borrow warm 8 MiB pool directly
+	streamDirectMaxExtentOff  = 1 * 1024 * 1024 // post-swap continuations >= 1 MiB with >= 64 KiB writes borrow 8 MiB directly
+	streamGrowJumpThreshold   = 1 * 1024 * 1024 // once a tail segment exceeds 1 MiB, jump straight to warm 8 MiB pool
+	streamMinChunkForDirect8M = 64 * 1024
 )
 
 // write merges data at [off, off+len(data)) into df.segs and returns the signed change in dirtyBytes.
@@ -186,6 +191,9 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 			need := len(last.data) + len(data)
 			if need > cap(last.data) {
 				newCap := max(cap(last.data)*2, appendGrowMinCap)
+				if need > streamGrowJumpThreshold {
+					newCap = int(maxDataExtent)
+				}
 				if newCap < need {
 					newCap = need
 				}
@@ -205,9 +213,9 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 		}
 		if newStart >= lastEnd {
 			minCap := len(data)
-			if newStart == lastEnd && uint64(len(last.data)) == maxDataExtent {
-				// Sequential streaming > 8 MiB: grab an 8 MiB pooled buffer directly for subsequent segments
-				// to eliminate all intermediate growth copies.
+			if (newStart == lastEnd && uint64(len(last.data))+uint64(len(data)) > maxDataExtent) || len(data) >= directMaxExtentWriteLen {
+				// Sequential streaming overflowing an 8 MiB segment (or bulk >= 2 MiB write):
+				// borrow a warm 8 MiB pooled buffer directly to avoid intermediate growth copies.
 				minCap = int(maxDataExtent)
 			} else if minCap < initialSmallSegCap {
 				minCap = initialSmallSegCap
@@ -222,7 +230,10 @@ func (df *dirtyFile) write(off uint64, data []byte, now Timespec) int64 {
 
 	if n == 0 {
 		minCap := len(data)
-		if minCap < initialSmallSegCap {
+		if len(data) >= directMaxExtentWriteLen ||
+			(df.streamContinuation && len(data) >= streamMinChunkForDirect8M && newStart == df.baseInode.Size) {
+			minCap = int(maxDataExtent)
+		} else if minCap < initialSmallSegCap {
 			minCap = initialSmallSegCap
 		}
 		p, cp := getDirtyBuf(len(data), minCap)

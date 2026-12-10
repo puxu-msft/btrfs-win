@@ -103,8 +103,8 @@ func ComputeSectorCsumsParallel(csumType uint16, padded []byte, sectorSize uint6
 		minParallel = 64
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
+	if workers > 16 {
+		workers = 16
 	}
 	if workers <= 1 || numSectors < minParallel {
 		if err := computeSectorCsumsInto(csumType, padded, sectorSize, csums, csumSz); err != nil {
@@ -206,7 +206,7 @@ func csumMismatchError(csumType uint16, got [32]byte, sz int, expected []byte) e
 }
 
 // verifySectorCsums verifies every sectorSize slice in cand against expectedCsums starting at bufOff.
-// For large BLAKE2b / SHA256 segments (>= 64 sectors), fans out across up to min(GOMAXPROCS, 8) workers
+// For large BLAKE2b / SHA256 segments (>= 64 sectors), fans out across up to min(GOMAXPROCS, 16) workers
 // with early-exit on first mismatch so multi-replica self-heal fallback runs immediately.
 func verifySectorCsums(csumType uint16, cand []byte, bufOff uint64, expectedCsums []byte, csumSz int, sectorSize uint64) error {
 	candLen := uint64(len(cand))
@@ -239,8 +239,8 @@ func verifySectorCsums(csumType uint16, cand []byte, bufOff uint64, expectedCsum
 		return verifyRange(0, numSectors, nil)
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if workers > 8 {
-		workers = 8
+	if workers > 16 {
+		workers = 16
 	}
 	if workers <= 1 {
 		return verifyRange(0, numSectors, nil)

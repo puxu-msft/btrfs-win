@@ -15,6 +15,13 @@ const (
 	defaultFileMode uint32 = ModeReg | 0o644
 	defaultDirMode  uint32 = ModeDir | 0o755
 	maxDataExtent   uint64 = 8 * 1024 * 1024 // 8 MiB per allocated data extent
+
+	// Anti-starvation backpressure headroom for small/interactive writes (<= 64 KiB on files
+	// with <= 256 KiB currently buffered) so metadata/small-file threads do not stall behind
+	// saturated bulk streams while still enforcing an OOM hard cap at bpBytes + 16 MiB.
+	smallWriteMaxLen                    = 64 * 1024
+	smallWriteMaxFileDirtyBytes         = 256 * 1024
+	smallWriteBackpressureHeadroomBytes = 16 * 1024 * 1024
 )
 
 func (fs *FS) maxInlineSize() uint64 {
@@ -997,11 +1004,48 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 
 	// Double-buffered async/writeback hot path (no fs.mu.Lock() needed when inode is known!).
 	if !fs.syncMode.Load() && !fs.simpleQuotaEnabled {
+		k := inodeKey{subvolID: subvolID, ino: ino}
 		asyncWb := fs.effectiveAsyncWriteback()
 		bpBytes := fs.opts.EffectiveBackpressureBytes()
-		if asyncWb &&
-			fs.dirtyAtomic.Load()+fs.flushingAtomic.Load() >= bpBytes &&
-			fs.dirtyAtomic.Load() >= int64(fs.dirtyByteLimit) {
+		hardCap := bpBytes + smallWriteBackpressureHeadroomBytes
+		dataLen := int64(len(data))
+
+		// shouldThrottleUnderWbLocked checks coherent dirty+flushing+incoming bytes under wbMu:
+		//   - Hard OOM cap (bpBytes + 16 MiB) is enforced unconditionally whenever any data is in flight
+		//     (even if dirty==0 and flushing==hardCap), preventing concurrent bursts from bypassing it.
+		//   - Bulk writes (> 64 KiB or file buffered > 256 KiB) also throttle at bpBytes once dirty >= dirtyByteLimit.
+		//   - Small/interactive writes (<= 64 KiB and file buffered <= 256 KiB) bypass bpBytes up to hardCap.
+		shouldThrottleUnderWbLocked := func() (mustWait bool, wakeFlusher bool, waitCommitThreshold int64) {
+			if !asyncWb || dataLen == 0 {
+				return false, false, 0
+			}
+			dirty := int64(fs.totalDirtyBytes)
+			flushing := fs.flushingAtomic.Load()
+			totalInFlight := dirty + flushing
+			if totalInFlight == 0 {
+				return false, false, 0
+			}
+			if totalInFlight+dataLen <= bpBytes {
+				return false, false, 0
+			}
+			var fileDirty uint64
+			if df := fs.dirtyFiles[k]; df != nil {
+				fileDirty += df.dirtyBytes
+			}
+			if fl := fs.flushingFiles[k]; fl != nil {
+				fileDirty += fl.dirtyBytes
+			}
+			isSmall := dataLen <= smallWriteMaxLen && fileDirty <= smallWriteMaxFileDirtyBytes
+			if totalInFlight+dataLen > hardCap {
+				return true, true, hardCap
+			}
+			if !isSmall && totalInFlight >= bpBytes && dirty >= int64(fs.dirtyByteLimit) {
+				return true, true, bpBytes
+			}
+			return false, dirty >= int64(fs.dirtyByteLimit), 0
+		}
+
+		waitForBackpressure := func(commitThreshold int64) error {
 			fs.metrics.RecordTrigger(TriggerBackpressure)
 			fs.triggerBackgroundFlush(TriggerThreshold)
 			bpT0 := time.Now()
@@ -1013,42 +1057,140 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 			if err == nil && fs.closedAtomic.Load() {
 				err = ErrClosed
 			}
-			if err == nil && fs.dirtyAtomic.Load() >= bpBytes {
+			// Under commitMu, flushingAtomic is 0 so dirtyAtomic is total in-flight bytes.
+			if err == nil && fs.dirtyAtomic.Load() > 0 &&
+				(fs.dirtyAtomic.Load()+dataLen > hardCap || fs.dirtyAtomic.Load() >= commitThreshold) {
 				err = fs.commitStagedAndDirtyUnderCommitMu(TriggerBackpressure, fs.shouldSyncPostSb(TriggerBackpressure))
 			}
 			fs.commitMu.Unlock()
-			if err != nil {
-				return 0, FileInfo{}, err
-			}
+			return err
 		}
 
-		k := inodeKey{subvolID: subvolID, ino: ino}
-		wbT0 := time.Now()
-		fs.wbMu.Lock()
-		if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
-			fs.metrics.WbLockWaitNs.Add(wait)
-		}
-		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+		for {
+			wbT0 := time.Now()
+			fs.wbMu.Lock()
+			if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
+				fs.metrics.WbLockWaitNs.Add(wait)
+			}
+			if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+				fs.wbMu.Unlock()
+				return 0, FileInfo{}, ErrClosed
+			}
+			if mustWait, wake, thresh := shouldThrottleUnderWbLocked(); mustWait {
+				fs.wbMu.Unlock()
+				if err := waitForBackpressure(thresh); err != nil {
+					return 0, FileInfo{}, err
+				}
+				continue
+			} else if wake {
+				fs.triggerBackgroundFlush(TriggerThreshold)
+			}
+
+			df := fs.dirtyFiles[k]
+			if df == nil && fs.flushingFiles != nil {
+				if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+					// Double-buffering: inherit immutable in-flight flushing logical size/metadata!
+					df = newDirtyFile(flushing.liveInode())
+					df.streamContinuation = flushing.dirtyBytes >= streamDirectMaxExtentOff
+					fs.dirtyFiles[k] = df
+				}
+			}
+			if df != nil && df.hasBase {
+				if len(data) > 0 {
+					now := TimespecFromTime(time.Now().UTC())
+					delta := df.write(uint64(off), data, now)
+					fs.addDirtyBytesUnderWbLocked(delta)
+				}
+				live := df.liveInode()
+				needFlush := fs.totalDirtyBytes >= fs.dirtyByteLimit
+				fs.wbMu.Unlock()
+
+				if needFlush {
+					if asyncWb {
+						fs.triggerBackgroundFlush(TriggerThreshold)
+					} else if err := fs.FlushInternal(TriggerThreshold); err != nil {
+						return 0, FileInfo{}, err
+					}
+				}
+				return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+			}
 			fs.wbMu.Unlock()
-			return 0, FileInfo{}, ErrClosed
-		}
-		df := fs.dirtyFiles[k]
-		if df == nil && fs.flushingFiles != nil {
-			if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
-				// Double-buffering: inherit immutable in-flight flushing logical size/metadata!
-				df = newDirtyFile(flushing.liveInode())
+
+			// Cold inode miss: hold fs.mu.RLock across wbMu admission + installation (strict fs.mu -> wbMu lock order)
+			// so no concurrent commit can run between reading committed inode.Size and creating dirtyFiles[k].
+			fs.mu.RLock()
+			if fs.closedAtomic.Load() {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, ErrClosed
+			}
+			if fs.commitBroken {
+				err := fs.commitBrokenErr
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, err
+			}
+			if ri, ok := fs.subvols[subvolID]; !ok {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+			} else if ri.Flags&RootSubvolReadOnly != 0 {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+			}
+			in, err := fs.getInode(subvolID, ino)
+			if err != nil {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, err
+			}
+			if in.IsDir() {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, ErrIsDir
+			}
+			if in.Flags&InodeROVerity != 0 {
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+			}
+			if len(data) == 0 {
+				fs.mu.RUnlock()
+				return 0, fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in}), nil
+			}
+
+			wbT1 := time.Now()
+			fs.wbMu.Lock()
+			if wait := time.Since(wbT1).Nanoseconds(); wait > 0 {
+				fs.metrics.WbLockWaitNs.Add(wait)
+			}
+			if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+				fs.wbMu.Unlock()
+				fs.mu.RUnlock()
+				return 0, FileInfo{}, ErrClosed
+			}
+			if mustWait, _, thresh := shouldThrottleUnderWbLocked(); mustWait {
+				fs.wbMu.Unlock()
+				fs.mu.RUnlock()
+				if err := waitForBackpressure(thresh); err != nil {
+					return 0, FileInfo{}, err
+				}
+				continue
+			}
+			df = fs.dirtyFiles[k]
+			if df == nil {
+				if fs.flushingFiles != nil {
+					if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
+						df = newDirtyFile(flushing.liveInode())
+						df.streamContinuation = flushing.dirtyBytes >= streamDirectMaxExtentOff
+					}
+				}
+				if df == nil {
+					df = newDirtyFile(in)
+				}
 				fs.dirtyFiles[k] = df
 			}
-		}
-		if df != nil && df.hasBase {
-			if len(data) > 0 {
-				now := TimespecFromTime(time.Now().UTC())
-				delta := df.write(uint64(off), data, now)
-				fs.addDirtyBytesUnderWbLocked(delta)
-			}
+			now := TimespecFromTime(time.Now().UTC())
+			delta := df.write(uint64(off), data, now)
+			fs.addDirtyBytesUnderWbLocked(delta)
 			live := df.liveInode()
 			needFlush := fs.totalDirtyBytes >= fs.dirtyByteLimit
 			fs.wbMu.Unlock()
+			fs.mu.RUnlock()
 
 			if needFlush {
 				if asyncWb {
@@ -1059,83 +1201,6 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 			}
 			return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
 		}
-		fs.wbMu.Unlock()
-
-		// Cold inode miss: hold fs.mu.RLock across wbMu installation (strict fs.mu -> wbMu lock order)
-		// so no concurrent commitLocked() can run between reading committed inode.Size and creating dirtyFiles[k].
-		fs.mu.RLock()
-		if fs.closedAtomic.Load() {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, ErrClosed
-		}
-		if fs.commitBroken {
-			err := fs.commitBrokenErr
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, err
-		}
-		if ri, ok := fs.subvols[subvolID]; !ok {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
-		} else if ri.Flags&RootSubvolReadOnly != 0 {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
-		}
-		in, err := fs.getInode(subvolID, ino)
-		if err != nil {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, err
-		}
-		if in.IsDir() {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, ErrIsDir
-		}
-		if in.Flags&InodeROVerity != 0 {
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
-		}
-		if len(data) == 0 {
-			fs.mu.RUnlock()
-			return 0, fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in}), nil
-		}
-
-		wbT1 := time.Now()
-		fs.wbMu.Lock()
-		if wait := time.Since(wbT1).Nanoseconds(); wait > 0 {
-			fs.metrics.WbLockWaitNs.Add(wait)
-		}
-		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
-			fs.wbMu.Unlock()
-			fs.mu.RUnlock()
-			return 0, FileInfo{}, ErrClosed
-		}
-		df = fs.dirtyFiles[k]
-		if df == nil {
-			if fs.flushingFiles != nil {
-				if flushing := fs.flushingFiles[k]; flushing != nil && flushing.hasBase {
-					df = newDirtyFile(flushing.liveInode())
-				}
-			}
-			if df == nil {
-				df = newDirtyFile(in)
-			}
-			fs.dirtyFiles[k] = df
-		}
-		now := TimespecFromTime(time.Now().UTC())
-		delta := df.write(uint64(off), data, now)
-		fs.addDirtyBytesUnderWbLocked(delta)
-		live := df.liveInode()
-		needFlush := fs.totalDirtyBytes >= fs.dirtyByteLimit
-		fs.wbMu.Unlock()
-		fs.mu.RUnlock()
-
-		if needFlush {
-			if asyncWb {
-				fs.triggerBackgroundFlush(TriggerThreshold)
-			} else if err := fs.FlushInternal(TriggerThreshold); err != nil {
-				return 0, FileInfo{}, err
-			}
-		}
-		return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
 	}
 
 	// SyncMode or SimpleQuota path: full serialization under fs.mu.Lock().
