@@ -20,6 +20,7 @@ param(
     [int]$PayloadMiB = 256,
     [int]$SmallFiles = 2000,
     [int]$CiStats = 1000,
+    [switch]$ExcludeBenchmarkDriveFromDefender,
     [switch]$SkipPostSbSyncAB,
     [switch]$SkipLiveUpgrade,
     [switch]$KeepWorkspace
@@ -37,11 +38,70 @@ if ($PayloadMiB -lt 8 -or ($PayloadMiB % 4) -ne 0) {
     throw "-PayloadMiB must be a multiple of 4 and >= 8 (got $PayloadMiB)"
 }
 
+# Explicit opt-in Defender exclusion requires elevation; fail loudly before creating workspace or mounting.
+if ($ExcludeBenchmarkDriveFromDefender) {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "-ExcludeBenchmarkDriveFromDefender requires an elevated Administrator PowerShell session."
+    }
+}
+
+function Get-DefenderRealtimeStatus {
+    try {
+        $mp = Get-MpComputerStatus -ErrorAction Stop
+        if ($null -ne $mp -and $null -ne $mp.RealTimeProtectionEnabled) {
+            return [bool]$mp.RealTimeProtectionEnabled
+        }
+    } catch {}
+    return $null
+}
+
+function Get-WinFspMetricUs {
+    param($WinFspObj, [string]$Field)
+    if ($null -eq $WinFspObj) { return [int64]0 }
+    $prop = $WinFspObj.PSObject.Properties[$Field]
+    if ($null -eq $prop -or $null -eq $prop.Value) { return [int64]0 }
+    return [int64]$prop.Value
+}
+
+function Wait-FreshMetricsAfter {
+    param(
+        [Parameter(Mandatory = $true)][string]$MetricsFile,
+        [Parameter(Mandatory = $true)][DateTime]$AfterUtc,
+        [int]$TimeoutSec = 15,
+        [switch]$RequireDrained
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $last = $null
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path -LiteralPath $MetricsFile) {
+            try {
+                $fi = Get-Item -LiteralPath $MetricsFile -ErrorAction Stop
+                if ($fi.LastWriteTimeUtc -gt $AfterUtc) {
+                    $m = ([System.IO.File]::ReadAllText($MetricsFile) | ConvertFrom-Json)
+                    $last = $m
+                    if (-not $RequireDrained -or ($m.writeback -and $m.writeback.dirty_bytes_current -eq 0 -and $m.writeback.flushing_bytes_current -eq 0)) {
+                        return $m
+                    }
+                }
+            } catch {}
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if ($null -ne $last) { return $last }
+    return (Read-BtrfsMetricsSnapshot -MetricsFile $MetricsFile -WaitMs 0 -TimeoutSec 5)
+}
+
+$defenderRealtimeProtection = Get-DefenderRealtimeStatus
+$defenderBenchExcluded = $false
+$addedDefenderExclusions = New-Object System.Collections.Generic.List[string]
+
 $resolvedEngines = Resolve-BtrfsEngines -Engines $Engines
 $driveLetter = Find-FreeDriveLetter -Preferred $Drive
 $ws = New-ContractWorkspace -Prefix "btrfs-bench" -WorkRoot $WorkRoot
 
-Write-Host ("=== btrfs-win Unified Benchmark (run={0}, drive={1}, payload={2} MiB) ===" -f $ws.RunId, $driveLetter, $PayloadMiB)
+Write-Host ("=== btrfs-win Unified Benchmark (run={0}, drive={1}, payload={2} MiB, defender_rtp={3}, opt_in_excl={4}) ===" -f `
+    $ws.RunId, $driveLetter, $PayloadMiB, $defenderRealtimeProtection, [bool]$ExcludeBenchmarkDriveFromDefender)
 
 # Pre-generate reusable 4 MiB chunks outside timed regions
 $chunkBytes = 4 * 1024 * 1024
@@ -57,6 +117,29 @@ $engineResults = New-Object System.Collections.Generic.List[object]
 $vhdxByEngine = [ordered]@{}
 
 try {
+    if ($ExcludeBenchmarkDriveFromDefender) {
+        $pref = Get-MpPreference -ErrorAction Stop
+        $existingSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        if ($null -ne $pref -and $null -ne $pref.ExclusionPath) {
+            foreach ($ep in @($pref.ExclusionPath)) {
+                if (-not [string]::IsNullOrWhiteSpace($ep)) {
+                    [void]$existingSet.Add($ep.Trim().TrimEnd('\'))
+                }
+            }
+        }
+        $candidates = @("$driveLetter\", $ws.Root)
+        foreach ($cand in $candidates) {
+            $norm = $cand.Trim().TrimEnd('\')
+            if (-not $existingSet.Contains($norm)) {
+                Add-MpPreference -ExclusionPath $cand -ErrorAction Stop
+                $addedDefenderExclusions.Add($cand)
+            }
+        }
+        $defenderBenchExcluded = $true
+        Write-Host ("  [Defender opt-in] Temporary exclusions active (added={0}): {1}" -f `
+            $addedDefenderExclusions.Count, ($addedDefenderExclusions -join ", ")) -ForegroundColor Yellow
+    }
+
     foreach ($e in $resolvedEngines) {
         Write-Host ("`n==================== [{0}] {1} on {2} ====================" -f $e.Name.ToUpperInvariant(), $e.Exe, $driveLetter) -ForegroundColor Cyan
         $engDir = Join-Path $ws.Root $e.Name
@@ -91,10 +174,11 @@ try {
             $w1Path = "$driveLetter\uncomp.bin"
             $w1 = [BtrfsContractNative]::SequentialWriteAndFlush($w1Path, $uncompChunks, $chunkCount)
             $dr1 = [BtrfsContractNative]::DirectReadSha256($w1Path, $w1.BytesWritten, $chunkBytes)
+            $tPostW1 = [DateTime]::UtcNow
             $w1ShaOk = ($dr1.Sha256Hex -eq $w1.Sha256Hex -and $dr1.BytesRead -eq $w1.BytesWritten)
             if (-not $w1ShaOk) { $errors.Add("W1 SHA-256 mismatch") }
 
-            $mPostW1 = Wait-BtrfsMetricsDrained -MetricsFile $mnt.MetricsFile -TimeoutSec 20
+            $mPostW1 = Wait-FreshMetricsAfter -MetricsFile $mnt.MetricsFile -AfterUtc $tPostW1 -TimeoutSec 20 -RequireDrained
             $c0 = $mPreW1.commit; $c1 = $mPostW1.commit
             $w1Skips = [int64]($c1.compress_heuristic_skips - $c0.compress_heuristic_skips)
             $w1Att = [int64]($c1.compress_attempts - $c0.compress_attempts)
@@ -110,7 +194,15 @@ try {
             $rec["w1_pre_sb_sync_us"] = [int64]($c1.pre_sb_sync_us - $c0.pre_sb_sync_us)
             $rec["w1_post_sb_sync_us"] = [int64]($c1.post_sb_sync_us - $c0.post_sb_sync_us)
             $rec["w1_vhdx_sync_calls"] = [int64]($mPostW1.vhdx.sync_calls - $mPreW1.vhdx.sync_calls)
-            Write-Host ("  W1 Uncomp {0}M: Buf={1} Sync={2} DirR={3} MiB/s | SHA={4} | skip={5}%" -f $PayloadMiB, $rec["w1_buffered_write_mibs"], $rec["w1_uncomp_write_mibs"], $rec["w1_direct_read_mibs"], $w1ShaOk, $rec["w1_skip_rate_pct"])
+            $w1ReadWallMs = (($dr1.BytesRead / (1024.0 * 1024.0)) / [Math]::Max($dr1.MiBPerSec, 1e-6)) * 1000.0
+            $w1CbReadUs = (Get-WinFspMetricUs $mPostW1.winfsp "cb_read_us") - (Get-WinFspMetricUs $mPreW1.winfsp "cb_read_us")
+            $w1CbReadMs = $w1CbReadUs / 1000.0
+            $rec["w1_direct_read_wall_ms"] = [Math]::Round($w1ReadWallMs, 1)
+            $rec["w1_cb_read_ms"] = [Math]::Round($w1CbReadMs, 1)
+            $rec["w1_winfsp_ipc_ms"] = [Math]::Round($w1ReadWallMs - $w1CbReadMs, 1)
+            Write-Host ("  W1 Uncomp {0}M: Buf={1} Sync={2} DirR={3} MiB/s (cb_rd={4}ms, winfsp_ipc={5}ms) | SHA={6} | skip={7}%" -f `
+                $PayloadMiB, $rec["w1_buffered_write_mibs"], $rec["w1_uncomp_write_mibs"], $rec["w1_direct_read_mibs"], `
+                $rec["w1_cb_read_ms"], $rec["w1_winfsp_ipc_ms"], $w1ShaOk, $rec["w1_skip_rate_pct"])
 
             # W2: Compressible zstd sequential write + NO_BUFFERING direct read + SHA-256
             $w2Path = "$driveLetter\comp.log"
@@ -144,10 +236,13 @@ try {
             foreach ($we in $w3.Errors) { $errors.Add($we) }
             Write-Host ("  W3 8T Mixed  : 4T-Write={0} MiB/s | Meta P50={1}ms P99={2}ms Max={3}ms" -f $rec["w3_4t_write_mibs"], $rec["w3_meta_p50_ms"], $rec["w3_meta_p99_ms"], $rec["w3_meta_max_ms"])
 
-            # W4: Small files + CI Stat
-            $mPreW4 = Wait-BtrfsMetricsDrained -MetricsFile $mnt.MetricsFile -TimeoutSec 20
+            # W4: Small files + CI Stat (let W3 OS lazy-writer/delayed-close settle before taking pre-W4 baseline)
+            Start-Sleep -Milliseconds 1500
+            $tBeforeW4 = [DateTime]::UtcNow
+            $mPreW4 = Wait-FreshMetricsAfter -MetricsFile $mnt.MetricsFile -AfterUtc $tBeforeW4 -TimeoutSec 20 -RequireDrained
             $w4 = [BtrfsContractNative]::RunSmallFilesW4($driveLetter, $SmallFiles, $CiStats)
-            $mPostW4 = Wait-BtrfsMetricsDrained -MetricsFile $mnt.MetricsFile -TimeoutSec 20
+            $tAfterW4 = [DateTime]::UtcNow
+            $mPostW4 = Wait-FreshMetricsAfter -MetricsFile $mnt.MetricsFile -AfterUtc $tAfterW4 -TimeoutSec 20 -RequireDrained
             $rec["w4_small_files_sec"] = [Math]::Round($w4.SmallFilesSec, 2)
             $rec["w4_small_files_fps"] = [Math]::Round($w4.SmallFilesPerSec, 1)
             $rec["w4_ci_stat_ms"] = [Math]::Round($w4.CiStatMs, 1)
@@ -157,8 +252,38 @@ try {
                 $rec["w4_commits"] = [int64]($mPostW4.writeback.commits_total - $mPreW4.writeback.commits_total)
                 $rec["w4_case_cache_hits"] = [int64]($mPostW4.winfsp.case_cache_hits - $mPreW4.winfsp.case_cache_hits)
                 $rec["w4_case_cache_dir_scans"] = [int64]($mPostW4.winfsp.case_cache_dir_scans - $mPreW4.winfsp.case_cache_dir_scans)
+
+                $w4WallMs = ($w4.SmallFilesSec * 1000.0) + $w4.CiStatMs
+                $w4CreateMs = ((Get-WinFspMetricUs $mPostW4.winfsp "cb_create_us") - (Get-WinFspMetricUs $mPreW4.winfsp "cb_create_us")) / 1000.0
+                $w4WriteMs = ((Get-WinFspMetricUs $mPostW4.winfsp "cb_write_us") - (Get-WinFspMetricUs $mPreW4.winfsp "cb_write_us")) / 1000.0
+                $w4CbFields = @(
+                    "cb_create_us",
+                    "cb_write_us",
+                    "cb_open_us",
+                    "cb_close_us",
+                    "cb_cleanup_us",
+                    "cb_set_file_size_us",
+                    "cb_set_basic_info_us",
+                    "cb_get_sec_by_name_us"
+                )
+                $w4TotalCbUs = [int64]0
+                foreach ($cf in $w4CbFields) {
+                    $w4TotalCbUs += ((Get-WinFspMetricUs $mPostW4.winfsp $cf) - (Get-WinFspMetricUs $mPreW4.winfsp $cf))
+                }
+                $w4TotalCbMs = $w4TotalCbUs / 1000.0
+                $w4ExternalMs = [Math]::Max(0.0, $w4WallMs - $w4TotalCbMs)
+                $w4ExternalPct = if ($w4WallMs -gt 0.0) { 100.0 * $w4ExternalMs / $w4WallMs } else { 0.0 }
+
+                $rec["w4_wall_total_ms"] = [Math]::Round($w4WallMs, 1)
+                $rec["w4_engine_create_ms"] = [Math]::Round($w4CreateMs, 1)
+                $rec["w4_engine_write_ms"] = [Math]::Round($w4WriteMs, 1)
+                $rec["w4_engine_total_cb_ms"] = [Math]::Round($w4TotalCbMs, 1)
+                $rec["w4_external_os_winfsp_defender_ms"] = [Math]::Round($w4ExternalMs, 1)
+                $rec["w4_external_os_winfsp_defender_pct"] = [Math]::Round($w4ExternalPct, 1)
             }
-            Write-Host ("  W4 Small {0}: {1}s ({2} f/s) | {3} CI-Stat={4}ms" -f $SmallFiles, $rec["w4_small_files_sec"], $rec["w4_small_files_fps"], $CiStats, $rec["w4_ci_stat_ms"])
+            Write-Host ("  W4 Small {0}: {1}s ({2} f/s) | {3} CI-Stat={4}ms | engine_cb={5}ms ext_os_winfsp_def={6}ms ({7}%)" -f `
+                $SmallFiles, $rec["w4_small_files_sec"], $rec["w4_small_files_fps"], $CiStats, $rec["w4_ci_stat_ms"], `
+                $rec["w4_engine_total_cb_ms"], $rec["w4_external_os_winfsp_defender_ms"], $rec["w4_external_os_winfsp_defender_pct"])
 
             $memStress = [BtrfsContractNative]::GetProcessMemoryMiB($mnt.ActivePid)
             $rec["peak_ws_mib"] = [Math]::Round($memStress.PeakWorkingSetMiB, 1)
@@ -243,12 +368,16 @@ try {
     }
 
     $outputObj = [pscustomobject]@{
-        runId      = $ws.RunId
+        runId       = $ws.RunId
         finishedUtc = [DateTime]::UtcNow.ToString("o")
-        drive      = $driveLetter
-        payloadMiB = $PayloadMiB
-        results    = $engineResults.ToArray()
-        interop    = $interop
+        drive       = $driveLetter
+        payloadMiB  = $PayloadMiB
+        environment = [pscustomobject]@{
+            defender_realtime_protection = $defenderRealtimeProtection
+            defender_bench_excluded      = $defenderBenchExcluded
+        }
+        results     = $engineResults.ToArray()
+        interop     = $interop
     }
 
     if (-not [string]::IsNullOrWhiteSpace($JsonOut)) {
@@ -260,6 +389,16 @@ try {
         Write-Host "`nBenchmark JSON written to: $JsonOut"
     }
 } finally {
+    if ($addedDefenderExclusions.Count -gt 0) {
+        foreach ($exclPath in @($addedDefenderExclusions.ToArray())) {
+            try {
+                Remove-MpPreference -ExclusionPath $exclPath -ErrorAction Stop
+            } catch {
+                Write-Warning ("Failed to remove temporary Defender exclusion '{0}': {1}" -f $exclPath, $_.Exception.Message)
+            }
+        }
+        Write-Host ("  [Defender opt-in] Removed {0} temporary exclusion(s)." -f $addedDefenderExclusions.Count) -ForegroundColor Yellow
+    }
     if (-not $KeepWorkspace) {
         Remove-ContractWorkspace -Path $ws.Root
     }
