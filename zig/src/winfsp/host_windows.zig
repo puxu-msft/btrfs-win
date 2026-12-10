@@ -1712,12 +1712,16 @@ pub const Host = struct {
             rsp_hdr.hint = req_hdr.hint;
 
             if (kind < abi.fsp_fsctl_transact_kind_count and fp.operations[kind] != null) {
-                const enter_st = op_enter(fp, req_buf.ptr, rsp_buf.ptr);
-                rsp_hdr.io_status_status = enter_st;
-                if (@as(i32, @bitCast(enter_st)) >= 0) {
-                    const op_fn: FnFsOp = @ptrCast(@alignCast(fp.operations[kind].?));
+                const op_fn: FnFsOp = @ptrCast(@alignCast(fp.operations[kind].?));
+                if (shouldBypassOpGuard(kind, req_bytes, req_buf)) {
                     rsp_hdr.io_status_status = op_fn(fp, req_buf.ptr, rsp_buf.ptr);
-                    _ = op_leave(fp, req_buf.ptr, rsp_buf.ptr);
+                } else {
+                    const enter_st = op_enter(fp, req_buf.ptr, rsp_buf.ptr);
+                    rsp_hdr.io_status_status = enter_st;
+                    if (@as(i32, @bitCast(enter_st)) >= 0) {
+                        rsp_hdr.io_status_status = op_fn(fp, req_buf.ptr, rsp_buf.ptr);
+                        _ = op_leave(fp, req_buf.ptr, rsp_buf.ptr);
+                    }
                 }
             } else {
                 rsp_hdr.io_status_status = abi.status_invalid_device_request;
@@ -1794,8 +1798,25 @@ pub const Host = struct {
         }
     }
 
+    var g_drain_probes_inflight: std.atomic.Value(usize) = .init(0);
+
+    fn tryAcquireDrainProbeSlot(max_inflight: usize) bool {
+        var cur = g_drain_probes_inflight.load(.acquire);
+        while (cur < max_inflight) {
+            if (g_drain_probes_inflight.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire)) |observed| {
+                cur = observed;
+            } else {
+                return true;
+            }
+        }
+        return false;
+    }
+
     fn fireDrainWakeupProbes(self: *Host, count: usize) void {
         if (count == 0) return;
+        const max_inflight = @max(self.custom_thread_count, 1);
+        if (g_drain_probes_inflight.load(.acquire) >= max_inflight) return;
+
         const vol_name = self.kernelVolumeNameAlloc(self.allocator) catch return;
         defer self.allocator.free(vol_name);
 
@@ -1811,20 +1832,29 @@ pub const Host = struct {
             wpath: [:0]u16,
             alloc: std.mem.Allocator,
             fn run(ctx: @This()) void {
+                defer _ = g_drain_probes_inflight.fetchSub(1, .release);
                 defer ctx.alloc.free(ctx.wpath);
                 _ = GetFileAttributesW(ctx.wpath.ptr);
             }
         };
 
         for (0..count) |_| {
+            if (!tryAcquireDrainProbeSlot(max_inflight)) break;
             const seq = self.drain_probe_seq.fetchAdd(1, .monotonic) + 1;
-            const p = std.fmt.allocPrint(self.allocator, "{s}\\__btrfs_win_drain_{d}", .{ base_prefix, seq }) catch continue;
+            const p = std.fmt.allocPrint(self.allocator, "{s}\\__btrfs_win_drain_{d}", .{ base_prefix, seq }) catch {
+                _ = g_drain_probes_inflight.fetchSub(1, .release);
+                continue;
+            };
             defer self.allocator.free(p);
-            const wp = std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, p) catch continue;
+            const wp = std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, p) catch {
+                _ = g_drain_probes_inflight.fetchSub(1, .release);
+                continue;
+            };
             if (std.Thread.spawn(.{ .stack_size = 512 * 1024 }, ProbeWorker.run, .{ProbeWorker{ .wpath = wp, .alloc = self.allocator }})) |th| {
                 th.detach();
             } else |_| {
                 self.allocator.free(wp);
+                _ = g_drain_probes_inflight.fetchSub(1, .release);
             }
         }
     }
@@ -1846,15 +1876,28 @@ pub const Host = struct {
             // by posting lightweight non-cached lookup probes; each thread replies via sendResponseOnly and exits
             // cleanly while real client IRPs stay safely queued inside WinFsp's kernel FspIoq!
             const t0 = btrfs_metrics.monotonicNs();
-            while (true) {
+            var last_probe_ns: u64 = 0;
+            var polls: usize = 0;
+            while (true) : (polls += 1) {
                 var alive: usize = 0;
                 for (0..self.custom_thread_count) |i| {
                     if (self.custom_thread_alive[i].load(.acquire)) alive += 1;
                 }
                 if (alive == 0) break;
-                self.fireDrainWakeupProbes(alive);
+                if (polls == 0 or btrfs_metrics.elapsedNs(last_probe_ns) >= 3 * 1_000_000) {
+                    self.fireDrainWakeupProbes(alive);
+                    last_probe_ns = btrfs_metrics.monotonicNs();
+                }
                 const elapsed_ms = btrfs_metrics.elapsedNs(t0) / 1_000_000;
-                Sleep(if (elapsed_ms < 50) 2 else 10);
+                if (polls < 32) {
+                    std.atomic.spinLoopHint();
+                } else if (elapsed_ms < 5) {
+                    Sleep(0);
+                } else if (elapsed_ms < 50) {
+                    Sleep(1);
+                } else {
+                    Sleep(5);
+                }
             }
         }
 
@@ -3093,9 +3136,32 @@ fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.File
     return abi.status_success;
 }
 
+/// Returns true when the custom OVERLAPPED dispatcher may invoke `fp.operations[kind]` directly
+/// without calling `FspFileSystemOpEnter`/`FspFileSystemOpLeave` (`OpGuardLock`).
+/// Matches WinFsp 2.x `FSP_FILE_SYSTEM_OPERATION_GUARD_STRATEGY_FINE` (`src/dll/fsop.c`):
+/// `Read`, `Write`, and handle-bound `FlushBuffers` (`user_context != 0 || user_context2 != 0`)
+/// never require the coarse WinFsp `OpGuardLock` (our callbacks protect shared state via internal
+/// atomics + `FS` locks), whereas volume-level `FlushBuffers` (both contexts zero) keeps the guard.
+fn shouldBypassOpGuard(kind: u32, req_bytes: usize, req_buf: []const u8) bool {
+    if (kind == abi.transact_kind_read or kind == abi.transact_kind_write) return true;
+    if (kind == abi.transact_kind_flush_buffers) {
+        const min_sz = @sizeOf(abi.FspTransactHandleReq);
+        if (req_bytes < min_sz or req_buf.len < min_sz) return false;
+        const uc1 = std.mem.readInt(u64, req_buf[@offsetOf(abi.FspTransactHandleReq, "user_context")..][0..8], .little);
+        const uc2 = std.mem.readInt(u64, req_buf[@offsetOf(abi.FspTransactHandleReq, "user_context2")..][0..8], .little);
+        return uc1 != 0 or uc2 != 0;
+    }
+    return false;
+}
+
 /// Zero-allocation, zero-path-resolution GetFileInfo callback!
 fn cbGetFileInfo(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: *abi.FileInfo) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.get_file_info_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.get_file_info_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
 
     const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
@@ -3385,6 +3451,11 @@ fn cbGetSecurity(
     p_sec_desc_size: ?*usize,
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
+    const t0 = btrfs_metrics.monotonicNs();
+    defer {
+        _ = h.metrics.get_security_calls.fetchAdd(1, .monotonic);
+        _ = h.metrics.get_security_ns.fetchAdd(btrfs_metrics.elapsedNs(t0), .monotonic);
+    }
     const node = h.nodeFromCtx(file_ctx) orelse return h.copySD(sec_desc, p_sec_desc_size);
     return h.copySecurityForIno(node.subvol_id, node.ino, node.is_empty_subvol_stub, sec_desc, p_sec_desc_size);
 }
@@ -5355,4 +5426,61 @@ test "Host maybeStartFlusherThread respects disabled flush_interval_ms == 0 and 
     th.host.detachEngineForHandoff();
     try th.host.stop();
 }
+
+test "Custom OVERLAPPED dispatcher OpGuard bypass & GetFileInfo/GetSecurity atomic metrics" {
+    // 1. Verify shouldBypassOpGuard for Read, Write, handle-bound FlushBuffers, volume-level FlushBuffers,
+    //    truncated FlushBuffers request, and metadata ops (Create/Rename).
+    var req_bytes: [64]u8 = @splat(0);
+    try std.testing.expect(shouldBypassOpGuard(abi.transact_kind_read, 32, &req_bytes));
+    try std.testing.expect(shouldBypassOpGuard(abi.transact_kind_write, 32, &req_bytes));
+    // Volume-level FlushBuffers (both user_context and user_context2 == 0) MUST keep OpGuardLock!
+    try std.testing.expect(!shouldBypassOpGuard(abi.transact_kind_flush_buffers, 32, &req_bytes));
+    // Truncated FlushBuffers buffer MUST conservatively keep OpGuardLock!
+    std.mem.writeInt(u64, req_bytes[16..24], 0x1001, .little);
+    try std.testing.expect(!shouldBypassOpGuard(abi.transact_kind_flush_buffers, 24, &req_bytes));
+    // Handle-bound FlushBuffers (user_context != 0) bypasses OpGuardLock!
+    try std.testing.expect(shouldBypassOpGuard(abi.transact_kind_flush_buffers, 32, &req_bytes));
+    // Handle-bound FlushBuffers (only user_context2 != 0) also bypasses OpGuardLock!
+    std.mem.writeInt(u64, req_bytes[16..24], 0, .little);
+    std.mem.writeInt(u64, req_bytes[24..32], 0x2002, .little);
+    try std.testing.expect(shouldBypassOpGuard(abi.transact_kind_flush_buffers, 32, &req_bytes));
+    // Metadata operations (Create = 1, SetInformation = 10) MUST keep OpGuardLock!
+    try std.testing.expect(!shouldBypassOpGuard(1, 32, &req_bytes));
+    try std.testing.expect(!shouldBypassOpGuard(10, 32, &req_bytes));
+
+    // 2. Verify cbGetFileInfo and cbGetSecurity increment zero-allocation atomic counters.
+    const alloc = std.testing.allocator;
+    const mkfs = btrfs.mkfs;
+    const img = try alloc.alloc(u8, 48 * 1024 * 1024);
+    defer alloc.free(img);
+    @memset(img, 0);
+    var md = blockdev.MemoryDevice.init(img, 512, false);
+    _ = try mkfs.format(alloc, &.{md.device()}, mkfs.defaultMkfsOptions());
+
+    const fs = try btrfs.FS.openWithOptions(alloc, md.device(), .{ .writeback = true, .async_writeback = false });
+    defer fs.close();
+    try fs.writeFile("/m_test.txt", "metrics", 0o644);
+
+    var th = try makeTestHost(alloc, fs, md.device(), false, false);
+    defer th.host.deinit();
+
+    const p_w = std.unicode.utf8ToUtf16LeStringLiteral("\\m_test.txt");
+    var fc: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, p_w, 0, abi.generic_read, fc.asOutPtr(), null));
+    defer cbClose(&th.fsp_fs, fc.asCtx());
+
+    try std.testing.expectEqual(@as(u64, 0), th.host.metrics.get_file_info_calls.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), th.host.metrics.get_security_calls.load(.monotonic));
+
+    var fi: abi.FileInfo = .{};
+    try std.testing.expectEqual(abi.status_success, cbGetFileInfo(&th.fsp_fs, fc.asCtx(), &fi));
+    try std.testing.expectEqual(@as(u64, 7), fi.file_size);
+    try std.testing.expectEqual(@as(u64, 1), th.host.metrics.get_file_info_calls.load(.monotonic));
+
+    var sd_buf: [256]u8 = undefined;
+    var sd_sz: usize = sd_buf.len;
+    try std.testing.expectEqual(abi.status_success, cbGetSecurity(&th.fsp_fs, fc.asCtx(), &sd_buf, &sd_sz));
+    try std.testing.expectEqual(@as(u64, 1), th.host.metrics.get_security_calls.load(.monotonic));
+}
+
 

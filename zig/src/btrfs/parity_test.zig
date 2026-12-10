@@ -1235,3 +1235,79 @@ test "Parity: small-file anti-starvation backpressure isolation (+16 MiB elastic
     }
 }
 
+test "Parity: read-path breakdown & WinFsp GetFileInfo/GetSecurity atomic metrics serialize cleanly" {
+    const alloc = std.testing.allocator;
+    const raw = try alloc.alloc(u8, 64 * 1024 * 1024);
+    defer alloc.free(raw);
+    @memset(raw, 0);
+    var mem = blockdev.MemoryDevice.init(raw, 512, false);
+    _ = try mkfs.format(alloc, &.{mem.device()}, .{
+        .label = "read-metrics",
+        .free_space_tree = true,
+        .csum_type = c.csum_type_blake2,
+    });
+
+    const payload = try alloc.alloc(u8, 256 * 1024);
+    defer alloc.free(payload);
+    var rng = std.Random.DefaultPrng.init(0x73AD_0001);
+    rng.random().bytes(payload);
+
+    {
+        const fs = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .writeback = true, .async_writeback = false });
+        defer fs.close();
+        try write_ops.writeFile(fs, "/read_m.bin", payload, 0o644);
+        try write_ops.createFile(fs, "/nodatasum_m.bin", 0o644);
+        try write_ops.chattr(fs, "/nodatasum_m.bin", "+C");
+        _ = try write_ops.writeAt(fs, "/nodatasum_m.bin", payload[0..32768], 0);
+        try write_ops.flush(fs, true);
+    }
+
+    const fs_ro = try fs_mod.FS.openWithOptions(alloc, mem.device(), .{ .read_only = true });
+    defer fs_ro.close();
+
+    // Perform verified BLAKE2b reads -> must record non-zero csum lookup, dev IO, and verify breakdown.
+    const dst = try alloc.alloc(u8, payload.len);
+    defer alloc.free(dst);
+    for (0..8) |_| {
+        const rr = try fs_ro.readAt("/read_m.bin", dst, 0);
+        try std.testing.expectEqual(payload.len, rr.bytes_read);
+    }
+    try std.testing.expect(fs_ro.metrics.read_csum_lookup_ns.load(.monotonic) > 0);
+    try std.testing.expect(fs_ro.metrics.read_verify_ns.load(.monotonic) > 0);
+
+    // Also perform NODATASUM read -> records dev IO without changing csum lookup or verify counters.
+    const lk_before = fs_ro.metrics.read_csum_lookup_ns.load(.monotonic);
+    const vf_before = fs_ro.metrics.read_verify_ns.load(.monotonic);
+    const rr_nd = try fs_ro.readAt("/nodatasum_m.bin", dst[0..32768], 0);
+    try std.testing.expectEqual(@as(usize, 32768), rr_nd.bytes_read);
+    try std.testing.expectEqual(lk_before, fs_ro.metrics.read_csum_lookup_ns.load(.monotonic));
+    try std.testing.expectEqual(vf_before, fs_ro.metrics.read_verify_ns.load(.monotonic));
+
+    // Verify JSON serialization contains all new WinFsp & read-path fields!
+    var wf: metrics.WinFspMetrics = .{};
+    _ = wf.get_file_info_calls.fetchAdd(17, .monotonic);
+    _ = wf.get_file_info_ns.fetchAdd(34_000, .monotonic);
+    _ = wf.get_security_calls.fetchAdd(11, .monotonic);
+    _ = wf.get_security_ns.fetchAdd(22_000, .monotonic);
+    _ = fs_ro.metrics.read_dev_io_ns.fetchAdd(5_000, .monotonic);
+
+    const json = try metrics.serializeMetricsSnapshotJson(alloc, .{
+        .generation = fs_ro.superblock().generation,
+        .dirty_bytes_current = 0,
+        .flushing_bytes_current = 0,
+        .btrfs_metrics = &fs_ro.metrics,
+        .node_cache = .{},
+        .config = .{},
+        .winfsp = &wf,
+    });
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cb_get_file_info_calls\": 17") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cb_get_file_info_us\": 34") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cb_get_security_calls\": 11") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"cb_get_security_us\": 22") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"read_csum_lookup_us\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"read_dev_io_us\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"read_verify_us\":") != null);
+}
+
+

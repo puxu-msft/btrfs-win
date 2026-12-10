@@ -515,6 +515,11 @@ pub const BtrfsMetrics = struct {
     commit_total_latency: LatencyHistogram align(64) = .{},
     pre_sb_sync_latency: LatencyHistogram align(64) = .{},
 
+    // Read-path breakdown observability (dedicated cacheline to avoid false sharing with writeback metrics)
+    read_csum_lookup_ns: std.atomic.Value(u64) align(64) = .init(0),
+    read_dev_io_ns: std.atomic.Value(u64) = .init(0),
+    read_verify_ns: std.atomic.Value(u64) = .init(0),
+
     // Startup & allocator initialization observability
     vhdx_open_ns: std.atomic.Value(u64) align(64) = .init(0),
     chunk_tree_load_ns: std.atomic.Value(u64) = .init(0),
@@ -582,6 +587,10 @@ pub const WinFspMetrics = struct {
 
     get_sec_by_name_calls: std.atomic.Value(u64) align(64) = .init(0),
     get_sec_by_name_ns: std.atomic.Value(u64) = .init(0),
+    get_file_info_calls: std.atomic.Value(u64) = .init(0),
+    get_file_info_ns: std.atomic.Value(u64) = .init(0),
+    get_security_calls: std.atomic.Value(u64) = .init(0),
+    get_security_ns: std.atomic.Value(u64) = .init(0),
     set_basic_info_calls: std.atomic.Value(u64) = .init(0),
     set_basic_info_ns: std.atomic.Value(u64) = .init(0),
     rename_calls: std.atomic.Value(u64) = .init(0),
@@ -1294,7 +1303,9 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             },
         );
         try w.print(
-            "    \"cb_set_basic_info_calls\": {d},\n    \"cb_set_basic_info_us\": {d},\n" ++
+            "    \"cb_get_file_info_calls\": {d},\n    \"cb_get_file_info_us\": {d},\n" ++
+                "    \"cb_get_security_calls\": {d},\n    \"cb_get_security_us\": {d},\n" ++
+                "    \"cb_set_basic_info_calls\": {d},\n    \"cb_set_basic_info_us\": {d},\n" ++
                 "    \"cb_rename_calls\": {d},\n    \"cb_rename_us\": {d},\n" ++
                 "    \"cb_can_delete_or_set_delete_calls\": {d},\n    \"cb_can_delete_or_set_delete_us\": {d},\n" ++
                 "    \"open_handles_current\": {d},\n    \"open_handles_peak\": {d},\n" ++
@@ -1304,6 +1315,10 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
                 "      \"le_4k\": {d},\n      \"le_64k\": {d},\n      \"le_256k\": {d},\n      \"le_1m\": {d},\n      \"gt_1m\": {d}\n" ++
                 "    }}\n  }},\n",
             .{
+                wf.get_file_info_calls.load(.monotonic),
+                nsToUs(wf.get_file_info_ns.load(.monotonic)),
+                wf.get_security_calls.load(.monotonic),
+                nsToUs(wf.get_security_ns.load(.monotonic)),
                 wf.set_basic_info_calls.load(.monotonic),
                 nsToUs(wf.set_basic_info_ns.load(.monotonic)),
                 wf.rename_calls.load(.monotonic),
@@ -1403,6 +1418,20 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
     try w.writeAll(",\n");
     try writeHistogramJson(w, "    ", "pre_sb_sync_latency", m.pre_sb_sync_latency.snapshot());
     try w.writeAll("\n  },\n");
+
+    // read
+    try w.print(
+        "  \"read\": {{\n" ++
+            "    \"read_csum_lookup_us\": {d},\n" ++
+            "    \"read_dev_io_us\": {d},\n" ++
+            "    \"read_verify_us\": {d}\n" ++
+            "  }},\n",
+        .{
+            nsToUs(m.read_csum_lookup_ns.load(.monotonic)),
+            nsToUs(m.read_dev_io_ns.load(.monotonic)),
+            nsToUs(m.read_verify_ns.load(.monotonic)),
+        },
+    );
 
     // vhdx (optional)
     if (in.vhdx) |vx| {

@@ -60,6 +60,7 @@ test {
     _ = abi;
     _ = dir_case_cache;
     _ = live_upgrade;
+    _ = mount_session;
     if (comptime builtin.os.tag == .windows) {
         _ = host;
     }

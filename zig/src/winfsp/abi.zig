@@ -181,8 +181,23 @@ pub const FspTransactRspHeader = extern struct {
     io_status_status: u32 = 0,
 };
 
+pub const transact_kind_read: u32 = 5;
+pub const transact_kind_write: u32 = 6;
+pub const transact_kind_flush_buffers: u32 = 11;
+
+/// Prefix shared by `FSP_FSCTL_TRANSACT_REQ` for handle-bearing ops (`Read`, `Write`, `FlushBuffers`, etc.).
+/// Matches WinFsp 2.x `inc/winfsp/fsctl.h` (`Req.{Read,Write,FlushBuffers}.{UserContext,UserContext2}` at offsets 16 & 24).
+pub const FspTransactHandleReq = extern struct {
+    header: FspTransactReqHeader = .{},
+    user_context: u64 = 0,
+    user_context2: u64 = 0,
+};
+
 comptime {
     std.debug.assert(@sizeOf(FspTransactReqHeader) == 16);
+    std.debug.assert(@sizeOf(FspTransactHandleReq) == 32);
+    std.debug.assert(@offsetOf(FspTransactHandleReq, "user_context") == 16);
+    std.debug.assert(@offsetOf(FspTransactHandleReq, "user_context2") == 24);
     std.debug.assert(@sizeOf(FspTransactRspHeader) == 24);
     if (@sizeOf(usize) == 8) {
         std.debug.assert(@sizeOf(FspMountDesc) == 48);

@@ -58,6 +58,10 @@ pub const MountSession = struct {
     event_log: ?*btrfs.metrics.BtrfsEventLog,
     effective_ro: bool,
     takeover_timings: ?live_upgrade.StandbyTakeoverTimings,
+    metrics_gate_lock: blockdev.RwLock = .{},
+    metrics_gate_cond: blockdev.CondVar = .{},
+    metrics_paused: bool = false,
+    metrics_writing: bool = false,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -113,9 +117,37 @@ pub const MountSession = struct {
 
     pub fn writeMetricsSnapshot(self: *MountSession) void {
         if (self.cfg.metricsFile.len == 0) return;
+        {
+            self.metrics_gate_lock.lockExclusive();
+            defer self.metrics_gate_lock.unlockExclusive();
+            if (self.metrics_paused or self.metrics_writing) return;
+            self.metrics_writing = true;
+        }
+        defer {
+            self.metrics_gate_lock.lockExclusive();
+            self.metrics_writing = false;
+            self.metrics_gate_cond.broadcast();
+            self.metrics_gate_lock.unlockExclusive();
+        }
         self.engine_lock.lockShared();
         defer self.engine_lock.unlockShared();
         self.writeMetricsSnapshotLocked();
+    }
+
+    pub fn pauseMetricsWriter(self: *MountSession) void {
+        self.metrics_gate_lock.lockExclusive();
+        defer self.metrics_gate_lock.unlockExclusive();
+        self.metrics_paused = true;
+        while (self.metrics_writing) {
+            self.metrics_gate_cond.wait(&self.metrics_gate_lock);
+        }
+    }
+
+    pub fn resumeMetricsWriter(self: *MountSession) void {
+        self.metrics_gate_lock.lockExclusive();
+        self.metrics_paused = false;
+        self.metrics_gate_cond.broadcast();
+        self.metrics_gate_lock.unlockExclusive();
     }
 
     fn writeMetricsSnapshotLocked(self: *MountSession) void {
@@ -277,12 +309,17 @@ pub const MountSession = struct {
         };
         defer lu.closeProcessWaitHandle(standby_wait_handle);
 
+        // Pause background metrics writer BEFORE acquiring engine_lock / entering the drain freeze window
+        // so zero metrics.json disk I/O runs during live handoff (resumed only on rollback).
+        self.pauseMetricsWriter();
+
         self.engine_lock.lockExclusive();
         defer self.engine_lock.unlockExclusive();
 
         // 1. Drain custom OVERLAPPED threads WITHOUT FspFsctlStop0/Stop.
         const drain_t0 = btrfs.metrics.monotonicNs();
         self.host.drainForLiveHandoff() catch |err| {
+            self.resumeMetricsWriter();
             resp.@"error" = std.fmt.allocPrint(self.allocator, "drain failed: {s}", .{@errorName(err)}) catch "";
             return resp;
         };
@@ -291,12 +328,12 @@ pub const MountSession = struct {
         // 2. Strictly flush & sync dirty writeback + staged metadata BEFORE closing FS/VHDX.
         const fc_t0 = btrfs.metrics.monotonicNs();
         if (self.active_vol) |*v| {
-            self.writeMetricsSnapshotLocked();
             v.fs.flushAndSyncForClose() catch |err| {
                 resp.flushCloseMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(fc_t0));
                 const forced_ro = v.fs.isReadOnlyForced();
                 if (self.host.resumeAfterHandoffRollback(v.fs, v.dev_set.devices()[0])) {
                     resp.rolledBack = !forced_ro;
+                    self.resumeMetricsWriter();
                 } else |_| {
                     resp.rolledBack = false;
                 }
@@ -465,6 +502,7 @@ pub const MountSession = struct {
             if (self.host.resumeAfterHandoffRollback(reopened_vol.fs, reopened_vol.dev_set.devices()[0])) {
                 self.active_vol = reopened_vol;
                 resp.rolledBack = true;
+                self.resumeMetricsWriter();
             } else |res_err| {
                 self.host.detachEngineForHandoff();
                 reopened_vol.close();
@@ -530,3 +568,78 @@ fn formatConfigSummaryJson(
     try w.print(",\"live_upgrade_active\":{}", .{live_upgrade_active});
     return out.toOwnedSlice();
 }
+
+test "MountSession pauseMetricsWriter waits for in-flight write and blocks snapshots until resumed" {
+    var dummy_session: MountSession = .{
+        .allocator = std.testing.allocator,
+        .io = std.testing.io,
+        .host = undefined,
+        .active_vol = null,
+        .cfg = .{ .metricsFile = "unused.json" },
+        .eff_mp = &.{},
+        .event_log = null,
+        .effective_ro = false,
+        .takeover_timings = null,
+    };
+
+    // Simulate an in-flight metrics write: pauseMetricsWriter MUST wait on condvar until metrics_writing clears!
+    {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        dummy_session.metrics_writing = true;
+        dummy_session.metrics_gate_lock.unlockExclusive();
+    }
+    const PauseWaiter = struct {
+        sess: *MountSession,
+        done: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *@This()) void {
+            ctx.sess.pauseMetricsWriter();
+            ctx.done.store(true, .release);
+        }
+    };
+    var pw: PauseWaiter = .{ .sess = &dummy_session };
+    const th = try std.Thread.spawn(.{}, PauseWaiter.run, .{&pw});
+    var joined = false;
+    defer if (!joined) {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        dummy_session.metrics_writing = false;
+        dummy_session.metrics_gate_cond.broadcast();
+        dummy_session.metrics_gate_lock.unlockExclusive();
+        th.join();
+    };
+
+    std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        defer dummy_session.metrics_gate_lock.unlockExclusive();
+        try std.testing.expect(dummy_session.metrics_paused);
+    }
+    try std.testing.expect(!pw.done.load(.acquire));
+
+    // Releasing metrics_writing signals condvar and allows pauseMetricsWriter to finish immediately.
+    {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        dummy_session.metrics_writing = false;
+        dummy_session.metrics_gate_cond.broadcast();
+        dummy_session.metrics_gate_lock.unlockExclusive();
+    }
+    th.join();
+    joined = true;
+    try std.testing.expect(pw.done.load(.acquire));
+
+    // While paused, writeMetricsSnapshot() MUST short-circuit before touching host/engine_lock!
+    dummy_session.writeMetricsSnapshot();
+    {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        defer dummy_session.metrics_gate_lock.unlockExclusive();
+        try std.testing.expect(dummy_session.metrics_paused);
+    }
+
+    // resumeMetricsWriter() clears the pause gate (rollback path).
+    dummy_session.resumeMetricsWriter();
+    {
+        dummy_session.metrics_gate_lock.lockExclusive();
+        defer dummy_session.metrics_gate_lock.unlockExclusive();
+        try std.testing.expect(!dummy_session.metrics_paused);
+    }
+}
+

@@ -2964,7 +2964,8 @@ pub const FS = struct {
         ctx: anytype,
         comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
     ) anyerror!void {
-        const pool = self.devicePool();
+        var pool = self.devicePool();
+        pool.read_dev_io_ns = &self.metrics.read_dev_io_ns;
         if (!self.has_raid_stripe) {
             try self.chunks.readLogical(pool, logical, buf, ctx, validateFn);
             return;
@@ -2996,15 +2997,22 @@ pub const FS = struct {
         defer if (heap_csums) |hc| self.allocator.free(hc);
         const expected_csums = if (heap_csums) |hc| hc else stack_csums[0..need_bytes];
 
-        try self.lookupDataCsumsIntoLocked(logical, num_sectors, csum_sz, expected_csums);
+        {
+            const lk_t0 = metrics_mod.monotonicNs();
+            defer _ = self.metrics.read_csum_lookup_ns.fetchAdd(metrics_mod.elapsedNs(lk_t0), .monotonic);
+            try self.lookupDataCsumsIntoLocked(logical, num_sectors, csum_sz, expected_csums);
+        }
 
         const ValCtx = struct {
             csum_type: u16,
             sector_size: usize,
             csum_sz: usize,
             expected: []const u8,
+            read_verify_ns: *std.atomic.Value(u64),
 
             fn validate(ctx: @This(), rel_off: usize, candidate: []const u8) anyerror!void {
+                const vt0 = metrics_mod.monotonicNs();
+                defer _ = ctx.read_verify_ns.fetchAdd(metrics_mod.elapsedNs(vt0), .monotonic);
                 if (rel_off % ctx.sector_size == 0 and candidate.len % ctx.sector_size == 0) {
                     const start_sec = rel_off / ctx.sector_size;
                     return csum.verifySectorCsumsParallel(
@@ -3028,6 +3036,7 @@ pub const FS = struct {
             .sector_size = @intCast(sector_size),
             .csum_sz = csum_sz,
             .expected = expected_csums,
+            .read_verify_ns = &self.metrics.read_verify_ns,
         }, ValCtx.validate);
     }
 

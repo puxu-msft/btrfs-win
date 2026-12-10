@@ -1,6 +1,7 @@
 const std = @import("std");
 const blockdev = @import("../blockdev.zig");
 const c = @import("constants.zig");
+const metrics_mod = @import("metrics.zig");
 const ondisk = @import("ondisk.zig");
 
 pub const ChunkError = error{
@@ -35,6 +36,7 @@ pub const DevicePool = struct {
     getFn: *const fn (ctx: *anyopaque, devid: u64) ?blockdev.Device,
     read_only: bool = false,
     healed_counter: ?*std.atomic.Value(u64) = null,
+    read_dev_io_ns: ?*std.atomic.Value(u64) = null,
 
     pub fn get(self: DevicePool, devid: u64) ?blockdev.Device {
         return self.getFn(self.ctx, devid);
@@ -286,10 +288,21 @@ pub const ChunkMap = struct {
                 failed_mask |= @as(u8, 1) << @intCast(idx);
                 continue;
             };
-            const n_read = dev.readAt(seg_buf, copy.offset) catch |err| {
-                last_err = err;
-                failed_mask |= @as(u8, 1) << @intCast(idx);
-                continue;
+            const n_read = blk: {
+                if (pool.read_dev_io_ns) |io_ns| {
+                    const io_t0 = metrics_mod.monotonicNs();
+                    defer _ = io_ns.fetchAdd(metrics_mod.elapsedNs(io_t0), .monotonic);
+                    break :blk dev.readAt(seg_buf, copy.offset) catch |err| {
+                        last_err = err;
+                        failed_mask |= @as(u8, 1) << @intCast(idx);
+                        continue;
+                    };
+                }
+                break :blk dev.readAt(seg_buf, copy.offset) catch |err| {
+                    last_err = err;
+                    failed_mask |= @as(u8, 1) << @intCast(idx);
+                    continue;
+                };
             };
             if (n_read != seg_buf.len) {
                 last_err = blockdev.Error.IoFailed;
