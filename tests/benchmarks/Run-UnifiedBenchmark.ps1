@@ -6,10 +6,10 @@
 
 .EXAMPLE
     .\tests\benchmarks\Run-UnifiedBenchmark.ps1 -Engines `
-      "csharp=C:\opt\btrfs-win\releases\v0.3.1\btrfs-win-csharp-windows-amd64.exe", `
-      "go=C:\opt\btrfs-win\releases\v0.3.1\btrfs-win-go-windows-amd64.exe", `
-      "zig=C:\opt\btrfs-win\releases\v0.3.1\btrfs-win-zig-windows-amd64.exe" `
-      -JsonOut .\bench_v031.json
+      "csharp=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-csharp-windows-amd64.exe", `
+      "go=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-go-windows-amd64.exe", `
+      "zig=C:\opt\btrfs-win\releases\v0.3.2\btrfs-win-zig-windows-amd64.exe" `
+      -JsonOut .\bench_v032.json
 #>
 [CmdletBinding()]
 param(
