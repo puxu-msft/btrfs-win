@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/puxu/btrfs-win/go/pkg/btrfs"
 	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
@@ -262,4 +265,273 @@ func TestUpgradeOverridesHandshakeValidatesAckAndPostSbSync(t *testing.T) {
 	runCase("reject_mismatched_policy", "OK\tpost_sb_sync=on-flush", false, false, "always", `did not match required "OK\tpost_sb_sync=always"`)
 	runCase("reject_extra_trailing_tokens", "OK\tpost_sb_sync=always\textra=1", false, false, "always", `did not match required "OK\tpost_sb_sync=always"`)
 }
+
+// TestMountSessionHandoffAndRollbackTransitions exercises mountSession's replaceable engine
+// ownership and state transitions (Active -> Draining -> HandedOff / Active / Closed) without
+// requiring a live WinFsp kernel mount.
+func TestMountSessionHandoffAndRollbackTransitions(t *testing.T) {
+	newTestSession := func() (*mountSession, *btrfs.FS, *btrfs.DeviceSet, *[]string) {
+		fs1 := &btrfs.FS{}
+		ds1 := &btrfs.DeviceSet{}
+		var steps []string
+		sess := newMountSession(nil, ds1, fs1, winfsp.LiveUpgradeMountConfig{
+			MountPoint:  "U:",
+			DeviceSpec:  `C:\Temp\unit.vhdx`,
+			ControlPipe: "btrfs-win-ctrl-U",
+			PostSbSync:  "always",
+		}, nil)
+		sess.ops = mountSessionOps{
+			liveUpgradeActive:  func() bool { return true },
+			duplicateHandles:   func(uint32) (int64, int64, error) { steps = append(steps, "dup"); return 0x10, 0x21, nil },
+			drainHost:          func() error { steps = append(steps, "drain"); return nil },
+			exportHandles:      func() ([]winfsp.OpenHandleState, int64) { return []winfsp.OpenHandleState{{ID: 1, Path: "/a"}}, 2 },
+			kernelVolumeName:   func() string { return `\Device\Volume{unit}` },
+			currentVolumeLabel: func() string { return "UNIT" },
+			completeDetach:     func() { steps = append(steps, "detach") },
+			resumeAfterRollback: func(fs *btrfs.FS) error {
+				steps = append(steps, "resume")
+				return nil
+			},
+			stopHost:    func() error { steps = append(steps, "stopHost"); return nil },
+			syncFS:      func(fs *btrfs.FS) error { steps = append(steps, "syncFS"); return nil },
+			closeFS:     func(fs *btrfs.FS) error { steps = append(steps, "closeFS"); return nil },
+			closeDS:     func(ds *btrfs.DeviceSet) error { steps = append(steps, "closeDS"); return nil },
+			quitStandby: func(pipe string) { steps = append(steps, "quitStandby:"+pipe) },
+			writeMetrics: func(fs *btrfs.FS, ds *btrfs.DeviceSet) {
+				steps = append(steps, "metrics")
+			},
+		}
+		return sess, fs1, ds1, &steps
+	}
+
+	t.Run("handoff_success_detaches_and_skips_unmount_close", func(t *testing.T) {
+		sess, _, _, steps := newTestSession()
+		sess.ops.sendTakeover = func(pipe string, payload []byte) (string, float64, error) {
+			*steps = append(*steps, "takeover:"+pipe)
+			return "OK\t9876", 1.25, nil
+		}
+
+		resp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+			TakeoverPipe: "pipe-ok",
+			TargetPid:    9876,
+		})
+		if !resp.Succeeded || resp.RolledBack || resp.NewPid != 9876 || resp.HandlesTransferred != 1 {
+			t.Fatalf("unexpected success response: %+v", resp)
+		}
+		if sess.State() != mountSessionHandedOff || !sess.WasHandedOff() {
+			t.Fatalf("expected state=HandedOff, got %v", sess.State())
+		}
+		if sess.activeFS != nil || sess.activeDS != nil {
+			t.Fatalf("expected activeFS/activeDS nil after handoff")
+		}
+		// Second handoff attempt on already-handed-off session must be rejected immediately.
+		dupResp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{TakeoverPipe: "pipe-dup", TargetPid: 1111})
+		if dupResp.Succeeded || !strings.Contains(dupResp.Error, "not active") {
+			t.Fatalf("expected rejection on handed-off session, got %+v", dupResp)
+		}
+		// ShutdownOnUnmount after handoff must NOT stop host or double-close engine.
+		if err := sess.ShutdownOnUnmount(nil); err != nil {
+			t.Fatalf("ShutdownOnUnmount after handoff failed: %v", err)
+		}
+		want := []string{"dup", "drain", "syncFS", "closeFS", "closeDS", "takeover:pipe-ok", "detach"}
+		if !slices.Equal(*steps, want) {
+			t.Fatalf("step order mismatch:\n got: %v\nwant: %v", *steps, want)
+		}
+	})
+
+	t.Run("takeover_failure_reopens_replaces_engine_and_resumes_metrics", func(t *testing.T) {
+		sess, fs1, ds1, steps := newTestSession()
+		fs2 := &btrfs.FS{}
+		ds2 := &btrfs.DeviceSet{}
+		var resumedFS, closedFS *btrfs.FS
+		var closedDS *btrfs.DeviceSet
+
+		sess.ops.sendTakeover = func(pipe string, payload []byte) (string, float64, error) {
+			*steps = append(*steps, "takeover_fail")
+			return "ERR\tsimulated failure", 0.5, nil
+		}
+		sess.ops.openEngine = func(cfg winfsp.LiveUpgradeMountConfig, evLog *btrfs.EventLog) (*btrfs.DeviceSet, *btrfs.FS, error) {
+			*steps = append(*steps, "reopen")
+			return ds2, fs2, nil
+		}
+		sess.ops.resumeAfterRollback = func(fs *btrfs.FS) error {
+			resumedFS = fs
+			*steps = append(*steps, "resume")
+			return nil
+		}
+		sess.ops.closeFS = func(fs *btrfs.FS) error {
+			closedFS = fs
+			*steps = append(*steps, "closeFS")
+			return nil
+		}
+		sess.ops.closeDS = func(ds *btrfs.DeviceSet) error {
+			closedDS = ds
+			*steps = append(*steps, "closeDS")
+			return nil
+		}
+
+		resp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+			TakeoverPipe:    "pipe-rb",
+			TargetPid:       7777,
+			SimulateFailure: true,
+		})
+		if resp.Succeeded || !resp.RolledBack || !strings.Contains(resp.Error, "simulated failure") {
+			t.Fatalf("unexpected rollback response: %+v", resp)
+		}
+		if sess.State() != mountSessionActive || sess.WasHandedOff() {
+			t.Fatalf("expected restored Active state, got %v", sess.State())
+		}
+		if resumedFS != fs2 || sess.activeFS != fs2 || sess.activeDS != ds2 || sess.activeFS == fs1 || sess.activeDS == ds1 {
+			t.Fatalf("expected activeFS/activeDS swapped to reopened instances")
+		}
+		if sess.metricsPaused.Load() {
+			t.Fatalf("expected metricsPaused cleared after rollback")
+		}
+		// Subsequent ShutdownOnUnmount MUST close the newly reopened engine (fs2, ds2).
+		if err := sess.ShutdownOnUnmount(nil); err != nil {
+			t.Fatalf("ShutdownOnUnmount after rollback failed: %v", err)
+		}
+		if closedFS != fs2 || closedDS != ds2 || sess.State() != mountSessionClosed {
+			t.Fatalf("expected unmount to close reopened engine (fs2, ds2) and set state=Closed")
+		}
+	})
+
+	t.Run("flush_error_aborts_before_takeover_quits_standby_and_resumes_live_fs", func(t *testing.T) {
+		sess, fs1, ds1, steps := newTestSession()
+		var resumedFS *btrfs.FS
+		sess.ops.syncFS = func(fs *btrfs.FS) error {
+			*steps = append(*steps, "syncFS_err")
+			return errors.New("disk I/O failure")
+		}
+		sess.ops.resumeAfterRollback = func(fs *btrfs.FS) error {
+			resumedFS = fs
+			*steps = append(*steps, "resume")
+			return nil
+		}
+		sess.ops.sendTakeover = func(string, []byte) (string, float64, error) {
+			t.Fatal("sendTakeover MUST NOT be called after fs.Sync failure")
+			return "", 0, nil
+		}
+
+		resp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+			TakeoverPipe: "pipe-sync-fail",
+			TargetPid:    5555,
+		})
+		if resp.Succeeded || !resp.RolledBack || !strings.Contains(resp.Error, "disk I/O failure") {
+			t.Fatalf("unexpected flush-failure response: %+v", resp)
+		}
+		if sess.State() != mountSessionActive || resumedFS != fs1 || sess.activeFS != fs1 || sess.activeDS != ds1 {
+			t.Fatalf("expected still-open fs1/ds1 preserved and resumed on sync error")
+		}
+		if sess.metricsPaused.Load() {
+			t.Fatalf("expected metricsPaused restored to false after sync-error rollback")
+		}
+		want := []string{"dup", "drain", "syncFS_err", "quitStandby:pipe-sync-fail", "resume"}
+		if !slices.Equal(*steps, want) {
+			t.Fatalf("step order mismatch:\n got: %v\nwant: %v", *steps, want)
+		}
+	})
+
+	t.Run("drain_error_restores_active_without_closing_engine", func(t *testing.T) {
+		sess, fs1, ds1, steps := newTestSession()
+		sess.ops.drainHost = func() error {
+			*steps = append(*steps, "drain_err")
+			return errors.New("drain timeout")
+		}
+		resp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+			TakeoverPipe: "pipe-drain-fail",
+			TargetPid:    4444,
+		})
+		if resp.Succeeded || resp.RolledBack || !strings.Contains(resp.Error, "drain timeout") {
+			t.Fatalf("unexpected drain-error response: %+v", resp)
+		}
+		if sess.State() != mountSessionActive || sess.activeFS != fs1 || sess.activeDS != ds1 || sess.metricsPaused.Load() {
+			t.Fatalf("expected Active state, untouched engine, and unpaused metrics after drain error")
+		}
+	})
+
+	t.Run("unmount_waits_for_inflight_handoff_before_calling_stop_host", func(t *testing.T) {
+		sess, _, _, steps := newTestSession()
+		inTakeover := make(chan struct{})
+		releaseTakeover := make(chan struct{})
+		sess.ops.sendTakeover = func(pipe string, payload []byte) (string, float64, error) {
+			close(inTakeover)
+			<-releaseTakeover
+			*steps = append(*steps, "takeover_done")
+			return "OK\t8888", 0.5, nil
+		}
+
+		handoffDone := make(chan *winfsp.LiveUpgradeHandoffResponse, 1)
+		go func() {
+			handoffDone <- sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+				TakeoverPipe: "pipe-race-unmount",
+				TargetPid:    8888,
+			})
+		}()
+
+		<-inTakeover
+		// Trigger ShutdownOnUnmount while handoff is actively Draining/transferring:
+		// ShutdownOnUnmount MUST wait for waitCtrl BEFORE checking WasHandedOff / calling stopHost!
+		waitCtrlCalled := make(chan struct{})
+		unmountDone := make(chan error, 1)
+		go func() {
+			unmountDone <- sess.ShutdownOnUnmount(func() {
+				close(waitCtrlCalled)
+				<-handoffDone
+			})
+		}()
+
+		<-waitCtrlCalled
+		close(releaseTakeover)
+		if err := <-unmountDone; err != nil {
+			t.Fatalf("ShutdownOnUnmount returned error: %v", err)
+		}
+		if slices.Contains(*steps, "stopHost") {
+			t.Fatalf("ShutdownOnUnmount called stopHost while handoff succeeded! steps=%v", *steps)
+		}
+	})
+
+	t.Run("unrecoverable_rollback_enters_closed_and_unmount_stops_host_and_cleans_up", func(t *testing.T) {
+		sess, _, _, steps := newTestSession()
+		fsReopened := &btrfs.FS{}
+		dsReopened := &btrfs.DeviceSet{}
+		var closedFS *btrfs.FS
+		var closedDS *btrfs.DeviceSet
+		sess.ops.sendTakeover = func(string, []byte) (string, float64, error) {
+			return "ERR\tstandby failed", 0.2, nil
+		}
+		sess.ops.openEngine = func(winfsp.LiveUpgradeMountConfig, *btrfs.EventLog) (*btrfs.DeviceSet, *btrfs.FS, error) {
+			return dsReopened, fsReopened, nil
+		}
+		sess.ops.resumeAfterRollback = func(*btrfs.FS) error {
+			return errors.New("resume dispatcher failed")
+		}
+		sess.ops.closeFS = func(fs *btrfs.FS) error {
+			closedFS = fs
+			*steps = append(*steps, "closeFS")
+			return nil
+		}
+		sess.ops.closeDS = func(ds *btrfs.DeviceSet) error {
+			closedDS = ds
+			*steps = append(*steps, "closeDS")
+			return nil
+		}
+
+		resp := sess.ExecuteLiveHandoff(&winfsp.LiveUpgradeHandoffRequest{
+			TakeoverPipe: "pipe-unrec",
+			TargetPid:    6666,
+		})
+		if resp.Succeeded || resp.RolledBack || sess.State() != mountSessionClosed {
+			t.Fatalf("expected unrecoverable rollback -> state=Closed, RolledBack=false, got state=%v resp=%+v", sess.State(), resp)
+		}
+		// Control loop triggers exit on state==Closed; ShutdownOnUnmount stops drained host & closes reopened handles.
+		if err := sess.ShutdownOnUnmount(nil); err != nil {
+			t.Fatalf("ShutdownOnUnmount failed: %v", err)
+		}
+		if !slices.Contains(*steps, "stopHost") || closedFS != fsReopened || closedDS != dsReopened {
+			t.Fatalf("expected ShutdownOnUnmount to stop host and close reopened engine, steps=%v", *steps)
+		}
+	})
+}
+
 

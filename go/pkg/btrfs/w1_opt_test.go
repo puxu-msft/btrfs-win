@@ -1153,4 +1153,260 @@ func TestSetVolumeLabelAdvancesSyncedSbGenAndMetricsAlignment(t *testing.T) {
 	}
 }
 
+// TestCommitBatchStateMachineTransitions verifies that commitBatch enforces unified state
+// transitions (NoOp, WrittenUnsynced, Durable, RolledBack, Broken) across both decoupled and
+// held-mu commit paths and releases pooled dirtySeg buffers ONLY on safe terminal states.
+func TestCommitBatchStateMachineTransitions(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncOnFlush,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, cdev := makeCrashSimTestFS(t, 96*1024*1024, opts)
+
+	fi, err := fs.CreateFileReturnInfo("/fsm.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Empty commit -> commitBatchNoOp (does not bump CommitsTotal).
+	commits0 := fs.Metrics().CommitsTotal.Load()
+	bNoOp := newCommitBatch(fs, TriggerExplicitFlush, true, false)
+	fs.commitMu.Lock()
+	fs.mu.Lock()
+	bNoOp.swapDirtyUnderWbMu()
+	ready, _, err := bNoOp.prepareTxLocked(nil)
+	fs.mu.Unlock()
+	fs.commitMu.Unlock()
+	if err != nil || ready || bNoOp.state != commitBatchNoOp {
+		t.Fatalf("expected NoOp transition, got ready=%v state=%v err=%v", ready, bNoOp.state, err)
+	}
+	bNoOp.completeAfterFinalize()
+	if fs.Metrics().CommitsTotal.Load() != commits0 {
+		t.Fatalf("NoOp commit must not increment CommitsTotal")
+	}
+
+	// 2. Decoupled on-flush intermediate commit -> commitBatchWrittenUnsynced.
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "fsm.bin", bytes.Repeat([]byte{0x11}, 64*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	bUnsync := newCommitBatch(fs, TriggerThreshold, false, true)
+	fs.commitMu.Lock()
+	bUnsync.swapDirtyUnderWbMu()
+	fs.mu.Lock()
+	ready, _, err = bUnsync.prepareTxLocked(nil)
+	if err != nil || !ready {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("prepareTxLocked failed: ready=%v err=%v", ready, err)
+	}
+	bUnsync.publishProvisionalLocked()
+	if bUnsync.state != commitBatchProvisional {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("expected Provisional state, got %v", bUnsync.state)
+	}
+	fs.mu.Unlock()
+	if err := bUnsync.tx.commitPhase2PersistToDisk(bUnsync.plan, false); err != nil {
+		fs.commitMu.Unlock()
+		t.Fatalf("commitPhase2PersistToDisk failed: %v", err)
+	}
+	fs.mu.Lock()
+	bUnsync.finalizeCommittedLocked()
+	fs.mu.Unlock()
+	fs.commitMu.Unlock()
+	if bUnsync.state != commitBatchWrittenUnsynced {
+		t.Fatalf("expected WrittenUnsynced state, got %v", bUnsync.state)
+	}
+	bUnsync.completeAfterFinalize()
+	if bUnsync.files != nil {
+		t.Fatal("expected pooled batch reference cleared after completeAfterFinalize")
+	}
+
+	// 3. Held-mu sync commit -> commitBatchDurable.
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "fsm.bin", bytes.Repeat([]byte{0x22}, 64*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	bDur := newCommitBatch(fs, TriggerExplicitFlush, true, false)
+	fs.commitMu.Lock()
+	fs.mu.Lock()
+	bDur.swapDirtyUnderWbMu()
+	ready, _, err = bDur.prepareTxLocked(nil)
+	if err != nil || !ready {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("held-mu prepareTxLocked failed: ready=%v err=%v", ready, err)
+	}
+	if err := bDur.tx.commitPhase2PersistToDisk(bDur.plan, true); err != nil {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("held-mu persist failed: %v", err)
+	}
+	bDur.finalizeCommittedLocked()
+	bDur.completeAfterFinalize()
+	fs.mu.Unlock()
+	fs.commitMu.Unlock()
+	if bDur.state != commitBatchDurable || fs.needsDiskSync.Load() {
+		t.Fatalf("expected Durable state and needsDiskSync=false, got state=%v needs=%v", bDur.state, fs.needsDiskSync.Load())
+	}
+
+	// 4. Pre-publish pre_sb_sync failure -> commitBatchRolledBack (merges batch back into dirtyFiles, never releases to pool).
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "fsm.bin", bytes.Repeat([]byte{0x33}, 64*1024), 0); err != nil {
+		t.Fatal(err)
+	}
+	cdev.failNextSync.Store(true)
+	bRb := newCommitBatch(fs, TriggerExplicitFlush, true, false)
+	fs.commitMu.Lock()
+	fs.mu.Lock()
+	bRb.swapDirtyUnderWbMu()
+	ready, _, err = bRb.prepareTxLocked(nil)
+	if err != nil || !ready {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("rollback setup prepare failed: ready=%v err=%v", ready, err)
+	}
+	perr := bRb.tx.commitPhase2PersistToDisk(bRb.plan, true)
+	if perr == nil {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatal("expected injected pre_sb_sync error")
+	}
+	_ = bRb.handlePersistErrorLocked(perr)
+	fs.mu.Unlock()
+	fs.commitMu.Unlock()
+	if bRb.state != commitBatchRolledBack || bRb.files != nil {
+		t.Fatalf("expected RolledBack state with cleared b.files, got state=%v files=%v", bRb.state, bRb.files)
+	}
+	if fs.CurrentDirtyBytes() == 0 {
+		t.Fatal("expected rolled-back dirty bytes merged back into dirtyFiles")
+	}
+
+	// 5. Ambiguous superblock publish failure -> commitBatchBroken (latches forced read-only).
+	fs2, cdev2 := makeCrashSimTestFS(t, 96*1024*1024, opts)
+	if err := fs2.WriteFile("/ambig.bin", bytes.Repeat([]byte{0x44}, 64*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cdev2.SetFailWriteRange(SuperblockOffset1, SuperblockOffset1+SuperblockSize)
+	bBrk := newCommitBatch(fs2, TriggerExplicitFlush, true, true)
+	fs2.commitMu.Lock()
+	bBrk.swapDirtyUnderWbMu()
+	fs2.mu.Lock()
+	ready, _, err = bBrk.prepareTxLocked(nil)
+	if err != nil || !ready {
+		fs2.mu.Unlock()
+		fs2.commitMu.Unlock()
+		t.Fatalf("broken setup prepare failed: ready=%v err=%v", ready, err)
+	}
+	bBrk.publishProvisionalLocked()
+	fs2.mu.Unlock()
+	perr = bBrk.tx.commitPhase2PersistToDisk(bBrk.plan, true)
+	if perr == nil {
+		fs2.commitMu.Unlock()
+		t.Fatal("expected injected SB mirror 1 write error")
+	}
+	fs2.mu.Lock()
+	_ = bBrk.handlePersistErrorLocked(perr)
+	fs2.mu.Unlock()
+	fs2.commitMu.Unlock()
+	if bBrk.state != commitBatchBroken || !fs2.ReadOnly() || bBrk.files != nil {
+		t.Fatalf("expected Broken state + forced read-only, got state=%v ro=%v", bBrk.state, fs2.ReadOnly())
+	}
+	// Once commitBroken latches readOnly=true on an originally-RW volume, FlushInternal MUST
+	// continue returning the error (never a false nil from an unlocked readOnly check).
+	if err := fs2.FlushInternal(TriggerExplicitFlush); err == nil {
+		t.Fatal("FlushInternal returned nil after commitBroken forced read-only!")
+	}
+}
+
+// TestSetTimesPreservedAcrossSwappedFlushingBatchAndSyncMode verifies that explicit SetTimes
+// updates are never clobbered by an older write batch already swapped into flushingFiles,
+// in both SyncMode and decoupled writeback commits.
+func TestSetTimesPreservedAcrossSwappedFlushingBatchAndSyncMode(t *testing.T) {
+	opts := ResolveFSOptions(ResolveOptionsInput{
+		PostSbSync:      PostSbSyncAlways,
+		DirtyMB:         1,
+		FlushIntervalMs: -1,
+	})
+	fs, _ := makeCrashSimTestFS(t, 64*1024*1024, opts)
+
+	fi, err := fs.CreateFileReturnInfo("/times.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage a write, swap it into flushingFiles (as Phase 1 of decoupled commit does outside fs.mu),
+	// then run SetTimes BEFORE Phase 2 acquires fs.mu.Lock() and commits the older batch!
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "times.bin", bytes.Repeat([]byte{0xAA}, 8192), 0); err != nil {
+		t.Fatal(err)
+	}
+	wantMTime := time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
+	wantCTime := time.Date(2025, 1, 2, 3, 4, 6, 0, time.UTC)
+
+	b := newCommitBatch(fs, TriggerThreshold, true, true)
+	fs.commitMu.Lock()
+	b.swapDirtyUnderWbMu()
+
+	// Concurrent SetTimes runs between Phase 1 swap and Phase 2 fs.mu.Lock().
+	if err := fs.SetTimes("/times.bin", wantMTime, wantMTime, wantCTime); err != nil {
+		fs.commitMu.Unlock()
+		t.Fatalf("SetTimes failed: %v", err)
+	}
+
+	// Complete Phase 2..4 of the older swapped batch.
+	fs.mu.Lock()
+	ready, _, err := b.prepareTxLocked(nil)
+	if err != nil || !ready {
+		fs.mu.Unlock()
+		fs.commitMu.Unlock()
+		t.Fatalf("prepareTxLocked failed: ready=%v err=%v", ready, err)
+	}
+	b.publishProvisionalLocked()
+	fs.mu.Unlock()
+	if err := b.tx.commitPhase2PersistToDisk(b.plan, true); err != nil {
+		fs.commitMu.Unlock()
+		t.Fatalf("commitPhase2PersistToDisk failed: %v", err)
+	}
+	fs.mu.Lock()
+	b.finalizeCommittedLocked()
+	fs.mu.Unlock()
+	fs.commitMu.Unlock()
+	b.completeAfterFinalize()
+
+	st, err := fs.Stat("/times.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.MTime.Unix() != wantMTime.Unix() || st.CTime.Unix() != wantCTime.Unix() {
+		t.Fatalf("explicit SetTimes clobbered by older swapped batch: got mtime=%d ctime=%d, want mtime=%d ctime=%d",
+			st.MTime.Unix(), st.CTime.Unix(), wantMTime.Unix(), wantCTime.Unix())
+	}
+
+	// Verify SyncMode keeps write + SetTimes strictly atomic with no clobbering.
+	if err := fs.SetSyncMode(true); err != nil {
+		t.Fatal(err)
+	}
+	wantMTime2 := time.Date(2026, 6, 7, 8, 9, 10, 0, time.UTC)
+	if _, _, err := fs.WriteAtByInoReturnInfo(fi.SubvolID, fi.Ino, "times.bin", bytes.Repeat([]byte{0xBB}, 4096), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.SetTimes("/times.bin", wantMTime2, wantMTime2, wantMTime2); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := fs.Stat("/times.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st2.MTime.Unix() != wantMTime2.Unix() {
+		t.Fatalf("SyncMode SetTimes mismatch: got mtime=%d want %d", st2.MTime.Unix(), wantMTime2.Unix())
+	}
+}
+
+
+
 

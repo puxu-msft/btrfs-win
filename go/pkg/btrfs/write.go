@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"runtime"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -319,7 +318,7 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 			continue
 		}
 		flags := df.baseInode.Flags
-		if (flags&(InodeNoDataCow|InodeNoDataSum)) == (InodeNoDataCow|InodeNoDataSum) || df.baseInode.IsDir() {
+		if (flags&(InodeNoDataCow|InodeNoDataSum)) == (InodeNoDataCow|InodeNoDataSum) || (df.baseInode.Mode&ModeTypeMask) == ModeDir {
 			continue
 		}
 		withCsum := (flags & InodeNoDataSum) == 0
@@ -386,331 +385,6 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 	return prep
 }
 
-// commitStagedAndDirtyUnderCommitMu executes the 4-phase lock-decoupled COW commit under commitMu:
-//   Phase 1 (OUTSIDE fs.mu): swap dirtyFiles -> flushingFiles & pre-compress/pre-csum in parallel.
-//   Phase 2 (SHORT fs.mu):   apply batch, converge B-trees, parallel-marshal nodes, publish provisional
-//                            roots + inFlightNodes, promote pinned extents, and release fs.mu.
-//   Phase 3 (OUTSIDE fs.mu): write coalesced data extents, tree blocks, mandatory pre-SB SyncAll,
-//                            SB mirrors, and optional post-SB SyncAll (when syncToDisk is true).
-//   Phase 4 (SHORT fs.mu):   warm nodeCache, clear inFlightNodes/flushingFiles, update pinned/discard state.
-func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger, syncToDisk bool) error {
-	if fs.hasStickyErr.Load() {
-		return fs.getStickyWriteError()
-	}
-
-	// Phase 1 (OUTSIDE fs.mu): swap dirtyFiles -> flushingFiles under short wbMu.
-	wbT0 := time.Now()
-	fs.wbMu.Lock()
-	if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
-		fs.metrics.WbLockWaitNs.Add(wait)
-	}
-	var batch map[inodeKey]*dirtyFile
-	var batchBytes int64
-	if len(fs.dirtyFiles) > 0 {
-		batch = fs.dirtyFiles
-		batchBytes = int64(fs.totalDirtyBytes)
-		fs.flushingFiles = batch
-		fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
-		fs.totalDirtyBytes = 0
-		fs.dirtyAtomic.Store(0)
-		fs.flushingAtomic.Store(batchBytes)
-	}
-	fs.wbMu.Unlock()
-
-	var prepBatch map[preparedSegKey]*preparedSegResult
-	if len(batch) > 0 {
-		prepBatch = fs.prepareDirtyBatchOutsideLock(batch)
-	}
-
-	// Phase 2 (SHORT fs.mu.Lock()): apply dirty batch, converge B-trees, marshal nodes, publish provisional state.
-	fs.mu.Lock()
-	if fs.commitBroken {
-		err := fs.commitBrokenErr
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return err
-	}
-	if err := fs.getStickyWriteError(); err != nil {
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return err
-	}
-	if fs.readOnly {
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return nil
-	}
-	if len(batch) == 0 && fs.activeTx == nil {
-		needSync := syncToDisk && fs.needsDiskSync.Load()
-		fs.mu.Unlock()
-		if needSync {
-			return fs.syncPendingSuperblockUnderCommitMu()
-		}
-		return nil
-	}
-
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		fs.recordStickyWriteError(err)
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return err
-	}
-
-	if len(batch) > 0 {
-		keys := make([]inodeKey, 0, len(batch))
-		for k := range batch {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].subvolID != keys[j].subvolID {
-				return keys[i].subvolID < keys[j].subvolID
-			}
-			return keys[i].ino < keys[j].ino
-		})
-		for _, k := range keys {
-			df := batch[k]
-			if err := fs.flushDirtyFileLockedWithPrep(t, k, df, prepBatch); err != nil {
-				fs.recordStickyWriteError(err)
-				fs.rollbackFailedCommitBatchLocked(batch)
-				fs.mu.Unlock()
-				return err
-			}
-		}
-	}
-
-	plan, err := t.commitPhase1PrepareInMemory()
-	if err != nil {
-		fs.recordStickyWriteError(err)
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return err
-	}
-	if plan == nil {
-		fs.activeTx = nil
-		fs.dirtyMetaOps = 0
-		fs.wbMu.Lock()
-		fs.flushingFiles = nil
-		fs.flushingAtomic.Store(0)
-		fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
-		fs.wbMu.Unlock()
-		needSync := syncToDisk && fs.needsDiskSync.Load()
-		fs.mu.Unlock()
-		releaseDirtyBatch(batch)
-		if needSync {
-			return fs.syncPendingSuperblockUnderCommitMu()
-		}
-		return nil
-	}
-
-	preState := fs.capturePreCommitStateLocked()
-	fs.inFlightNodes = t.dirtyNodes
-	fs.inFlightCommitActive.Store(true)
-	t.publishProvisionalStateLocked(plan)
-	t.alloc.promotePinnedToInFlight(t.gen)
-	fs.activeTx = nil
-	fs.dirtyMetaOps = 0
-	fs.mu.Unlock()
-
-	// Phase 3 (COMPLETELY OUTSIDE fs.mu): data writes, tree writes, pre-SB SyncAll, SB writes, optional post-SB SyncAll.
-	if err := t.commitPhase2PersistToDisk(plan, syncToDisk); err != nil {
-		fs.mu.Lock()
-		fs.inFlightCommitActive.Store(false)
-		if t.sbPublishAmbiguous || fs.activeTx != nil {
-			// Preserve fs.inFlightNodes so active/subsequent read-only readers never hit dangling tree pointers!
-			fs.latchCommitBrokenLocked(err)
-			outErr := fs.commitBrokenErr
-			fs.mu.Unlock()
-			return outErr
-		}
-		fs.restorePreCommitStateLocked(preState)
-		fs.inFlightNodes = nil
-		fs.recordStickyWriteError(err)
-		fs.rollbackFailedCommitBatchLocked(batch)
-		fs.mu.Unlock()
-		return err
-	}
-
-	// Phase 4 (MICROSECOND fs.mu.Lock()): warm nodeCache, clear inFlightNodes & flushingFiles, update pinned/discard state.
-	fs.mu.Lock()
-	t.commitPhase3FinalizeInMemory(plan, false, syncToDisk)
-	fs.inFlightNodes = nil
-	fs.inFlightCommitActive.Store(false)
-	fs.wbMu.Lock()
-	fs.flushingFiles = nil
-	fs.flushingAtomic.Store(0)
-	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
-	fs.wbMu.Unlock()
-	fs.mu.Unlock()
-
-	// Safe to return pooled dirtySeg buffers now: pendingDataIO was cleared in Phase 3 and
-	// flushingFiles is nil under wbMu, so zero readers or I/O paths can reference batch.
-	releaseDirtyBatch(batch)
-
-	fs.metrics.CommitsTotal.Add(1)
-	if len(batch) > 0 {
-		fs.metrics.BatchBytesTotal.Add(batchBytes)
-		fs.metrics.BatchFilesTotal.Add(int64(len(batch)))
-	}
-	if fs.opts.EventLog != nil {
-		st := t.lastCommitStats
-		fs.opts.EventLog.LogSlowCommitIfExceeded(
-			trigger,
-			batchBytes,
-			len(batch),
-			st.iterations,
-			float64(st.totalNs)/1e6,
-			float64(st.convergeNs)/1e6,
-			float64(st.treeWriteNs)/1e6,
-			float64(st.preSbSyncNs)/1e6,
-			float64(st.sbWriteNs)/1e6,
-			float64(st.postSbSyncNs)/1e6,
-			st.dirtyNodes,
-			st.delayedRefs,
-		)
-	}
-	return nil
-}
-
-// commitLocked flushes all buffered dirtyFiles into activeTx and commits one atomic COW transaction.
-// Caller must hold fs.mu.Lock() and MUST NOT hold fs.commitMu.
-func (fs *FS) commitLocked() error {
-	return fs.commitLockedWithTrigger(TriggerExplicitFlush)
-}
-
-// commitLockedWithTrigger enforces unified commit ownership via commitMu (strict commitMu -> fs.mu order)
-// so NO locked commit can ever overtake an older batch already swapped out by commitStagedAndDirtyUnderCommitMu.
-// Caller must hold fs.mu.Lock() and MUST NOT hold fs.commitMu.
-func (fs *FS) commitLockedWithTrigger(trigger WritebackTrigger) error {
-	fs.mu.Unlock()
-	fs.commitMu.Lock()
-	fs.mu.Lock()
-	err := fs.commitUnderCommitAndMuLocked(trigger)
-	fs.commitMu.Unlock()
-	return err
-}
-
-// commitUnderCommitAndMuLocked executes a synchronous commit while the caller ALREADY holds BOTH
-// fs.commitMu and fs.mu.Lock() (in strict commitMu -> fs.mu order).
-func (fs *FS) commitUnderCommitAndMuLocked(trigger WritebackTrigger) error {
-	if fs.commitBroken {
-		return fs.commitBrokenErr
-	}
-	if err := fs.getStickyWriteError(); err != nil {
-		return err
-	}
-	if fs.readOnly {
-		return nil
-	}
-
-	// Atomically swap dirtyFiles -> flushingFiles under short wbMu so concurrent writers can continue
-	// buffering new writes (even to the exact same inode!) while this batch commits to disk.
-	wbT0 := time.Now()
-	fs.wbMu.Lock()
-	if wait := time.Since(wbT0).Nanoseconds(); wait > 0 {
-		fs.metrics.WbLockWaitNs.Add(wait)
-	}
-	var batch map[inodeKey]*dirtyFile
-	var batchBytes int64
-	if len(fs.dirtyFiles) > 0 {
-		batch = fs.dirtyFiles
-		batchBytes = int64(fs.totalDirtyBytes)
-		fs.flushingFiles = batch
-		fs.dirtyFiles = make(map[inodeKey]*dirtyFile)
-		fs.totalDirtyBytes = 0
-		fs.dirtyAtomic.Store(0)
-		fs.flushingAtomic.Store(batchBytes)
-	}
-	fs.wbMu.Unlock()
-
-	syncToDisk := fs.shouldSyncPostSb(trigger)
-	if len(batch) == 0 && fs.activeTx == nil {
-		if syncToDisk && fs.needsDiskSync.Load() {
-			postT0 := time.Now()
-			if err := fs.devices.SyncAll(); err != nil {
-				fs.recordStickyWriteError(err)
-				return fmt.Errorf("btrfs: sync pending superblock: %w", err)
-			}
-			if fs.metrics != nil {
-				fs.metrics.PostSbSyncNs.Add(time.Since(postT0).Nanoseconds())
-			}
-			fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
-		}
-		return nil
-	}
-
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		fs.recordStickyWriteError(err)
-		fs.rollbackFailedCommitBatchLocked(batch)
-		return err
-	}
-
-	if len(batch) > 0 {
-		keys := make([]inodeKey, 0, len(batch))
-		for k := range batch {
-			keys = append(keys, k)
-		}
-		sort.Slice(keys, func(i, j int) bool {
-			if keys[i].subvolID != keys[j].subvolID {
-				return keys[i].subvolID < keys[j].subvolID
-			}
-			return keys[i].ino < keys[j].ino
-		})
-		for _, k := range keys {
-			df := batch[k]
-			if err := fs.flushDirtyFileLocked(t, k, df); err != nil {
-				fs.recordStickyWriteError(err)
-				fs.rollbackFailedCommitBatchLocked(batch)
-				return err
-			}
-		}
-	}
-
-	fs.dirtyMetaOps = 0
-	if err := t.commitWithSync(syncToDisk); err != nil {
-		if t.sbPublishAmbiguous {
-			fs.latchCommitBrokenLocked(err)
-			return fs.commitBrokenErr
-		}
-		fs.recordStickyWriteError(err)
-		fs.rollbackFailedCommitBatchLocked(batch)
-		return err
-	}
-
-	fs.activeTx = nil
-	fs.wbMu.Lock()
-	fs.flushingFiles = nil
-	fs.flushingAtomic.Store(0)
-	fs.hasDirtyAtomic.Store(len(fs.dirtyFiles) > 0)
-	fs.wbMu.Unlock()
-	releaseDirtyBatch(batch)
-
-	fs.metrics.CommitsTotal.Add(1)
-	if len(batch) > 0 {
-		fs.metrics.BatchBytesTotal.Add(batchBytes)
-		fs.metrics.BatchFilesTotal.Add(int64(len(batch)))
-	}
-	if fs.opts.EventLog != nil {
-		st := t.lastCommitStats
-		fs.opts.EventLog.LogSlowCommitIfExceeded(
-			trigger,
-			batchBytes,
-			len(batch),
-			st.iterations,
-			float64(st.totalNs)/1e6,
-			float64(st.convergeNs)/1e6,
-			float64(st.treeWriteNs)/1e6,
-			float64(st.preSbSyncNs)/1e6,
-			float64(st.sbWriteNs)/1e6,
-			float64(st.postSbSyncNs)/1e6,
-			st.dirtyNodes,
-			st.delayedRefs,
-		)
-	}
-	return nil
-}
-
 func (fs *FS) flushDirtyFileLocked(t *tx, k inodeKey, df *dirtyFile) error {
 	return fs.flushDirtyFileLockedWithPrep(t, k, df, nil)
 }
@@ -766,42 +440,25 @@ func (fs *FS) flushDirtyFileLockedWithPrep(t *tx, k inodeKey, df *dirtyFile, pre
 			return err
 		}
 	}
-	if df.hasTimes && (inode.MTime != df.mtime || inode.CTime != df.ctime) {
-		inode.MTime = df.mtime
-		inode.CTime = df.ctime
-		inode.TransID = t.gen
-		inode.Sequence++
-		if err := fsTree.Put(DiskKey{ObjectID: k.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
-			return err
+	if df.hasTimes {
+		targetMTime := df.mtime
+		targetCTime := df.ctime
+		if ov, ok := fs.flushingTimeOverrides[k]; ok {
+			if ov.hasMTime {
+				targetMTime = ov.mtime
+			}
+			targetCTime = ov.ctime
+			delete(fs.flushingTimeOverrides, k)
 		}
-	}
-	return nil
-}
-
-func (fs *FS) maybeAutoCommitLocked() error {
-	fs.lastDirtyTime = time.Now()
-	if fs.syncMode.Load() {
-		return fs.commitLockedWithTrigger(TriggerExplicitFlush)
-	}
-	if fs.dirtyMetaOps >= fs.opts.StagedMetaMaxOps ||
-		(fs.activeTx != nil && (len(fs.activeTx.dirtyNodes) >= fs.opts.StagedMetaMaxDirtyNodes || len(fs.activeTx.delayedRefs) >= fs.opts.StagedMetaMaxDelayedRefs)) {
-		if fs.effectiveAsyncWriteback() &&
-			fs.dirtyMetaOps < fs.opts.StagedMetaMaxOps*2 &&
-			(fs.activeTx == nil || (len(fs.activeTx.dirtyNodes) < fs.opts.StagedMetaMaxDirtyNodes*2 && len(fs.activeTx.delayedRefs) < fs.opts.StagedMetaMaxDelayedRefs*2)) {
-			fs.triggerBackgroundFlush(TriggerStagedMeta)
-			return nil
+		if inode.MTime != targetMTime || inode.CTime != targetCTime {
+			inode.MTime = targetMTime
+			inode.CTime = targetCTime
+			inode.TransID = t.gen
+			inode.Sequence++
+			if err := fsTree.Put(DiskKey{ObjectID: k.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode)); err != nil {
+				return err
+			}
 		}
-		fs.metrics.RecordTrigger(TriggerStagedMeta)
-		return fs.commitLockedWithTrigger(TriggerStagedMeta)
-	}
-	dirtyBytes := uint64(fs.dirtyAtomic.Load())
-	if dirtyBytes >= fs.dirtyByteLimit {
-		if fs.effectiveAsyncWriteback() {
-			fs.triggerBackgroundFlush(TriggerThreshold)
-			return nil
-		}
-		fs.metrics.RecordTrigger(TriggerThreshold)
-		return fs.commitLockedWithTrigger(TriggerThreshold)
 	}
 	return nil
 }
@@ -890,41 +547,43 @@ func (fs *FS) CreateFileInSubvolReturnInfo(subvolID uint64, p string, mode uint3
 	} else {
 		mode = ModeReg | (mode & 0o7777)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return FileInfo{}, ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
+	var out FileInfo
+	if err := fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+			return autoCommitDecision{}, err
+		} else if found {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrExist, p)
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
+		if err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		out = fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in})
+		return fs.checkAutoCommitLocked(), nil
+	}); err != nil {
 		return FileInfo{}, err
 	}
-	parent, name, err := t.resolveParent(subvolID, p)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-		return FileInfo{}, err
-	} else if found {
-		return FileInfo{}, fmt.Errorf("%w: %s", ErrExist, p)
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
-	if err != nil {
-		t.rollbackOp()
-		return FileInfo{}, err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	if err := fs.maybeAutoCommitLocked(); err != nil {
-		return FileInfo{}, err
-	}
-	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
+	return out, nil
 }
 
 // CreateSpecialInSubvol creates a special inode (FIFO, socket, char device, block device) with exact
@@ -945,48 +604,50 @@ func (fs *FS) CreateSpecialInSubvol(subvolID uint64, p string, mode uint32, rdev
 	default:
 		return FileInfo{}, fmt.Errorf("%w: unsupported special inode mode 0%o", ErrUnsupported, mode)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return FileInfo{}, ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return FileInfo{}, err
-	}
-	parent, name, err := t.resolveParent(subvolID, p)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-		return FileInfo{}, err
-	} else if found {
-		return FileInfo{}, fmt.Errorf("%w: %s", ErrExist, p)
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, ftype, now)
-	if err != nil {
-		t.rollbackOp()
-		return FileInfo{}, err
-	}
-	if rdev != 0 {
-		in.RDev = rdev
-		if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-			t.rollbackOp()
-			return FileInfo{}, err
+	var out FileInfo
+	if err := fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
 		}
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	if err := fs.maybeAutoCommitLocked(); err != nil {
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+			return autoCommitDecision{}, err
+		} else if found {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrExist, p)
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, ftype, now)
+		if err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		if rdev != 0 {
+			in.RDev = rdev
+			if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+				t.rollbackOp()
+				return autoCommitDecision{}, err
+			}
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		out = fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in})
+		return fs.checkAutoCommitLocked(), nil
+	}); err != nil {
 		return FileInfo{}, err
 	}
-	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
+	return out, nil
 }
 
 // WriteOptions controls per-file compression and NOCOW attributes on WriteFileWithOptions.
@@ -1016,119 +677,119 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 	} else {
 		mode = ModeReg | (mode & 0o7777)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.closedAtomic.Load() {
-		return ErrClosed
-	}
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	parent, name, err := t.resolveParent(subvolID, p)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return err
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	var ino uint64
-	var baseInode InodeItem
-	di, found, err := t.lookupInDirTx(fsTree, parent.ino, name)
-	if err != nil {
-		return err
-	}
-	// Pre-validate quota BEFORE mutating activeTx so a quota rejection never discards prior dirty work!
-	if len(data) > 0 && fs.simpleQuotaEnabled {
-		if err := fs.checkQuotaLimitLocked(parent.subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
-			if len(t.dirtyNodes) == 0 && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 && fs.activeTx == t {
-				fs.activeTx = nil
-			}
-			return err
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.closedAtomic.Load() {
+			return autoCommitDecision{}, ErrClosed
 		}
-	}
-	if found {
-		if di.Location.Type == RootItemKey || di.Type == FTDir {
-			return fmt.Errorf("%w: %s", ErrIsDir, p)
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
 		}
-		ino = di.Location.ObjectID
-		baseInode, err = t.getInodeTx(fsTree, ino)
+		t, err := fs.ensureActiveTxLocked()
 		if err != nil {
-			return err
+			return autoCommitDecision{}, err
 		}
-		if baseInode.Flags&InodeROVerity != 0 {
-			if len(t.dirtyNodes) == 0 && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 {
-				fs.activeTx = nil
+		parent, name, err := t.resolveParent(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		var ino uint64
+		var baseInode InodeItem
+		di, found, err := t.lookupInDirTx(fsTree, parent.ino, name)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		// Pre-validate quota BEFORE mutating activeTx so a quota rejection never discards prior dirty work!
+		if len(data) > 0 && fs.simpleQuotaEnabled {
+			if err := fs.checkQuotaLimitLocked(parent.subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
+				if len(t.dirtyNodes) == 0 && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 && fs.activeTx == t {
+					fs.activeTx = nil
+				}
+				return autoCommitDecision{}, err
 			}
-			return fmt.Errorf("%w: file %s is protected by fs-verity", ErrReadOnlyFS, p)
 		}
-		if opts.NoCOW {
+		if found {
+			if di.Location.Type == RootItemKey || di.Type == FTDir {
+				return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrIsDir, p)
+			}
+			ino = di.Location.ObjectID
+			baseInode, err = t.getInodeTx(fsTree, ino)
+			if err != nil {
+				return autoCommitDecision{}, err
+			}
+			if baseInode.Flags&InodeROVerity != 0 {
+				if len(t.dirtyNodes) == 0 && len(t.pendingDataIO) == 0 && len(t.delayedRefs) == 0 {
+					fs.activeTx = nil
+				}
+				return autoCommitDecision{}, fmt.Errorf("%w: file %s is protected by fs-verity", ErrReadOnlyFS, p)
+			}
+			if opts.NoCOW {
+				t.beginOp()
+				baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
+				baseInode.TransID = t.gen
+				baseInode.Sequence++
+				if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
+					t.rollbackOp()
+					return autoCommitDecision{}, err
+				}
+				t.commitOp()
+			}
+			fs.wbMu.Lock()
+			if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+				fs.wbMu.Unlock()
+				return autoCommitDecision{}, ErrClosed
+			}
+			df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
+			if !ok {
+				df = newDirtyFile(baseInode)
+				fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
+			}
+			if opts.NoCOW {
+				df.baseInode.Flags = baseInode.Flags
+			}
+			fs.addDirtyBytesUnderWbLocked(df.truncate(0, now))
+			fs.wbMu.Unlock()
+		} else {
 			t.beginOp()
-			baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
-			baseInode.TransID = t.gen
-			baseInode.Sequence++
-			if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
+			ino, baseInode, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
+			if err != nil {
 				t.rollbackOp()
-				return err
+				return autoCommitDecision{}, err
+			}
+			if opts.NoCOW {
+				baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
+				if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
+					t.rollbackOp()
+					return autoCommitDecision{}, err
+				}
 			}
 			t.commitOp()
+			fs.dirtyMetaOps++
 		}
-		fs.wbMu.Lock()
-		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
-			fs.wbMu.Unlock()
-			return ErrClosed
-		}
-		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
-		if !ok {
-			df = newDirtyFile(baseInode)
-			fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
-		}
-		if opts.NoCOW {
-			df.baseInode.Flags = baseInode.Flags
-		}
-		fs.addDirtyBytesUnderWbLocked(df.truncate(0, now))
-		fs.wbMu.Unlock()
-	} else {
-		t.beginOp()
-		ino, baseInode, err = t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
-		if err != nil {
-			t.rollbackOp()
-			return err
-		}
-		if opts.NoCOW {
-			baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
-			if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
-				t.rollbackOp()
-				return err
+		if len(data) > 0 {
+			fs.wbMu.Lock()
+			if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+				fs.wbMu.Unlock()
+				return autoCommitDecision{}, ErrClosed
 			}
-		}
-		t.commitOp()
-		fs.dirtyMetaOps++
-	}
-	if len(data) > 0 {
-		fs.wbMu.Lock()
-		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
+			if !ok {
+				df = newDirtyFile(baseInode)
+				fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
+			}
+			if opts.HasCompress {
+				df.hasCompressOverride = true
+				df.compressOverride = opts.Compress
+			}
+			fs.addDirtyBytesUnderWbLocked(df.write(0, data, now))
 			fs.wbMu.Unlock()
-			return ErrClosed
 		}
-		df, ok := fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}]
-		if !ok {
-			df = newDirtyFile(baseInode)
-			fs.dirtyFiles[inodeKey{subvolID: parent.subvolID, ino: ino}] = df
-		}
-		if opts.HasCompress {
-			df.hasCompressOverride = true
-			df.compressOverride = opts.Compress
-		}
-		fs.addDirtyBytesUnderWbLocked(df.write(0, data, now))
-		fs.wbMu.Unlock()
-	}
-	return fs.maybeAutoCommitLocked()
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // WriteAt writes data to existing file p at byte offset off (extending the file if needed).
@@ -1143,19 +804,20 @@ func (fs *FS) WriteAtInSubvol(subvolID uint64, p string, data []byte, off int64)
 	if len(data) == 0 {
 		return 0, nil
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return 0, ErrReadOnlyFS
-	}
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return 0, err
-	}
-	if r.item.IsDir() {
-		return 0, fmt.Errorf("%w: %s", ErrIsDir, p)
-	}
-	if _, err := fs.writeInodeBufferedLocked(r.subvolID, r.ino, r.item, data, uint64(off)); err != nil {
+	if err := fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.item.IsDir() {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrIsDir, p)
+		}
+		_, dec, err := fs.writeInodeBufferedLocked(r.subvolID, r.ino, r.item, data, uint64(off))
+		return dec, err
+	}); err != nil {
 		return 0, err
 	}
 	return len(data), nil
@@ -1329,54 +991,62 @@ func (fs *FS) WriteAtByInoReturnInfo(subvolID, ino uint64, name string, data []b
 	}
 
 	// SyncMode or SimpleQuota path: full serialization under fs.mu.Lock().
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.closedAtomic.Load() {
-		return 0, FileInfo{}, ErrClosed
-	}
-	if fs.commitBroken {
-		return 0, FileInfo{}, fs.commitBrokenErr
-	}
-	if err := fs.getStickyWriteError(); err != nil {
+	var outInfo FileInfo
+	var wrote int
+	if err := fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.closedAtomic.Load() {
+			return autoCommitDecision{}, ErrClosed
+		}
+		if fs.commitBroken {
+			return autoCommitDecision{}, fs.commitBrokenErr
+		}
+		if err := fs.getStickyWriteError(); err != nil {
+			return autoCommitDecision{}, err
+		}
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		if ri, ok := fs.subvols[subvolID]; !ok {
+			return autoCommitDecision{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		} else if ri.Flags&RootSubvolReadOnly != 0 {
+			return autoCommitDecision{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+		}
+		in, err := fs.getInode(subvolID, ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if in.IsDir() {
+			return autoCommitDecision{}, ErrIsDir
+		}
+		if len(data) == 0 {
+			outInfo = fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in})
+			return autoCommitDecision{}, nil
+		}
+		live, dec, err := fs.writeInodeBufferedLocked(subvolID, ino, in, data, uint64(off))
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		wrote = len(data)
+		outInfo = fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live})
+		return dec, nil
+	}); err != nil {
 		return 0, FileInfo{}, err
 	}
-	if fs.readOnly {
-		return 0, FileInfo{}, ErrReadOnlyFS
-	}
-	if ri, ok := fs.subvols[subvolID]; !ok {
-		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
-	} else if ri.Flags&RootSubvolReadOnly != 0 {
-		return 0, FileInfo{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
-	}
-	in, err := fs.getInode(subvolID, ino)
-	if err != nil {
-		return 0, FileInfo{}, err
-	}
-	if in.IsDir() {
-		return 0, FileInfo{}, ErrIsDir
-	}
-	if len(data) == 0 {
-		return 0, fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: in}), nil
-	}
-	live, err := fs.writeInodeBufferedLocked(subvolID, ino, in, data, uint64(off))
-	if err != nil {
-		return 0, FileInfo{}, err
-	}
-	return len(data), fileInfoFromResolved(resolvedInode{subvolID: subvolID, ino: ino, name: name, item: live}), nil
+	return wrote, outInfo, nil
 }
 
-func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, data []byte, off uint64) (InodeItem, error) {
+func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, data []byte, off uint64) (InodeItem, autoCommitDecision, error) {
 	if curInode.Flags&InodeROVerity != 0 {
-		return InodeItem{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+		return InodeItem{}, autoCommitDecision{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
 	}
 	if ri, ok := fs.subvols[subvolID]; !ok {
-		return InodeItem{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		return InodeItem{}, autoCommitDecision{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	} else if ri.Flags&RootSubvolReadOnly != 0 {
-		return InodeItem{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+		return InodeItem{}, autoCommitDecision{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
 	}
 	if fs.simpleQuotaEnabled && len(data) > 0 {
 		if err := fs.checkQuotaLimitLocked(subvolID, alignUp(uint64(len(data)), uint64(fs.sb.SectorSize))); err != nil {
-			return InodeItem{}, err
+			return InodeItem{}, autoCommitDecision{}, err
 		}
 	}
 	now := TimespecFromTime(time.Now().UTC())
@@ -1384,7 +1054,7 @@ func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem,
 	fs.wbMu.Lock()
 	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
 		fs.wbMu.Unlock()
-		return InodeItem{}, ErrClosed
+		return InodeItem{}, autoCommitDecision{}, ErrClosed
 	}
 	df, ok := fs.dirtyFiles[k]
 	if !ok {
@@ -1395,10 +1065,7 @@ func (fs *FS) writeInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem,
 	fs.addDirtyBytesUnderWbLocked(delta)
 	live := df.liveInode()
 	fs.wbMu.Unlock()
-	if err := fs.maybeAutoCommitLocked(); err != nil {
-		return InodeItem{}, err
-	}
-	return live, nil
+	return live, fs.checkAutoCommitLocked(), nil
 }
 
 // Truncate resizes regular file p to size bytes (shrinking frees tail extents; growing zero-extends).
@@ -1407,19 +1074,19 @@ func (fs *FS) Truncate(p string, size uint64) error {
 }
 
 func (fs *FS) TruncateInSubvol(subvolID uint64, p string, size uint64) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return err
-	}
-	if r.item.IsDir() {
-		return fmt.Errorf("%w: %s", ErrIsDir, p)
-	}
-	return fs.truncateInodeBufferedLocked(r.subvolID, r.ino, r.item, size)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.item.IsDir() {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrIsDir, p)
+		}
+		return fs.truncateInodeBufferedLocked(r.subvolID, r.ino, r.item, size)
+	})
 }
 
 // TruncateByIno resizes regular file (subvolID, ino) directly without path resolution.
@@ -1524,42 +1191,42 @@ func (fs *FS) TruncateByIno(subvolID, ino, size uint64) error {
 		return nil
 	}
 
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.closedAtomic.Load() {
-		return ErrClosed
-	}
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	in, err := fs.getInode(subvolID, ino)
-	if err != nil {
-		return err
-	}
-	if in.IsDir() {
-		return ErrIsDir
-	}
-	return fs.truncateInodeBufferedLocked(subvolID, ino, in, size)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.closedAtomic.Load() {
+			return autoCommitDecision{}, ErrClosed
+		}
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		in, err := fs.getInode(subvolID, ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if in.IsDir() {
+			return autoCommitDecision{}, ErrIsDir
+		}
+		return fs.truncateInodeBufferedLocked(subvolID, ino, in, size)
+	})
 }
 
-func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, newSize uint64) error {
+func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeItem, newSize uint64) (autoCommitDecision, error) {
 	if curInode.Flags&InodeROVerity != 0 {
-		return fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
+		return autoCommitDecision{}, fmt.Errorf("%w: inode %d is protected by fs-verity", ErrReadOnlyFS, ino)
 	}
 	if ri, ok := fs.subvols[subvolID]; !ok {
-		return fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
+		return autoCommitDecision{}, fmt.Errorf("%w: subvolume %d", ErrNotFound, subvolID)
 	} else if ri.Flags&RootSubvolReadOnly != 0 {
-		return fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
+		return autoCommitDecision{}, fmt.Errorf("%w: subvolume %d is read-only", ErrReadOnlyFS, subvolID)
 	}
 	if newSize == curInode.Size {
-		return nil
+		return autoCommitDecision{}, nil
 	}
 	now := TimespecFromTime(time.Now().UTC())
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
 	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
 		fs.wbMu.Unlock()
-		return ErrClosed
+		return autoCommitDecision{}, ErrClosed
 	}
 	df, ok := fs.dirtyFiles[k]
 	if !ok {
@@ -1569,7 +1236,7 @@ func (fs *FS) truncateInodeBufferedLocked(subvolID, ino uint64, curInode InodeIt
 	delta := df.truncate(newSize, now)
 	fs.addDirtyBytesUnderWbLocked(delta)
 	fs.wbMu.Unlock()
-	return fs.maybeAutoCommitLocked()
+	return fs.checkAutoCommitLocked(), nil
 }
 
 // Mkdir creates a new directory at p.
@@ -1594,41 +1261,43 @@ func (fs *FS) MkdirInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (F
 	} else {
 		mode = ModeDir | (mode & 0o7777)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return FileInfo{}, ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
+	var out FileInfo
+	if err := fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+			return autoCommitDecision{}, err
+		} else if found {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrExist, p)
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTDir, now)
+		if err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		out = fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in})
+		return fs.checkAutoCommitLocked(), nil
+	}); err != nil {
 		return FileInfo{}, err
 	}
-	parent, name, err := t.resolveParent(subvolID, p)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return FileInfo{}, err
-	}
-	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-		return FileInfo{}, err
-	} else if found {
-		return FileInfo{}, fmt.Errorf("%w: %s", ErrExist, p)
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTDir, now)
-	if err != nil {
-		t.rollbackOp()
-		return FileInfo{}, err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	if err := fs.maybeAutoCommitLocked(); err != nil {
-		return FileInfo{}, err
-	}
-	return fileInfoFromResolved(resolvedInode{subvolID: parent.subvolID, ino: ino, name: name, item: in}), nil
+	return out, nil
 }
 
 // Symlink creates a symbolic link at linkPath pointing to target.
@@ -1640,57 +1309,57 @@ func (fs *FS) SymlinkInSubvol(subvolID uint64, target, linkPath string) error {
 	if uint64(len(target)) >= uint64(fs.sb.SectorSize) {
 		return fmt.Errorf("btrfs: symlink target too long (%d bytes)", len(target))
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	parent, name, err := t.resolveParent(subvolID, linkPath)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return err
-	}
-	if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
-		return err
-	} else if found {
-		return fmt.Errorf("%w: %s", ErrExist, linkPath)
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now)
-	if err != nil {
-		t.rollbackOp()
-		return err
-	}
-	targetBytes := []byte(target)
-	fe := FileExtent{
-		FileOffset:  0,
-		Generation:  t.gen,
-		RamBytes:    uint64(len(targetBytes)),
-		Compression: CompressNone,
-		Type:        FileExtentInline,
-		InlineData:  targetBytes,
-	}
-	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
-		t.rollbackOp()
-		return err
-	}
-	in.Size = uint64(len(targetBytes))
-	in.NBytes = uint64(len(targetBytes))
-	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		t.rollbackOp()
-		return err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(subvolID, linkPath)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if _, found, err := t.lookupInDirTx(fsTree, parent.ino, name); err != nil {
+			return autoCommitDecision{}, err
+		} else if found {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrExist, linkPath)
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now)
+		if err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		targetBytes := []byte(target)
+		fe := FileExtent{
+			FileOffset:  0,
+			Generation:  t.gen,
+			RamBytes:    uint64(len(targetBytes)),
+			Compression: CompressNone,
+			Type:        FileExtentInline,
+			InlineData:  targetBytes,
+		}
+		if err := fsTree.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		in.Size = uint64(len(targetBytes))
+		in.NBytes = uint64(len(targetBytes))
+		if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // Remove deletes a file, symlink, or empty directory at p.
@@ -1699,32 +1368,32 @@ func (fs *FS) Remove(p string) error {
 }
 
 func (fs *FS) RemoveInSubvol(subvolID uint64, p string) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	parent, name, err := t.resolveParent(subvolID, p)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return err
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	if err := t.unlinkInDirTx(parent.subvolID, fsTree, parent.ino, name, now); err != nil {
-		t.rollbackOp()
-		return err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		if err := t.unlinkInDirTx(parent.subvolID, fsTree, parent.ino, name, now); err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // RemoveKeepOrphan detaches the directory entry at p. If the inode's NLink drops to 0 AND
@@ -1732,80 +1401,90 @@ func (fs *FS) RemoveInSubvol(subvolID uint64, p string) error {
 // semantics), the inode's INODE_ITEM, extents, xattrs, and dirtyFile remain alive with NLink=0
 // (preventing inode number reuse) until the caller invokes ReleaseOrphanInode on final Close.
 func (fs *FS) RemoveKeepOrphan(p string, keepOrphan bool) (subvolID, ino uint64, keptOrphan bool, err error) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return 0, 0, false, ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
+	if err = fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		parent, name, err := t.resolveParent(fs.defaultSubvol, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(parent.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		t.beginOp()
+		childIno, orphan, err := t.unlinkInDirMaybeOrphanTx(parent.subvolID, fsTree, parent.ino, name, now, keepOrphan)
+		if err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		subvolID, ino, keptOrphan = parent.subvolID, childIno, orphan
+		return fs.checkAutoCommitLocked(), nil
+	}); err != nil {
 		return 0, 0, false, err
 	}
-	parent, name, err := t.resolveParent(fs.defaultSubvol, p)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	fsTree, err := t.tree(parent.subvolID)
-	if err != nil {
-		return 0, 0, false, err
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	t.beginOp()
-	childIno, orphan, err := t.unlinkInDirMaybeOrphanTx(parent.subvolID, fsTree, parent.ino, name, now, keepOrphan)
-	if err != nil {
-		t.rollbackOp()
-		return 0, 0, false, err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	if err := fs.maybeAutoCommitLocked(); err != nil {
-		return 0, 0, false, err
-	}
-	return parent.subvolID, childIno, orphan, nil
+	return subvolID, ino, keptOrphan, nil
 }
 
 // ReleaseOrphanInode permanently deletes a previously unlinked NLink==0 orphan inode,
 // reclaiming its extents, xattrs, and INODE_ITEM cleanly (called on last Close / unmount).
 func (fs *FS) ReleaseOrphanInode(subvolID, ino uint64) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return nil
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(subvolID)
-	if err != nil {
-		return err
-	}
-	in, err := t.getInodeTx(fsTree, ino)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return nil
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, nil
 		}
-		return err
-	}
-	if in.NLink > 0 {
-		return nil
-	}
-	t.beginOp()
-	if err := t.destroyInodeItemsTx(subvolID, fsTree, ino); err != nil {
-		t.rollbackOp()
-		return err
-	}
-	t.commitOp()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in, err := t.getInodeTx(fsTree, ino)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return autoCommitDecision{}, nil
+			}
+			return autoCommitDecision{}, err
+		}
+		if in.NLink > 0 {
+			return autoCommitDecision{}, nil
+		}
+		t.beginOp()
+		if err := t.destroyInodeItemsTx(subvolID, fsTree, ino); err != nil {
+			t.rollbackOp()
+			return autoCommitDecision{}, err
+		}
+		t.commitOp()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // RenameKeepOrphan moves oldPath to newPath; if newPath exists and keepReplacedOrphan is true
 // (an open handle references the target), the replaced target inode is detached as an NLink=0
 // orphan until ReleaseOrphanInode is called on its final Close.
 func (fs *FS) RenameKeepOrphan(oldPath, newPath string, keepReplacedOrphan bool) (replacedSubvol, replacedIno uint64, keptOrphan bool, err error) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	if err = fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		var dec autoCommitDecision
+		replacedSubvol, replacedIno, keptOrphan, err = fs.renameKeepOrphanLocked(oldPath, newPath, keepReplacedOrphan, &dec)
+		return dec, err
+	}); err != nil {
+		return 0, 0, false, err
+	}
+	return replacedSubvol, replacedIno, keptOrphan, nil
+}
+
+func (fs *FS) renameKeepOrphanLocked(oldPath, newPath string, keepReplacedOrphan bool, dec *autoCommitDecision) (replacedSubvol, replacedIno uint64, keptOrphan bool, err error) {
 	if fs.readOnly {
 		return 0, 0, false, ErrReadOnlyFS
 	}
@@ -1941,9 +1620,7 @@ func (fs *FS) RenameKeepOrphan(oldPath, newPath string, keepReplacedOrphan bool)
 	}
 	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
-	if err := fs.maybeAutoCommitLocked(); err != nil {
-		return 0, 0, false, err
-	}
+	*dec = fs.checkAutoCommitLocked()
 	return replacedSubvol, replacedIno, keptOrphan, nil
 }
 
@@ -1954,8 +1631,14 @@ func (fs *FS) Rename(oldPath, newPath string) error {
 }
 
 func (fs *FS) RenameInSubvol(subvolID uint64, oldPath, newPath string) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		var dec autoCommitDecision
+		err := fs.renameInSubvolLocked(subvolID, oldPath, newPath, &dec)
+		return dec, err
+	})
+}
+
+func (fs *FS) renameInSubvolLocked(subvolID uint64, oldPath, newPath string, dec *autoCommitDecision) error {
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
@@ -2089,7 +1772,8 @@ func (fs *FS) RenameInSubvol(subvolID uint64, oldPath, newPath string) error {
 	}
 	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	*dec = fs.checkAutoCommitLocked()
+	return nil
 }
 
 // SetTimes updates atime, mtime, and ctime on path p (zero time.Time leaves that timestamp unchanged).
@@ -2098,46 +1782,46 @@ func (fs *FS) SetTimes(p string, atime, mtime, ctime time.Time) error {
 }
 
 func (fs *FS) SetTimesInSubvol(subvolID uint64, p string, atime, mtime, ctime time.Time) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return err
-	}
-	if r.isEmptySubvolStub {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.setTimesByInoLocked(r.subvolID, r.ino, atime, mtime, ctime)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.setTimesByInoLocked(r.subvolID, r.ino, atime, mtime, ctime)
+	})
 }
 
 // SetTimesByIno updates timestamps directly by (subvolID, ino).
 func (fs *FS) SetTimesByIno(subvolID, ino uint64, atime, mtime, ctime time.Time) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	if ino == emptySubvolDirObjectID {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.setTimesByInoLocked(subvolID, ino, atime, mtime, ctime)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		if ino == emptySubvolDirObjectID {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.setTimesByInoLocked(subvolID, ino, atime, mtime, ctime)
+	})
 }
 
-func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time.Time) error {
+func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time.Time) (autoCommitDecision, error) {
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	fsTree, err := t.tree(subvolID)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	in, err := t.getInodeTx(fsTree, ino)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	if !atime.IsZero() {
 		in.ATime = TimespecFromTime(atime.UTC())
@@ -2153,10 +1837,11 @@ func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time
 	in.TransID = t.gen
 	in.Sequence++
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
+	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
+	if df, ok := fs.dirtyFiles[k]; ok {
 		df.baseInode.ATime = in.ATime
 		if !mtime.IsZero() {
 			df.mtime = in.MTime
@@ -2167,9 +1852,24 @@ func (fs *FS) setTimesByInoLocked(subvolID, ino uint64, atime, mtime, ctime time
 		df.baseInode.CTime = in.CTime
 		df.hasTimes = true
 	}
+	_, inFlushing := fs.flushingFiles[k]
 	fs.wbMu.Unlock()
+	if inFlushing {
+		// flushingFiles is strictly immutable outside wbMu (read by Phase 1 off-lock prep);
+		// record explicit SetTimes under fs.mu so Phase 2 flushDirtyFileLockedWithPrep preserves it.
+		if fs.flushingTimeOverrides == nil {
+			fs.flushingTimeOverrides = make(map[inodeKey]inodeTimeOverride)
+		}
+		ov := fs.flushingTimeOverrides[k]
+		if !mtime.IsZero() {
+			ov.hasMTime = true
+			ov.mtime = in.MTime
+		}
+		ov.ctime = in.CTime
+		fs.flushingTimeOverrides[k] = ov
+	}
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.checkAutoCommitLocked(), nil
 }
 
 // Chmod updates POSIX permission bits (0o7777) while preserving file type bits.
@@ -2178,53 +1878,53 @@ func (fs *FS) Chmod(p string, perm uint32) error {
 }
 
 func (fs *FS) ChmodInSubvol(subvolID uint64, p string, perm uint32) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return err
-	}
-	if r.isEmptySubvolStub {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.chmodByInoLocked(r.subvolID, r.ino, perm)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.chmodByInoLocked(r.subvolID, r.ino, perm)
+	})
 }
 
 // ChmodByIno updates POSIX permission bits directly by (subvolID, ino).
 func (fs *FS) ChmodByIno(subvolID, ino uint64, perm uint32) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	if ino == emptySubvolDirObjectID {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.chmodByInoLocked(subvolID, ino, perm)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		if ino == emptySubvolDirObjectID {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.chmodByInoLocked(subvolID, ino, perm)
+	})
 }
 
-func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) error {
+func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) (autoCommitDecision, error) {
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	fsTree, err := t.tree(subvolID)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	in, err := t.getInodeTx(fsTree, ino)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	in.Mode = (in.Mode & ModeTypeMask) | (perm & 0o7777)
 	in.CTime = TimespecFromTime(time.Now().UTC())
 	in.TransID = t.gen
 	in.Sequence++
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	fs.wbMu.Lock()
 	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
@@ -2235,7 +1935,7 @@ func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) error {
 	}
 	fs.wbMu.Unlock()
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.checkAutoCommitLocked(), nil
 }
 
 // --- Internal tx helpers ---

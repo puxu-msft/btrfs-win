@@ -286,13 +286,15 @@ func (fs *FS) ConvertToSymlink(p, target string) error {
 	if uint64(len(target)) >= uint64(fs.sb.SectorSize) {
 		return fmt.Errorf("%w: symlink target too long (%d bytes)", ErrInvalidPath, len(target))
 	}
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -374,7 +376,7 @@ func (fs *FS) ConvertToSymlink(p, target string) error {
 	}
 
 	fs.dirtyMetaOps++
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 // ConvertSymlinkToFile converts a Btrfs symlink at path p back into an empty regular file in place.
@@ -385,13 +387,15 @@ func (fs *FS) ConvertSymlinkToFile(p string) error {
 // ConvertSymlinkToObject converts a Btrfs symlink at path p back into either an empty regular file
 // or an empty directory (when asDir is true, restoring directory symlinks per WFS-10).
 func (fs *FS) ConvertSymlinkToObject(p string, asDir bool) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -447,7 +451,7 @@ func (fs *FS) ConvertSymlinkToObject(p string, asDir bool) error {
 		return err
 	}
 	fs.dirtyMetaOps++
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 func updateDirEntryTypeTx(fsTree *cowTree, dirIno uint64, name string, newType uint8) error {

@@ -159,6 +159,7 @@ type FS struct {
 	opts           FSOptions
 	metrics        *Metrics
 	readOnly       bool
+	openReadOnly   bool // immutable after Open; distinguishes mounted-RO from runtime forced-RO after commitBroken
 	readOnlyForced bool
 	readOnlyReason string
 
@@ -229,9 +230,10 @@ type FS struct {
 	hasDirtyAtomic  atomic.Bool
 
 	// Persistent transaction / staged metadata state (guarded by mu.Lock).
-	alloc               *spaceAllocator
-	activeTx            *tx
-	dirtyMetaOps        int
+	alloc                 *spaceAllocator
+	activeTx              *tx
+	flushingTimeOverrides map[inodeKey]inodeTimeOverride // preserves explicit SetTimes made while a file is in flushingFiles
+	dirtyMetaOps          int
 	syncMode            atomic.Bool
 	dirtyByteLimit      uint64
 	dirtyMetaLimit      int
@@ -265,6 +267,12 @@ type subvolLinkKey struct {
 type deferredDiscardBatch struct {
 	freeGen   uint64
 	intervals []interval
+}
+
+type inodeTimeOverride struct {
+	hasMTime bool
+	mtime    Timespec
+	ctime    Timespec
 }
 
 type startupHealNode struct {
@@ -441,6 +449,7 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 
 	fs.lastWrittenSbGen = sb.Generation
 	fs.lastSyncedSbGen = sb.Generation
+	fs.openReadOnly = fs.readOnly
 
 	if !fs.readOnly {
 		// Crash-safety startup barrier:
@@ -754,7 +763,7 @@ func (fs *FS) FlushInternal(trigger WritebackTrigger) error {
 	if err := fs.getStickyWriteError(); err != nil {
 		return err
 	}
-	if fs.readOnly {
+	if fs.openReadOnly {
 		return nil
 	}
 	fs.metrics.RecordTrigger(trigger)

@@ -1384,34 +1384,34 @@ func (fs *FS) applyEncodedWrite(subvolID uint64, p string, c parsedSendCmd) erro
 	}
 
 	// Preserve compression on receive when writing compressed encoded extents!
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.closedAtomic.Load() {
-		return ErrClosed
-	}
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return err
-	}
-	now := TimespecFromTime(time.Now().UTC())
-	k := inodeKey{subvolID: subvolID, ino: r.ino}
-	fs.wbMu.Lock()
-	if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.closedAtomic.Load() {
+			return autoCommitDecision{}, ErrClosed
+		}
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		now := TimespecFromTime(time.Now().UTC())
+		k := inodeKey{subvolID: subvolID, ino: r.ino}
+		fs.wbMu.Lock()
+		if fs.closedAtomic.Load() || fs.dirtyFiles == nil {
+			fs.wbMu.Unlock()
+			return autoCommitDecision{}, ErrClosed
+		}
+		df, ok := fs.dirtyFiles[k]
+		if !ok {
+			df = newDirtyFile(r.item)
+			fs.dirtyFiles[k] = df
+		}
+		if diskAlgo != CompressNone {
+			df.hasCompressOverride = true
+			df.compressOverride = diskAlgo
+		}
+		fs.addDirtyBytesUnderWbLocked(df.write(fileOff, plain, now))
 		fs.wbMu.Unlock()
-		return ErrClosed
-	}
-	df, ok := fs.dirtyFiles[k]
-	if !ok {
-		df = newDirtyFile(r.item)
-		fs.dirtyFiles[k] = df
-	}
-	if diskAlgo != CompressNone {
-		df.hasCompressOverride = true
-		df.compressOverride = diskAlgo
-	}
-	fs.addDirtyBytesUnderWbLocked(df.write(fileOff, plain, now))
-	fs.wbMu.Unlock()
-	return fs.maybeAutoCommitLocked()
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 func (fs *FS) applySendClone(dstSubvol uint64, streamUUID [16]byte, dstPath string, c parsedSendCmd) error {
@@ -1473,10 +1473,12 @@ func (fs *FS) applySendClone(dstSubvol uint64, streamUUID [16]byte, dstPath stri
 }
 
 func (fs *FS) linkInSubvol(subvolID uint64, existingPath, newLinkPath string) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -1521,14 +1523,16 @@ func (fs *FS) linkInSubvol(subvolID uint64, existingPath, newLinkPath string) er
 		fs.rollbackFailedCommitLocked()
 		return err
 	}
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 func (fs *FS) setXattrInSubvol(subvolID uint64, p, name string, value []byte) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -1583,153 +1587,159 @@ func (fs *FS) setXattrInSubvol(subvolID uint64, p, name string, value []byte) er
 		return err
 	}
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	if dec := fs.checkAutoCommitLocked(); dec.needed {
+		fs.metrics.RecordTrigger(dec.trigger)
+		return fs.commitUnderCommitAndMuLocked(dec.trigger)
+	}
+	return nil
 }
 
 func (fs *FS) removeXattrInSubvol(subvolID uint64, p, name string) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	res, err := t.resolvePathTx(subvolID, p)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(res.subvolID)
-	if err != nil {
-		return err
-	}
-	xKey := DiskKey{ObjectID: res.ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
-	item, found, err := fsTree.Get(xKey)
-	if err != nil || !found {
-		return err
-	}
-	existing, err := ParseDirItems(item.Data)
-	if err != nil {
-		return err
-	}
-	var kept []DirItem
-	for _, di := range existing {
-		if di.Name != name {
-			kept = append(kept, di)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
 		}
-	}
-	if len(kept) == 0 {
-		_, err = fsTree.Delete(xKey)
-	} else {
-		err = fsTree.Put(xKey, MarshalDirItems(kept))
-	}
-	if err != nil {
-		return err
-	}
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+		res, err := t.resolvePathTx(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(res.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		xKey := DiskKey{ObjectID: res.ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
+		item, found, err := fsTree.Get(xKey)
+		if err != nil || !found {
+			return autoCommitDecision{}, err
+		}
+		existing, err := ParseDirItems(item.Data)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		var kept []DirItem
+		for _, di := range existing {
+			if di.Name != name {
+				kept = append(kept, di)
+			}
+		}
+		if len(kept) == 0 {
+			_, err = fsTree.Delete(xKey)
+		} else {
+			err = fsTree.Put(xKey, MarshalDirItems(kept))
+		}
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 func (fs *FS) chmodInSubvol(subvolID uint64, p string, mode uint32) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	r, err := fs.resolvePath(subvolID, p)
-	if err != nil {
-		return err
-	}
-	return fs.chmodByInoLocked(r.subvolID, r.ino, mode)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		r, err := fs.resolvePath(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		return fs.chmodByInoLocked(r.subvolID, r.ino, mode)
+	})
 }
 
 func (fs *FS) chownInSubvol(subvolID uint64, p string, uid, gid uint32) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	r, err := t.resolvePathTx(subvolID, p)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(r.subvolID)
-	if err != nil {
-		return err
-	}
-	in, err := t.getInodeTx(fsTree, r.ino)
-	if err != nil {
-		return err
-	}
-	in.UID = uid
-	in.GID = gid
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	fs.wbMu.Lock()
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
-		df.baseInode.UID = uid
-		df.baseInode.GID = gid
-	}
-	fs.wbMu.Unlock()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(r.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in, err := t.getInodeTx(fsTree, r.ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in.UID = uid
+		in.GID = gid
+		in.TransID = t.gen
+		in.Sequence++
+		if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+			return autoCommitDecision{}, err
+		}
+		fs.wbMu.Lock()
+		if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
+			df.baseInode.UID = uid
+			df.baseInode.GID = gid
+		}
+		fs.wbMu.Unlock()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 func (fs *FS) utimesInSubvol(subvolID uint64, p string, c parsedSendCmd) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	r, err := t.resolvePathTx(subvolID, p)
-	if err != nil {
-		return err
-	}
-	fsTree, err := t.tree(r.subvolID)
-	if err != nil {
-		return err
-	}
-	in, err := t.getInodeTx(fsTree, r.ino)
-	if err != nil {
-		return err
-	}
-	if b := c.attrs[sendAttrAtime]; len(b) >= 12 {
-		in.ATime = ParseTimespec(b)
-	}
-	if b := c.attrs[sendAttrMtime]; len(b) >= 12 {
-		in.MTime = ParseTimespec(b)
-	}
-	if b := c.attrs[sendAttrCtime]; len(b) >= 12 {
-		in.CTime = ParseTimespec(b)
-	}
-	if b := c.attrs[sendAttrOtime]; len(b) >= 12 {
-		in.OTime = ParseTimespec(b)
-	}
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	fs.wbMu.Lock()
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
-		df.baseInode.ATime = in.ATime
-		df.baseInode.MTime = in.MTime
-		df.baseInode.CTime = in.CTime
-		df.baseInode.OTime = in.OTime
-		df.mtime = in.MTime
-		df.ctime = in.CTime
-		df.hasTimes = true
-	}
-	fs.wbMu.Unlock()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		fsTree, err := t.tree(r.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in, err := t.getInodeTx(fsTree, r.ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if b := c.attrs[sendAttrAtime]; len(b) >= 12 {
+			in.ATime = ParseTimespec(b)
+		}
+		if b := c.attrs[sendAttrMtime]; len(b) >= 12 {
+			in.MTime = ParseTimespec(b)
+		}
+		if b := c.attrs[sendAttrCtime]; len(b) >= 12 {
+			in.CTime = ParseTimespec(b)
+		}
+		if b := c.attrs[sendAttrOtime]; len(b) >= 12 {
+			in.OTime = ParseTimespec(b)
+		}
+		in.TransID = t.gen
+		in.Sequence++
+		if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+			return autoCommitDecision{}, err
+		}
+		fs.wbMu.Lock()
+		if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
+			df.baseInode.ATime = in.ATime
+			df.baseInode.MTime = in.MTime
+			df.baseInode.CTime = in.CTime
+			df.baseInode.OTime = in.OTime
+			df.mtime = in.MTime
+			df.ctime = in.CTime
+			df.hasTimes = true
+		}
+		fs.wbMu.Unlock()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 func (fs *FS) finalizeReceivedSubvol(subvolID uint64, recvUUID [16]byte, sentCTransID uint64) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -1777,7 +1787,7 @@ func (fs *FS) finalizeReceivedSubvol(subvolID uint64, recvUUID [16]byte, sentCTr
 		t.uuidTreeDirty = true
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return err
 	}
 	fs.subvols[subvolID] = ri

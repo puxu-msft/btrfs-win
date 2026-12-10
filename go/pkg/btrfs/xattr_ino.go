@@ -123,31 +123,31 @@ func (fs *FS) SetXattrByIno(subvolID, ino uint64, name string, value []byte) err
 	if ino == emptySubvolDirObjectID {
 		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	return fs.setXattrByInoLocked(subvolID, ino, name, value)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		return fs.setXattrByInoLocked(subvolID, ino, name, value)
+	})
 }
 
-func (fs *FS) setXattrByInoLocked(subvolID, ino uint64, name string, value []byte) error {
+func (fs *FS) setXattrByInoLocked(subvolID, ino uint64, name string, value []byte) (autoCommitDecision, error) {
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	fsTree, err := t.tree(subvolID)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	key := DiskKey{ObjectID: ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
 	var dis []DirItem
 	if item, found, err := fsTree.Get(key); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	} else if found {
 		dis, err = ParseDirItems(item.Data)
 		if err != nil {
-			return err
+			return autoCommitDecision{}, err
 		}
 	}
 
@@ -174,22 +174,22 @@ func (fs *FS) setXattrByInoLocked(subvolID, ino uint64, name string, value []byt
 	}
 	payload := MarshalDirItems(dis)
 	if ItemSize+len(payload) > fsTree.maxLeafPayload() {
-		return fmt.Errorf("%w: xattr payload too large", ErrNoSpace)
+		return autoCommitDecision{}, fmt.Errorf("%w: xattr payload too large", ErrNoSpace)
 	}
 	if err := fsTree.Put(key, payload); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 
 	now := TimespecFromTime(time.Now().UTC())
 	in, err := t.getInodeTx(fsTree, ino)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	in.CTime = now
 	in.TransID = t.gen
 	in.Sequence++
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
@@ -201,7 +201,7 @@ func (fs *FS) setXattrByInoLocked(subvolID, ino uint64, name string, value []byt
 	fs.wbMu.Unlock()
 	fs.xattrCacheInvalidate(k)
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.checkAutoCommitLocked(), nil
 }
 
 // RemoveXattrByIno deletes extended attribute name on (subvolID, ino) (returns ErrNotFound if absent).
@@ -212,34 +212,34 @@ func (fs *FS) RemoveXattrByIno(subvolID, ino uint64, name string) error {
 	if ino == emptySubvolDirObjectID {
 		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	return fs.removeXattrByInoLocked(subvolID, ino, name)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		return fs.removeXattrByInoLocked(subvolID, ino, name)
+	})
 }
 
-func (fs *FS) removeXattrByInoLocked(subvolID, ino uint64, name string) error {
+func (fs *FS) removeXattrByInoLocked(subvolID, ino uint64, name string) (autoCommitDecision, error) {
 	t, err := fs.ensureActiveTxLocked()
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	fsTree, err := t.tree(subvolID)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	key := DiskKey{ObjectID: ino, Type: XattrItemKey, Offset: NameHash([]byte(name))}
 	item, found, err := fsTree.Get(key)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	if !found {
-		return fmt.Errorf("%w: xattr %s", ErrNotFound, name)
+		return autoCommitDecision{}, fmt.Errorf("%w: xattr %s", ErrNotFound, name)
 	}
 	dis, err := ParseDirItems(item.Data)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	var rem []DirItem
 	removed := false
@@ -251,28 +251,28 @@ func (fs *FS) removeXattrByInoLocked(subvolID, ino uint64, name string) error {
 		}
 	}
 	if !removed {
-		return fmt.Errorf("%w: xattr %s", ErrNotFound, name)
+		return autoCommitDecision{}, fmt.Errorf("%w: xattr %s", ErrNotFound, name)
 	}
 	if len(rem) == 0 {
 		if _, err := fsTree.Delete(key); err != nil {
-			return err
+			return autoCommitDecision{}, err
 		}
 	} else {
 		if err := fsTree.Put(key, MarshalDirItems(rem)); err != nil {
-			return err
+			return autoCommitDecision{}, err
 		}
 	}
 
 	now := TimespecFromTime(time.Now().UTC())
 	in, err := t.getInodeTx(fsTree, ino)
 	if err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	in.CTime = now
 	in.TransID = t.gen
 	in.Sequence++
 	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
+		return autoCommitDecision{}, err
 	}
 	k := inodeKey{subvolID: subvolID, ino: ino}
 	fs.wbMu.Lock()
@@ -284,5 +284,5 @@ func (fs *FS) removeXattrByInoLocked(subvolID, ino uint64, name string) error {
 	fs.wbMu.Unlock()
 	fs.xattrCacheInvalidate(k)
 	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.checkAutoCommitLocked(), nil
 }

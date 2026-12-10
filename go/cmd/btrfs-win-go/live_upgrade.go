@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -16,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -473,64 +471,14 @@ func runMountedHostLoop(
 	waitPrevPid int,
 	takeoverTimings *winfsp.StandbyTakeoverTimings,
 ) error {
-	var engineMu sync.Mutex
-	activeDS := initialDS
-	activeFS := initialFS
-
-	effectiveMP := host.MountPoint()
-	if effectiveMP == "" {
-		effectiveMP = cfg.MountPoint
+	sess := newMountSession(host, initialDS, initialFS, cfg, evLog)
+	if writeReadyFile {
+		sess.WriteReadyFile()
 	}
-	effectiveRO := cfg.ReadOnly || initialFS.ReadOnly()
-
-	if writeReadyFile && cfg.ReadyFile != "" {
-		metaBytes, _ := json.Marshal(struct {
-			MountPoint     string `json:"mountPoint"`
-			ReadOnly       bool   `json:"readOnly"`
-			ReadOnlyForced bool   `json:"readOnlyForced"`
-			ReadOnlyReason string `json:"readOnlyReason,omitempty"`
-		}{
-			MountPoint:     effectiveMP,
-			ReadOnly:       effectiveRO,
-			ReadOnlyForced: initialFS.ReadOnlyForced(),
-			ReadOnlyReason: initialFS.ReadOnlyReason(),
-		})
-		content := effectiveMP + "\nMETA=" + string(metaBytes) + "\n"
-		tmpReady := cfg.ReadyFile + ".tmp"
-		if err := os.WriteFile(tmpReady, []byte(content), 0o600); err == nil {
-			_ = os.Rename(tmpReady, cfg.ReadyFile)
-		}
-	}
-
-	if evLog != nil {
-		if takeoverTimings != nil {
-			fields := configSummaryFields(initialFS, host)
-			fields["mount_point"] = effectiveMP
-			fields["device_spec"] = cfg.DeviceSpec
-			fields["old_pid"] = waitPrevPid
-			fields["handles_transferred"] = takeoverTimings.HandlesTransferred
-			fields["payload_bytes"] = takeoverTimings.PayloadBytes
-			fields["standby_recv_ms"] = round3f(takeoverTimings.StandbyRecvMs)
-			fields["standby_decode_ms"] = round3f(takeoverTimings.StandbyDecodeMs)
-			fields["standby_vhdx_open_ms"] = round3f(takeoverTimings.StandbyVhdxOpenMs)
-			fields["standby_fs_open_ms"] = round3f(takeoverTimings.StandbyFsOpenMs)
-			fields["standby_import_handles_ms"] = round3f(takeoverTimings.StandbyImportHandlesMs)
-			fields["standby_start_threads_ms"] = round3f(takeoverTimings.StandbyStartThreadsMs)
-			evLog.WriteEvent("takeover_completed", fields)
-		} else {
-			fields := configSummaryFields(initialFS, host)
-			fields["mount_point"] = effectiveMP
-			fields["device_spec"] = cfg.DeviceSpec
-			fields["read_only"] = effectiveRO
-			fields["vhdx_open_us"] = initialFS.Metrics().VhdxOpenNs.Load() / 1000
-			fields["chunk_tree_load_us"] = initialFS.Metrics().ChunkTreeLoadNs.Load() / 1000
-			fields["root_tree_load_us"] = initialFS.Metrics().RootTreeLoadNs.Load() / 1000
-			evLog.WriteEvent("mount_started", fields)
-		}
-	}
+	sess.LogStartupEvent(waitPrevPid, takeoverTimings)
 
 	modeStr := "read-write (writeback)"
-	if effectiveRO {
+	if sess.ReadOnly() {
 		if initialFS.ReadOnlyForced() {
 			modeStr = fmt.Sprintf("read-only forced: %s", initialFS.ReadOnlyReason())
 		} else {
@@ -543,7 +491,7 @@ func runMountedHostLoop(
 	if cfg.ControlPipe != "" {
 		pipeSuffix = fmt.Sprintf(" [upgrade-pipe=%s]", cfg.ControlPipe)
 	}
-	fmt.Printf("Mounted %s at %s (%s, pid=%d)%s. Press Ctrl+C to unmount.\n", cfg.DeviceSpec, effectiveMP, modeStr, os.Getpid(), pipeSuffix)
+	fmt.Printf("Mounted %s at %s (%s, pid=%d)%s. Press Ctrl+C to unmount.\n", cfg.DeviceSpec, sess.MountPoint(), modeStr, os.Getpid(), pipeSuffix)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -571,7 +519,7 @@ func runMountedHostLoop(
 		// Never trigger main exit (which cancels ctx) on a live handoff detach: the control-pipe
 		// goroutine must finish writing and flushing the HANDOFF response frame first, then call
 		// triggerExit() explicitly.
-		if !host.WasHandedOff() {
+		if !sess.WasHandedOff() {
 			triggerExit()
 		}
 	}()
@@ -595,29 +543,8 @@ func runMountedHostLoop(
 		}()
 	}
 
-	// Periodic metrics.json writer
-	var metricsPaused atomic.Bool
-	var metricsWriting atomic.Bool
-	writeMetricsSafe := func() {
-		if cfg.MetricsFile == "" || metricsPaused.Load() {
-			return
-		}
-		if !metricsWriting.CompareAndSwap(false, true) {
-			return
-		}
-		defer metricsWriting.Store(false)
-		engineMu.Lock()
-		fSnap := activeFS
-		dSnap := activeDS
-		engineMu.Unlock()
-		if metricsPaused.Load() || fSnap == nil || dSnap == nil {
-			return
-		}
-		_ = btrfs.WriteMetricsSnapshotAtomic(cfg.MetricsFile, fSnap, dSnap, host.Metrics(), host.BuildMetricsConfigSnapshot())
-	}
-
 	if cfg.MetricsFile != "" {
-		writeMetricsSafe()
+		sess.WriteMetricsSnapshot()
 		intervalSec := cfg.MetricsIntervalSec
 		if intervalSec < 1 {
 			intervalSec = 5
@@ -630,307 +557,10 @@ func runMountedHostLoop(
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					writeMetricsSafe()
+					sess.WriteMetricsSnapshot()
 				}
 			}
 		}()
-	}
-
-	executeLiveHandoff := func(req *winfsp.LiveUpgradeHandoffRequest) *winfsp.LiveUpgradeHandoffResponse {
-		totalT0 := time.Now()
-		if !host.LiveUpgradeActive() {
-			return &winfsp.LiveUpgradeHandoffResponse{
-				Succeeded: false,
-				OldPid:    os.Getpid(),
-				Error:     fmt.Sprintf("live upgrade not active (%s)", host.LiveUpgradeFallbackReason()),
-			}
-		}
-
-		dupVol, dupMount, err := host.DuplicateKernelHandlesToProcess(req.TargetPid)
-		if err != nil {
-			return &winfsp.LiveUpgradeHandoffResponse{
-				Succeeded: false,
-				OldPid:    os.Getpid(),
-				Error:     err.Error(),
-			}
-		}
-
-		// Pause metrics writer while draining and closing VHDX.
-		metricsPaused.Store(true)
-		for metricsWriting.Load() {
-			time.Sleep(time.Millisecond)
-		}
-
-		drainT0 := time.Now()
-		if derr := host.DrainForLiveHandoff(); derr != nil {
-			metricsPaused.Store(false)
-			return &winfsp.LiveUpgradeHandoffResponse{
-				Succeeded: false,
-				OldPid:    os.Getpid(),
-				Error:     fmt.Sprintf("drain failed: %v", derr),
-			}
-		}
-		drainMs := float64(time.Since(drainT0).Nanoseconds()) / 1e6
-
-		flushT0 := time.Now()
-		var flushCloseErr error
-		engineMu.Lock()
-		if !effectiveRO && activeFS != nil {
-			if serr := activeFS.Sync(); serr != nil {
-				flushCloseErr = fmt.Errorf("fs.Sync: %w", serr)
-			}
-		}
-		if flushCloseErr == nil && activeFS != nil {
-			if cerr := activeFS.Close(); cerr != nil {
-				flushCloseErr = fmt.Errorf("fs.Close: %w", cerr)
-			}
-			activeFS = nil
-		}
-		if flushCloseErr == nil && activeDS != nil {
-			if cerr := activeDS.Close(); cerr != nil {
-				flushCloseErr = fmt.Errorf("devices.Close: %w", cerr)
-			}
-			activeDS = nil
-		}
-		engineMu.Unlock()
-		flushCloseMs := float64(time.Since(flushT0).Nanoseconds()) / 1e6
-
-		if flushCloseErr != nil {
-			// Abort handoff immediately without transferring ownership: preserve write-halted/sticky error
-			// semantics on the still-live engine if activeFS remains open, and tell standby to quit so its
-			// duplicated handles are released cleanly.
-			if qPipe, qerr := winfsp.ConnectControlPipeClient(req.TakeoverPipe, 2*time.Second); qerr == nil {
-				qPipe.SetDeadline(time.Now().Add(2 * time.Second))
-				_ = winfsp.WriteControlFrame(qPipe, "QUIT")
-				_, _, _ = winfsp.ReadControlFrame(qPipe)
-				_ = qPipe.Close()
-			}
-			engineMu.Lock()
-			fsStillOpen := activeFS
-			engineMu.Unlock()
-			rolledBack := false
-			if fsStillOpen != nil {
-				if resErr := host.ResumeAfterHandoffRollback(fsStillOpen); resErr == nil {
-					rolledBack = true
-				}
-			}
-			metricsPaused.Store(false)
-			totalMs := float64(time.Since(totalT0).Nanoseconds()) / 1e6
-			rbResp := &winfsp.LiveUpgradeHandoffResponse{
-				Succeeded:          false,
-				RolledBack:         rolledBack,
-				OldPid:             os.Getpid(),
-				NewPid:             int(req.TargetPid),
-				HasDetailedTimings: true,
-				DrainMs:            drainMs,
-				FlushCloseMs:       flushCloseMs,
-				TotalMs:            totalMs,
-				Error:              fmt.Sprintf("handoff aborted due to flush/close failure: %v", flushCloseErr),
-			}
-			evLog.WriteEvent("live_upgrade_rollback", map[string]any{
-				"mount_point":    effectiveMP,
-				"old_pid":        rbResp.OldPid,
-				"target_pid":     rbResp.NewPid,
-				"drain_ms":       round3f(rbResp.DrainMs),
-				"flush_close_ms": round3f(rbResp.FlushCloseMs),
-				"total_ms":       round3f(rbResp.TotalMs),
-				"error":          rbResp.Error,
-			})
-			return rbResp
-		}
-
-		takeoverT0 := time.Now()
-		expT0 := time.Now()
-		handles, nextHandleID := host.ExportOpenHandles()
-		exportMs := float64(time.Since(expT0).Nanoseconds()) / 1e6
-
-		nextCfg := cfg.ApplyOverrides(req, effectiveMP)
-		volLabel := host.CurrentVolumeLabel()
-		if req.OverrideVolumeName != nil && *req.OverrideVolumeName != "" {
-			volLabel = *req.OverrideVolumeName
-		}
-		payload := &winfsp.LiveUpgradeHandoffPayload{
-			ProtocolVersion:         winfsp.LiveUpgradeProtocolVersion,
-			OldPid:                  os.Getpid(),
-			VolumeHandle:            dupVol,
-			MountHandle:             dupMount,
-			VolumeName:              host.KernelVolumeName(),
-			MountPoint:              effectiveMP,
-			VolumeLabel:             volLabel,
-			NextHandleID:            nextHandleID,
-			Handles:                 handles,
-			Config:                  nextCfg,
-			SimulateTakeoverFailure: req.SimulateFailure,
-			RequestDetailedTiming:   true,
-		}
-
-		serT0 := time.Now()
-		payloadUTF8, serErr := winfsp.MarshalHandoffPayload(payload)
-		serializeMs := float64(time.Since(serT0).Nanoseconds()) / 1e6
-		payloadBytes := int64(len(payloadUTF8) + 9)
-
-		var pipeSendMs float64
-		var takeoverReply string
-		var takeoverErr error
-		if serErr != nil {
-			takeoverErr = serErr
-		} else {
-			sPipe, cerr := winfsp.ConnectControlPipeClient(req.TakeoverPipe, 15*time.Second)
-			if cerr != nil {
-				takeoverErr = cerr
-			} else {
-				// Use an independent deadline (not the main exit ctx) while waiting for standby TAKEOVER
-				// completion so an incidental exit signal cannot abort an in-flight handoff mid-transfer.
-				sPipe.SetContext(context.Background())
-				sPipe.SetDeadline(time.Now().Add(30 * time.Second))
-				psT0 := time.Now()
-				werr := winfsp.WriteTakeoverRawFrame(sPipe, payloadUTF8)
-				pipeSendMs = float64(time.Since(psT0).Nanoseconds()) / 1e6
-				if werr != nil {
-					takeoverErr = werr
-				} else {
-					reply, ok, rerr := winfsp.ReadControlFrame(sPipe)
-					if rerr != nil {
-						takeoverErr = rerr
-					} else if ok {
-						takeoverReply = reply
-					}
-				}
-				_ = sPipe.Close()
-			}
-		}
-		takeoverMs := float64(time.Since(takeoverT0).Nanoseconds()) / 1e6
-
-		if takeoverErr == nil && strings.HasPrefix(takeoverReply, "OK\t") {
-			rest := takeoverReply[3:]
-			secondTab := strings.IndexByte(rest, '\t')
-			pidPart := rest
-			if secondTab >= 0 {
-				pidPart = rest[:secondTab]
-			}
-			newPid, perr := strconv.Atoi(pidPart)
-			if perr != nil {
-				newPid = int(req.TargetPid)
-			}
-			var stTimings *winfsp.StandbyTakeoverTimings
-			if secondTab >= 0 && secondTab+1 < len(rest) {
-				if parsed, uerr := winfsp.UnmarshalStandbyTimings([]byte(rest[secondTab+1:])); uerr == nil {
-					stTimings = parsed
-				}
-			}
-
-			detachT0 := time.Now()
-			host.CompleteHandoffAndDetach()
-			detachMs := float64(time.Since(detachT0).Nanoseconds()) / 1e6
-			totalMs := float64(time.Since(totalT0).Nanoseconds()) / 1e6
-
-			resp := &winfsp.LiveUpgradeHandoffResponse{
-				Succeeded:          true,
-				RolledBack:         false,
-				OldPid:             os.Getpid(),
-				NewPid:             newPid,
-				HandlesTransferred: len(handles),
-				PayloadBytes:       payloadBytes,
-				HasDetailedTimings: true,
-				DrainMs:            drainMs,
-				FlushCloseMs:       flushCloseMs,
-				ExportHandlesMs:    exportMs,
-				SerializeMs:        serializeMs,
-				PipeSendMs:         pipeSendMs,
-				TakeoverMs:         takeoverMs,
-				DetachMs:           detachMs,
-				TotalMs:            totalMs,
-			}
-			if stTimings != nil {
-				if stTimings.PayloadBytes > 0 {
-					resp.PayloadBytes = stTimings.PayloadBytes
-				}
-				resp.StandbyRecvMs = stTimings.StandbyRecvMs
-				resp.StandbyDecodeMs = stTimings.StandbyDecodeMs
-				resp.StandbyVhdxOpenMs = stTimings.StandbyVhdxOpenMs
-				resp.StandbyFsOpenMs = stTimings.StandbyFsOpenMs
-				resp.StandbyImportHandlesMs = stTimings.StandbyImportHandlesMs
-				resp.StandbyStartThreadsMs = stTimings.StandbyStartThreadsMs
-			}
-
-			evLog.WriteEvent("live_upgrade_handoff", map[string]any{
-				"mount_point":               effectiveMP,
-				"old_pid":                   resp.OldPid,
-				"new_pid":                   resp.NewPid,
-				"handles_transferred":       resp.HandlesTransferred,
-				"payload_bytes":             resp.PayloadBytes,
-				"drain_ms":                  round3f(resp.DrainMs),
-				"flush_close_ms":            round3f(resp.FlushCloseMs),
-				"export_handles_ms":         round3f(resp.ExportHandlesMs),
-				"serialize_ms":              round3f(resp.SerializeMs),
-				"pipe_send_ms":              round3f(resp.PipeSendMs),
-				"standby_recv_ms":           round3f(resp.StandbyRecvMs),
-				"standby_decode_ms":         round3f(resp.StandbyDecodeMs),
-				"standby_vhdx_open_ms":      round3f(resp.StandbyVhdxOpenMs),
-				"standby_fs_open_ms":        round3f(resp.StandbyFsOpenMs),
-				"standby_import_handles_ms": round3f(resp.StandbyImportHandlesMs),
-				"standby_start_threads_ms":  round3f(resp.StandbyStartThreadsMs),
-				"takeover_ms":               round3f(resp.TakeoverMs),
-				"detach_ms":                 round3f(resp.DetachMs),
-				"total_ms":                  round3f(resp.TotalMs),
-			})
-			return resp
-		}
-
-		// Rollback! Reopen VHDX + Btrfs engine and resume our own OVERLAPPED dispatcher.
-		reason := takeoverReply
-		if takeoverErr != nil {
-			reason = takeoverErr.Error()
-		} else if reason == "" {
-			reason = "standby process closed without reply"
-		}
-		if reopenedDS, reopenedFS, _, _, rerr := openEngineFromConfig(cfg, evLog); rerr != nil {
-			reason += fmt.Sprintf(" | rollback reopen failed: %v", rerr)
-		} else {
-			engineMu.Lock()
-			activeDS = reopenedDS
-			activeFS = reopenedFS
-			engineMu.Unlock()
-			if resErr := host.ResumeAfterHandoffRollback(reopenedFS); resErr != nil {
-				reason += fmt.Sprintf(" | rollback resume failed: %v", resErr)
-			}
-			metricsPaused.Store(false)
-		}
-
-		totalMs := float64(time.Since(totalT0).Nanoseconds()) / 1e6
-		rbResp := &winfsp.LiveUpgradeHandoffResponse{
-			Succeeded:          false,
-			RolledBack:         true,
-			OldPid:             os.Getpid(),
-			NewPid:             int(req.TargetPid),
-			HandlesTransferred: len(handles),
-			PayloadBytes:       payloadBytes,
-			HasDetailedTimings: true,
-			DrainMs:            drainMs,
-			FlushCloseMs:       flushCloseMs,
-			ExportHandlesMs:    exportMs,
-			SerializeMs:        serializeMs,
-			PipeSendMs:         pipeSendMs,
-			TakeoverMs:         takeoverMs,
-			TotalMs:            totalMs,
-			Error:              reason,
-		}
-		evLog.WriteEvent("live_upgrade_rollback", map[string]any{
-			"mount_point":         effectiveMP,
-			"old_pid":             rbResp.OldPid,
-			"target_pid":          rbResp.NewPid,
-			"handles_transferred": rbResp.HandlesTransferred,
-			"payload_bytes":       rbResp.PayloadBytes,
-			"drain_ms":            round3f(rbResp.DrainMs),
-			"flush_close_ms":      round3f(rbResp.FlushCloseMs),
-			"export_handles_ms":   round3f(rbResp.ExportHandlesMs),
-			"serialize_ms":        round3f(rbResp.SerializeMs),
-			"pipe_send_ms":        round3f(rbResp.PipeSendMs),
-			"takeover_ms":         round3f(rbResp.TakeoverMs),
-			"total_ms":            round3f(rbResp.TotalMs),
-			"error":               rbResp.Error,
-		})
-		return rbResp
 	}
 
 	// Control pipe server for Option D STATUS / HANDOFF requests
@@ -942,7 +572,7 @@ func runMountedHostLoop(
 			if waitPrevPid > 0 {
 				waitForProcessExit(waitPrevPid, 5*time.Second)
 			}
-			for ctx.Err() == nil && !host.WasHandedOff() {
+			for ctx.Err() == nil && !sess.WasHandedOff() {
 				srv, err := winfsp.CreateControlPipeServer(cfg.ControlPipe)
 				if err != nil {
 					select {
@@ -978,18 +608,7 @@ func runMountedHostLoop(
 				}
 				switch cmd {
 				case "STATUS":
-					st := &winfsp.LiveUpgradeStatusResponse{
-						Pid:                  os.Getpid(),
-						MountPoint:           effectiveMP,
-						ControlPipe:          cfg.ControlPipe,
-						LiveUpgradeActive:    host.LiveUpgradeActive(),
-						FallbackReason:       host.LiveUpgradeFallbackReason(),
-						OpenHandles:          host.OpenHandleCount(),
-						WinFspServiceVersion: host.WinFspServiceVersion(),
-						DeviceSpec:           cfg.DeviceSpec,
-						PostSbSync:           btrfs.PostSbSyncModeName(cfg.EffectivePostSbSync()),
-						LastTakeover:         takeoverTimings,
-					}
+					st := sess.BuildStatus(takeoverTimings)
 					if b, merr := winfsp.MarshalStatusResponse(st); merr == nil {
 						_ = winfsp.WriteControlFrame(srv, "OK\t"+string(b))
 					}
@@ -998,13 +617,13 @@ func runMountedHostLoop(
 					if uerr != nil {
 						_ = writeControlResponseDetached(srv, "ERR\t"+uerr.Error(), 5*time.Second)
 					} else {
-						resp := executeLiveHandoff(req)
+						resp := sess.ExecuteLiveHandoff(req)
 						if b, merr := winfsp.MarshalHandoffResponse(resp); merr == nil {
 							// Detach response write from main exit ctx so concurrent Ctrl+C/stop-file or
 							// handoff shutdown can NEVER abort delivery of the HANDOFF ACK to cmdUpgrade.
 							_ = writeControlResponseDetached(srv, string(b), 5*time.Second)
 						}
-						if resp.Succeeded {
+						if resp.Succeeded || sess.State() == mountSessionClosed {
 							_ = srv.Close()
 							triggerExit()
 							return
@@ -1021,46 +640,7 @@ func runMountedHostLoop(
 	<-exitCh
 	cancel()
 
-	var stopErr error
-	if !host.WasHandedOff() {
-		stopErr = host.Stop()
-		writeMetricsSafe()
-	}
-	ctrlWG.Wait()
-
-	if !host.WasHandedOff() {
-		engineMu.Lock()
-		finalFS := activeFS
-		finalDS := activeDS
-		activeFS = nil
-		activeDS = nil
-		engineMu.Unlock()
-
-		if evLog != nil && finalFS != nil {
-			fields := map[string]any{
-				"mount_point":       effectiveMP,
-				"uptime_sec":        round3f(time.Since(finalFS.Metrics().StartTime).Seconds()),
-				"commits_total":     finalFS.Metrics().CommitsTotal.Load(),
-				"batch_bytes_total": finalFS.Metrics().BatchBytesTotal.Load(),
-				"open_handles_peak": host.Metrics().OpenHandlesPeak.Load(),
-			}
-			if stopErr != nil {
-				fields["error"] = stopErr.Error()
-			}
-			evLog.WriteEvent("unmount_completed", fields)
-		}
-		if finalFS != nil {
-			if closeErr := finalFS.Close(); closeErr != nil && stopErr == nil {
-				stopErr = closeErr
-			}
-		}
-		if finalDS != nil {
-			if closeErr := finalDS.Close(); closeErr != nil && stopErr == nil {
-				stopErr = closeErr
-			}
-		}
-	}
-	return stopErr
+	return sess.ShutdownOnUnmount(ctrlWG.Wait)
 }
 
 func cmdUpgrade(args []string) error {

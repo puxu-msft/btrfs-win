@@ -201,13 +201,15 @@ func (t *tx) deleteUUIDSubvolEntry(uuid [16]byte) error {
 
 // SubvolCreate creates a new empty subvolume at p and returns its new subvolume ID.
 func (fs *FS) SubvolCreate(p string) (uint64, error) {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return 0, ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return 0, err
 		}
 	}
@@ -343,7 +345,7 @@ func (fs *FS) SubvolCreate(p string) (uint64, error) {
 		return 0, err
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return 0, err
 	}
 	if err := fs.loadRootTree(); err != nil {
@@ -356,13 +358,15 @@ func (fs *FS) SubvolCreate(p string) (uint64, error) {
 // SubvolSnapshot creates an O(1) COW snapshot of the subvolume at srcPath at dstPath.
 // If readOnly is true, the snapshot is marked with RootSubvolReadOnly.
 func (fs *FS) SubvolSnapshot(srcPath, dstPath string, readOnly bool) (uint64, error) {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return 0, ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return 0, err
 		}
 	}
@@ -511,7 +515,7 @@ func (fs *FS) SubvolSnapshot(srcPath, dstPath string, readOnly bool) (uint64, er
 		return 0, err
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return 0, err
 	}
 	if err := fs.loadRootTree(); err != nil {
@@ -524,13 +528,15 @@ func (fs *FS) SubvolSnapshot(srcPath, dstPath string, readOnly bool) (uint64, er
 // SubvolDelete deletes a subvolume or snapshot at p, reclaiming all unshared tree blocks,
 // data extents, and CSUM entries while preserving any blocks shared with sibling snapshots.
 func (fs *FS) SubvolDelete(p string) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -655,7 +661,7 @@ func (fs *FS) SubvolDelete(p string) error {
 	// Recursively drop target subvolume root block and all unshared descendant blocks & data extents.
 	t.queueTreeFree(liveTargetRI.Bytenr, targetID, liveTargetRI.Level, liveTargetRI.Generation, true)
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return err
 	}
 	if err := fs.loadRootTree(); err != nil {
@@ -667,13 +673,15 @@ func (fs *FS) SubvolDelete(p string) error {
 
 // SubvolSetRO sets or clears the read-only flag on the subvolume at p.
 func (fs *FS) SubvolSetRO(p string, readOnly bool) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -719,7 +727,7 @@ func (fs *FS) SubvolSetRO(p string, readOnly bool) error {
 		return err
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return err
 	}
 	if err := fs.loadRootTree(); err != nil {
@@ -734,13 +742,15 @@ func (fs *FS) renameSubvolInSameDir(targetID uint64, newName string) error {
 	if newName == "" || newName == "." || newName == ".." || strings.ContainsAny(newName, "/\\") {
 		return fmt.Errorf("%w: invalid subvolume name %q", ErrInvalidPath, newName)
 	}
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -816,7 +826,7 @@ func (fs *FS) renameSubvolInSameDir(targetID uint64, newName string) error {
 		return err
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return err
 	}
 	if err := fs.loadRootTree(); err != nil {

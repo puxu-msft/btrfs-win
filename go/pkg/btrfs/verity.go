@@ -338,44 +338,53 @@ func (fs *FS) buildFsVerityMerkleFromInodeRLocked(subvolID, ino uint64, in Inode
 // writes VERITY_DESC_ITEM (36) / VERITY_MERKLE_ITEM (37), sets InodeROVerity and CompatROVerity,
 // and returns the standard "sha256:<64-hex>" file measurement.
 func (fs *FS) EnableVerity(p string) (string, error) {
-	// Phase 1: flush any pending dirty data and snapshot inode identity under write lock.
+	// Phase 1: flush any pending dirty data and snapshot inode identity under commitMu -> mu.
+	fs.commitMu.Lock()
 	fs.mu.Lock()
 	if fs.commitBroken {
 		err := fs.commitBrokenErr
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return "", err
 	}
 	if fs.wbErr != nil {
 		err := fs.wbErr
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return "", err
 	}
 	if fs.readOnly {
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return "", ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			fs.mu.Unlock()
+			fs.commitMu.Unlock()
 			return "", err
 		}
 	}
 	res, err := fs.resolvePath(fs.defaultSubvol, p)
 	if err != nil {
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return "", err
 	}
 	if !res.item.IsRegular() {
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return "", fmt.Errorf("btrfs: verity only supported on regular files: %s", p)
 	}
 	if res.item.Flags&InodeROVerity != 0 {
 		digest, merr := fs.measureVerityLocked(res.subvolID, res.ino, res.item)
 		fs.mu.Unlock()
+		fs.commitMu.Unlock()
 		return digest, merr
 	}
 	snapSubvol, snapIno, snapSize, snapGen, snapSeq := res.subvolID, res.ino, res.item.Size, res.item.Generation, res.item.Sequence
 	fs.mu.Unlock()
+	fs.commitMu.Unlock()
 
 	// Phase 2: stream-read and compute bounded Merkle tree under RLock (does not block concurrent readers).
 	fs.mu.RLock()
@@ -397,7 +406,9 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 	descRaw := MarshalFsVerityDescriptor(snapSize, rootHash)
 	fileDigest := fastSHA256(descRaw[:])
 
-	// Phase 3: re-acquire write lock, verify file is unchanged, and publish verity metadata atomically.
+	// Phase 3: re-acquire commitMu -> mu, verify file is unchanged, and publish verity metadata atomically.
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.commitBroken {
@@ -410,7 +421,7 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 		return "", ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return "", err
 		}
 	}
@@ -477,7 +488,7 @@ func (fs *FS) EnableVerity(p string) (string, error) {
 	}
 	t.usedVerity = true
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return "", err
 	}
 	return "sha256:" + hex.EncodeToString(fileDigest[:]), nil
@@ -679,13 +690,15 @@ func (fs *FS) measureVerityLocked(subvolID, ino uint64, inode InodeItem) (string
 
 // SetDefaultSubvol sets the filesystem's default subvolume (accepting numeric ID like "5"/"256" or path like "/sv1").
 func (fs *FS) SetDefaultSubvol(idOrPath string) (uint64, error) {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return 0, ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return 0, err
 		}
 	}
@@ -733,7 +746,7 @@ func (fs *FS) SetDefaultSubvol(idOrPath string) (uint64, error) {
 		return 0, err
 	}
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return 0, err
 	}
 	fs.defaultSubvol = targetID

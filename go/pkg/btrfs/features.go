@@ -11,13 +11,15 @@ import (
 
 // CloneFile clones the entire contents of srcPath into dstPath (creating or truncating dstPath).
 func (fs *FS) CloneFile(srcPath, dstPath string) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -85,19 +87,21 @@ func (fs *FS) CloneFile(srcPath, dstPath string) error {
 			return err
 		}
 	}
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 // CloneRange clones [srcOff, srcOff+length) from srcPath to [dstOff, dstOff+length) in existing dstPath.
 // If length == 0, clones from srcOff to the end of srcPath.
 func (fs *FS) CloneRange(srcPath, dstPath string, srcOff, dstOff, length uint64) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -122,13 +126,15 @@ func (fs *FS) CloneRange(srcPath, dstPath string, srcOff, dstOff, length uint64)
 
 // CloneRangeByIno performs a zero-copy reflink clone directly by (subvolID, ino) handles.
 func (fs *FS) CloneRangeByIno(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dstOff, length uint64) error {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -145,7 +151,7 @@ func (fs *FS) cloneRangeLocked(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dst
 		fs.rollbackFailedCommitLocked()
 		return err
 	}
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 func (t *tx) cloneRangeInoTx(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dstOff, length uint64, now Timespec) error {
@@ -392,66 +398,66 @@ func (t *tx) cloneRangeInoTx(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dstOf
 
 // Link creates a new hard link at newLinkPath pointing to the existing non-directory file at existingPath.
 func (fs *FS) Link(existingPath, newLinkPath string) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	srcRes, err := t.resolvePathTx(fs.defaultSubvol, existingPath)
-	if err != nil {
-		return err
-	}
-	if srcRes.item.IsDir() {
-		return fmt.Errorf("%w: cannot hardlink directory %s", ErrIsDir, existingPath)
-	}
-	dstParent, dstName, err := t.resolveParent(fs.defaultSubvol, newLinkPath)
-	if err != nil {
-		return err
-	}
-	if srcRes.subvolID != dstParent.subvolID {
-		return fmt.Errorf("%w: cross-subvolume hardlink", ErrUnsupported)
-	}
-	fsTree, err := t.tree(srcRes.subvolID)
-	if err != nil {
-		return err
-	}
-	if _, found, err := t.lookupInDirTx(fsTree, dstParent.ino, dstName); err != nil {
-		return err
-	} else if found {
-		return fmt.Errorf("%w: %s", ErrExist, newLinkPath)
-	}
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		srcRes, err := t.resolvePathTx(fs.defaultSubvol, existingPath)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if srcRes.item.IsDir() {
+			return autoCommitDecision{}, fmt.Errorf("%w: cannot hardlink directory %s", ErrIsDir, existingPath)
+		}
+		dstParent, dstName, err := t.resolveParent(fs.defaultSubvol, newLinkPath)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if srcRes.subvolID != dstParent.subvolID {
+			return autoCommitDecision{}, fmt.Errorf("%w: cross-subvolume hardlink", ErrUnsupported)
+		}
+		fsTree, err := t.tree(srcRes.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if _, found, err := t.lookupInDirTx(fsTree, dstParent.ino, dstName); err != nil {
+			return autoCommitDecision{}, err
+		} else if found {
+			return autoCommitDecision{}, fmt.Errorf("%w: %s", ErrExist, newLinkPath)
+		}
 
-	now := TimespecFromTime(time.Now().UTC())
-	ftype := modeToFileType(srcRes.item.Mode)
-	if err := t.attachDirEntryTx(fsTree, dstParent.ino, dstName, srcRes.ino, ftype, now); err != nil {
-		return err
-	}
+		now := TimespecFromTime(time.Now().UTC())
+		ftype := modeToFileType(srcRes.item.Mode)
+		if err := t.attachDirEntryTx(fsTree, dstParent.ino, dstName, srcRes.ino, ftype, now); err != nil {
+			return autoCommitDecision{}, err
+		}
 
-	in, err := t.getInodeTx(fsTree, srcRes.ino)
-	if err != nil {
-		return err
-	}
-	in.NLink++
-	in.CTime = now
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: srcRes.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	fs.wbMu.Lock()
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: srcRes.subvolID, ino: srcRes.ino}]; ok {
-		df.baseInode.NLink = in.NLink
-		df.ctime = now
-		df.baseInode.CTime = now
-		df.hasTimes = true
-	}
-	fs.wbMu.Unlock()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+		in, err := t.getInodeTx(fsTree, srcRes.ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in.NLink++
+		in.CTime = now
+		in.TransID = t.gen
+		in.Sequence++
+		if err := fsTree.Put(DiskKey{ObjectID: srcRes.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+			return autoCommitDecision{}, err
+		}
+		fs.wbMu.Lock()
+		if df, ok := fs.dirtyFiles[inodeKey{subvolID: srcRes.subvolID, ino: srcRes.ino}]; ok {
+			df.baseInode.NLink = in.NLink
+			df.ctime = now
+			df.baseInode.CTime = now
+			df.hasTimes = true
+		}
+		fs.wbMu.Unlock()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // --- Extended Attributes (XATTR_ITEM) ---
@@ -540,23 +546,23 @@ func (fs *FS) SetXattr(p, name string, value []byte) error {
 	if len(name) > 255 {
 		return fmt.Errorf("%w: xattr name too long (%d bytes)", ErrInvalidPath, len(name))
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	r, err := t.resolvePathTx(fs.defaultSubvol, p)
-	if err != nil {
-		return err
-	}
-	if r.isEmptySubvolStub {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.setXattrByInoLocked(r.subvolID, r.ino, name, value)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(fs.defaultSubvol, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.setXattrByInoLocked(r.subvolID, r.ino, name, value)
+	})
 }
 
 // RemoveXattr deletes extended attribute name from path p (returns ErrNotFound if absent).
@@ -564,71 +570,71 @@ func (fs *FS) RemoveXattr(p, name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: empty xattr name", ErrInvalidPath)
 	}
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	r, err := t.resolvePathTx(fs.defaultSubvol, p)
-	if err != nil {
-		return err
-	}
-	if r.isEmptySubvolStub {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	return fs.removeXattrByInoLocked(r.subvolID, r.ino, name)
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(fs.defaultSubvol, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.removeXattrByInoLocked(r.subvolID, r.ino, name)
+	})
 }
 
 // --- Inode Flags (NODATACOW / NODATASUM / NOCOMPRESS) ---
 
 // SetInodeFlags atomically sets addFlags and clears clearFlags on the inode at path p.
 func (fs *FS) SetInodeFlags(p string, addFlags, clearFlags uint64) error {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-	if fs.readOnly {
-		return ErrReadOnlyFS
-	}
-	t, err := fs.ensureActiveTxLocked()
-	if err != nil {
-		return err
-	}
-	r, err := t.resolvePathTx(fs.defaultSubvol, p)
-	if err != nil {
-		return err
-	}
-	if r.isEmptySubvolStub {
-		return fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
-	}
-	fsTree, err := t.tree(r.subvolID)
-	if err != nil {
-		return err
-	}
-	in, err := t.getInodeTx(fsTree, r.ino)
-	if err != nil {
-		return err
-	}
-	in.Flags = (in.Flags &^ clearFlags) | addFlags
-	now := TimespecFromTime(time.Now().UTC())
-	in.CTime = now
-	in.TransID = t.gen
-	in.Sequence++
-	if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
-		return err
-	}
-	fs.wbMu.Lock()
-	if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
-		df.baseInode.Flags = in.Flags
-		df.ctime = now
-		df.baseInode.CTime = now
-		df.hasTimes = true
-	}
-	fs.wbMu.Unlock()
-	fs.dirtyMetaOps++
-	return fs.maybeAutoCommitLocked()
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(fs.defaultSubvol, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		fsTree, err := t.tree(r.subvolID)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in, err := t.getInodeTx(fsTree, r.ino)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		in.Flags = (in.Flags &^ clearFlags) | addFlags
+		now := TimespecFromTime(time.Now().UTC())
+		in.CTime = now
+		in.TransID = t.gen
+		in.Sequence++
+		if err := fsTree.Put(DiskKey{ObjectID: r.ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+			return autoCommitDecision{}, err
+		}
+		fs.wbMu.Lock()
+		if df, ok := fs.dirtyFiles[inodeKey{subvolID: r.subvolID, ino: r.ino}]; ok {
+			df.baseInode.Flags = in.Flags
+			df.ctime = now
+			df.baseInode.CTime = now
+			df.hasTimes = true
+		}
+		fs.wbMu.Unlock()
+		fs.dirtyMetaOps++
+		return fs.checkAutoCommitLocked(), nil
+	})
 }
 
 // --- Dirty Log Tree (log_root) Recovery & Cleanup ---

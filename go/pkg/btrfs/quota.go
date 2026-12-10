@@ -219,13 +219,15 @@ func (fs *FS) QuotaEnable(simple bool) error {
 	if !simple {
 		return fmt.Errorf("%w: only simple quota (-simple / squota) is supported", ErrUnsupported)
 	}
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
 		return ErrReadOnlyFS
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return err
 		}
 	}
@@ -344,12 +346,14 @@ func (fs *FS) QuotaEnable(simple bool) error {
 	fs.simpleQuotaEnabled = true
 	t.usedSimpleQuota = true
 
-	return fs.commitLocked()
+	return fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush)
 }
 
 // QuotaSetLimit configures max_referenced and optional max_exclusive byte limits for a subvolume
 // (identified by path like "/sv1", "/" or numeric subvol ID like "5"/"256"). Passing 0 clears that limit.
 func (fs *FS) QuotaSetLimit(subvolPathOrID string, maxRef uint64, hasMaxExcl bool, maxExcl uint64) (uint64, error) {
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 	if fs.readOnly {
@@ -359,7 +363,7 @@ func (fs *FS) QuotaSetLimit(subvolPathOrID string, maxRef uint64, hasMaxExcl boo
 		return 0, fmt.Errorf("btrfs: simple quota is not enabled (run 'quota enable -simple' first)")
 	}
 	if fs.hasDirtyLocked() {
-		if err := fs.commitLocked(); err != nil {
+		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 			return 0, err
 		}
 	}
@@ -424,7 +428,7 @@ func (fs *FS) QuotaSetLimit(subvolPathOrID string, maxRef uint64, hasMaxExcl boo
 	}
 	fs.qgroupLimits[targetID] = lim
 
-	if err := fs.commitLocked(); err != nil {
+	if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
 		return 0, err
 	}
 	return targetID, nil
