@@ -117,6 +117,13 @@ func (s *mountSession) WasHandedOff() bool {
 func (s *mountSession) MountPoint() string { return s.mountPoint }
 func (s *mountSession) ReadOnly() bool     { return s.readOnly }
 
+func (s *mountSession) ActiveFS() *btrfs.FS {
+	s.mu.Lock()
+	fs := s.activeFS
+	s.mu.Unlock()
+	return fs
+}
+
 func (s *mountSession) WriteReadyFile() {
 	if s.cfg.ReadyFile == "" {
 		return
@@ -259,6 +266,14 @@ func (s *mountSession) ExecuteLiveHandoff(req *winfsp.LiveUpgradeHandoffRequest)
 			Error:     fmt.Sprintf("live upgrade rejected: mount session is not active (state=%d)", cur),
 		}
 	}
+	if s.activeFS != nil && s.activeFS.Maintenance().IsRunning() {
+		s.mu.Unlock()
+		return &winfsp.LiveUpgradeHandoffResponse{
+			Succeeded: false,
+			OldPid:    os.Getpid(),
+			Error:     "live upgrade rejected: online maintenance task is currently running on this volume",
+		}
+	}
 	s.state = mountSessionDraining
 	s.mu.Unlock()
 
@@ -285,6 +300,36 @@ func (s *mountSession) ExecuteLiveHandoff(req *winfsp.LiveUpgradeHandoffRequest)
 		}
 	}
 	drainMs := float64(time.Since(drainT0).Nanoseconds()) / 1e6
+
+	// Re-check maintenance AFTER dispatcher drain (eliminates TOCTOU window where a WinFsp IOCTL
+	// spawned a maintenance worker before DrainHost completed).
+	s.mu.Lock()
+	maintStartedDuringDrain := s.activeFS != nil && s.activeFS.Maintenance().IsRunning()
+	fsForResume := s.activeFS
+	s.mu.Unlock()
+	if maintStartedDuringDrain {
+		s.callQuitStandby(req.TakeoverPipe)
+		rolledBack := false
+		if fsForResume != nil {
+			if resErr := s.callResumeAfterRollback(fsForResume); resErr == nil {
+				rolledBack = true
+			}
+		}
+		if rolledBack {
+			s.setState(mountSessionActive)
+			s.resumeMetrics()
+		} else {
+			s.setState(mountSessionClosed)
+		}
+		return &winfsp.LiveUpgradeHandoffResponse{
+			Succeeded:  false,
+			RolledBack: rolledBack,
+			OldPid:     os.Getpid(),
+			DrainMs:    drainMs,
+			TotalMs:    float64(time.Since(totalT0).Nanoseconds()) / 1e6,
+			Error:      "live upgrade rejected: online maintenance task started during handoff drain",
+		}
+	}
 
 	flushT0 := time.Now()
 	flushCloseErr, fsStillOpen := s.flushAndCloseActiveEngine()

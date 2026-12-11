@@ -281,6 +281,13 @@ pub const MountSession = struct {
         };
     }
 
+    pub fn handleMaintenanceControlCommandAlloc(self: *MountSession, cmd: []const u8, arg: []const u8) !?[]u8 {
+        self.engine_lock.lockShared();
+        defer self.engine_lock.unlockShared();
+        const fs_opt: ?*btrfs.FS = if (self.active_vol) |*v| v.fs else null;
+        return live_upgrade.handleMaintenanceControlCommandAlloc(self.allocator, fs_opt, cmd, arg);
+    }
+
     pub fn executeHandoff(self: *MountSession, req_json: []const u8) live_upgrade.LiveUpgradeHandoffResponse {
         if (comptime builtin.os.tag != .windows) return .{};
         const lu = live_upgrade;
@@ -292,6 +299,15 @@ pub const MountSession = struct {
         if (!self.host.liveUpgradeActive()) {
             resp.@"error" = self.allocator.dupe(u8, "live upgrade not active") catch "";
             return resp;
+        }
+        {
+            self.engine_lock.lockShared();
+            const busy = if (self.active_vol) |*v| v.fs.hasActiveMaintenance() else false;
+            self.engine_lock.unlockShared();
+            if (busy) {
+                resp.@"error" = self.allocator.dupe(u8, "live upgrade rejected: online maintenance task is currently running on this volume") catch "";
+                return resp;
+            }
         }
 
         var req_parsed = lu.parseJsonAlloc(lu.LiveUpgradeHandoffRequest, self.allocator, req_json) catch |err| {
@@ -324,6 +340,22 @@ pub const MountSession = struct {
             return resp;
         };
         resp.drainMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(drain_t0));
+
+        // Re-check maintenance AFTER dispatcher drain (eliminates TOCTOU window where a WinFsp IOCTL
+        // spawned a maintenance worker before drainForLiveHandoff completed).
+        if (self.active_vol) |*v| {
+            if (v.fs.hasActiveMaintenance()) {
+                if (self.host.resumeAfterHandoffRollback(v.fs, v.dev_set.devices()[0])) {
+                    resp.rolledBack = true;
+                    self.resumeMetricsWriter();
+                } else |_| {
+                    resp.rolledBack = false;
+                }
+                resp.totalMs = btrfs.metrics.nsToMsF64(btrfs.metrics.elapsedNs(total_t0));
+                resp.@"error" = self.allocator.dupe(u8, "live upgrade rejected: online maintenance task started during handoff drain") catch "";
+                return resp;
+            }
+        }
 
         // 2. Strictly flush & sync dirty writeback + staged metadata BEFORE closing FS/VHDX.
         const fc_t0 = btrfs.metrics.monotonicNs();

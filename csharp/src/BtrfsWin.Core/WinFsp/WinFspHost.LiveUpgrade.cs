@@ -26,6 +26,7 @@ public sealed class WinFspOpenHandleState
     public string? StreamXattrKey { get; set; }
     public bool IsOrphaned { get; set; }
     public int RefCount { get; set; }
+    public uint GrantedAccess { get; set; }
 }
 
 public sealed class WinFspLiveUpgradeMountConfig
@@ -912,6 +913,7 @@ public sealed unsafe partial class WinFspHost
                     StreamXattrKey = oh.StreamXattrKey,
                     IsOrphaned = oh.IsOrphaned,
                     RefCount = oh.RefCount,
+                    GrantedAccess = oh.GrantedAccess,
                 });
             }
             return (list, Volatile.Read(ref _nextHandle));
@@ -950,7 +952,8 @@ public sealed unsafe partial class WinFspHost
                     r.IsSymlink,
                     r.IsEmptySubvolStub,
                     r.StreamName,
-                    r.StreamXattrKey)
+                    r.StreamXattrKey,
+                    r.GrantedAccess)
                 {
                     IsOrphaned = r.IsOrphaned,
                     RefCount = Math.Max(1, r.RefCount),

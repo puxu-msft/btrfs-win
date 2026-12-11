@@ -866,7 +866,9 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grant
 	h.mu.Lock()
 	if existing, ok := h.nodesByIno[k]; ok && !existing.deleted {
 		existing.refCount++
-		existing.grantedAccess |= grantedAccess
+		// Fail-closed intersection across concurrent opens sharing one FileNode so a
+		// read-only open on the same inode can NEVER escalate via a co-resident RW open.
+		existing.grantedAccess &= grantedAccess
 		id := existing.id
 		h.mu.Unlock()
 		existing.setPath(p)
@@ -2729,6 +2731,11 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 
 	code := uint32(controlCode)
 	inLen := uint32(inBufLen)
+	outLen := uint32(outBufLen)
+
+	if IsMaintenanceIoctl(code) {
+		return uintptr(h.handleMaintenanceIoctl(oh, code, inBufPtr, inLen, outBufPtr, outLen, pBytesTransferredPtr))
+	}
 
 	switch code {
 	case IoctlBtrfsCloneRange:
@@ -2842,6 +2849,187 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 
 	default:
 		return uintptr(StatusInvalidDeviceRequest)
+	}
+}
+
+func (h *Host) handleMaintenanceIoctl(
+	oh *openHandle,
+	code uint32,
+	inBufPtr uintptr,
+	inLen uint32,
+	outBufPtr uintptr,
+	outLen uint32,
+	pBytesTransferredPtr uintptr,
+) uint32 {
+	m := h.fs.Metrics()
+	m.MaintIoctlCalls.Add(1)
+
+	h.mu.RLock()
+	access := oh.grantedAccess
+	h.mu.RUnlock()
+	hasWriteAccess := (access & winAccessWriteMask) != 0
+
+	denyWrite := func(taskType string) uint32 {
+		if h.opts.ReadOnly || h.fs.ReadOnly() {
+			m.MaintIoctlDenied.Add(1)
+			if ev := h.fs.Options().EventLog; ev != nil {
+				ev.LogMaintenanceRejected(taskType, "ioctl", "read_only")
+			}
+			return StatusMediaWriteProtected
+		}
+		if !hasWriteAccess {
+			m.MaintIoctlDenied.Add(1)
+			if ev := h.fs.Options().EventLog; ev != nil {
+				ev.LogMaintenanceRejected(taskType, "ioctl", "access_denied")
+			}
+			return StatusAccessDenied
+		}
+		return StatusSuccess
+	}
+
+	var inBytes []byte
+	if inBufPtr != 0 && inLen > 0 {
+		inBytes = unsafe.Slice(cPtr[byte](inBufPtr), inLen)
+	}
+	var outBytes []byte
+	if outBufPtr != 0 && outLen > 0 {
+		outBytes = unsafe.Slice(cPtr[byte](outBufPtr), outLen)
+	}
+	setTransferred := func(n uint32) {
+		if pBytesTransferredPtr != 0 {
+			*cPtr[uint32](pBytesTransferredPtr) = n
+		}
+	}
+
+	maint := h.fs.Maintenance()
+
+	switch code {
+	case FsctlBtrfsPauseBalance, IoctlBtrfsPauseBalance,
+		FsctlBtrfsResumeBalance, IoctlBtrfsResumeBalance,
+		FsctlBtrfsPauseScrub, IoctlBtrfsPauseScrub,
+		FsctlBtrfsResumeScrub, IoctlBtrfsResumeScrub:
+		return StatusNotSupported
+
+	case FsctlBtrfsStartBalance, IoctlBtrfsStartBalance:
+		if st := denyWrite(btrfs.MaintTypeBalance); st != StatusSuccess {
+			return st
+		}
+		req, noop, st := ParseWinBtrfsStartBalance(inBytes)
+		if st != StatusSuccess {
+			return st
+		}
+		if noop {
+			return StatusSuccess
+		}
+		if _, err := maint.Start(req, "ioctl"); err != nil {
+			return MapErrorToNTSTATUS(err)
+		}
+		return StatusSuccess
+
+	case FsctlBtrfsQueryBalance, IoctlBtrfsQueryBalance:
+		n, st := MarshalWinBtrfsQueryBalance(outBytes, maint.BalanceQuerySnapshot())
+		if st != StatusSuccess {
+			return st
+		}
+		setTransferred(n)
+		return StatusSuccess
+
+	case FsctlBtrfsStopBalance, IoctlBtrfsStopBalance:
+		if st := denyWrite(btrfs.MaintTypeBalance); st != StatusSuccess {
+			return st
+		}
+		if _, err := maint.Cancel(btrfs.MaintTypeBalance); err != nil {
+			return MapErrorToNTSTATUS(err)
+		}
+		return StatusSuccess
+
+	case FsctlBtrfsStartScrub, IoctlBtrfsStartScrub:
+		// Matching WinBtrfs v1.10 start_scrub: empty input defaults to repair=true (requires RW mount + write handle).
+		// Optional 4-byte flags input with BtrfsScrubFlagReadOnly (0x1) requests read-only checksum scan.
+		repair := true
+		if len(inBytes) > 0 {
+			if len(inBytes) < 4 {
+				return StatusInvalidParameter
+			}
+			flags := binary.LittleEndian.Uint32(inBytes[0:4])
+			if (flags &^ BtrfsScrubFlagReadOnly) != 0 {
+				return StatusInvalidParameter
+			}
+			if (flags & BtrfsScrubFlagReadOnly) != 0 {
+				repair = false
+			}
+		}
+		if repair {
+			if st := denyWrite(btrfs.MaintTypeScrub); st != StatusSuccess {
+				return st
+			}
+		}
+		if _, err := maint.Start(btrfs.MaintenanceStartRequest{
+			Type:   btrfs.MaintTypeScrub,
+			Repair: repair,
+		}, "ioctl"); err != nil {
+			return MapErrorToNTSTATUS(err)
+		}
+		return StatusSuccess
+
+	case FsctlBtrfsQueryScrub, IoctlBtrfsQueryScrub:
+		n, st := MarshalWinBtrfsQueryScrub(outBytes, maint.ScrubQuerySnapshot())
+		if st != StatusSuccess {
+			return st
+		}
+		setTransferred(n)
+		return StatusSuccess
+
+	case FsctlBtrfsStopScrub, IoctlBtrfsStopScrub:
+		if _, err := maint.CancelAuthorized(btrfs.MaintTypeScrub, hasWriteAccess, h.opts.ReadOnly); err != nil {
+			if errors.Is(err, btrfs.ErrReadOnlyFS) || errors.Is(err, btrfs.ErrMaintenanceAccessDenied) {
+				m.MaintIoctlDenied.Add(1)
+				if ev := h.fs.Options().EventLog; ev != nil {
+					reason := "access_denied"
+					if errors.Is(err, btrfs.ErrReadOnlyFS) {
+						reason = "read_only"
+					}
+					ev.LogMaintenanceRejected(btrfs.MaintTypeScrub, "ioctl", reason)
+				}
+			}
+			return MapErrorToNTSTATUS(err)
+		}
+		return StatusSuccess
+
+	case FsctlFileLevelTrim, IoctlBtrfsDiscard:
+		if st := denyWrite(btrfs.MaintTypeDiscard); st != StatusSuccess {
+			return st
+		}
+		numRanges, fullVol, st := ParseFileLevelTrim(inBytes)
+		if st != StatusSuccess {
+			return st
+		}
+		if outLen > 0 && outLen < SizeofFileLevelTrimOutput {
+			return StatusBufferTooSmall
+		}
+		if !fullVol && numRanges == 0 {
+			if len(outBytes) >= SizeofFileLevelTrimOutput {
+				binary.LittleEndian.PutUint32(outBytes[0:4], 0)
+				setTransferred(SizeofFileLevelTrimOutput)
+			}
+			return StatusSuccess
+		}
+		rep, err := maint.RunDiscardSync("ioctl")
+		if err != nil {
+			return MapErrorToNTSTATUS(err)
+		}
+		if len(outBytes) >= SizeofFileLevelTrimOutput {
+			processed := numRanges
+			if fullVol {
+				processed = uint32(rep.RangesDiscarded)
+			}
+			binary.LittleEndian.PutUint32(outBytes[0:4], processed)
+			setTransferred(SizeofFileLevelTrimOutput)
+		}
+		return StatusSuccess
+
+	default:
+		return StatusInvalidDeviceRequest
 	}
 }
 

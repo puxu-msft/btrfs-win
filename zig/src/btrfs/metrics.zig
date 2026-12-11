@@ -529,6 +529,25 @@ pub const BtrfsMetrics = struct {
     space_alloc_nodes_read: std.atomic.Value(u64) = .init(0),
     space_alloc_bg_count: std.atomic.Value(u64) = .init(0),
 
+    // Online maintenance observability (cold path only, zero hot-path overhead)
+    maint_scrub_runs: std.atomic.Value(u64) align(64) = .init(0),
+    maint_scrub_repaired: std.atomic.Value(u64) = .init(0),
+    maint_scrub_errors: std.atomic.Value(u64) = .init(0),
+    maint_scrub_duration_ns: std.atomic.Value(u64) = .init(0),
+    maint_balance_runs: std.atomic.Value(u64) = .init(0),
+    maint_balance_chunks_relocated: std.atomic.Value(u64) = .init(0),
+    maint_balance_extents_moved: std.atomic.Value(u64) = .init(0),
+    maint_balance_duration_ns: std.atomic.Value(u64) = .init(0),
+    maint_discard_runs: std.atomic.Value(u64) = .init(0),
+    maint_discard_ranges: std.atomic.Value(u64) = .init(0),
+    maint_discard_bytes: std.atomic.Value(u64) = .init(0),
+    maint_discard_duration_ns: std.atomic.Value(u64) = .init(0),
+    maint_cancelled_total: std.atomic.Value(u64) = .init(0),
+    maint_failed_total: std.atomic.Value(u64) = .init(0),
+    maint_busy_rejected_total: std.atomic.Value(u64) = .init(0),
+    maint_ioctl_calls: std.atomic.Value(u64) = .init(0),
+    maint_ioctl_denied: std.atomic.Value(u64) = .init(0),
+
     pub fn init() BtrfsMetrics {
         return .{ .start_ns = monotonicNs() };
     }
@@ -874,6 +893,88 @@ pub const BtrfsEventLog = struct {
         w.writeAll("\"reason\":") catch return;
         writeJsonEscaped(w, reason) catch return;
         self.writeEventRawFields("forced_readonly", buf.written());
+    }
+
+    pub fn logMaintenanceStarted(
+        self: *BtrfsEventLog,
+        task_id: []const u8,
+        task_type: []const u8,
+        source: []const u8,
+        repair: bool,
+        dconvert: []const u8,
+        mconvert: []const u8,
+        dusage: ?u8,
+    ) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.writeAll("\"task_id\":") catch return;
+        writeJsonEscaped(w, task_id) catch return;
+        w.writeAll(",\"type\":") catch return;
+        writeJsonEscaped(w, task_type) catch return;
+        w.writeAll(",\"source\":") catch return;
+        writeJsonEscaped(w, source) catch return;
+        if (std.mem.eql(u8, task_type, "scrub")) {
+            w.print(",\"repair\":{}", .{repair}) catch return;
+        }
+        if (dconvert.len > 0) {
+            w.writeAll(",\"dconvert\":") catch return;
+            writeJsonEscaped(w, dconvert) catch return;
+        }
+        if (mconvert.len > 0) {
+            w.writeAll(",\"mconvert\":") catch return;
+            writeJsonEscaped(w, mconvert) catch return;
+        }
+        if (dusage) |du| {
+            w.print(",\"dusage\":{d}", .{du}) catch return;
+        }
+        self.writeEventRawFields("maintenance_started", buf.written());
+    }
+
+    pub fn logMaintenanceCompleted(
+        self: *BtrfsEventLog,
+        task_id: []const u8,
+        task_type: []const u8,
+        state: []const u8,
+        duration_ms: f64,
+        bytes_processed: u64,
+        summary: []const u8,
+        err_msg: []const u8,
+    ) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.writeAll("\"task_id\":") catch return;
+        writeJsonEscaped(w, task_id) catch return;
+        w.writeAll(",\"type\":") catch return;
+        writeJsonEscaped(w, task_type) catch return;
+        w.writeAll(",\"state\":") catch return;
+        writeJsonEscaped(w, state) catch return;
+        w.print(",\"duration_ms\":{d:.3},\"bytes_processed\":{d},\"summary\":", .{ duration_ms, bytes_processed }) catch return;
+        writeJsonEscaped(w, summary) catch return;
+        if (err_msg.len > 0) {
+            w.writeAll(",\"error\":") catch return;
+            writeJsonEscaped(w, err_msg) catch return;
+        }
+        self.writeEventRawFields("maintenance_completed", buf.written());
+    }
+
+    pub fn logMaintenanceRejected(
+        self: *BtrfsEventLog,
+        task_type: []const u8,
+        source: []const u8,
+        reason: []const u8,
+    ) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.writeAll("\"type\":") catch return;
+        writeJsonEscaped(w, task_type) catch return;
+        w.writeAll(",\"source\":") catch return;
+        writeJsonEscaped(w, source) catch return;
+        w.writeAll(",\"reason\":") catch return;
+        writeJsonEscaped(w, reason) catch return;
+        self.writeEventRawFields("maintenance_rejected", buf.written());
     }
 };
 
@@ -1430,6 +1531,48 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             nsToUs(m.read_csum_lookup_ns.load(.monotonic)),
             nsToUs(m.read_dev_io_ns.load(.monotonic)),
             nsToUs(m.read_verify_ns.load(.monotonic)),
+        },
+    );
+
+    // maintenance
+    try w.print(
+        "  \"maintenance\": {{\n" ++
+            "    \"scrub_runs\": {d},\n" ++
+            "    \"scrub_repaired\": {d},\n" ++
+            "    \"scrub_errors\": {d},\n" ++
+            "    \"scrub_duration_us\": {d},\n" ++
+            "    \"balance_runs\": {d},\n" ++
+            "    \"balance_chunks_relocated\": {d},\n" ++
+            "    \"balance_extents_moved\": {d},\n" ++
+            "    \"balance_duration_us\": {d},\n" ++
+            "    \"discard_runs\": {d},\n" ++
+            "    \"discard_ranges\": {d},\n" ++
+            "    \"discard_bytes\": {d},\n" ++
+            "    \"discard_duration_us\": {d},\n" ++
+            "    \"cancelled_total\": {d},\n" ++
+            "    \"failed_total\": {d},\n" ++
+            "    \"busy_rejected_total\": {d},\n" ++
+            "    \"ioctl_calls\": {d},\n" ++
+            "    \"ioctl_denied\": {d}\n" ++
+            "  }},\n",
+        .{
+            m.maint_scrub_runs.load(.monotonic),
+            m.maint_scrub_repaired.load(.monotonic),
+            m.maint_scrub_errors.load(.monotonic),
+            nsToUs(m.maint_scrub_duration_ns.load(.monotonic)),
+            m.maint_balance_runs.load(.monotonic),
+            m.maint_balance_chunks_relocated.load(.monotonic),
+            m.maint_balance_extents_moved.load(.monotonic),
+            nsToUs(m.maint_balance_duration_ns.load(.monotonic)),
+            m.maint_discard_runs.load(.monotonic),
+            m.maint_discard_ranges.load(.monotonic),
+            m.maint_discard_bytes.load(.monotonic),
+            nsToUs(m.maint_discard_duration_ns.load(.monotonic)),
+            m.maint_cancelled_total.load(.monotonic),
+            m.maint_failed_total.load(.monotonic),
+            m.maint_busy_rejected_total.load(.monotonic),
+            m.maint_ioctl_calls.load(.monotonic),
+            m.maint_ioctl_denied.load(.monotonic),
         },
     );
 

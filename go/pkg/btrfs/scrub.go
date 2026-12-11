@@ -35,21 +35,64 @@ func (r ScrubReport) TotalUnrepairable() int {
 	return r.TreeUnrepairable + r.DataUnrepairable
 }
 
+func isCancelled(ch <-chan struct{}) bool {
+	if ch == nil {
+		return false
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
 // Scrub scans every reachable B-tree metadata block and every allocated data extent across ALL
 // physical replicas. When repair is true (requires a writable filesystem), corrupted replicas are
 // overwritten from a verified healthy replica and synced to disk.
 func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
+	return fs.ScrubWithControl(repair, nil, nil)
+}
+
+// ScrubWithControl executes online-safe scrub with strict commitMu -> mu -> wbMu locking,
+// cooperative cancellation, and live progress reporting.
+func (fs *FS) ScrubWithControl(repair bool, cancel <-chan struct{}, onProgress func(ScrubProgress)) (ScrubReport, error) {
 	if repair && fs.readOnly {
 		return ScrubReport{}, ErrReadOnlyFS
 	}
+	// Hold commitMu before mu (strict commitMu -> mu -> wbMu order) and drain any pending
+	// writeback + deferred post_sb_sync before inspecting or repairing physical replicas.
+	fs.commitMu.Lock()
+	defer fs.commitMu.Unlock()
 	if !fs.readOnly {
-		if err := fs.Sync(); err != nil {
+		if err := fs.getStickyWriteError(); err != nil {
+			return ScrubReport{}, err
+		}
+		if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
 			return ScrubReport{}, err
 		}
 	}
 
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
+
+	if repair && fs.readOnly {
+		return ScrubReport{}, ErrReadOnlyFS
+	}
+	if !fs.readOnly {
+		if fs.hasDirtyLocked() {
+			if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
+				return ScrubReport{}, err
+			}
+		}
+		if fs.needsDiskSync.Load() {
+			if err := fs.devices.SyncAll(); err != nil {
+				fs.recordStickyWriteError(err)
+				return ScrubReport{}, err
+			}
+			fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+		}
+	}
 
 	// Disable silent read-time self-healing during scrub so read-only scrub reports
 	// every corrupted replica accurately without mutating devices.
@@ -68,6 +111,41 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 	if err != nil {
 		return rep, err
 	}
+
+	totalChunks := uint64(len(fs.chunks.Chunks()))
+	if totalChunks == 0 {
+		totalChunks = 1
+	}
+	var bytesScrubbed uint64
+	emitProgress := func(left uint64) {
+		if onProgress != nil {
+			onProgress(ScrubProgress{
+				TotalChunks:   totalChunks,
+				ChunksLeft:    left,
+				BytesScrubbed: bytesScrubbed,
+				Report:        rep,
+			})
+		}
+	}
+	syncHealed := func() error {
+		if repair && len(healedDevs) > 0 {
+			for devID := range healedDevs {
+				if dev, derr := fs.devices.Get(devID); derr == nil {
+					if serr := dev.Sync(); serr != nil {
+						return fmt.Errorf("btrfs: scrub repair sync devid=%d: %w", devID, serr)
+					}
+				}
+			}
+			if fs.nodeCache != nil {
+				fs.nodeCache.Clear()
+			}
+			if fs.compCache != nil {
+				fs.compCache.Clear()
+			}
+		}
+		return nil
+	}
+	emitProgress(totalChunks)
 
 	// scrubTreeBlock inspects every replica of metadata tree block logical against its expected
 	// generation/level/first-key and repairs only from a verified replica matching expectation.
@@ -171,6 +249,9 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 	// Recursively walk and scrub every reachable tree block in a tree with full parent identity checks.
 	var walkAndScrubTree func(bytenr uint64, exp TreeExpectation) error
 	walkAndScrubTree = func(bytenr uint64, exp TreeExpectation) error {
+		if isCancelled(cancel) {
+			return ErrMaintenanceCancelled
+		}
 		if bytenr == 0 || visitedTrees[bytenr] {
 			return nil
 		}
@@ -178,6 +259,10 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 		node, err := scrubTreeBlock(bytenr, exp)
 		if err != nil {
 			return err
+		}
+		bytesScrubbed += nodeSize
+		if rep.TreeBlocksScanned%16 == 0 {
+			emitProgress(totalChunks)
 		}
 		if node == nil {
 			return nil
@@ -252,6 +337,7 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 	}
 	for _, r := range rootsToScrub {
 		if err := walkAndScrubTree(r.bytenr, r.exp); err != nil {
+			_ = syncHealed()
 			return rep, err
 		}
 	}
@@ -279,24 +365,33 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 			return nil
 		})
 		if err != nil {
+			_ = syncHealed()
 			return rep, err
 		}
 	}
 
 	csumRoot := fs.liveCsumRootLocked()
-	for _, ext := range dataExtents {
+	totalExtents := len(dataExtents)
+	for extIdx, ext := range dataExtents {
+		if isCancelled(cancel) {
+			_ = syncHealed()
+			return rep, ErrMaintenanceCancelled
+		}
 		rep.DataExtentsScanned++
+		bytesScrubbed += ext.length
 		numSectors := int((ext.length + sectorSize - 1) / sectorSize)
 		if numSectors == 0 || csumRoot == 0 {
 			continue
 		}
 		expectedCsums, hasCsum, err := fs.lookupDataCsumsPartial(csumRoot, ext.bytenr, numSectors, csumSz)
 		if err != nil {
+			_ = syncHealed()
 			return rep, err
 		}
 
 		segs, err := fs.mapLogicalForRead(ext.bytenr, ext.length)
 		if err != nil {
+			_ = syncHealed()
 			return rep, err
 		}
 
@@ -371,23 +466,18 @@ func (fs *FS) Scrub(repair bool) (ScrubReport, error) {
 				}
 			}
 		}
+
+		if totalExtents > 0 && ((extIdx+1)%8 == 0 || extIdx+1 == totalExtents) {
+			rem := uint64(totalExtents - (extIdx + 1))
+			left := (rem * totalChunks) / uint64(totalExtents)
+			emitProgress(left)
+		}
 	}
 
-	if repair && len(healedDevs) > 0 {
-		for devID := range healedDevs {
-			if dev, err := fs.devices.Get(devID); err == nil {
-				if err := dev.Sync(); err != nil {
-					return rep, fmt.Errorf("btrfs: scrub repair sync devid=%d: %w", devID, err)
-				}
-			}
-		}
-		if fs.nodeCache != nil {
-			fs.nodeCache.Clear()
-		}
-		if fs.compCache != nil {
-			fs.compCache.Clear()
-		}
+	if err := syncHealed(); err != nil {
+		return rep, err
 	}
+	emitProgress(0)
 
 	return rep, nil
 }

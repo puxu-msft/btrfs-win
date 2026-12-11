@@ -145,6 +145,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
     public string ReadOnlyReason { get; private set; } = string.Empty;
     public BtrfsOptions Options { get; }
     public BtrfsMetrics Metrics { get; } = new();
+    public OnlineMaintenanceManager Maintenance { get; }
     private long _selfHealedBlocks;
     public long SelfHealedBlocks => Volatile.Read(ref _selfHealedBlocks);
 
@@ -503,6 +504,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
         ReadOnlyReason = readOnlyReason ?? string.Empty;
         ReadOnly = devices.ReadOnly || forceReadOnly;
         Options = options;
+        Maintenance = new OnlineMaintenanceManager(this);
         _readerSlots = new ThreadLocal<PaddedReaderSlot>(CreateAndRegisterReaderSlot, trackAllValues: false);
         NodeCache = new ShardedLruCache<ulong, TreeNode>(
             maxTotalCost: Math.Max(64, options.NodeCacheCapacity),
@@ -932,6 +934,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
     public void Dispose()
     {
+        // Stop and join any active online maintenance worker (async or sync discard) cleanly
+        // before marking FS disposed so in-flight COW commits finish durably before unmount flush.
+        Maintenance.Shutdown();
+
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 

@@ -108,6 +108,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         public bool IsStream => StreamXattrKey is not null;
         public bool IsOrphaned;
         public int RefCount;
+        public uint GrantedAccess;
 
         // Cached user.DOSATTRIB, NTFS EaSize, and optional security.NTACL for O(1) hot-path lookups.
         // XattrVersion is bumped on every InvalidateXattrSummary so concurrent lock-free Read/Write/Flush
@@ -148,7 +149,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
             bool isSymlink,
             bool isEmptySubvolStub,
             string? streamName = null,
-            string? streamXattrKey = null)
+            string? streamXattrKey = null,
+            uint grantedAccess = WinFspAbi.GenericAll)
         {
             Id = id;
             _path = path;
@@ -157,6 +159,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             StreamName = streamName;
             StreamXattrKey = streamXattrKey;
             RefCount = 1;
+            GrantedAccess = grantedAccess;
             if (isDir)
                 _dirLock = new Lock();
         }
@@ -656,7 +659,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
     /// Standard WinFsp FileNode acquisition: reuses the exact same FileNode context ID with reference counting
     /// across concurrent opens of the same (SubvolId, Ino).
     /// </summary>
-    internal nint AllocHandle(string path, BtrfsFileInfo fi, string? streamName = null, string? streamXattrKey = null)
+    internal nint AllocHandle(string path, BtrfsFileInfo fi, string? streamName = null, string? streamXattrKey = null, uint grantedAccess = WinFspAbi.GenericAll)
     {
         bool isStub = fi.Ino == BtrfsConstants.EmptySubvolDirObjectId;
         string sKey = streamXattrKey ?? string.Empty;
@@ -666,6 +669,9 @@ public sealed unsafe partial class WinFspHost : IDisposable
             if (!isStub && _nodesByIno.TryGetValue(inoKey, out var existing))
             {
                 existing.RefCount++;
+                // Fail-closed intersection across concurrent opens sharing one FileNode so a
+                // read-only open on the same inode can NEVER escalate via a co-resident RW open.
+                existing.GrantedAccess &= grantedAccess;
                 existing.Path = path;
                 existing.Name = fi.Name;
                 return existing.Id;
@@ -674,7 +680,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             nint id = (nint)Interlocked.Increment(ref _nextHandle);
             bool isDir = streamXattrKey is null && fi.IsDir;
             bool isSymlink = streamXattrKey is null && fi.IsSymlink;
-            var node = new OpenHandle(id, path, fi.Name, fi.SubvolId, fi.Ino, isDir, isSymlink, isStub, streamName, streamXattrKey);
+            var node = new OpenHandle(id, path, fi.Name, fi.SubvolId, fi.Ino, isDir, isSymlink, isStub, streamName, streamXattrKey, grantedAccess);
             _handles[id] = node;
             if (!isStub)
                 _nodesByIno[inoKey] = node;
@@ -1213,7 +1219,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             long t0 = Stopwatch.GetTimestamp();
             try
             {
-                uint st = h.HandleOpen(ReadWideString(fileName), createOptions, out nint ctx, fileInfo);
+                uint st = h.HandleOpen(ReadWideString(fileName), createOptions, out nint ctx, fileInfo, grantedAccess);
                 if (st == WinFspAbi.StatusSuccess && pFileContext != null)
                     *pFileContext = ctx;
                 return st;
@@ -1231,6 +1237,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         nint fsPtr,
         char* fileName,
         uint createOptions,
+        uint grantedAccess,
         uint fileAttrs,
         void* secDesc,
         void* extraBuffer,
@@ -1261,7 +1268,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
                     extraSpan,
                     extraBufferIsReparsePoint != 0,
                     out nint ctx,
-                    fileInfo) switch
+                    fileInfo,
+                    grantedAccess) switch
                 {
                     WinFspAbi.StatusSuccess => SetCtxAndReturnSuccess(pFileContext, ctx),
                     uint err => err,
@@ -1278,7 +1286,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static uint CbCreate(nint fsPtr, char* fileName, uint createOptions, uint grantedAccess, uint fileAttrs, void* secDesc, ulong allocSize, nint* pFileContext, FspOpenFileInfo* fileInfo) =>
-        CreateCore(fsPtr, fileName, createOptions, fileAttrs, secDesc, null, 0, 0, pFileContext, fileInfo);
+        CreateCore(fsPtr, fileName, createOptions, grantedAccess, fileAttrs, secDesc, null, 0, 0, pFileContext, fileInfo);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static uint CbCreateEx(
@@ -1294,7 +1302,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         byte extraBufferIsReparsePoint,
         nint* pFileContext,
         FspOpenFileInfo* fileInfo) =>
-        CreateCore(fsPtr, fileName, createOptions, fileAttrs, secDesc, extraBuffer, extraLength, extraBufferIsReparsePoint, pFileContext, fileInfo);
+        CreateCore(fsPtr, fileName, createOptions, grantedAccess, fileAttrs, secDesc, extraBuffer, extraLength, extraBufferIsReparsePoint, pFileContext, fileInfo);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint SetCtxAndReturnSuccess(nint* pFileContext, nint ctx)
@@ -1320,7 +1328,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
         ReadOnlySpan<byte> extraBuffer,
         bool extraIsReparsePoint,
         out nint fileCtx,
-        FspOpenFileInfo* openFileInfo = null)
+        FspOpenFileInfo* openFileInfo = null,
+        uint grantedAccess = WinFspAbi.GenericAll)
     {
         fileCtx = 0;
         if (_opts.ReadOnly) return WinFspAbi.StatusMediaWriteProtected;
@@ -1332,7 +1341,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             if (!_opts.EnableStreams)
                 return WinFspAbi.StatusObjectNameInvalid;
-            return HandleCreateNamedStream(baseWinPath, createOptions, streamName, out fileCtx, openFileInfo);
+            return HandleCreateNamedStream(baseWinPath, createOptions, streamName, out fileCtx, openFileInfo, grantedAccess);
         }
 
         var (targetPath, status) = ResolveParentCaseInsensitive(baseWinPath);
@@ -1405,7 +1414,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         if (!_opts.CaseSensitive)
             _caseCache.OnEntryAdded(parentMut, fi.Name);
 
-        fileCtx = AllocHandle(targetPath, fi);
+        fileCtx = AllocHandle(targetPath, fi, grantedAccess: grantedAccess);
         if (TryGetHandle(fileCtx, out var oh))
         {
             InvalidateXattrSummary(oh);
@@ -2370,9 +2379,19 @@ public sealed unsafe partial class WinFspHost : IDisposable
     ///   32-byte DUPLICATE_EXTENTS_DATA + optional 4-byte CallerPid (u32 LE).
     /// Also directly testable offline without winfsp-x64.dll.
     /// </summary>
-    internal uint HandleControl(nint fileCtx, uint controlCode, ReadOnlySpan<byte> inputBuf, out uint bytesTransferred)
+    internal uint HandleControl(nint fileCtx, uint controlCode, ReadOnlySpan<byte> inputBuf, out uint bytesTransferred) =>
+        HandleControl(fileCtx, controlCode, inputBuf, Span<byte>.Empty, out bytesTransferred);
+
+    internal uint HandleControl(nint fileCtx, uint controlCode, ReadOnlySpan<byte> inputBuf, Span<byte> outputBuf, out uint bytesTransferred)
     {
         bytesTransferred = 0;
+        if (WinBtrfsIoctl.IsMaintenanceIoctl(controlCode))
+        {
+            if (!TryGetHandle(fileCtx, out var maintOh))
+                return WinFspAbi.StatusInvalidParameter;
+            return HandleMaintenanceIoctl(maintOh, controlCode, inputBuf, outputBuf, out bytesTransferred);
+        }
+
         bool isCloneRange = controlCode == WinFspAbi.IoctlBtrfsCloneRange;
         bool isDupExtents = controlCode == WinFspAbi.FsctlDuplicateExtentsToFile ||
                             controlCode == WinFspAbi.IoctlBtrfsDuplicateExtents;
@@ -2384,6 +2403,13 @@ public sealed unsafe partial class WinFspHost : IDisposable
             return WinFspAbi.StatusInvalidParameter;
         if (dstOh.IsDir)
             return WinFspAbi.StatusFileIsADirectory;
+        // WFS-06: Enforce target handle write access before mutating destination extents.
+        uint targetAccess;
+        lock (_nodeLock) targetAccess = dstOh.GrantedAccess;
+        if ((targetAccess & WinFspAbi.AccessWriteMask) == 0)
+            return WinFspAbi.StatusAccessDenied;
+        if (isCloneRange && _opts.EnableAcl)
+            return WinFspAbi.StatusAccessDenied;
 
         if (isCloneRange)
         {
@@ -2537,11 +2563,183 @@ public sealed unsafe partial class WinFspHost : IDisposable
             ReadOnlySpan<byte> inputSpan = inputBuf != null && inputLen > 0
                 ? new ReadOnlySpan<byte>(inputBuf, checked((int)inputLen))
                 : ReadOnlySpan<byte>.Empty;
-            uint status = h.HandleControl(fileCtx, controlCode, inputSpan, out uint transferred);
+            Span<byte> outputSpan = outputBuf != null && outputLen > 0
+                ? new Span<byte>(outputBuf, checked((int)outputLen))
+                : Span<byte>.Empty;
+            uint status = h.HandleControl(fileCtx, controlCode, inputSpan, outputSpan, out uint transferred);
             *pBytesTransferred = transferred;
             return status;
         }
         catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+    }
+
+    private uint HandleMaintenanceIoctl(
+        OpenHandle oh,
+        uint controlCode,
+        ReadOnlySpan<byte> inputBuf,
+        Span<byte> outputBuf,
+        out uint bytesTransferred)
+    {
+        bytesTransferred = 0;
+        Interlocked.Increment(ref _fs.Metrics.MaintIoctlCalls);
+
+        uint access;
+        lock (_nodeLock) access = oh.GrantedAccess;
+        bool hasWriteAccess = (access & WinFspAbi.AccessWriteMask) != 0;
+
+        uint DenyWrite(string taskType)
+        {
+            if (_opts.ReadOnly || _fs.IsReadOnly)
+            {
+                Interlocked.Increment(ref _fs.Metrics.MaintIoctlDenied);
+                _fs.Options.EventLog?.LogMaintenanceRejected(taskType, "ioctl", "read_only");
+                return WinFspAbi.StatusMediaWriteProtected;
+            }
+            if (!hasWriteAccess)
+            {
+                Interlocked.Increment(ref _fs.Metrics.MaintIoctlDenied);
+                _fs.Options.EventLog?.LogMaintenanceRejected(taskType, "ioctl", "access_denied");
+                return WinFspAbi.StatusAccessDenied;
+            }
+            return WinFspAbi.StatusSuccess;
+        }
+
+        var maint = _fs.Maintenance;
+        switch (controlCode)
+        {
+            case WinBtrfsIoctl.FsctlBtrfsPauseBalance:
+            case WinBtrfsIoctl.IoctlBtrfsPauseBalance:
+            case WinBtrfsIoctl.FsctlBtrfsResumeBalance:
+            case WinBtrfsIoctl.IoctlBtrfsResumeBalance:
+            case WinBtrfsIoctl.FsctlBtrfsPauseScrub:
+            case WinBtrfsIoctl.IoctlBtrfsPauseScrub:
+            case WinBtrfsIoctl.FsctlBtrfsResumeScrub:
+            case WinBtrfsIoctl.IoctlBtrfsResumeScrub:
+                return WinFspAbi.StatusNotSupported;
+
+            case WinBtrfsIoctl.FsctlBtrfsStartBalance:
+            case WinBtrfsIoctl.IoctlBtrfsStartBalance:
+            {
+                uint dst = DenyWrite(OnlineMaintenanceManager.TypeBalance);
+                if (dst != WinFspAbi.StatusSuccess) return dst;
+                uint pst = WinBtrfsIoctl.ParseStartBalance(inputBuf, out var req, out bool noop);
+                if (pst != WinFspAbi.StatusSuccess) return pst;
+                if (noop || req is null) return WinFspAbi.StatusSuccess;
+                try
+                {
+                    _ = maint.Start(req, "ioctl");
+                    return WinFspAbi.StatusSuccess;
+                }
+                catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+            }
+
+            case WinBtrfsIoctl.FsctlBtrfsQueryBalance:
+            case WinBtrfsIoctl.IoctlBtrfsQueryBalance:
+                return WinBtrfsIoctl.MarshalQueryBalance(outputBuf, maint.BalanceQuerySnapshot(), out bytesTransferred);
+
+            case WinBtrfsIoctl.FsctlBtrfsStopBalance:
+            case WinBtrfsIoctl.IoctlBtrfsStopBalance:
+            {
+                uint dst = DenyWrite(OnlineMaintenanceManager.TypeBalance);
+                if (dst != WinFspAbi.StatusSuccess) return dst;
+                try
+                {
+                    _ = maint.Cancel(OnlineMaintenanceManager.TypeBalance);
+                    return WinFspAbi.StatusSuccess;
+                }
+                catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+            }
+
+            case WinBtrfsIoctl.FsctlBtrfsStartScrub:
+            case WinBtrfsIoctl.IoctlBtrfsStartScrub:
+            {
+                bool repair = true;
+                if (!inputBuf.IsEmpty)
+                {
+                    if (inputBuf.Length < 4)
+                        return WinFspAbi.StatusInvalidParameter;
+                    uint flags = BinaryPrimitives.ReadUInt32LittleEndian(inputBuf.Slice(0, 4));
+                    if ((flags & ~WinBtrfsIoctl.BtrfsScrubFlagReadOnly) != 0)
+                        return WinFspAbi.StatusInvalidParameter;
+                    if ((flags & WinBtrfsIoctl.BtrfsScrubFlagReadOnly) != 0)
+                        repair = false;
+                }
+                if (repair)
+                {
+                    uint dst = DenyWrite(OnlineMaintenanceManager.TypeScrub);
+                    if (dst != WinFspAbi.StatusSuccess) return dst;
+                }
+                try
+                {
+                    _ = maint.Start(new MaintenanceStartRequest
+                    {
+                        Type = OnlineMaintenanceManager.TypeScrub,
+                        Repair = repair,
+                    }, "ioctl");
+                    return WinFspAbi.StatusSuccess;
+                }
+                catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+            }
+
+            case WinBtrfsIoctl.FsctlBtrfsQueryScrub:
+            case WinBtrfsIoctl.IoctlBtrfsQueryScrub:
+                return WinBtrfsIoctl.MarshalQueryScrub(outputBuf, maint.ScrubQuerySnapshot(), out bytesTransferred);
+
+            case WinBtrfsIoctl.FsctlBtrfsStopScrub:
+            case WinBtrfsIoctl.IoctlBtrfsStopScrub:
+            {
+                try
+                {
+                    _ = maint.CancelAuthorized(OnlineMaintenanceManager.TypeScrub, hasWriteAccess, _opts.ReadOnly);
+                    return WinFspAbi.StatusSuccess;
+                }
+                catch (BtrfsException be) when (be.Kind is BtrfsErrorKind.ReadOnlyFs or BtrfsErrorKind.AccessDenied)
+                {
+                    Interlocked.Increment(ref _fs.Metrics.MaintIoctlDenied);
+                    _fs.Options.EventLog?.LogMaintenanceRejected(
+                        OnlineMaintenanceManager.TypeScrub,
+                        "ioctl",
+                        be.Kind == BtrfsErrorKind.ReadOnlyFs ? "read_only" : "access_denied");
+                    return WinFspAbi.MapErrorKindToNtStatus(be.Kind);
+                }
+                catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+            }
+
+            case WinBtrfsIoctl.FsctlFileLevelTrim:
+            case WinBtrfsIoctl.IoctlBtrfsDiscard:
+            {
+                uint dst = DenyWrite(OnlineMaintenanceManager.TypeDiscard);
+                if (dst != WinFspAbi.StatusSuccess) return dst;
+                uint pst = WinBtrfsIoctl.ParseFileLevelTrim(inputBuf, out uint numRanges, out bool fullVol);
+                if (pst != WinFspAbi.StatusSuccess) return pst;
+                if (outputBuf.Length > 0 && outputBuf.Length < WinBtrfsIoctl.SizeofFileLevelTrimOutput)
+                    return WinFspAbi.StatusBufferTooSmall;
+                if (!fullVol && numRanges == 0)
+                {
+                    if (outputBuf.Length >= WinBtrfsIoctl.SizeofFileLevelTrimOutput)
+                    {
+                        BinaryPrimitives.WriteUInt32LittleEndian(outputBuf.Slice(0, 4), 0);
+                        bytesTransferred = WinBtrfsIoctl.SizeofFileLevelTrimOutput;
+                    }
+                    return WinFspAbi.StatusSuccess;
+                }
+                try
+                {
+                    var rep = maint.RunDiscardSync("ioctl");
+                    if (outputBuf.Length >= WinBtrfsIoctl.SizeofFileLevelTrimOutput)
+                    {
+                        uint processed = fullVol ? (uint)Math.Max(0, rep.RangesDiscarded) : numRanges;
+                        BinaryPrimitives.WriteUInt32LittleEndian(outputBuf.Slice(0, 4), processed);
+                        bytesTransferred = WinBtrfsIoctl.SizeofFileLevelTrimOutput;
+                    }
+                    return WinFspAbi.StatusSuccess;
+                }
+                catch (Exception ex) { return WinFspAbi.MapErrorToNtStatus(ex); }
+            }
+
+            default:
+                return WinFspAbi.StatusInvalidDeviceRequest;
+        }
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]

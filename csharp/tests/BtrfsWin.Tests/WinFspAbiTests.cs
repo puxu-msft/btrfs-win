@@ -78,6 +78,23 @@ public sealed unsafe class WinFspAbiTests
         Assert.Equal((nint)16, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.TargetFileOffset)));
         Assert.Equal((nint)24, Marshal.OffsetOf<DuplicateExtentsData>(nameof(DuplicateExtentsData.ByteCount)));
 
+        // WinBtrfs v1.10 (maharmstone/btrfs src/btrfsioctl.h) & FILE_LEVEL_TRIM x64 ABI assertions
+        Assert.Equal(WinBtrfsIoctl.SizeofBtrfsBalanceOpts, sizeof(WinBtrfsBalanceOpts));
+        Assert.Equal((nint)76, Marshal.OffsetOf<WinBtrfsBalanceOpts>(nameof(WinBtrfsBalanceOpts.UsageStart)));
+        Assert.Equal((nint)80, Marshal.OffsetOf<WinBtrfsBalanceOpts>(nameof(WinBtrfsBalanceOpts.Convert)));
+        Assert.Equal(WinBtrfsIoctl.SizeofBtrfsStartBalance, sizeof(WinBtrfsStartBalance));
+        Assert.Equal(WinBtrfsIoctl.SizeofBtrfsQueryBalance, sizeof(WinBtrfsQueryBalance));
+        Assert.Equal((nint)32, Marshal.OffsetOf<WinBtrfsQueryBalance>(nameof(WinBtrfsQueryBalance.DataOpts)));
+        Assert.Equal((nint)120, Marshal.OffsetOf<WinBtrfsQueryBalance>(nameof(WinBtrfsQueryBalance.MetadataOpts)));
+        Assert.Equal((nint)208, Marshal.OffsetOf<WinBtrfsQueryBalance>(nameof(WinBtrfsQueryBalance.SystemOpts)));
+        Assert.Equal(WinBtrfsIoctl.OffsetofBtrfsQueryScrubErrors, sizeof(WinBtrfsQueryScrubHeader));
+        Assert.Equal(WinBtrfsIoctl.SizeofBtrfsScrubError, sizeof(WinBtrfsScrubError));
+        Assert.Equal(WinBtrfsIoctl.SizeofBtrfsQueryScrub, sizeof(WinBtrfsQueryScrub));
+        Assert.Equal((nint)WinBtrfsIoctl.OffsetofBtrfsQueryScrubErrors, Marshal.OffsetOf<WinBtrfsQueryScrub>(nameof(WinBtrfsQueryScrub.Errors)));
+        Assert.Equal(WinBtrfsIoctl.SizeofFileLevelTrimHeader, sizeof(FileLevelTrimHeader));
+        Assert.Equal(WinBtrfsIoctl.SizeofFileLevelTrimRange, sizeof(FileLevelTrimRange));
+        Assert.Equal(WinBtrfsIoctl.SizeofFileLevelTrimOutput, sizeof(FileLevelTrimOutput));
+
         // FILE_FULL_EA_INFORMATION fixed header = 8 bytes
         Assert.Equal(8, sizeof(FspFullEaInfoHeader));
         Assert.Equal(8, Marshal.SizeOf<FspFullEaInfoHeader>());

@@ -3932,13 +3932,17 @@ fn cbControl(
     control_code: u32,
     in_buf: ?*const anyopaque,
     in_len: u32,
-    _: ?*anyopaque,
-    _: u32,
+    out_buf: ?*anyopaque,
+    out_len: u32,
     p_bytes_transferred: *u32,
 ) callconv(.winapi) abi.NTSTATUS {
     p_bytes_transferred.* = 0;
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     const dst_node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
+
+    if (abi.isMaintenanceIoctl(control_code)) {
+        return handleMaintenanceIoctl(h, dst_node, control_code, in_buf, in_len, out_buf, out_len, p_bytes_transferred);
+    }
 
     // ZIG-WIN-FSCTL-ROUTING & ZIG-WIN-CLONE-AUTH:
     // Vanilla WinFsp 2.2 only forwards custom METHOD_BUFFERED DeviceIoControl codes (device type >= 0x8000)
@@ -4052,6 +4056,152 @@ fn cbControl(
     }
 
     return abi.status_invalid_device_request;
+}
+
+fn handleMaintenanceIoctl(
+    h: *Host,
+    node: *FileNode,
+    control_code: u32,
+    in_buf: ?*const anyopaque,
+    in_len: u32,
+    out_buf: ?*anyopaque,
+    out_len: u32,
+    p_bytes_transferred: *u32,
+) abi.NTSTATUS {
+    _ = h.fs.metrics.maint_ioctl_calls.fetchAdd(1, .monotonic);
+
+    const write_rights: u32 = abi.file_write_data | abi.file_append_data | abi.generic_write | abi.generic_all;
+    const has_write = (node.granted_access & write_rights) != 0;
+
+    const in_slice: []const u8 = if (in_buf != null and in_len > 0)
+        @as([*]const u8, @ptrCast(in_buf.?))[0..in_len]
+    else
+        &.{};
+    const out_slice: []u8 = if (out_buf != null and out_len > 0)
+        @as([*]u8, @ptrCast(out_buf.?))[0..out_len]
+    else
+        &.{};
+
+    const mgr = h.fs.maintenance() catch return abi.status_internal_error;
+
+    switch (control_code) {
+        abi.fsctl_btrfs_pause_balance, abi.ioctl_btrfs_pause_balance,
+        abi.fsctl_btrfs_resume_balance, abi.ioctl_btrfs_resume_balance,
+        abi.fsctl_btrfs_pause_scrub, abi.ioctl_btrfs_pause_scrub,
+        abi.fsctl_btrfs_resume_scrub, abi.ioctl_btrfs_resume_scrub => return abi.status_not_supported,
+
+        abi.fsctl_btrfs_start_balance, abi.ioctl_btrfs_start_balance => {
+            if (h.read_only or h.fs.isReadOnlyAtomic()) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("balance", "ioctl", "read_only");
+                return abi.status_media_write_protected;
+            }
+            if (!has_write) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("balance", "ioctl", "access_denied");
+                return abi.status_access_denied;
+            }
+            const parsed = abi.parseWinBtrfsStartBalance(in_slice);
+            if (parsed.status != abi.status_success) return parsed.status;
+            if (parsed.noop) return abi.status_success;
+            _ = mgr.start(parsed.req, "ioctl", parsed.raw_opts) catch |err| return abi.mapErrorToNtStatus(err);
+            return abi.status_success;
+        },
+
+        abi.fsctl_btrfs_query_balance, abi.ioctl_btrfs_query_balance => {
+            return abi.marshalWinBtrfsQueryBalance(out_slice, mgr.balanceQuerySnapshot(), p_bytes_transferred);
+        },
+
+        abi.fsctl_btrfs_stop_balance, abi.ioctl_btrfs_stop_balance => {
+            if (h.read_only or h.fs.isReadOnlyAtomic()) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("balance", "ioctl", "read_only");
+                return abi.status_media_write_protected;
+            }
+            if (!has_write) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("balance", "ioctl", "access_denied");
+                return abi.status_access_denied;
+            }
+            _ = mgr.cancel(btrfs.maintenance.type_balance) catch |err| return abi.mapErrorToNtStatus(err);
+            return abi.status_success;
+        },
+
+        abi.fsctl_btrfs_start_scrub, abi.ioctl_btrfs_start_scrub => {
+            var repair = true;
+            if (in_slice.len > 0) {
+                if (in_slice.len < 4) return abi.status_invalid_parameter;
+                const flags = std.mem.readInt(u32, in_slice[0..4], .little);
+                if ((flags & ~abi.btrfs_scrub_flag_readonly) != 0) return abi.status_invalid_parameter;
+                if ((flags & abi.btrfs_scrub_flag_readonly) != 0) repair = false;
+            }
+            if (repair) {
+                if (h.read_only or h.fs.isReadOnlyAtomic()) {
+                    _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                    if (h.fs.event_log) |el| el.logMaintenanceRejected("scrub", "ioctl", "read_only");
+                    return abi.status_media_write_protected;
+                }
+                if (!has_write) {
+                    _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                    if (h.fs.event_log) |el| el.logMaintenanceRejected("scrub", "ioctl", "access_denied");
+                    return abi.status_access_denied;
+                }
+            }
+            _ = mgr.start(.{ .type = btrfs.maintenance.type_scrub, .repair = repair }, "ioctl", null) catch |err| return abi.mapErrorToNtStatus(err);
+            return abi.status_success;
+        },
+
+        abi.fsctl_btrfs_query_scrub, abi.ioctl_btrfs_query_scrub => {
+            return abi.marshalWinBtrfsQueryScrub(out_slice, mgr.scrubQuerySnapshot(), p_bytes_transferred);
+        },
+
+        abi.fsctl_btrfs_stop_scrub, abi.ioctl_btrfs_stop_scrub => {
+            _ = mgr.cancelAuthorized(btrfs.maintenance.type_scrub, has_write, h.read_only) catch |err| {
+                if (err == btrfs.FsError.ReadOnlyFs or err == btrfs.FsError.MaintenanceAccessDenied) {
+                    _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                    if (h.fs.event_log) |el| {
+                        el.logMaintenanceRejected("scrub", "ioctl", if (err == btrfs.FsError.ReadOnlyFs) "read_only" else "access_denied");
+                    }
+                }
+                return abi.mapErrorToNtStatus(err);
+            };
+            return abi.status_success;
+        },
+
+        abi.fsctl_file_level_trim, abi.ioctl_btrfs_discard => {
+            if (h.read_only or h.fs.isReadOnlyAtomic()) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("discard", "ioctl", "read_only");
+                return abi.status_media_write_protected;
+            }
+            if (!has_write) {
+                _ = h.fs.metrics.maint_ioctl_denied.fetchAdd(1, .monotonic);
+                if (h.fs.event_log) |el| el.logMaintenanceRejected("discard", "ioctl", "access_denied");
+                return abi.status_access_denied;
+            }
+            const parsed = abi.parseFileLevelTrim(in_slice);
+            if (parsed.status != abi.status_success) return parsed.status;
+            if (out_slice.len > 0 and out_slice.len < abi.sizeof_file_level_trim_output) {
+                return abi.status_buffer_too_small;
+            }
+            if (!parsed.full_volume and parsed.num_ranges == 0) {
+                if (out_slice.len >= abi.sizeof_file_level_trim_output) {
+                    std.mem.writeInt(u32, out_slice[0..4], 0, .little);
+                    p_bytes_transferred.* = abi.sizeof_file_level_trim_output;
+                }
+                return abi.status_success;
+            }
+            const rep = mgr.runDiscardSync("ioctl") catch |err| return abi.mapErrorToNtStatus(err);
+            if (out_slice.len >= abi.sizeof_file_level_trim_output) {
+                const processed: u32 = if (parsed.full_volume) @intCast(rep.extents_discarded) else parsed.num_ranges;
+                std.mem.writeInt(u32, out_slice[0..4], processed, .little);
+                p_bytes_transferred.* = abi.sizeof_file_level_trim_output;
+            }
+            return abi.status_success;
+        },
+
+        else => return abi.status_invalid_device_request,
+    }
 }
 
 const SourceHandleError = error{
@@ -5481,6 +5631,249 @@ test "Custom OVERLAPPED dispatcher OpGuard bypass & GetFileInfo/GetSecurity atom
     var sd_sz: usize = sd_buf.len;
     try std.testing.expectEqual(abi.status_success, cbGetSecurity(&th.fsp_fs, fc.asCtx(), &sd_buf, &sd_sz));
     try std.testing.expectEqual(@as(u64, 1), th.host.metrics.get_security_calls.load(.monotonic));
+}
+
+test "WinBtrfs v1.10 IOCTL fail-closed security, live trigger, metrics, and control-pipe online maintenance" {
+    const alloc = std.testing.allocator;
+    const mkfs = btrfs.mkfs;
+
+    const img = try alloc.alloc(u8, 96 * 1024 * 1024);
+    defer alloc.free(img);
+    @memset(img, 0);
+    var md_rw = blockdev.MemoryDevice.init(img, 512, false);
+    var mk_opts = mkfs.defaultMkfsOptions();
+    mk_opts.data_profile = btrfs.constants.block_group_dup;
+    mk_opts.metadata_profile = btrfs.constants.block_group_dup;
+    _ = try mkfs.format(alloc, &.{md_rw.device()}, mk_opts);
+
+    {
+        const fs_seed = try btrfs.FS.openWithOptions(alloc, md_rw.device(), .{});
+        defer fs_seed.close();
+        var payload: [64 * 1024]u8 = undefined;
+        for (&payload, 0..) |*b, idx| b.* = @intCast((idx * 17 + 5) & 0xFF);
+        for (0..6) |i| {
+            var pbuf: [32]u8 = undefined;
+            const p = std.fmt.bufPrint(&pbuf, "/seed_{d}.bin", .{i}) catch unreachable;
+            try fs_seed.writeFile(p, &payload, 0o644);
+        }
+        try fs_seed.flush(true);
+    }
+
+    var bal_in: [abi.sizeof_btrfs_start_balance]u8 = @splat(0);
+    std.mem.writeInt(u64, bal_in[0..8], abi.btrfs_balance_opts_enabled | abi.btrfs_balance_opts_usage, .little);
+    bal_in[77] = 100;
+    var transferred: u32 = 0;
+
+    // 1. Read-only mount rejects all write/repair maintenance IOCTLs with STATUS_MEDIA_WRITE_PROTECTED.
+    {
+        var md_ro = blockdev.MemoryDevice.init(img, 512, true);
+        const fs_ro = try btrfs.FS.openWithOptions(alloc, md_ro.device(), .{ .read_only = true });
+        defer fs_ro.close();
+        var th_ro = try makeTestHost(alloc, fs_ro, md_ro.device(), false, false);
+        defer th_ro.host.deinit();
+
+        const f_w = std.unicode.utf8ToUtf16LeStringLiteral("\\seed_0.bin");
+        var rw_fc: abi.FullContext = .{};
+        try std.testing.expectEqual(abi.status_success, cbOpen(&th_ro.fsp_fs, f_w, 0, abi.generic_all, rw_fc.asOutPtr(), null));
+        defer cbClose(&th_ro.fsp_fs, rw_fc.asCtx());
+
+        for ([_]u32{ abi.fsctl_btrfs_start_balance, abi.ioctl_btrfs_start_balance }) |code| {
+            try std.testing.expectEqual(abi.status_media_write_protected, cbControl(&th_ro.fsp_fs, rw_fc.asCtx(), code, &bal_in, bal_in.len, null, 0, &transferred));
+        }
+        for ([_]u32{ abi.fsctl_btrfs_start_scrub, abi.ioctl_btrfs_start_scrub }) |code| {
+            try std.testing.expectEqual(abi.status_media_write_protected, cbControl(&th_ro.fsp_fs, rw_fc.asCtx(), code, null, 0, null, 0, &transferred));
+        }
+        for ([_]u32{ abi.fsctl_file_level_trim, abi.ioctl_btrfs_discard }) |code| {
+            try std.testing.expectEqual(abi.status_media_write_protected, cbControl(&th_ro.fsp_fs, rw_fc.asCtx(), code, null, 0, null, 0, &transferred));
+        }
+
+        // Read-only scrub flag IS allowed on RO mount.
+        var ro_flag: [4]u8 = undefined;
+        std.mem.writeInt(u32, &ro_flag, abi.btrfs_scrub_flag_readonly, .little);
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_ro.fsp_fs, rw_fc.asCtx(), abi.ioctl_btrfs_start_scrub, &ro_flag, 4, null, 0, &transferred));
+        const mgr_ro = try fs_ro.maintenance();
+        while (mgr_ro.isRunning()) Sleep(10);
+        try std.testing.expectEqual(btrfs.maintenance.StoredStatus.State.completed, mgr_ro.statusSnapshot("scrub").state);
+    }
+
+    // 2. RW mount with read-only handle rejects write/repair IOCTLs with STATUS_ACCESS_DENIED (WFS-06);
+    //    RW handle succeeds for scrub, balance (DUP -> single via BTRFS_AVAIL_ALLOC_BIT_SINGLE), and FILE_LEVEL_TRIM!
+    {
+        const fs_rw = try btrfs.FS.openWithOptions(alloc, md_rw.device(), .{ .writeback = true, .async_writeback = false });
+        defer fs_rw.close();
+
+        // Pre-cancelled control methods return MaintenanceCancelled cleanly.
+        var pre_cancel = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(btrfs.FsError.MaintenanceCancelled, btrfs.ops.scrubWithControl(fs_rw, false, &pre_cancel, null));
+        try std.testing.expectError(btrfs.FsError.MaintenanceCancelled, btrfs.ops.balanceWithControl(fs_rw, .{ .data_profile = 0 }, &pre_cancel, null));
+        try std.testing.expectError(btrfs.FsError.MaintenanceCancelled, btrfs.ops.discardWithControl(fs_rw, &pre_cancel, null));
+
+        var th_rw = try makeTestHost(alloc, fs_rw, md_rw.device(), false, false);
+        defer th_rw.host.deinit();
+
+        const root_w = std.unicode.utf8ToUtf16LeStringLiteral("\\");
+        const f_w = std.unicode.utf8ToUtf16LeStringLiteral("\\seed_0.bin");
+        var ro_fc: abi.FullContext = .{};
+        var rw_fc: abi.FullContext = .{};
+        try std.testing.expectEqual(abi.status_success, cbOpen(&th_rw.fsp_fs, root_w, 0, abi.file_read_data | abi.generic_read, ro_fc.asOutPtr(), null));
+        defer cbClose(&th_rw.fsp_fs, ro_fc.asCtx());
+        try std.testing.expectEqual(abi.status_success, cbOpen(&th_rw.fsp_fs, f_w, 0, abi.file_read_data | abi.file_write_data | abi.generic_write, rw_fc.asOutPtr(), null));
+        defer cbClose(&th_rw.fsp_fs, rw_fc.asCtx());
+
+        for ([_]u32{ abi.fsctl_btrfs_start_balance, abi.ioctl_btrfs_start_balance }) |code| {
+            try std.testing.expectEqual(abi.status_access_denied, cbControl(&th_rw.fsp_fs, ro_fc.asCtx(), code, &bal_in, bal_in.len, null, 0, &transferred));
+        }
+        for ([_]u32{ abi.fsctl_btrfs_start_scrub, abi.ioctl_btrfs_start_scrub }) |code| {
+            try std.testing.expectEqual(abi.status_access_denied, cbControl(&th_rw.fsp_fs, ro_fc.asCtx(), code, null, 0, null, 0, &transferred));
+        }
+        for ([_]u32{ abi.fsctl_file_level_trim, abi.ioctl_btrfs_discard }) |code| {
+            try std.testing.expectEqual(abi.status_access_denied, cbControl(&th_rw.fsp_fs, ro_fc.asCtx(), code, null, 0, null, 0, &transferred));
+        }
+
+        const mgr = try fs_rw.maintenance();
+
+        // Scrub via FSCTL_BTRFS_START_SCRUB -> FSCTL_BTRFS_QUERY_SCRUB
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_rw.fsp_fs, rw_fc.asCtx(), abi.fsctl_btrfs_start_scrub, null, 0, null, 0, &transferred));
+        while (mgr.isRunning()) Sleep(10);
+        try std.testing.expectEqual(btrfs.maintenance.StoredStatus.State.completed, mgr.statusSnapshot("scrub").state);
+
+        var q_scrub: [abi.sizeof_btrfs_query_scrub]u8 = @splat(0);
+        transferred = 0;
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_rw.fsp_fs, ro_fc.asCtx(), abi.fsctl_btrfs_query_scrub, null, 0, &q_scrub, q_scrub.len, &transferred));
+        try std.testing.expectEqual(@as(u32, abi.sizeof_btrfs_query_scrub), transferred);
+        try std.testing.expectEqual(abi.btrfs_scrub_stopped, std.mem.readInt(u32, q_scrub[0..4], .little));
+        try std.testing.expect(std.mem.readInt(u64, q_scrub[40..48], .little) > 0);
+
+        // Balance DATA DUP -> SINGLE via IOCTL_BTRFS_START_BALANCE -> FSCTL_BTRFS_QUERY_BALANCE
+        var bal_conv: [abi.sizeof_btrfs_start_balance]u8 = @splat(0);
+        std.mem.writeInt(u64, bal_conv[0..8], abi.btrfs_balance_opts_enabled | abi.btrfs_balance_opts_convert, .little);
+        std.mem.writeInt(u64, bal_conv[80..88], abi.btrfs_avail_alloc_bit_single, .little);
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_rw.fsp_fs, rw_fc.asCtx(), abi.ioctl_btrfs_start_balance, &bal_conv, bal_conv.len, null, 0, &transferred));
+        while (mgr.isRunning()) Sleep(10);
+        const bal_st = mgr.statusSnapshot("balance");
+        try std.testing.expectEqual(btrfs.maintenance.StoredStatus.State.completed, bal_st.state);
+        try std.testing.expect(bal_st.balance.dataChunksRelocated > 0);
+
+        var q_bal: [abi.sizeof_btrfs_query_balance]u8 = @splat(0);
+        transferred = 0;
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_rw.fsp_fs, ro_fc.asCtx(), abi.fsctl_btrfs_query_balance, null, 0, &q_bal, q_bal.len, &transferred));
+        try std.testing.expectEqual(@as(u32, abi.sizeof_btrfs_query_balance), transferred);
+        try std.testing.expectEqual(abi.btrfs_avail_alloc_bit_single, std.mem.readInt(u64, q_bal[32 + 80 .. 32 + 88], .little));
+
+        // FILE_LEVEL_TRIM / IOCTL_BTRFS_DISCARD
+        var trim_in: [abi.sizeof_file_level_trim_header + abi.sizeof_file_level_trim_range]u8 = @splat(0);
+        std.mem.writeInt(u32, trim_in[4..8], 1, .little);
+        std.mem.writeInt(u64, trim_in[16..24], 65536, .little);
+        var trim_out: [abi.sizeof_file_level_trim_output]u8 = @splat(0);
+        transferred = 0;
+        try std.testing.expectEqual(abi.status_success, cbControl(&th_rw.fsp_fs, rw_fc.asCtx(), abi.ioctl_btrfs_discard, &trim_in, trim_in.len, &trim_out, trim_out.len, &transferred));
+        try std.testing.expectEqual(@as(u32, abi.sizeof_file_level_trim_output), transferred);
+        try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, &trim_out, .little));
+
+        // Verify control pipe RPC dispatch (MAINT_START, MAINT_STATUS, MAINT_CANCEL) over a real local NamedPipe!
+        var pipe_buf: [64]u8 = undefined;
+        const pipe_name = std.fmt.bufPrint(&pipe_buf, "btrfs-win-zig-maint-{d}", .{btrfs.metrics.monotonicNs()}) catch unreachable;
+        const cancel_ev = try live_upgrade.createCancelEvent();
+        defer live_upgrade.closeCancelEvent(cancel_ev);
+        var srv_stop = std.atomic.Value(bool).init(false);
+
+        const PipeSrv = struct {
+            alloc: std.mem.Allocator,
+            fs: *btrfs.FS,
+            pipe: []const u8,
+            stop: *std.atomic.Value(bool),
+            ev: live_upgrade.CancelEvent,
+
+            fn run(ctx: *@This()) void {
+                while (!ctx.stop.load(.acquire)) {
+                    const srv = live_upgrade.createPipeServer(ctx.alloc, ctx.pipe) catch {
+                        Sleep(10);
+                        continue;
+                    };
+                    defer live_upgrade.disconnectAndClosePipeCancelable(srv, ctx.ev, 200);
+                    live_upgrade.waitForPipeClientCancelable(srv, ctx.ev, 0xFFFFFFFF) catch continue;
+                    if (ctx.stop.load(.acquire)) break;
+                    const frame = (live_upgrade.readFrameAllocCancelable(ctx.alloc, srv, ctx.ev, 5000) catch continue) orelse continue;
+                    defer ctx.alloc.free(frame);
+                    const tp = std.mem.indexOfScalar(u8, frame[0..@min(frame.len, 32)], '\t');
+                    const cmd = if (tp) |p| frame[0..p] else frame;
+                    const arg = if (tp) |p| frame[p + 1 ..] else "";
+                    if (live_upgrade.handleMaintenanceControlCommandAlloc(ctx.alloc, ctx.fs, cmd, arg) catch null) |reply| {
+                        defer ctx.alloc.free(reply);
+                        live_upgrade.writeFrameCancelable(srv, reply, ctx.ev, 5000) catch {};
+                    }
+                }
+            }
+        };
+        var pctx: PipeSrv = .{ .alloc = alloc, .fs = fs_rw, .pipe = pipe_name, .stop = &srv_stop, .ev = cancel_ev };
+        const pth = try std.Thread.spawn(.{}, PipeSrv.run, .{&pctx});
+        defer {
+            srv_stop.store(true, .release);
+            live_upgrade.signalCancelEvent(cancel_ev);
+            pth.join();
+        }
+
+        // Concurrent writer thread during pipe-driven online balance/scrub/discard!
+        var w_stop = std.atomic.Value(bool).init(false);
+        var w_failed = std.atomic.Value(bool).init(false);
+        const WriterCtx = struct {
+            fs: *btrfs.FS,
+            stop: *std.atomic.Value(bool),
+            failed: *std.atomic.Value(bool),
+            fn run(ctx: *@This()) void {
+                var wbuf: [16 * 1024]u8 = @splat(0x5A);
+                var i: usize = 0;
+                while (!ctx.stop.load(.acquire)) : (i += 1) {
+                    var np: [32]u8 = undefined;
+                    const p = std.fmt.bufPrint(&np, "/live_{d}.bin", .{i % 8}) catch unreachable;
+                    ctx.fs.writeFile(p, &wbuf, 0o644) catch {
+                        ctx.failed.store(true, .release);
+                        return;
+                    };
+                    Sleep(5);
+                }
+            }
+        };
+        var wctx: WriterCtx = .{ .fs = fs_rw, .stop = &w_stop, .failed = &w_failed };
+        const wth = try std.Thread.spawn(.{}, WriterCtx.run, .{&wctx});
+        defer {
+            w_stop.store(true, .release);
+            wth.join();
+        }
+
+        var r1 = try live_upgrade.runMaintenanceViaPipe(alloc, pipe_name, .{ .type = "scrub", .repair = true }, 30_000);
+        defer r1.deinit(alloc);
+        try std.testing.expect(r1 == .ok);
+        try std.testing.expectEqualStrings("completed", r1.ok.value.state);
+
+        var r2 = try live_upgrade.runMaintenanceViaPipe(alloc, pipe_name, .{ .type = "balance", .dconvert = "dup" }, 30_000);
+        defer r2.deinit(alloc);
+        try std.testing.expect(r2 == .ok);
+        try std.testing.expectEqualStrings("completed", r2.ok.value.state);
+
+        var r3 = try live_upgrade.runMaintenanceViaPipe(alloc, pipe_name, .{ .type = "discard" }, 30_000);
+        defer r3.deinit(alloc);
+        try std.testing.expect(r3 == .ok);
+        try std.testing.expectEqualStrings("completed", r3.ok.value.state);
+
+        var r_cancel = try live_upgrade.sendMaintenanceCancel(alloc, pipe_name, "balance", 5000);
+        defer r_cancel.deinit(alloc);
+        try std.testing.expect(r_cancel == .err);
+        try std.testing.expectEqualStrings("NOT_RUNNING", r_cancel.err.code);
+
+        w_stop.store(true, .release);
+        try std.testing.expect(!w_failed.load(.acquire));
+
+        try std.testing.expect(fs_rw.metrics.maint_scrub_runs.load(.monotonic) >= 2);
+        try std.testing.expect(fs_rw.metrics.maint_balance_runs.load(.monotonic) >= 2);
+        try std.testing.expect(fs_rw.metrics.maint_discard_runs.load(.monotonic) >= 2);
+        try std.testing.expect(fs_rw.metrics.maint_ioctl_denied.load(.monotonic) >= 6);
+
+        try fs_rw.flush(true);
+        var chk = try btrfs.check.checkVolume(alloc, &.{md_rw.device()}, .{ .check_data = true });
+        defer chk.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), chk.remaining);
+    }
 }
 
 

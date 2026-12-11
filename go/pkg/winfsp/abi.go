@@ -25,10 +25,12 @@ const (
 	StatusObjectPathNotFound   uint32 = 0xC000003A
 	StatusDiskFull             uint32 = 0xC000007F
 	StatusMediaWriteProtected  uint32 = 0xC00000A2
+	StatusDeviceNotReady       uint32 = 0xC00000A3
 	StatusFileIsADirectory     uint32 = 0xC00000BA
 	StatusNotSupported         uint32 = 0xC00000BB
 	StatusDirectoryNotEmpty    uint32 = 0xC0000101
 	StatusNotADirectory        uint32 = 0xC0000103
+	StatusCancelled            uint32 = 0xC0000120
 	StatusInternalError        uint32 = 0xC00000E5
 	StatusNotAReparsePoint     uint32 = 0xC0000275
 	StatusIoReparseTagMismatch uint32 = 0xC0000277
@@ -407,6 +409,12 @@ func MapErrorToNTSTATUS(err error) uint32 {
 		return StatusObjectNameInvalid
 	case errors.Is(err, btrfs.ErrUnsupported):
 		return StatusNotSupported
+	case errors.Is(err, btrfs.ErrMaintenanceBusy), errors.Is(err, btrfs.ErrMaintenanceNotRunning):
+		return StatusDeviceNotReady
+	case errors.Is(err, btrfs.ErrMaintenanceAccessDenied):
+		return StatusAccessDenied
+	case errors.Is(err, btrfs.ErrMaintenanceCancelled):
+		return StatusCancelled
 	default:
 		return StatusInternalError
 	}

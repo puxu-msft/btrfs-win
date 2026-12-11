@@ -99,6 +99,53 @@ func TestWinFspABILayout(t *testing.T) {
 			// 3*8 + 4 + 4 tail alignment padding = 32
 			t.Fatalf("sizeof(BtrfsCloneRangeHeader) = %d, want 32", got)
 		}
+
+		// WinBtrfs v1.10 (maharmstone/btrfs src/btrfsioctl.h) & Windows FILE_LEVEL_TRIM x64 ABI assertions.
+		if got := unsafe.Sizeof(BtrfsBalanceOpts{}); got != SizeofBtrfsBalanceOpts {
+			t.Fatalf("sizeof(BtrfsBalanceOpts) = %d, want %d", got, SizeofBtrfsBalanceOpts)
+		}
+		if got := unsafe.Offsetof(BtrfsBalanceOpts{}.UsageStart); got != 76 {
+			t.Fatalf("offsetof(BtrfsBalanceOpts.UsageStart) = %d, want 76", got)
+		}
+		if got := unsafe.Offsetof(BtrfsBalanceOpts{}.Convert); got != 80 {
+			t.Fatalf("offsetof(BtrfsBalanceOpts.Convert) = %d, want 80", got)
+		}
+		if got := unsafe.Sizeof(BtrfsStartBalance{}); got != SizeofBtrfsStartBalance {
+			t.Fatalf("sizeof(BtrfsStartBalance) = %d, want %d", got, SizeofBtrfsStartBalance)
+		}
+		if got := unsafe.Sizeof(BtrfsQueryBalance{}); got != SizeofBtrfsQueryBalance {
+			t.Fatalf("sizeof(BtrfsQueryBalance) = %d, want %d", got, SizeofBtrfsQueryBalance)
+		}
+		if got := unsafe.Offsetof(BtrfsQueryBalance{}.DataOpts); got != 32 {
+			t.Fatalf("offsetof(BtrfsQueryBalance.DataOpts) = %d, want 32", got)
+		}
+		if got := unsafe.Offsetof(BtrfsQueryBalance{}.MetadataOpts); got != 120 {
+			t.Fatalf("offsetof(BtrfsQueryBalance.MetadataOpts) = %d, want 120", got)
+		}
+		if got := unsafe.Offsetof(BtrfsQueryBalance{}.SystemOpts); got != 208 {
+			t.Fatalf("offsetof(BtrfsQueryBalance.SystemOpts) = %d, want 208", got)
+		}
+		if got := unsafe.Sizeof(BtrfsQueryScrubHeader{}); got != OffsetofBtrfsQueryScrubErrs {
+			t.Fatalf("sizeof(BtrfsQueryScrubHeader) = %d, want %d", got, OffsetofBtrfsQueryScrubErrs)
+		}
+		if got := unsafe.Sizeof(BtrfsScrubError{}); got != SizeofBtrfsScrubError {
+			t.Fatalf("sizeof(BtrfsScrubError) = %d, want %d", got, SizeofBtrfsScrubError)
+		}
+		if got := unsafe.Sizeof(BtrfsQueryScrub{}); got != SizeofBtrfsQueryScrub {
+			t.Fatalf("sizeof(BtrfsQueryScrub) = %d, want %d", got, SizeofBtrfsQueryScrub)
+		}
+		if got := unsafe.Offsetof(BtrfsQueryScrub{}.Errors); got != OffsetofBtrfsQueryScrubErrs {
+			t.Fatalf("offsetof(BtrfsQueryScrub.Errors) = %d, want %d", got, OffsetofBtrfsQueryScrubErrs)
+		}
+		if got := unsafe.Sizeof(FileLevelTrimHeader{}); got != SizeofFileLevelTrimHeader {
+			t.Fatalf("sizeof(FileLevelTrimHeader) = %d, want %d", got, SizeofFileLevelTrimHeader)
+		}
+		if got := unsafe.Sizeof(FileLevelTrimRange{}); got != SizeofFileLevelTrimRange {
+			t.Fatalf("sizeof(FileLevelTrimRange) = %d, want %d", got, SizeofFileLevelTrimRange)
+		}
+		if got := unsafe.Sizeof(FileLevelTrimOutput{}); got != SizeofFileLevelTrimOutput {
+			t.Fatalf("sizeof(FileLevelTrimOutput) = %d, want %d", got, SizeofFileLevelTrimOutput)
+		}
 	}
 }
 

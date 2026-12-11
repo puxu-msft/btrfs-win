@@ -21,6 +21,7 @@ import (
 	"github.com/puxu/btrfs-win/go/pkg/defender"
 	"github.com/puxu/btrfs-win/go/pkg/vhdx"
 	"github.com/puxu/btrfs-win/go/pkg/webui"
+	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
 func main() {
@@ -127,9 +128,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  ln <image> <existing_path> <new_link_path>         Create hard link")
 	fmt.Fprintln(os.Stderr, "  xattr ls|get|set|rm <image> <path> [name] [value]  Manage extended attributes")
 	fmt.Fprintln(os.Stderr, "  chattr <devices> <path> <+C|-C|+m|-m>              Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
-	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-scan-dir DIR] <devices>          Verify all metadata/data replicas and optionally repair")
-	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
-	fmt.Fprintln(os.Stderr, "  discard [-scan-dir DIR] <devices>                  Discard/TRIM unused device and block-group free space")
+	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
 	fmt.Fprintln(os.Stderr, "  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->")
 	fmt.Fprintln(os.Stderr, "  receive <devices> <target_dir_path> <infile|->")
 	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
@@ -892,17 +893,104 @@ func cmdChattr(args []string) error {
 	})
 }
 
+func resolveOnlineMaintPipe(mountPoint, controlPipe string) string {
+	if p := strings.TrimSpace(controlPipe); p != "" {
+		return p
+	}
+	if mp := strings.TrimSpace(mountPoint); mp != "" {
+		return winfsp.DefaultControlPipeName(mp)
+	}
+	return ""
+}
+
+func runOnlineMaintCLI(pipeName, taskType string, req btrfs.MaintenanceStartRequest, statusOnly, cancelOnly, asyncMode bool, timeoutSec int) error {
+	if timeoutSec <= 0 {
+		timeoutSec = 600
+	}
+	waitTimeout := time.Duration(timeoutSec) * time.Second
+	if statusOnly {
+		st, err := winfsp.SendMaintenanceStatus(pipeName, taskType, 15*time.Second)
+		if err != nil {
+			return err
+		}
+		fmt.Println(winfsp.FormatMaintenanceStatusLine(st))
+		return nil
+	}
+	if cancelOnly {
+		st, err := winfsp.SendMaintenanceCancel(pipeName, taskType, 15*time.Second)
+		if err != nil {
+			return err
+		}
+		fmt.Println(winfsp.FormatMaintenanceStatusLine(st))
+		return nil
+	}
+	if asyncMode {
+		st, err := winfsp.SendMaintenanceStart(pipeName, req, 15*time.Second)
+		if err != nil {
+			return err
+		}
+		fmt.Println(winfsp.FormatMaintenanceStatusLine(st))
+		return nil
+	}
+	st, err := winfsp.RunMaintenanceViaPipe(pipeName, req, waitTimeout)
+	if err != nil {
+		return err
+	}
+	if st.Summary != "" {
+		fmt.Println(st.Summary)
+	} else {
+		fmt.Println(winfsp.FormatMaintenanceStatusLine(st))
+	}
+	if st.State == btrfs.MaintStateCancelled {
+		return fmt.Errorf("online %s cancelled", taskType)
+	}
+	if st.State == btrfs.MaintStateFailed {
+		if st.Error != "" {
+			return fmt.Errorf("online %s failed: %s", taskType, st.Error)
+		}
+		return fmt.Errorf("online %s failed", taskType)
+	}
+	if taskType == btrfs.MaintTypeScrub && st.Scrub != nil {
+		if req.Repair {
+			if st.Scrub.Unrepairable > 0 {
+				return fmt.Errorf("scrub -repair finished with %d unrepairable errors", st.Scrub.Unrepairable)
+			}
+		} else if st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.Unrepairable > 0 {
+			return fmt.Errorf("scrub found %d errors (run with -repair to fix)", st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.Unrepairable)
+		}
+	}
+	return nil
+}
+
 func cmdScrub(args []string) error {
 	fl := flag.NewFlagSet("scrub", flag.ContinueOnError)
 	repair := fl.Bool("repair", false, "repair corrupted replicas from healthy mirrors")
+	mountPoint := fl.String("mount", "", "mounted drive/path (e.g. U:) for online scrub via control pipe")
+	controlPipe := fl.String("control-pipe", "", "explicit control pipe name for online scrub")
+	statusOnly := fl.Bool("status", false, "query online scrub status")
+	cancelOnly := fl.Bool("cancel", false, "cancel running online scrub")
+	asyncMode := fl.Bool("async", false, "start online scrub and return immediately")
+	timeoutSec := fl.Int("timeout-sec", 600, "wait timeout in seconds for online scrub")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if pipe := resolveOnlineMaintPipe(*mountPoint, *controlPipe); pipe != "" {
+		if len(fl.Args()) > 0 {
+			return fmt.Errorf("scrub: unexpected positional arguments when using -mount/-control-pipe")
+		}
+		return runOnlineMaintCLI(pipe, btrfs.MaintTypeScrub, btrfs.MaintenanceStartRequest{
+			Type:   btrfs.MaintTypeScrub,
+			Repair: *repair,
+		}, *statusOnly, *cancelOnly, *asyncMode, *timeoutSec)
+	}
+	if *statusOnly || *cancelOnly || *asyncMode {
+		return fmt.Errorf("scrub: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>")
+	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: scrub [-repair] [-part N] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-part N] [-scan-dir DIR] [devices]")
 	}
 
 	devs, err := btrfs.OpenDevicesFull(rest[0], *scanDir, !*repair, vhdx.OpenOptions{}, *part)
@@ -943,14 +1031,38 @@ func cmdBalance(args []string) error {
 	dconvert := fl.String("dconvert", "", "convert DATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
 	mconvert := fl.String("mconvert", "", "convert METADATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
 	dusage := fl.Int("dusage", -1, "only balance DATA block groups with usage <= PCT (0..100)")
+	mountPoint := fl.String("mount", "", "mounted drive/path (e.g. U:) for online balance via control pipe")
+	controlPipe := fl.String("control-pipe", "", "explicit control pipe name for online balance")
+	statusOnly := fl.Bool("status", false, "query online balance status")
+	cancelOnly := fl.Bool("cancel", false, "cancel running online balance")
+	asyncMode := fl.Bool("async", false, "start online balance and return immediately")
+	timeoutSec := fl.Int("timeout-sec", 600, "wait timeout in seconds for online balance")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if pipe := resolveOnlineMaintPipe(*mountPoint, *controlPipe); pipe != "" {
+		if len(fl.Args()) > 0 {
+			return fmt.Errorf("balance: unexpected positional arguments when using -mount/-control-pipe")
+		}
+		req := btrfs.MaintenanceStartRequest{
+			Type:     btrfs.MaintTypeBalance,
+			DConvert: *dconvert,
+			MConvert: *mconvert,
+		}
+		if *dusage >= 0 {
+			du := *dusage
+			req.DUsage = &du
+		}
+		return runOnlineMaintCLI(pipe, btrfs.MaintTypeBalance, req, *statusOnly, *cancelOnly, *asyncMode, *timeoutSec)
+	}
+	if *statusOnly || *cancelOnly || *asyncMode {
+		return fmt.Errorf("balance: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>")
+	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: balance [-part N] [-dconvert P] [-mconvert P] [-dusage PCT] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: balance [-part N] [-dconvert P] [-mconvert P] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-scan-dir DIR] [devices]")
 	}
 	var opts btrfs.BalanceOptions
 	if *dconvert != "" {
@@ -988,14 +1100,31 @@ func cmdBalance(args []string) error {
 
 func cmdDiscard(args []string) error {
 	fl := flag.NewFlagSet("discard", flag.ContinueOnError)
+	mountPoint := fl.String("mount", "", "mounted drive/path (e.g. U:) for online discard via control pipe")
+	controlPipe := fl.String("control-pipe", "", "explicit control pipe name for online discard")
+	statusOnly := fl.Bool("status", false, "query online discard status")
+	cancelOnly := fl.Bool("cancel", false, "cancel running online discard")
+	asyncMode := fl.Bool("async", false, "start online discard and return immediately")
+	timeoutSec := fl.Int("timeout-sec", 600, "wait timeout in seconds for online discard")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if pipe := resolveOnlineMaintPipe(*mountPoint, *controlPipe); pipe != "" {
+		if len(fl.Args()) > 0 {
+			return fmt.Errorf("discard: unexpected positional arguments when using -mount/-control-pipe")
+		}
+		return runOnlineMaintCLI(pipe, btrfs.MaintTypeDiscard, btrfs.MaintenanceStartRequest{
+			Type: btrfs.MaintTypeDiscard,
+		}, *statusOnly, *cancelOnly, *asyncMode, *timeoutSec)
+	}
+	if *statusOnly || *cancelOnly || *asyncMode {
+		return fmt.Errorf("discard: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>")
+	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: discard [-part N] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-part N] [-scan-dir DIR] [devices]")
 	}
 	var rep btrfs.DiscardReport
 	if err := withRWScanPart(rest[0], *scanDir, *part, func(fs *btrfs.FS) error {

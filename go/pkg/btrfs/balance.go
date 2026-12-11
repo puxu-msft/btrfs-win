@@ -8,12 +8,16 @@ import (
 
 // BalanceOptions controls which block groups are relocated and their target RAID profiles.
 type BalanceOptions struct {
-	HasDataConvert bool
-	DataProfile    uint64 // BlockGroupProfileMask bits (0 = single)
-	HasMetaConvert bool
-	MetaProfile    uint64 // BlockGroupProfileMask bits (0 = single)
-	HasDataUsage   bool
-	DataUsageMax   int // 0..100 (only relocate DATA BGs with usage <= DataUsageMax%)
+	HasDataConvert  bool
+	DataProfile     uint64 // BlockGroupProfileMask bits (0 = single)
+	HasMetaConvert  bool
+	MetaProfile     uint64 // BlockGroupProfileMask bits (0 = single)
+	HasDataUsage    bool
+	DataUsageMax    int // 0..100 (only relocate DATA BGs with usage <= DataUsageMax%)
+	HasExplicitData bool
+	BalanceData     bool
+	HasExplicitMeta bool
+	BalanceMeta     bool
 }
 
 // BalanceReport summarizes the completed balance operation.
@@ -29,43 +33,16 @@ type BalanceReport struct {
 // snapshots, reflinks, compressed extents, EXTENT_TREE, CSUM_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE,
 // and RAID_STRIPE_TREE) and its empty chunk/DEV_EXTENTs are then removed in a follow-up commit.
 func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
+	return fs.BalanceWithControl(opts, nil, nil)
+}
+
+// BalanceWithControl executes online-safe COW balance one block group per commitMu -> mu -> wbMu
+// critical section, allowing concurrent live-volume I/O, per-chunk progress reporting, and clean
+// cooperative cancellation between chunks.
+func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, onProgress func(BalanceProgress)) (BalanceReport, error) {
 	if fs.readOnly {
 		return BalanceReport{}, ErrReadOnlyFS
 	}
-	// Hold commitMu across Balance (strict commitMu -> fs.mu order) and drain any pending
-	// writeback + deferred post_sb_sync before inspecting or removing block groups.
-	fs.commitMu.Lock()
-	defer fs.commitMu.Unlock()
-	if err := fs.getStickyWriteError(); err != nil {
-		return BalanceReport{}, err
-	}
-	if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
-		return BalanceReport{}, err
-	}
-
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	if fs.readOnly {
-		return BalanceReport{}, ErrReadOnlyFS
-	}
-	if fs.hasDirtyLocked() {
-		if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
-			return BalanceReport{}, err
-		}
-	}
-	if fs.needsDiskSync.Load() {
-		if err := fs.devices.SyncAll(); err != nil {
-			fs.recordStickyWriteError(err)
-			return BalanceReport{}, err
-		}
-		fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
-	}
-	alloc, err := fs.ensureAllocatorLocked()
-	if err != nil {
-		return BalanceReport{}, err
-	}
-
 	usageMax := 100
 	if opts.HasDataUsage {
 		if opts.DataUsageMax < 0 || opts.DataUsageMax > 100 {
@@ -75,65 +52,154 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 	}
 
 	doData := opts.HasDataConvert || opts.HasDataUsage || (!opts.HasDataConvert && !opts.HasMetaConvert)
+	if opts.HasExplicitData {
+		doData = opts.BalanceData
+	}
 	doMeta := opts.HasMetaConvert
+	if opts.HasExplicitMeta {
+		doMeta = opts.BalanceMeta
+	}
 
-	// Snapshot pre-existing block groups so chunks newly allocated during balance are not re-relocated.
+	// Step 0: Drain writeback and snapshot pre-existing target block groups under commitMu -> mu.
 	var dataTargets []BlockGroupItem
 	var metaTargets []BlockGroupItem
 	var mixedTargets []BlockGroupItem
-	for _, bg := range alloc.groups {
-		item := bg.item
-		isMixed := (item.Flags&BlockGroupData != 0) && (item.Flags&BlockGroupMetadata != 0)
-		if isMixed {
-			if doData || doMeta {
-				if opts.HasDataConvert && opts.HasMetaConvert && opts.DataProfile != opts.MetaProfile {
-					return BalanceReport{}, fmt.Errorf("%w: conflicting -dconvert (%s) and -mconvert (%s) on mixed DATA|METADATA block group",
-						ErrUnsupported, BlockGroupFlagsString(opts.DataProfile), BlockGroupFlagsString(opts.MetaProfile))
+	if err := func() error {
+		fs.commitMu.Lock()
+		defer fs.commitMu.Unlock()
+		if err := fs.getStickyWriteError(); err != nil {
+			return err
+		}
+		if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
+			return err
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		if fs.readOnly {
+			return ErrReadOnlyFS
+		}
+		if fs.hasDirtyLocked() {
+			if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
+				return err
+			}
+		}
+		if fs.needsDiskSync.Load() {
+			if err := fs.devices.SyncAll(); err != nil {
+				fs.recordStickyWriteError(err)
+				return err
+			}
+			fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+		}
+		alloc, err := fs.ensureAllocatorLocked()
+		if err != nil {
+			return err
+		}
+		for _, bg := range alloc.groups {
+			item := bg.item
+			isMixed := (item.Flags&BlockGroupData != 0) && (item.Flags&BlockGroupMetadata != 0)
+			if isMixed {
+				if doData || doMeta {
+					if opts.HasDataConvert && opts.HasMetaConvert && opts.DataProfile != opts.MetaProfile {
+						return fmt.Errorf("%w: conflicting -dconvert (%s) and -mconvert (%s) on mixed DATA|METADATA block group",
+							ErrUnsupported, BlockGroupFlagsString(opts.DataProfile), BlockGroupFlagsString(opts.MetaProfile))
+					}
+					pct := 0
+					if item.Length > 0 {
+						pct = int((item.Used * 100) / item.Length)
+					}
+					if doData && !doMeta && pct > usageMax {
+						continue
+					}
+					targetProf := item.Flags & BlockGroupProfileMask
+					if opts.HasDataConvert {
+						targetProf = opts.DataProfile
+					} else if opts.HasMetaConvert {
+						targetProf = opts.MetaProfile
+					}
+					if (opts.HasDataConvert || opts.HasMetaConvert) && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == targetProf {
+						continue
+					}
+					mixedTargets = append(mixedTargets, item)
 				}
+				continue
+			}
+			if item.Flags&BlockGroupData != 0 && doData {
 				pct := 0
 				if item.Length > 0 {
 					pct = int((item.Used * 100) / item.Length)
 				}
-				if doData && !doMeta && pct > usageMax {
+				if pct > usageMax {
 					continue
 				}
-				targetProf := item.Flags & BlockGroupProfileMask
-				if opts.HasDataConvert {
-					targetProf = opts.DataProfile
-				} else if opts.HasMetaConvert {
-					targetProf = opts.MetaProfile
-				}
-				if (opts.HasDataConvert || opts.HasMetaConvert) && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == targetProf {
+				if opts.HasDataConvert && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == opts.DataProfile {
 					continue
 				}
-				mixedTargets = append(mixedTargets, item)
+				dataTargets = append(dataTargets, item)
+			} else if item.Flags&BlockGroupMetadata != 0 && doMeta {
+				if opts.HasMetaConvert && (item.Flags&BlockGroupProfileMask) == opts.MetaProfile {
+					continue
+				}
+				metaTargets = append(metaTargets, item)
 			}
-			continue
 		}
-		if item.Flags&BlockGroupData != 0 && doData {
-			pct := 0
-			if item.Length > 0 {
-				pct = int((item.Used * 100) / item.Length)
-			}
-			if pct > usageMax {
-				continue
-			}
-			// When -dconvert is requested without explicit -dusage, skip chunks already at target profile.
-			if opts.HasDataConvert && !opts.HasDataUsage && (item.Flags&BlockGroupProfileMask) == opts.DataProfile {
-				continue
-			}
-			dataTargets = append(dataTargets, item)
-		} else if item.Flags&BlockGroupMetadata != 0 && doMeta {
-			if (item.Flags & BlockGroupProfileMask) == opts.MetaProfile {
-				continue
-			}
-			metaTargets = append(metaTargets, item)
-		}
+		return nil
+	}(); err != nil {
+		return BalanceReport{}, err
 	}
 
 	var rep BalanceReport
+	totalChunks := uint64(len(mixedTargets) + len(dataTargets) + len(metaTargets))
+	chunksLeft := totalChunks
+	emitProgress := func() {
+		if onProgress != nil {
+			onProgress(BalanceProgress{
+				TotalChunks: totalChunks,
+				ChunksLeft:  chunksLeft,
+				Report:      rep,
+			})
+		}
+	}
+	emitProgress()
 
-	// 0. Relocate MIXED (DATA|METADATA) block groups if present.
+	runChunkStep := func(fn func() error) error {
+		if isCancelled(cancel) {
+			return ErrMaintenanceCancelled
+		}
+		fs.commitMu.Lock()
+		defer fs.commitMu.Unlock()
+		if err := fs.getStickyWriteError(); err != nil {
+			return err
+		}
+		if err := fs.commitStagedAndDirtyUnderCommitMu(TriggerExplicitFlush, true); err != nil {
+			return err
+		}
+		fs.mu.Lock()
+		defer fs.mu.Unlock()
+		if fs.readOnly {
+			return ErrReadOnlyFS
+		}
+		if fs.hasDirtyLocked() {
+			if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
+				return err
+			}
+		}
+		if fs.needsDiskSync.Load() {
+			if err := fs.devices.SyncAll(); err != nil {
+				fs.recordStickyWriteError(err)
+				return err
+			}
+			fs.onSuperblocksSyncedUpToLocked(fs.lastWrittenSbGen)
+		}
+		if err := fn(); err != nil {
+			return err
+		}
+		if fs.compCache != nil {
+			fs.compCache.Clear()
+		}
+		return nil
+	}
+
+	// 0. Relocate MIXED (DATA|METADATA) block groups one by one.
 	for _, bg := range mixedTargets {
 		targetProfile := bg.Flags & BlockGroupProfileMask
 		if opts.HasDataConvert {
@@ -141,16 +207,25 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 		} else if opts.HasMetaConvert {
 			targetProfile = opts.MetaProfile
 		}
-		moved, removed, err := fs.relocateMixedBGLocked(bg, targetProfile)
-		if err != nil {
+		if err := runChunkStep(func() error {
+			moved, removed, err := fs.relocateMixedBGLocked(bg, targetProfile)
+			if err != nil {
+				return err
+			}
+			rep.DataChunksRelocated++
+			rep.MetaChunksRelocated++
+			rep.ExtentsMoved += moved
+			if removed {
+				rep.ChunksRemoved++
+			}
+			return nil
+		}); err != nil {
 			return rep, err
 		}
-		rep.DataChunksRelocated++
-		rep.MetaChunksRelocated++
-		rep.ExtentsMoved += moved
-		if removed {
-			rep.ChunksRemoved++
+		if chunksLeft > 0 {
+			chunksLeft--
 		}
+		emitProgress()
 	}
 
 	// 1. Relocate DATA block groups one by one (frees old device space between chunks!).
@@ -159,27 +234,49 @@ func (fs *FS) Balance(opts BalanceOptions) (BalanceReport, error) {
 		if opts.HasDataConvert {
 			targetProfile = opts.DataProfile
 		}
-		moved, removed, err := fs.relocateDataBGLocked(bg, targetProfile)
-		if err != nil {
+		if err := runChunkStep(func() error {
+			moved, removed, err := fs.relocateDataBGLocked(bg, targetProfile)
+			if err != nil {
+				return err
+			}
+			rep.DataChunksRelocated++
+			rep.ExtentsMoved += moved
+			if removed {
+				rep.ChunksRemoved++
+			}
+			return nil
+		}); err != nil {
 			return rep, err
 		}
-		rep.DataChunksRelocated++
-		rep.ExtentsMoved += moved
-		if removed {
-			rep.ChunksRemoved++
+		if chunksLeft > 0 {
+			chunksLeft--
 		}
+		emitProgress()
 	}
 
 	// 2. Relocate METADATA block groups one by one.
 	for _, bg := range metaTargets {
-		removed, err := fs.relocateMetaBGLocked(bg, opts.MetaProfile)
-		if err != nil {
+		targetProfile := bg.Flags & BlockGroupProfileMask
+		if opts.HasMetaConvert {
+			targetProfile = opts.MetaProfile
+		}
+		if err := runChunkStep(func() error {
+			removed, err := fs.relocateMetaBGLocked(bg, targetProfile)
+			if err != nil {
+				return err
+			}
+			rep.MetaChunksRelocated++
+			if removed {
+				rep.ChunksRemoved++
+			}
+			return nil
+		}); err != nil {
 			return rep, err
 		}
-		rep.MetaChunksRelocated++
-		if removed {
-			rep.ChunksRemoved++
+		if chunksLeft > 0 {
+			chunksLeft--
 		}
+		emitProgress()
 	}
 
 	return rep, nil

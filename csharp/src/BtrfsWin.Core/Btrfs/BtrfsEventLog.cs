@@ -196,6 +196,49 @@ public sealed class BtrfsEventLog
         });
     }
 
+    public void LogMaintenanceStarted(string taskId, string taskType, string source, bool repair, string? dconvert, string? mconvert, int? dusage)
+    {
+        WriteEvent("maintenance_started", w =>
+        {
+            w.WriteString("task_id", taskId);
+            w.WriteString("type", taskType);
+            w.WriteString("source", source);
+            if (taskType == OnlineMaintenanceManager.TypeScrub)
+                w.WriteBoolean("repair", repair);
+            if (!string.IsNullOrEmpty(dconvert))
+                w.WriteString("dconvert", dconvert);
+            if (!string.IsNullOrEmpty(mconvert))
+                w.WriteString("mconvert", mconvert);
+            if (dusage.HasValue)
+                w.WriteNumber("dusage", dusage.Value);
+        });
+    }
+
+    public void LogMaintenanceCompleted(string taskId, string taskType, string state, double durationMs, ulong bytesProcessed, string summary, string? errMsg)
+    {
+        WriteEvent("maintenance_completed", w =>
+        {
+            w.WriteString("task_id", taskId);
+            w.WriteString("type", taskType);
+            w.WriteString("state", state);
+            w.WriteNumber("duration_ms", Math.Round(durationMs, 3));
+            w.WriteNumber("bytes_processed", bytesProcessed);
+            w.WriteString("summary", summary);
+            if (!string.IsNullOrEmpty(errMsg))
+                w.WriteString("error", errMsg);
+        });
+    }
+
+    public void LogMaintenanceRejected(string taskType, string source, string reason)
+    {
+        WriteEvent("maintenance_rejected", w =>
+        {
+            w.WriteString("type", taskType);
+            w.WriteString("source", source);
+            w.WriteString("reason", reason);
+        });
+    }
+
     private bool TryAcquireThrottleSlot(ref long lastTicksField, ref long suppressedField, out long suppressed)
     {
         if (_throttleTicks <= 0)

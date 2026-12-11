@@ -45,11 +45,23 @@ public static class WinFspAbi
     public const uint StatusObjectPathNotFound = 0xC000003Au;
     public const uint StatusDiskFull = 0xC000007Fu;
     public const uint StatusMediaWriteProtected = 0xC00000A2u;
+    public const uint StatusDeviceNotReady = 0xC00000A3u;
     public const uint StatusFileIsADirectory = 0xC00000BAu;
     public const uint StatusNotSupported = 0xC00000BBu;
     public const uint StatusDirectoryNotEmpty = 0xC0000101u;
     public const uint StatusNotADirectory = 0xC0000103u;
+    public const uint StatusCancelled = 0xC0000120u;
     public const uint StatusInternalError = 0xC00000E5u;
+
+    // Win32 access rights masks (used for WFS-06 IOCTL authorization checks).
+    public const uint FileReadData = 0x00000001u;
+    public const uint FileWriteData = 0x00000002u;
+    public const uint FileAppendData = 0x00000004u;
+    public const uint GenericAll = 0x10000000u;
+    public const uint GenericWrite = 0x40000000u;
+    public const uint GenericRead = 0x80000000u;
+    public const uint AccessReadMask = FileReadData | GenericRead | GenericAll;
+    public const uint AccessWriteMask = FileWriteData | FileAppendData | GenericWrite | GenericAll;
 
     // Win32 file attributes
     public const uint FileAttributeReadOnly = 0x00000001u;
@@ -547,6 +559,9 @@ public static class WinFspAbi
         BtrfsErrorKind.NoSpace => StatusDiskFull,
         BtrfsErrorKind.InvalidPath => StatusObjectNameInvalid,
         BtrfsErrorKind.Unsupported => StatusNotSupported,
+        BtrfsErrorKind.Busy or BtrfsErrorKind.NotRunning => StatusDeviceNotReady,
+        BtrfsErrorKind.AccessDenied => StatusAccessDenied,
+        BtrfsErrorKind.Cancelled => StatusCancelled,
         _ => StatusInternalError,
     };
 

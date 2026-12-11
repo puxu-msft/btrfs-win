@@ -1,5 +1,7 @@
 package webui
 
+import "github.com/puxu/btrfs-win/go/pkg/btrfs"
+
 // ControlPlaneVersion is reported by GET / and GET /api/v1/system.
 const ControlPlaneVersion = "0.7.0"
 
@@ -227,6 +229,7 @@ type MountInfo struct {
 	EnableStreams  bool     `json:"enableStreams"`
 	EnableAcl      bool     `json:"enableAcl,omitempty"`
 	VolName        string   `json:"volName"`
+	ControlPipe    string   `json:"controlPipe,omitempty"`
 	PID            int      `json:"pid"`
 	StartedAt     string   `json:"startedAt"`
 	Status        string   `json:"status"` // mounting | mounted | stopping | stopped | error
@@ -253,9 +256,11 @@ type MountRequest struct {
 }
 
 type OpResult struct {
-	OK         bool   `json:"ok"`
-	Output     string `json:"output"`
-	DurationMs int64  `json:"durationMs"`
+	OK          bool                     `json:"ok"`
+	Output      string                   `json:"output"`
+	DurationMs  int64                    `json:"durationMs"`
+	Online      bool                     `json:"online,omitempty"`
+	Maintenance *btrfs.MaintenanceStatus `json:"maintenance,omitempty"`
 }
 
 type FileEntry struct {

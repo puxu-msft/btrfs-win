@@ -107,6 +107,25 @@ public sealed class BtrfsMetrics
     public long SpaceAllocNodesRead;
     public int SpaceAllocBgCount;
 
+    // Online maintenance observability (cold path only, zero hot-path overhead)
+    public long MaintScrubRuns;
+    public long MaintScrubRepaired;
+    public long MaintScrubErrors;
+    public long MaintScrubDurationTicks;
+    public long MaintBalanceRuns;
+    public long MaintBalanceChunksRelocated;
+    public long MaintBalanceExtentsMoved;
+    public long MaintBalanceDurationTicks;
+    public long MaintDiscardRuns;
+    public long MaintDiscardRanges;
+    public long MaintDiscardBytes;
+    public long MaintDiscardDurationTicks;
+    public long MaintCancelledTotal;
+    public long MaintFailedTotal;
+    public long MaintBusyRejectedTotal;
+    public long MaintIoctlCalls;
+    public long MaintIoctlDenied;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long ToMicroseconds(long ticks) => (long)(ticks * TicksToUs);
 
@@ -286,6 +305,27 @@ public sealed class BtrfsMetrics
             w.WriteNumber("read_csum_lookup_us", ToMicroseconds(Volatile.Read(ref m.ReadCsumLookupTicks)));
             w.WriteNumber("read_dev_io_us", ToMicroseconds(Volatile.Read(ref m.ReadVhdxIoTicks)));
             w.WriteNumber("read_verify_us", ToMicroseconds(Volatile.Read(ref m.ReadVerifyTicks)));
+            w.WriteEndObject();
+
+            // Online maintenance layer
+            w.WriteStartObject("maintenance");
+            w.WriteNumber("scrub_runs", Volatile.Read(ref m.MaintScrubRuns));
+            w.WriteNumber("scrub_repaired", Volatile.Read(ref m.MaintScrubRepaired));
+            w.WriteNumber("scrub_errors", Volatile.Read(ref m.MaintScrubErrors));
+            w.WriteNumber("scrub_duration_us", ToMicroseconds(Volatile.Read(ref m.MaintScrubDurationTicks)));
+            w.WriteNumber("balance_runs", Volatile.Read(ref m.MaintBalanceRuns));
+            w.WriteNumber("balance_chunks_relocated", Volatile.Read(ref m.MaintBalanceChunksRelocated));
+            w.WriteNumber("balance_extents_moved", Volatile.Read(ref m.MaintBalanceExtentsMoved));
+            w.WriteNumber("balance_duration_us", ToMicroseconds(Volatile.Read(ref m.MaintBalanceDurationTicks)));
+            w.WriteNumber("discard_runs", Volatile.Read(ref m.MaintDiscardRuns));
+            w.WriteNumber("discard_ranges", Volatile.Read(ref m.MaintDiscardRanges));
+            w.WriteNumber("discard_bytes", Volatile.Read(ref m.MaintDiscardBytes));
+            w.WriteNumber("discard_duration_us", ToMicroseconds(Volatile.Read(ref m.MaintDiscardDurationTicks)));
+            w.WriteNumber("cancelled_total", Volatile.Read(ref m.MaintCancelledTotal));
+            w.WriteNumber("failed_total", Volatile.Read(ref m.MaintFailedTotal));
+            w.WriteNumber("busy_rejected_total", Volatile.Read(ref m.MaintBusyRejectedTotal));
+            w.WriteNumber("ioctl_calls", Volatile.Read(ref m.MaintIoctlCalls));
+            w.WriteNumber("ioctl_denied", Volatile.Read(ref m.MaintIoctlDenied));
             w.WriteEndObject();
 
             // Writeback layer

@@ -13,6 +13,7 @@ import type {
   EngineName,
   FileEntry,
   JobRecord,
+  MaintenanceStatus,
   MountInfo,
   MountRequest,
   OpResult,
@@ -409,7 +410,7 @@ export const api = {
     });
   },
 
-  async runScrub(volumeId: string, body: { repair: boolean; engine?: EngineName }): Promise<OpResult> {
+  async runScrub(volumeId: string, body: { repair: boolean; async?: boolean; engine?: EngineName }): Promise<OpResult> {
     return requestJson<OpResult>(`/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/scrub`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -418,7 +419,7 @@ export const api = {
 
   async runBalance(
     volumeId: string,
-    body: { dconvert?: string; mconvert?: string; dusage?: number; engine?: EngineName },
+    body: { dconvert?: string; mconvert?: string; dusage?: number; async?: boolean; engine?: EngineName },
   ): Promise<OpResult> {
     return requestJson<OpResult>(`/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/balance`, {
       method: "POST",
@@ -426,11 +427,49 @@ export const api = {
     });
   },
 
-  async runDiscard(volumeId: string, body: { engine?: EngineName }): Promise<OpResult> {
+  async runDiscard(volumeId: string, body: { async?: boolean; engine?: EngineName }): Promise<OpResult> {
     return requestJson<OpResult>(`/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/discard`, {
       method: "POST",
       body: JSON.stringify(body),
     });
+  },
+
+  async getMaintenanceStatus(volumeId: string, type?: string): Promise<MaintenanceStatus> {
+    const raw = await requestJson<Partial<MaintenanceStatus>>(
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/maintenance${buildQuery({ type })}`,
+    );
+    return {
+      taskId: raw.taskId,
+      type: raw.type ?? "",
+      state: raw.state ?? "idle",
+      online: Boolean(raw.online),
+      readOnly: Boolean(raw.readOnly),
+      repair: raw.repair,
+      cancelRequested: raw.cancelRequested,
+      startedAt: raw.startedAt,
+      finishedAt: raw.finishedAt,
+      durationMs: typeof raw.durationMs === "number" ? raw.durationMs : 0,
+      totalChunks: typeof raw.totalChunks === "number" ? raw.totalChunks : 0,
+      chunksLeft: typeof raw.chunksLeft === "number" ? raw.chunksLeft : 0,
+      progressPct: typeof raw.progressPct === "number" ? raw.progressPct : 0,
+      bytesProcessed: typeof raw.bytesProcessed === "number" ? raw.bytesProcessed : 0,
+      summary: raw.summary,
+      error: raw.error,
+      errorCode: raw.errorCode,
+      scrub: raw.scrub,
+      balance: raw.balance,
+      discard: raw.discard,
+    };
+  },
+
+  async cancelMaintenance(volumeId: string, type?: string): Promise<MaintenanceStatus> {
+    return requestJson<MaintenanceStatus>(
+      `/api/v1/volumes/${encodeURIComponent(volumeId)}/ops/maintenance/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify(type ? { type } : {}),
+      },
+    );
   },
 
   async runVerify(volumeId: string, body: { engine?: EngineName }): Promise<OpResult> {

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using BtrfsWin.Core.WinFsp;
 
 namespace BtrfsWin.Core.Web;
 
@@ -32,6 +33,7 @@ public sealed class MountManager : IDisposable
         public bool CaseSensitive { get; init; }
         public bool EnableStreams { get; init; } = true;
         public bool EnableAcl { get; init; }
+        public string? ControlPipe { get; set; }
         public string Status { get; set; } = "starting";
         public int Pid { get; set; }
         public DateTime StartedAt { get; init; }
@@ -79,6 +81,9 @@ public sealed class MountManager : IDisposable
             CaseSensitive = CaseSensitive,
             EnableStreams = EnableStreams,
             EnableAcl = EnableAcl,
+            ControlPipe = string.IsNullOrWhiteSpace(ControlPipe) && !string.IsNullOrWhiteSpace(MountPoint)
+                ? WinFspLiveUpgrade.DefaultControlPipeName(MountPoint)
+                : ControlPipe,
             Status = Status,
             Pid = Pid,
             StartedAt = StartedAt.ToString("O"),
@@ -135,7 +140,7 @@ public sealed class MountManager : IDisposable
     /// <summary>
     /// Internal test hook to simulate an active mounted state for 409 VOLUME_MOUNTED tests without WinFsp driver.
     /// </summary>
-    internal string RegisterSimulatedMountForTest(string volumeId, IReadOnlyList<string> devices, string mountPoint, bool readOnly = false)
+    internal string RegisterSimulatedMountForTest(string volumeId, IReadOnlyList<string> devices, string mountPoint, bool readOnly = false, string? controlPipe = null)
     {
         var id = "sim-" + Guid.NewGuid().ToString("N")[..8];
         var m = new ActiveMount
@@ -147,6 +152,7 @@ public sealed class MountManager : IDisposable
             NormalizedDevices = new HashSet<string>(devices.Select(StateAndJobStore.NormalizeDevicePath), StringComparer.Ordinal),
             MountPoint = mountPoint,
             ReadOnly = readOnly,
+            ControlPipe = controlPipe,
             Status = "mounted",
             Pid = Environment.ProcessId,
             StartedAt = DateTime.UtcNow,
@@ -200,6 +206,11 @@ public sealed class MountManager : IDisposable
         {
             args.Add("-volname");
             args.Add(volName);
+        }
+        if (!string.IsNullOrEmpty(mountPoint))
+        {
+            args.Add("-control-pipe");
+            args.Add(WinFspLiveUpgrade.DefaultControlPipeName(mountPoint));
         }
         args.Add("-ready-file");
         args.Add(readyFile);

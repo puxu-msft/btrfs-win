@@ -52,6 +52,12 @@ func safeSubtractProtected(ivs []interval, devSize uint64, align uint64) []inter
 //   2. Free (unallocated & unpinned) regions inside every allocated block group.
 // Protected regions [0, 1 MiB) and all superblock locations are strictly excluded.
 func (fs *FS) Discard() (DiscardReport, error) {
+	return fs.DiscardWithControl(nil, nil)
+}
+
+// DiscardWithControl executes online-safe block discard under strict commitMu -> mu locking,
+// supporting cooperative cancellation between physical ranges and live progress reporting.
+func (fs *FS) DiscardWithControl(cancel <-chan struct{}, onProgress func(DiscardProgress)) (DiscardReport, error) {
 	if fs.readOnly {
 		return DiscardReport{}, ErrReadOnlyFS
 	}
@@ -94,6 +100,9 @@ func (fs *FS) Discard() (DiscardReport, error) {
 
 	// 1. Collect unallocated physical device space (outside all DEV_EXTENTs) for each device.
 	for _, m := range fs.devices.Members() {
+		if isCancelled(cancel) {
+			return DiscardReport{}, ErrMaintenanceCancelled
+		}
 		devID := m.DevItem.DevID
 		devTotal := m.DevItem.TotalBytes
 		if sz := uint64(m.Dev.Size()); sz < devTotal {
@@ -129,6 +138,9 @@ func (fs *FS) Discard() (DiscardReport, error) {
 
 	// 2. Collect free space intervals inside every block group and map them to physical stripes.
 	for _, bg := range alloc.groups {
+		if isCancelled(cancel) {
+			return DiscardReport{}, ErrMaintenanceCancelled
+		}
 		for _, freeIV := range freeSpaceIntervals(bg) {
 			segs, err := fs.chunks.MapSegments(freeIV.start, freeIV.end-freeIV.start)
 			if err != nil {
@@ -155,19 +167,44 @@ func (fs *FS) Discard() (DiscardReport, error) {
 	if align < 4096 {
 		align = 4096
 	}
-	for _, m := range fs.devices.Members() {
+	members := fs.devices.Members()
+	safeByDev := make([][]interval, len(members))
+	var totalRanges uint64
+	for i, m := range members {
 		devID := m.DevItem.DevID
 		devSize := uint64(m.Dev.Size())
 		devAlign := max(align, uint64(m.Dev.SectorSize()))
-		safe := safeSubtractProtected(candidatesByDev[devID], devSize, devAlign)
+		safeByDev[i] = safeSubtractProtected(candidatesByDev[devID], devSize, devAlign)
+		totalRanges += uint64(len(safeByDev[i]))
+	}
+	rangesLeft := totalRanges
+	emitProgress := func() {
+		if onProgress != nil {
+			onProgress(DiscardProgress{
+				TotalRanges: totalRanges,
+				RangesLeft:  rangesLeft,
+				Report:      rep,
+			})
+		}
+	}
+	emitProgress()
+
+	for i, m := range members {
 		rep.DevicesProcessed++
-		for _, iv := range safe {
+		for _, iv := range safeByDev[i] {
+			if isCancelled(cancel) {
+				return rep, ErrMaintenanceCancelled
+			}
 			length := iv.end - iv.start
 			if err := m.Dev.Discard(int64(iv.start), int64(length)); err != nil {
 				return rep, err
 			}
 			rep.RangesDiscarded++
 			rep.BytesDiscarded += length
+			if rangesLeft > 0 {
+				rangesLeft--
+			}
+			emitProgress()
 		}
 	}
 	return rep, nil

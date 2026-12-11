@@ -158,6 +158,8 @@ type FS struct {
 	devices        *DeviceSet
 	opts           FSOptions
 	metrics        *Metrics
+	maint          *OnlineMaintenanceManager
+	maintInitOnce  sync.Once
 	readOnly       bool
 	openReadOnly   bool // immutable after Open; distinguishes mounted-RO from runtime forced-RO after commitBroken
 	readOnlyForced bool
@@ -402,6 +404,7 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 	}
 	fs.syncMode.Store(opts.SyncMode)
 	fs.stagedNodeMap.Store(EmptyStagedNodeMap)
+	fs.maint = newOnlineMaintenanceManager(fs)
 
 	// Bootstrap system chunks from superblock, then read full CHUNK_TREE in a single pass.
 	if err := fs.chunks.LoadSysChunkArray(sb.SysChunkArray[:sb.SysChunkArraySize]); err != nil {
@@ -1094,6 +1097,11 @@ func (fs *FS) DefaultSubvolID() uint64 {
 func (fs *FS) Close() error {
 	var commitErr error
 	fs.closeOnce.Do(func() {
+		// Stop and join any active online maintenance task cleanly before marking FS closed
+		// so an in-flight COW transaction finishes durably and never races with unmount flush.
+		if fs.maint != nil {
+			fs.maint.Shutdown()
+		}
 		fs.closedAtomic.Store(true)
 		// Synchronize against any concurrent writer currently inside wbMu before flushing
 		// so no new write can slip into dirtyFiles after FlushInternal(TriggerUnmount) starts.

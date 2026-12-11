@@ -1509,4 +1509,159 @@ describe("Console UI key workflows", () => {
     // Crucial: discard must NOT be retried a second time after failed unmount
     expect(discardCalls).toBe(1);
   });
+
+  it("displays live online maintenance status on mounted volume and supports cancel & online balance", async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, "", "/volumes/vol-online/maintenance");
+
+    let cancelCalls = 0;
+    let maintState: "running" | "cancelled" | "completed" = "running";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+
+      if (url === "/api/v1/system") return jsonRes(MOCK_SYSTEM);
+      if (url === "/api/v1/volumes") {
+        return jsonRes({
+          volumes: [
+            {
+              id: "vol-online",
+              name: "online-vol",
+              kind: "image",
+              devices: ["D:\\online.img"],
+              label: "OnlineVol",
+              fsid: "11111111-2222-3333-4444-555555555555",
+              totalBytes: 4 * 1024 ** 3,
+              bytesUsed: 1 * 1024 ** 3,
+              csumType: "crc32c",
+              dataProfiles: ["dup"],
+              metaProfiles: ["dup"],
+              subvolCount: 1,
+              mounted: true,
+              mountId: "mnt-online",
+              mountPoint: "Y:",
+              mountEngine: "go",
+            },
+          ],
+        });
+      }
+      if (url === "/api/v1/mounts" && method === "GET") {
+        return jsonRes({
+          mounts: [
+            {
+              id: "mnt-online",
+              volumeId: "vol-online",
+              devices: ["D:\\online.img"],
+              mountPoint: "Y:",
+              controlPipe: "btrfs-win-ctrl-Y",
+              engine: "go",
+              readOnly: false,
+              sync: false,
+              compress: "none",
+              discard: false,
+              volName: "OnlineVol",
+              pid: 4321,
+              startedAt: new Date().toISOString(),
+              status: "mounted",
+              logs: [],
+            },
+          ],
+        });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-online/inspect")) {
+        return jsonRes({
+          superblock: {
+            label: "OnlineVol",
+            fsid: "11111111-2222-3333-4444-555555555555",
+            generation: 5,
+            csumType: "crc32c",
+            sectorSize: 4096,
+            nodeSize: 16384,
+            totalBytes: 4 * 1024 ** 3,
+            bytesUsed: 1 * 1024 ** 3,
+            numDevices: 1,
+            incompatFlags: "0x161",
+            compatRoFlags: "0x1",
+            features: ["free-space-tree"],
+          },
+          devices: [{ devId: 1, uuid: "d1", totalBytes: 4 * 1024 ** 3, bytesUsed: 1 * 1024 ** 3, path: "D:\\online.img" }],
+          chunks: [],
+          blockGroups: [],
+          subvols: [],
+          defaultSubvolId: 5,
+        });
+      }
+      if (url.startsWith("/api/v1/volumes/vol-online/ops/maintenance") && method === "GET") {
+        return jsonRes({
+          taskId: "maint-7",
+          type: "balance",
+          state: maintState,
+          online: true,
+          readOnly: false,
+          cancelRequested: maintState === "cancelled",
+          durationMs: 320,
+          totalChunks: 4,
+          chunksLeft: maintState === "running" ? 2 : 0,
+          progressPct: maintState === "running" ? 50 : 100,
+          bytesProcessed: 0,
+          summary: maintState === "completed" ? "balance: data_chunks=2 meta_chunks=0 extents_moved=8 chunks_removed=2" : "",
+        });
+      }
+      if (url === "/api/v1/volumes/vol-online/ops/maintenance/cancel" && method === "POST") {
+        cancelCalls += 1;
+        maintState = "cancelled";
+        return jsonRes({
+          taskId: "maint-7",
+          type: "balance",
+          state: "cancelled",
+          online: true,
+          readOnly: false,
+          cancelRequested: true,
+          durationMs: 350,
+          totalChunks: 4,
+          chunksLeft: 2,
+          progressPct: 50,
+          bytesProcessed: 0,
+        });
+      }
+      if (url === "/api/v1/volumes/vol-online/ops/balance" && method === "POST") {
+        maintState = "completed";
+        return jsonRes({
+          ok: true,
+          online: true,
+          output: "balance: data_chunks=2 meta_chunks=0 extents_moved=8 chunks_removed=2",
+          durationMs: 180,
+          maintenance: {
+            taskId: "maint-8",
+            type: "balance",
+            state: "completed",
+            online: true,
+            readOnly: false,
+            durationMs: 180,
+            totalChunks: 2,
+            chunksLeft: 0,
+            progressPct: 100,
+            bytesProcessed: 0,
+            summary: "balance: data_chunks=2 meta_chunks=0 extents_moved=8 chunks_removed=2",
+          },
+        });
+      }
+      if (url === "/api/v1/jobs") return jsonRes({ jobs: [] });
+      return jsonRes({});
+    });
+
+    render(<App />);
+
+    // Live running task card & cancel button should render automatically for mounted volume.
+    expect(await screen.findByText("在线维护任务状态")).toBeInTheDocument();
+    const cancelBtn = await screen.findByRole("button", { name: "取消维护" });
+    await user.click(cancelBtn);
+    expect(cancelCalls).toBe(1);
+
+    // Executing Balance on mounted volume runs online and renders the 在线执行 badge & output.
+    await user.click(await screen.findByRole("button", { name: "执行 Balance" }));
+    expect(await screen.findByText("在线执行")).toBeInTheDocument();
+    expect(await screen.findAllByText(/data_chunks=2/)).not.toHaveLength(0);
+  });
 });

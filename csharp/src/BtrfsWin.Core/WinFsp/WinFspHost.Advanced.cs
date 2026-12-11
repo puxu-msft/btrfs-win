@@ -104,7 +104,7 @@ public sealed unsafe partial class WinFspHost
         return CopySdForInode(null, fi.SubvolId, fi.Ino, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId, secDesc, pSecDescSize);
     }
 
-    internal uint HandleOpen(string rawWinPath, uint createOptions, out nint fileCtx, FspOpenFileInfo* openFileInfo = null)
+    internal uint HandleOpen(string rawWinPath, uint createOptions, out nint fileCtx, FspOpenFileInfo* openFileInfo = null, uint grantedAccess = WinFspAbi.GenericAll)
     {
         fileCtx = 0;
         if (!WinFspAbi.TrySplitStreamPath(rawWinPath, out string baseWinPath, out string? streamName))
@@ -123,7 +123,7 @@ public sealed unsafe partial class WinFspHost
             if (!TryResolveStreamXattrKey(fi.SubvolId, fi.Ino, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId, streamName, out string actualStreamName, out string xattrKey))
                 return WinFspAbi.StatusObjectNameNotFound;
 
-            fileCtx = AllocHandle(resolved, fi, actualStreamName, xattrKey);
+            fileCtx = AllocHandle(resolved, fi, actualStreamName, xattrKey, grantedAccess);
             if (TryGetHandle(fileCtx, out var streamOh))
                 FillOpenFileInfo(openFileInfo, streamOh, resolved, fi);
             return WinFspAbi.StatusSuccess;
@@ -137,7 +137,7 @@ public sealed unsafe partial class WinFspHost
                 return WinFspAbi.StatusFileIsADirectory;
         }
 
-        fileCtx = AllocHandle(resolved, fi);
+        fileCtx = AllocHandle(resolved, fi, grantedAccess: grantedAccess);
         if (TryGetHandle(fileCtx, out var oh))
             FillOpenFileInfo(openFileInfo, oh, resolved, fi);
         return WinFspAbi.StatusSuccess;
@@ -707,7 +707,7 @@ public sealed unsafe partial class WinFspHost
         return false;
     }
 
-    private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo)
+    private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo, uint grantedAccess = WinFspAbi.GenericAll)
     {
         fileCtx = 0;
         if ((createOptions & WinFspAbi.FileDirectoryFile) != 0)
@@ -737,7 +737,7 @@ public sealed unsafe partial class WinFspHost
             if (!_opts.CaseSensitive)
                 _caseCache.OnEntryAdded(parentMut, fi.Name);
 
-            fileCtx = AllocHandle(targetPath, fi, streamName, xattrKey);
+            fileCtx = AllocHandle(targetPath, fi, streamName, xattrKey, grantedAccess);
             if (TryGetHandle(fileCtx, out var newOh))
                 FillOpenFileInfo(openFileInfo, newOh, targetPath, fi);
             return WinFspAbi.StatusSuccess;
@@ -751,7 +751,7 @@ public sealed unsafe partial class WinFspHost
 
         _fs.ApplyXattrChangesByIno(fi.SubvolId, fi.Ino, [(xattrKey, [])]);
 
-        fileCtx = AllocHandle(resolvedBase, fi, streamName, xattrKey);
+        fileCtx = AllocHandle(resolvedBase, fi, streamName, xattrKey, grantedAccess);
         if (TryGetHandle(fileCtx, out var oh))
             FillOpenFileInfo(openFileInfo, oh, resolvedBase, fi);
         return WinFspAbi.StatusSuccess;

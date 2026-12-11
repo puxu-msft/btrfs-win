@@ -189,9 +189,9 @@ fn printUsage(w: *Io.Writer) !void {
         \\  ln <devices> <existing_path> <new_link_path>         Create hard link
         \\  xattr ls|get|set|rm <devices> <path> [name] [value]  Manage extended attributes
         \\  chattr <devices> <path> <+C|-C|+m|-m>                Toggle NOCOW/NODATASUM or NOCOMPRESS flags
-        \\  scrub [-repair] [-scan-dir DIR] <devices>            Verify (and optionally repair) all mirrors
-        \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-scan-dir DIR] <devices>
-        \\  discard [-scan-dir DIR] <devices>                    Discard/TRIM unallocated and free disk regions
+        \\  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
+        \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
+        \\  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
         \\  send [-p PARENT] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->
         \\  receive <devices> <target_dir> <infile|->            Receive Linux btrfs-stream v1/v2
         \\  quota show|enable [-simple]|limit <devices> ...      Manage simple quota (squota) and qgroup limits
@@ -962,9 +962,78 @@ fn cmdChattr(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !vo
     try vol.fs.chattr(pos.items[1], pos.items[2]);
 }
 
+fn runOnlineMaintCli(
+    allocator: std.mem.Allocator,
+    out: *Io.Writer,
+    mount_point: []const u8,
+    control_pipe: []const u8,
+    task_type: []const u8,
+    req: btrfs.maintenance.MaintenanceStartRequest,
+    status_only: bool,
+    cancel_only: bool,
+    async_mode: bool,
+    timeout_sec: u32,
+) !void {
+    if (comptime builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    const lu = winfsp.live_upgrade;
+
+    var pipe_owned: ?[]u8 = null;
+    defer if (pipe_owned) |p| allocator.free(p);
+    const pipe_name: []const u8 = if (control_pipe.len > 0)
+        control_pipe
+    else blk: {
+        pipe_owned = try lu.defaultControlPipeName(allocator, mount_point);
+        break :blk pipe_owned.?;
+    };
+
+    var reply = if (status_only)
+        try lu.sendMaintenanceStatus(allocator, pipe_name, task_type, 15_000)
+    else if (cancel_only)
+        try lu.sendMaintenanceCancel(allocator, pipe_name, task_type, 15_000)
+    else if (async_mode)
+        try lu.sendMaintenanceStart(allocator, pipe_name, req, 15_000)
+    else
+        try lu.runMaintenanceViaPipe(allocator, pipe_name, req, @as(u64, @max(timeout_sec, 5)) * 1000);
+    defer reply.deinit(allocator);
+
+    switch (reply) {
+        .err => |e| {
+            try out.print("error: {s}: {s}\n", .{ e.code, e.message });
+            return error.OnlineMaintenanceFailed;
+        },
+        .ok => |parsed| {
+            const st = parsed.value;
+            if (!status_only and !cancel_only and !async_mode and st.summary != null and st.summary.?.len > 0) {
+                try out.print("{s}\n", .{st.summary.?});
+            } else {
+                try lu.formatMaintenanceStatusLine(out, st);
+                try out.writeByte('\n');
+            }
+            if (status_only or cancel_only or async_mode) return;
+            if (std.mem.eql(u8, st.state, btrfs.maintenance.state_cancelled)) return error.MaintenanceCancelled;
+            if (std.mem.eql(u8, st.state, btrfs.maintenance.state_failed)) return error.OnlineMaintenanceFailed;
+            if (std.mem.eql(u8, task_type, btrfs.maintenance.type_scrub)) {
+                if (st.scrub) |sc| {
+                    if (req.repair) {
+                        if (sc.unrepairable > 0) return error.ScrubUnrepairableErrors;
+                    } else if (sc.metadataErrors + sc.dataErrors + sc.unrepairable > 0) {
+                        return error.ScrubErrorsFound;
+                    }
+                }
+            }
+        },
+    }
+}
+
 fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var repair = false;
     var scan_dir: []const u8 = "";
+    var mount_point: []const u8 = "";
+    var control_pipe: []const u8 = "";
+    var status_only = false;
+    var cancel_only = false;
+    var async_mode = false;
+    var timeout_sec: u32 = 600;
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
@@ -973,6 +1042,32 @@ fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         const a = args[i];
         if (isFlag(a, "repair")) {
             repair = true;
+        } else if (isFlag(a, "status")) {
+            status_only = true;
+        } else if (isFlag(a, "cancel")) {
+            cancel_only = true;
+        } else if (isFlag(a, "async")) {
+            async_mode = true;
+        } else if (isFlag(a, "mount")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            mount_point = args[i];
+        } else if (flagValueEq(a, "mount")) |v| {
+            mount_point = v;
+        } else if (isFlag(a, "control-pipe") or isFlag(a, "pipe")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            control_pipe = args[i];
+        } else if (flagValueEq(a, "control-pipe")) |v| {
+            control_pipe = v;
+        } else if (flagValueEq(a, "pipe")) |v| {
+            control_pipe = v;
+        } else if (isFlag(a, "timeout-sec")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            timeout_sec = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (flagValueEq(a, "timeout-sec")) |v| {
+            timeout_sec = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments;
         } else if (isFlag(a, "scan-dir")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
@@ -983,6 +1078,14 @@ fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             try pos.append(allocator, a);
         }
     }
+    if (mount_point.len > 0 or control_pipe.len > 0) {
+        if (pos.items.len > 0) return error.InvalidArguments;
+        return runOnlineMaintCli(allocator, out, mount_point, control_pipe, btrfs.maintenance.type_scrub, .{
+            .type = btrfs.maintenance.type_scrub,
+            .repair = repair,
+        }, status_only, cancel_only, async_mode, timeout_sec);
+    }
+    if (status_only or cancel_only or async_mode) return error.InvalidArguments;
     if (pos.items.len != 1) return error.InvalidArguments;
 
     var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, !repair, .{});
@@ -1008,7 +1111,16 @@ fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
 
 fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var opts: btrfs.BalanceOptions = .{};
+    var dconvert_str: ?[]const u8 = null;
+    var mconvert_str: ?[]const u8 = null;
+    var dusage_opt: ?i32 = null;
     var scan_dir: []const u8 = "";
+    var mount_point: []const u8 = "";
+    var control_pipe: []const u8 = "";
+    var status_only = false;
+    var cancel_only = false;
+    var async_mode = false;
+    var timeout_sec: u32 = 600;
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
@@ -1018,14 +1130,18 @@ fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
         if (isFlag(a, "dconvert")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
+            dconvert_str = args[i];
             opts.data_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
         } else if (flagValueEq(a, "dconvert")) |v| {
+            dconvert_str = v;
             opts.data_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
         } else if (isFlag(a, "mconvert")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
+            mconvert_str = args[i];
             opts.meta_profile = btrfs.ondisk.parseRaidProfile(args[i]) orelse return error.InvalidArguments;
         } else if (flagValueEq(a, "mconvert")) |v| {
+            mconvert_str = v;
             opts.meta_profile = btrfs.ondisk.parseRaidProfile(v) orelse return error.InvalidArguments;
         } else if (isFlag(a, "dusage")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
@@ -1033,10 +1149,38 @@ fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
             const pct = try std.fmt.parseInt(u8, args[i], 10);
             if (pct > 100) return error.InvalidArguments;
             opts.data_usage_max_pct = pct;
+            dusage_opt = pct;
         } else if (flagValueEq(a, "dusage")) |v| {
             const pct = try std.fmt.parseInt(u8, v, 10);
             if (pct > 100) return error.InvalidArguments;
             opts.data_usage_max_pct = pct;
+            dusage_opt = pct;
+        } else if (isFlag(a, "status")) {
+            status_only = true;
+        } else if (isFlag(a, "cancel")) {
+            cancel_only = true;
+        } else if (isFlag(a, "async")) {
+            async_mode = true;
+        } else if (isFlag(a, "mount")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            mount_point = args[i];
+        } else if (flagValueEq(a, "mount")) |v| {
+            mount_point = v;
+        } else if (isFlag(a, "control-pipe") or isFlag(a, "pipe")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            control_pipe = args[i];
+        } else if (flagValueEq(a, "control-pipe")) |v| {
+            control_pipe = v;
+        } else if (flagValueEq(a, "pipe")) |v| {
+            control_pipe = v;
+        } else if (isFlag(a, "timeout-sec")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            timeout_sec = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (flagValueEq(a, "timeout-sec")) |v| {
+            timeout_sec = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments;
         } else if (isFlag(a, "scan-dir")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
@@ -1047,6 +1191,16 @@ fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
             try pos.append(allocator, a);
         }
     }
+    if (mount_point.len > 0 or control_pipe.len > 0) {
+        if (pos.items.len > 0) return error.InvalidArguments;
+        return runOnlineMaintCli(allocator, out, mount_point, control_pipe, btrfs.maintenance.type_balance, .{
+            .type = btrfs.maintenance.type_balance,
+            .dconvert = dconvert_str,
+            .mconvert = mconvert_str,
+            .dusage = dusage_opt,
+        }, status_only, cancel_only, async_mode, timeout_sec);
+    }
+    if (status_only or cancel_only or async_mode) return error.InvalidArguments;
     if (pos.items.len != 1) return error.InvalidArguments;
 
     var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
@@ -1061,9 +1215,62 @@ fn cmdBalance(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
 }
 
 fn cmdDiscard(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var scan_dir: []const u8 = "";
+    var mount_point: []const u8 = "";
+    var control_pipe: []const u8 = "";
+    var status_only = false;
+    var cancel_only = false;
+    var async_mode = false;
+    var timeout_sec: u32 = 600;
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
-    const scan_dir = try extractScanDir(allocator, args, &pos);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "status")) {
+            status_only = true;
+        } else if (isFlag(a, "cancel")) {
+            cancel_only = true;
+        } else if (isFlag(a, "async")) {
+            async_mode = true;
+        } else if (isFlag(a, "mount")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            mount_point = args[i];
+        } else if (flagValueEq(a, "mount")) |v| {
+            mount_point = v;
+        } else if (isFlag(a, "control-pipe") or isFlag(a, "pipe")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            control_pipe = args[i];
+        } else if (flagValueEq(a, "control-pipe")) |v| {
+            control_pipe = v;
+        } else if (flagValueEq(a, "pipe")) |v| {
+            control_pipe = v;
+        } else if (isFlag(a, "timeout-sec")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            timeout_sec = std.fmt.parseInt(u32, args[i], 10) catch return error.InvalidArguments;
+        } else if (flagValueEq(a, "timeout-sec")) |v| {
+            timeout_sec = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (mount_point.len > 0 or control_pipe.len > 0) {
+        if (pos.items.len > 0) return error.InvalidArguments;
+        return runOnlineMaintCli(allocator, out, mount_point, control_pipe, btrfs.maintenance.type_discard, .{
+            .type = btrfs.maintenance.type_discard,
+        }, status_only, cancel_only, async_mode, timeout_sec);
+    }
+    if (status_only or cancel_only or async_mode) return error.InvalidArguments;
     if (pos.items.len != 1) return error.InvalidArguments;
 
     var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
@@ -1797,7 +2004,9 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
 
     var auto_pipe_owned: ?[]u8 = null;
     defer if (auto_pipe_owned) |ap| allocator.free(ap);
-    if (cfg.controlPipe.len == 0 and enable_live_upgrade) {
+    // Always keep control pipe active so online scrub/balance/discard RPC commands work
+    // even when -no-live-upgrade is passed (HANDOFF still checks liveUpgradeActive()).
+    if (cfg.controlPipe.len == 0) {
         auto_pipe_owned = try lu.defaultControlPipeName(allocator, eff_mp);
         cfg.controlPipe = auto_pipe_owned.?;
     }
@@ -2147,6 +2356,11 @@ fn runMountedHostLoop(
                         const reply = std.fmt.allocPrint(alloc, "OK\t{s}", .{st_json}) catch continue;
                         defer alloc.free(reply);
                         lu.writeFrameCancelable(srv, reply, ctx.cancel_event, 5000) catch {};
+                    } else if (std.mem.eql(u8, cmd_str, "MAINT_START") or std.mem.eql(u8, cmd_str, "MAINT_STATUS") or std.mem.eql(u8, cmd_str, "MAINT_CANCEL")) {
+                        if (ctx.session.handleMaintenanceControlCommandAlloc(cmd_str, body) catch null) |reply| {
+                            defer alloc.free(reply);
+                            lu.writeFrameCancelable(srv, reply, ctx.cancel_event, 5000) catch {};
+                        }
                     } else if (std.mem.eql(u8, cmd_str, "HANDOFF")) {
                         const resp = ctx.session.executeHandoff(body);
                         const resp_json = lu.serializeJsonAlloc(alloc, resp) catch continue;

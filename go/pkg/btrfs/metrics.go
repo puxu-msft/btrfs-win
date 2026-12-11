@@ -115,6 +115,25 @@ type Metrics struct {
 	SpaceAllocSource    atomic.Value // string
 	SpaceAllocNodesRead atomic.Int64
 	SpaceAllocBgCount   atomic.Int64
+
+	// Online maintenance observability (cold path only, zero hot-path overhead)
+	MaintScrubRuns              atomic.Int64
+	MaintScrubRepaired          atomic.Int64
+	MaintScrubErrors            atomic.Int64
+	MaintScrubDurationNs        atomic.Int64
+	MaintBalanceRuns            atomic.Int64
+	MaintBalanceChunksRelocated atomic.Int64
+	MaintBalanceExtentsMoved    atomic.Int64
+	MaintBalanceDurationNs      atomic.Int64
+	MaintDiscardRuns            atomic.Int64
+	MaintDiscardRanges          atomic.Int64
+	MaintDiscardBytes           atomic.Int64
+	MaintDiscardDurationNs      atomic.Int64
+	MaintCancelledTotal         atomic.Int64
+	MaintFailedTotal            atomic.Int64
+	MaintBusyRejectedTotal      atomic.Int64
+	MaintIoctlCalls             atomic.Int64
+	MaintIoctlDenied            atomic.Int64
 }
 
 func newMetrics() *Metrics {
@@ -436,6 +455,26 @@ func SerializeMetricsSnapshotJSON(
 		"read_csum_lookup_us": m.ReadCsumLookupNs.Load() / 1000,
 		"read_dev_io_us":      m.ReadDevIoNs.Load() / 1000,
 		"read_verify_us":      m.ReadVerifyNs.Load() / 1000,
+	}
+
+	root["maintenance"] = map[string]any{
+		"scrub_runs":               m.MaintScrubRuns.Load(),
+		"scrub_repaired":           m.MaintScrubRepaired.Load(),
+		"scrub_errors":             m.MaintScrubErrors.Load(),
+		"scrub_duration_us":        m.MaintScrubDurationNs.Load() / 1000,
+		"balance_runs":             m.MaintBalanceRuns.Load(),
+		"balance_chunks_relocated": m.MaintBalanceChunksRelocated.Load(),
+		"balance_extents_moved":    m.MaintBalanceExtentsMoved.Load(),
+		"balance_duration_us":      m.MaintBalanceDurationNs.Load() / 1000,
+		"discard_runs":             m.MaintDiscardRuns.Load(),
+		"discard_ranges":           m.MaintDiscardRanges.Load(),
+		"discard_bytes":            m.MaintDiscardBytes.Load(),
+		"discard_duration_us":      m.MaintDiscardDurationNs.Load() / 1000,
+		"cancelled_total":          m.MaintCancelledTotal.Load(),
+		"failed_total":             m.MaintFailedTotal.Load(),
+		"busy_rejected_total":      m.MaintBusyRejectedTotal.Load(),
+		"ioctl_calls":              m.MaintIoctlCalls.Load(),
+		"ioctl_denied":             m.MaintIoctlDenied.Load(),
 	}
 
 	ds := devices

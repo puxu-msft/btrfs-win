@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using BtrfsWin.Core.BlockDev;
 using BtrfsWin.Core.Btrfs;
+using BtrfsWin.Core.WinFsp;
 
 namespace BtrfsWin.Core.Web;
 
@@ -791,20 +792,30 @@ public sealed class BtrfsControlPlane : IDisposable
             return;
         }
 
-        // Maintenance operations
-        if (subPath == "/ops/scrub" && req.Method == "POST")
+        // Maintenance operations (auto-route to control pipe when mounted; offline path when unmounted)
+        if (subPath is "/ops/scrub" or "/scrub" && req.Method == "POST")
         {
             await HandleScrubAsync(req, res, volId).ConfigureAwait(false);
             return;
         }
-        if (subPath == "/ops/balance" && req.Method == "POST")
+        if (subPath is "/ops/balance" or "/balance" && req.Method == "POST")
         {
             await HandleBalanceAsync(req, res, volId).ConfigureAwait(false);
             return;
         }
-        if (subPath == "/ops/discard" && req.Method == "POST")
+        if (subPath is "/ops/discard" or "/discard" && req.Method == "POST")
         {
             await HandleDiscardAsync(req, res, volId).ConfigureAwait(false);
+            return;
+        }
+        if (subPath is "/ops/maintenance" or "/maintenance" && req.Method == "GET")
+        {
+            await HandleMaintenanceStatusAsync(req, res, volId).ConfigureAwait(false);
+            return;
+        }
+        if (subPath is "/ops/maintenance/cancel" or "/maintenance/cancel" && req.Method == "POST")
+        {
+            await HandleMaintenanceCancelAsync(req, res, volId).ConfigureAwait(false);
             return;
         }
         if (subPath == "/ops/verify" && req.Method == "POST")
@@ -1292,11 +1303,180 @@ public sealed class BtrfsControlPlane : IDisposable
         catch (Exception ex) { _store.FailJob(job, ex.Message); throw; }
     }
 
+    private static string ResolveMountControlPipe(MountDto m)
+    {
+        if (!string.IsNullOrWhiteSpace(m.ControlPipe))
+            return m.ControlPipe.Trim();
+        if (!string.IsNullOrWhiteSpace(m.MountPoint))
+            return WinFspLiveUpgrade.DefaultControlPipeName(m.MountPoint);
+        return string.Empty;
+    }
+
+    private static HttpBadRequestException MapMaintPipeException(Exception ex)
+    {
+        if (ex is MaintenancePipeException mpe)
+        {
+            return mpe.Code switch
+            {
+                "BUSY" => new HttpBadRequestException(409, mpe.Message, "MAINTENANCE_BUSY"),
+                "READ_ONLY" => new HttpBadRequestException(409, mpe.Message, "VOLUME_READ_ONLY"),
+                "NOT_RUNNING" => new HttpBadRequestException(409, mpe.Message, "MAINTENANCE_NOT_RUNNING"),
+                "INVALID" => new HttpBadRequestException(400, mpe.Message, "INVALID_REQUEST"),
+                _ => new HttpBadRequestException(500, mpe.Message, "ONLINE_MAINTENANCE_FAILED"),
+            };
+        }
+        return new HttpBadRequestException(502, ex.Message, "CONTROL_PIPE_UNAVAILABLE");
+    }
+
+    private MaintenanceStatus ExecuteOnlineMaintenance(
+        VolumeRecord vol,
+        MountDto activeMount,
+        MaintenanceStartRequest startReq,
+        bool asyncMode)
+    {
+        if (activeMount.Status == "stopping")
+            throw new HttpBadRequestException(409, $"Volume '{vol.Name}' is currently unmounting (mountId={activeMount.Id}); wait for unmount to finish", "VOLUME_MOUNTED", mountId: activeMount.Id, canUnmount: false);
+
+        bool isWriteOp = (startReq.Type == OnlineMaintenanceManager.TypeScrub && startReq.Repair) ||
+                         startReq.Type is OnlineMaintenanceManager.TypeBalance or OnlineMaintenanceManager.TypeDiscard;
+        if (isWriteOp && activeMount.ReadOnly)
+            throw new HttpBadRequestException(409, $"Volume '{vol.Name}' is mounted read-only at {activeMount.MountPoint}; cannot run online {startReq.Type}", "VOLUME_READ_ONLY");
+
+        string pipeName = ResolveMountControlPipe(activeMount);
+        if (string.IsNullOrEmpty(pipeName))
+            throw new HttpBadRequestException(502, $"Active mount '{activeMount.Id}' has no control pipe configured", "CONTROL_PIPE_UNAVAILABLE");
+
+        try
+        {
+            return asyncMode
+                ? WinFspMaintenancePipe.SendStart(pipeName, startReq, 10_000)
+                : WinFspMaintenancePipe.RunViaPipe(pipeName, startReq, TimeSpan.FromMinutes(10));
+        }
+        catch (Exception ex)
+        {
+            throw MapMaintPipeException(ex);
+        }
+    }
+
+    private Task HandleMaintenanceStatusAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
+    {
+        var vol = RequireVolume(volId);
+        string? filterType = req.GetQuery("type");
+        var activeMount = _mounts.FindActiveMountForVolume(vol.Id, vol.Devices);
+        if (activeMount is null)
+        {
+            return res.WriteJsonAsync(200, new MaintenanceStatus
+            {
+                Type = string.IsNullOrWhiteSpace(filterType) ? null : filterType.Trim(),
+                State = OnlineMaintenanceManager.StateIdle,
+                Online = false,
+            }, BtrfsWebJsonContext.Default.MaintenanceStatus);
+        }
+
+        string pipeName = ResolveMountControlPipe(activeMount);
+        if (string.IsNullOrEmpty(pipeName))
+        {
+            return res.WriteJsonAsync(200, new MaintenanceStatus
+            {
+                Type = string.IsNullOrWhiteSpace(filterType) ? null : filterType.Trim(),
+                State = OnlineMaintenanceManager.StateIdle,
+                Online = true,
+                ReadOnly = activeMount.ReadOnly,
+            }, BtrfsWebJsonContext.Default.MaintenanceStatus);
+        }
+
+        try
+        {
+            var st = WinFspMaintenancePipe.SendStatus(pipeName, filterType, 3_000);
+            return res.WriteJsonAsync(200, st, BtrfsWebJsonContext.Default.MaintenanceStatus);
+        }
+        catch (Exception ex)
+        {
+            return res.WriteJsonAsync(200, new MaintenanceStatus
+            {
+                Type = string.IsNullOrWhiteSpace(filterType) ? null : filterType.Trim(),
+                State = OnlineMaintenanceManager.StateIdle,
+                Online = true,
+                ReadOnly = activeMount.ReadOnly,
+                Error = ex.Message,
+            }, BtrfsWebJsonContext.Default.MaintenanceStatus);
+        }
+    }
+
+    private Task HandleMaintenanceCancelAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
+    {
+        var vol = RequireVolume(volId);
+        var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.MaintenanceCancelRequest) : null;
+        var activeMount = _mounts.FindActiveMountForVolume(vol.Id, vol.Devices)
+            ?? throw new HttpBadRequestException(409, $"Volume '{vol.Name}' is not currently mounted", "NOT_MOUNTED");
+
+        string pipeName = ResolveMountControlPipe(activeMount);
+        if (string.IsNullOrEmpty(pipeName))
+            throw new HttpBadRequestException(502, $"Active mount '{activeMount.Id}' has no control pipe configured", "CONTROL_PIPE_UNAVAILABLE");
+
+        try
+        {
+            var st = WinFspMaintenancePipe.SendCancel(pipeName, body?.Type, 5_000);
+            return res.WriteJsonAsync(200, st, BtrfsWebJsonContext.Default.MaintenanceStatus);
+        }
+        catch (Exception ex)
+        {
+            throw MapMaintPipeException(ex);
+        }
+    }
+
     private Task HandleScrubAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
     {
         var vol = RequireVolume(volId);
         var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.ScrubRequest) : null;
         bool repair = body?.Repair ?? ParseBool(req.GetQuery("repair"));
+        bool asyncMode = body?.Async ?? false;
+
+        if (_mounts.FindActiveMountForVolume(vol.Id, vol.Devices) is { } activeMount)
+        {
+            string onlineEngine = string.IsNullOrWhiteSpace(activeMount.Engine) ? "csharp" : activeMount.Engine;
+            var onlineJob = _store.StartJob(repair ? "scrub-repair" : "scrub", vol.Id, onlineEngine);
+            var onlineSw = Stopwatch.StartNew();
+            try
+            {
+                var st = ExecuteOnlineMaintenance(vol, activeMount, new MaintenanceStartRequest
+                {
+                    Type = OnlineMaintenanceManager.TypeScrub,
+                    Repair = repair,
+                }, asyncMode);
+                onlineSw.Stop();
+                bool ok = asyncMode
+                    ? true
+                    : (st.State == OnlineMaintenanceManager.StateCompleted &&
+                       (st.Scrub is null || (repair ? st.Scrub.Unrepairable == 0 : (st.Scrub.MetadataErrors + st.Scrub.DataErrors + st.Scrub.Unrepairable) == 0)));
+                string outStr = !string.IsNullOrEmpty(st.Summary) ? st.Summary : WinBtrfsIoctl.FormatStatusLine(st);
+                if (!string.IsNullOrEmpty(st.Error) && !outStr.Contains(st.Error, StringComparison.Ordinal))
+                    outStr += "\nerror: " + st.Error;
+                var onlineResp = new ScrubOpResponse
+                {
+                    Ok = ok,
+                    Output = outStr,
+                    DurationMs = onlineSw.ElapsedMilliseconds,
+                    Engine = onlineEngine,
+                    Repair = repair,
+                    Online = true,
+                    Maintenance = st,
+                    TreeBlocksChecked = st.Scrub?.TreeBlocksChecked,
+                    TreeReplicasChecked = st.Scrub?.TreeReplicasChecked,
+                    DataExtentsChecked = st.Scrub?.DataExtentsChecked,
+                    DataSectorsChecked = st.Scrub?.DataSectorsChecked,
+                    MetadataErrors = st.Scrub?.MetadataErrors,
+                    DataErrors = st.Scrub?.DataErrors,
+                    RepairedCount = st.Scrub?.Repaired,
+                    UnrepairableCount = st.Scrub?.Unrepairable,
+                };
+                if (ok) _store.CompleteJob(onlineJob, $"Online scrub {(asyncMode ? "started" : "completed")}", outStr);
+                else _store.FailJob(onlineJob, $"Online scrub reported errors", outStr);
+                return res.WriteJsonAsync(200, onlineResp, BtrfsWebJsonContext.Default.ScrubOpResponse);
+            }
+            catch (Exception ex) { _store.FailJob(onlineJob, ex.Message); throw; }
+        }
+
         if (repair)
             EnsureNotMountedForOfflineWrite(vol);
 
@@ -1367,11 +1547,53 @@ public sealed class BtrfsControlPlane : IDisposable
     private Task HandleBalanceAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
     {
         var vol = RequireVolume(volId);
-        EnsureNotMountedForOfflineWrite(vol);
         var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.BalanceRequest) : new BalanceRequest();
         string? dConv = body?.DataConvert ?? body?.Dconvert;
         string? mConv = body?.MetadataConvert ?? body?.Mconvert;
-        int dUsage = body?.DataUsage ?? body?.Dusage ?? 100;
+        int? dUsageOpt = body?.DataUsage ?? body?.Dusage;
+        int dUsage = dUsageOpt ?? 100;
+        bool asyncMode = body?.Async ?? false;
+
+        if (_mounts.FindActiveMountForVolume(vol.Id, vol.Devices) is { } activeMount)
+        {
+            string onlineEngine = string.IsNullOrWhiteSpace(activeMount.Engine) ? "csharp" : activeMount.Engine;
+            var onlineJob = _store.StartJob("balance", vol.Id, onlineEngine);
+            var onlineSw = Stopwatch.StartNew();
+            try
+            {
+                var st = ExecuteOnlineMaintenance(vol, activeMount, new MaintenanceStartRequest
+                {
+                    Type = OnlineMaintenanceManager.TypeBalance,
+                    Dconvert = dConv,
+                    Mconvert = mConv,
+                    Dusage = dUsageOpt,
+                }, asyncMode);
+                onlineSw.Stop();
+                bool ok = asyncMode || st.State == OnlineMaintenanceManager.StateCompleted;
+                string outStr = !string.IsNullOrEmpty(st.Summary) ? st.Summary : WinBtrfsIoctl.FormatStatusLine(st);
+                if (!string.IsNullOrEmpty(st.Error) && !outStr.Contains(st.Error, StringComparison.Ordinal))
+                    outStr += "\nerror: " + st.Error;
+                var onlineResp = new BalanceOpResponse
+                {
+                    Ok = ok,
+                    Output = outStr,
+                    DurationMs = onlineSw.ElapsedMilliseconds,
+                    Engine = onlineEngine,
+                    Online = true,
+                    Maintenance = st,
+                    DataChunksRelocated = st.Balance?.DataChunksRelocated ?? 0,
+                    DataExtentsRelocated = st.Balance?.ExtentsMoved ?? 0,
+                    MetadataChunksRelocated = st.Balance?.MetaChunksRelocated ?? 0,
+                    ChunksRemoved = st.Balance?.ChunksRemoved ?? 0,
+                };
+                if (ok) _store.CompleteJob(onlineJob, $"Online balance {(asyncMode ? "started" : "completed")}", outStr);
+                else _store.FailJob(onlineJob, st.Error ?? "Online balance failed", outStr);
+                return res.WriteJsonAsync(200, onlineResp, BtrfsWebJsonContext.Default.BalanceOpResponse);
+            }
+            catch (Exception ex) { _store.FailJob(onlineJob, ex.Message); throw; }
+        }
+
+        EnsureNotMountedForOfflineWrite(vol);
         string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
 
         var job = _store.StartJob("balance", vol.Id, engine);
@@ -1429,8 +1651,44 @@ public sealed class BtrfsControlPlane : IDisposable
     private Task HandleDiscardAsync(HttpRequestContext req, HttpResponseWriter res, string volId)
     {
         var vol = RequireVolume(volId);
-        EnsureNotMountedForOfflineWrite(vol);
         var body = req.Body.Length > 0 ? req.ReadJson(BtrfsWebJsonContext.Default.DiscardRequest) : null;
+        bool asyncMode = body?.Async ?? false;
+
+        if (_mounts.FindActiveMountForVolume(vol.Id, vol.Devices) is { } activeMount)
+        {
+            string onlineEngine = string.IsNullOrWhiteSpace(activeMount.Engine) ? "csharp" : activeMount.Engine;
+            var onlineJob = _store.StartJob("discard", vol.Id, onlineEngine);
+            var onlineSw = Stopwatch.StartNew();
+            try
+            {
+                var st = ExecuteOnlineMaintenance(vol, activeMount, new MaintenanceStartRequest
+                {
+                    Type = OnlineMaintenanceManager.TypeDiscard,
+                }, asyncMode);
+                onlineSw.Stop();
+                bool ok = asyncMode || st.State == OnlineMaintenanceManager.StateCompleted;
+                string outStr = !string.IsNullOrEmpty(st.Summary) ? st.Summary : WinBtrfsIoctl.FormatStatusLine(st);
+                if (!string.IsNullOrEmpty(st.Error) && !outStr.Contains(st.Error, StringComparison.Ordinal))
+                    outStr += "\nerror: " + st.Error;
+                var onlineResp = new DiscardOpResponse
+                {
+                    Ok = ok,
+                    Output = outStr,
+                    DurationMs = onlineSw.ElapsedMilliseconds,
+                    Engine = onlineEngine,
+                    Online = true,
+                    Maintenance = st,
+                    RangesDiscarded = st.Discard?.RangesDiscarded ?? 0,
+                    BytesDiscarded = st.Discard?.BytesDiscarded ?? 0,
+                };
+                if (ok) _store.CompleteJob(onlineJob, $"Online discard {(asyncMode ? "started" : "completed")}", outStr);
+                else _store.FailJob(onlineJob, st.Error ?? "Online discard failed", outStr);
+                return res.WriteJsonAsync(200, onlineResp, BtrfsWebJsonContext.Default.DiscardOpResponse);
+            }
+            catch (Exception ex) { _store.FailJob(onlineJob, ex.Message); throw; }
+        }
+
+        EnsureNotMountedForOfflineWrite(vol);
         string engine = NormalizeEngine(body?.Engine ?? req.GetQuery("engine"));
         var job = _store.StartJob("discard", vol.Id, engine);
         var sw = Stopwatch.StartNew();

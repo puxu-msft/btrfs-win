@@ -262,3 +262,59 @@ func (l *EventLog) LogForcedReadOnly(reason string) {
 		"reason": reason,
 	})
 }
+
+// LogMaintenanceStarted records the start of an online scrub/balance/discard task.
+func (l *EventLog) LogMaintenanceStarted(taskID, taskType, source string, repair bool, dconvert, mconvert string, dusage *int) {
+	if l == nil {
+		return
+	}
+	fields := map[string]any{
+		"task_id": taskID,
+		"type":    taskType,
+		"source":  source,
+	}
+	if taskType == MaintTypeScrub {
+		fields["repair"] = repair
+	}
+	if dconvert != "" {
+		fields["dconvert"] = dconvert
+	}
+	if mconvert != "" {
+		fields["mconvert"] = mconvert
+	}
+	if dusage != nil {
+		fields["dusage"] = *dusage
+	}
+	l.WriteEvent("maintenance_started", fields)
+}
+
+// LogMaintenanceCompleted records the final outcome of an online scrub/balance/discard task.
+func (l *EventLog) LogMaintenanceCompleted(taskID, taskType, state string, durationMs float64, bytesProcessed uint64, summary, errMsg string) {
+	if l == nil {
+		return
+	}
+	fields := map[string]any{
+		"task_id":         taskID,
+		"type":            taskType,
+		"state":           state,
+		"duration_ms":     round3(durationMs),
+		"bytes_processed": bytesProcessed,
+		"summary":         summary,
+	}
+	if errMsg != "" {
+		fields["error"] = errMsg
+	}
+	l.WriteEvent("maintenance_completed", fields)
+}
+
+// LogMaintenanceRejected records a rejected online maintenance request (busy, read-only, or access denied).
+func (l *EventLog) LogMaintenanceRejected(taskType, source, reason string) {
+	if l == nil {
+		return
+	}
+	l.WriteEvent("maintenance_rejected", map[string]any{
+		"type":   taskType,
+		"source": source,
+		"reason": reason,
+	})
+}

@@ -119,10 +119,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/volumes/{id}/subvols/default", s.handleSetDefaultSubvol)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/snapshots", s.handleCreateSnapshot)
 
-	// Maintenance operations
+	// Maintenance operations (auto-routes to control pipe when volume is mounted; offline lease when unmounted)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/scrub", s.handleOpScrub)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/balance", s.handleOpBalance)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/discard", s.handleOpDiscard)
+	s.mux.HandleFunc("GET /api/v1/volumes/{id}/ops/maintenance", s.handleOpMaintenanceStatus)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/maintenance/cancel", s.handleOpMaintenanceCancel)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/scrub", s.handleOpScrub)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/balance", s.handleOpBalance)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/discard", s.handleOpDiscard)
+	s.mux.HandleFunc("GET /api/v1/volumes/{id}/maintenance", s.handleOpMaintenanceStatus)
+	s.mux.HandleFunc("POST /api/v1/volumes/{id}/maintenance/cancel", s.handleOpMaintenanceCancel)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/verify", s.handleOpVerify)
 	s.mux.HandleFunc("POST /api/v1/volumes/{id}/ops/check", s.handleOpCheck)
 

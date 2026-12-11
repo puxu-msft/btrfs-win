@@ -178,6 +178,7 @@ export interface MountInfo {
   compress: string;
   discard: boolean;
   volName: string;
+  controlPipe?: string;
   pid: number;
   startedAt: string;
   status: string;
@@ -291,6 +292,61 @@ export interface VolumeInspect {
   quota?: QuotaInfo;
 }
 
+export type MaintenanceTaskType = "scrub" | "balance" | "discard" | "";
+export type MaintenanceTaskState = "idle" | "running" | "completed" | "cancelled" | "failed";
+
+export interface ScrubStatusDetail {
+  repair: boolean;
+  treeBlocksChecked: number;
+  treeReplicasChecked: number;
+  dataExtentsChecked: number;
+  dataSectorsChecked: number;
+  metadataErrors: number;
+  dataErrors: number;
+  repaired: number;
+  unrepairable: number;
+  bytesScrubbed: number;
+}
+
+export interface BalanceStatusDetail {
+  dconvert?: string;
+  mconvert?: string;
+  dusage: number;
+  dataChunksRelocated: number;
+  metaChunksRelocated: number;
+  extentsMoved: number;
+  chunksRemoved: number;
+}
+
+export interface DiscardStatusDetail {
+  devicesProcessed: number;
+  rangesDiscarded: number;
+  bytesDiscarded: number;
+}
+
+export interface MaintenanceStatus {
+  taskId?: string;
+  type?: MaintenanceTaskType;
+  state: MaintenanceTaskState;
+  online: boolean;
+  readOnly: boolean;
+  repair?: boolean;
+  cancelRequested?: boolean;
+  startedAt?: string;
+  finishedAt?: string;
+  durationMs: number;
+  totalChunks: number;
+  chunksLeft: number;
+  progressPct: number;
+  bytesProcessed: number;
+  summary?: string;
+  error?: string;
+  errorCode?: string;
+  scrub?: ScrubStatusDetail;
+  balance?: BalanceStatusDetail;
+  discard?: DiscardStatusDetail;
+}
+
 export interface OpResult {
   ok: boolean;
   output: string;
@@ -298,6 +354,8 @@ export interface OpResult {
   engine?: string;
   repair?: boolean;
   data?: boolean;
+  online?: boolean;
+  maintenance?: MaintenanceStatus;
   errors?: number | null;
   repaired?: number | null;
   remaining?: number | null;

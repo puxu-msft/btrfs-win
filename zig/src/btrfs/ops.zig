@@ -21,12 +21,19 @@ pub const ScrubReport = struct {
     corrupt_mirrors: usize = 0,
     repaired_mirrors: usize = 0,
     unrepairable_errors: usize = 0,
+    repair_write_failures: usize = 0,
+
+    pub fn totalErrors(self: ScrubReport) usize {
+        return self.corrupt_mirrors + self.unrepairable_errors - @min(self.repair_write_failures, self.unrepairable_errors);
+    }
 };
 
 pub const BalanceOptions = struct {
     data_profile: ?u64 = null,
     meta_profile: ?u64 = null,
     data_usage_max_pct: u8 = 100,
+    balance_data: ?bool = null,
+    balance_meta: ?bool = null,
 };
 
 pub const BalanceReport = struct {
@@ -127,16 +134,75 @@ fn validateDataSegmentCsums(
     return true;
 }
 
+pub const ScrubProgress = struct {
+    total_chunks: u64 = 0,
+    chunks_left: u64 = 0,
+    bytes_scrubbed: u64 = 0,
+    report: ScrubReport = .{},
+};
+
+pub const BalanceProgress = struct {
+    total_chunks: u64 = 0,
+    chunks_left: u64 = 0,
+    report: BalanceReport = .{},
+};
+
+pub const DiscardProgress = struct {
+    total_ranges: u64 = 0,
+    ranges_left: u64 = 0,
+    report: DiscardReport = .{},
+};
+
+pub const ScrubProgressCb = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, p: ScrubProgress) void,
+};
+
+pub const BalanceProgressCb = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, p: BalanceProgress) void,
+};
+
+pub const DiscardProgressCb = struct {
+    ctx: *anyopaque,
+    func: *const fn (ctx: *anyopaque, p: DiscardProgress) void,
+};
+
+inline fn isCancelled(cancel: ?*const std.atomic.Value(bool)) bool {
+    return if (cancel) |flag| flag.load(.acquire) else false;
+}
+
 /// Verifies every mirror of every active metadata tree block and data extent across all member devices.
 /// When `repair == true` (requires RW volume), overwrites corrupted mirrors from verified good mirrors and syncs.
 pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
-    if (repair and fs.read_only) return fs_mod.FsError.ReadOnlyFs;
-    if (!fs.read_only) {
-        try fs.flush(true);
-    }
+    return scrubWithControl(fs, repair, null, null);
+}
 
+/// Online-safe scrub holding strict `commit_lock -> lock -> wb_lock` order with cooperative cancellation
+/// and live progress reporting.
+pub fn scrubWithControl(
+    fs: *FS,
+    repair: bool,
+    cancel: ?*const std.atomic.Value(bool),
+    on_progress: ?ScrubProgressCb,
+) !ScrubReport {
+    if (repair and fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
+
+    // Strict lock order: commit_lock -> lock -> wb_lock.
+    fs.commit_lock.lockExclusive();
+    defer fs.commit_lock.unlockExclusive();
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
+
+    if (repair and fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    if (!fs.isReadOnlyAtomic()) {
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+        defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+        try write.flushLocked(fs, true);
+    }
 
     // Suppress implicit read-time self-healing while scrub collects blocks so dry-run scrub
     // never modifies disk and repair mode accurately counts every corrupt/repaired mirror.
@@ -152,6 +218,16 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     const csum_sz = try csum.csumSize(csum_type);
     const meta_uuid = fs.sb.effectiveMetadataUuid();
     const pool = fs.devicePool();
+
+    const total_chunks: u64 = @max(@as(u64, 1), @as(u64, fs.chunks.chunks.items.len));
+    if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = total_chunks, .bytes_scrubbed = 0, .report = report });
+
+    // Ensure partially repaired mirrors are synced and caches invalidated even on cancel/error.
+    defer if (repair and report.repaired_mirrors > 0) {
+        fs.syncAllDevices() catch {};
+        fs.node_cache.clear();
+        fs.comp_cache.clear();
+    };
 
     // 1. Collect all active metadata tree blocks across ALL roots with authoritative `(level, gen, first_key)` expectations.
     var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -209,8 +285,14 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     defer alloc.free(good_buf);
 
     for (meta_blocks.items) |target| {
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
         const logical = target.logical;
         report.meta_blocks_checked += 1;
+        if (on_progress) |cb| {
+            if (report.meta_blocks_checked % 16 == 0) {
+                cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = total_chunks, .bytes_scrubbed = report.bytes_scrubbed, .report = report });
+            }
+        }
         const seg = try fs.chunks.mapSegment(logical, node_size);
         var bad_mask: u8 = 0;
         var has_good = false;
@@ -249,12 +331,15 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
                                     report.repaired_mirrors += 1;
                                 } else |_| {
                                     report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
                                 }
                             } else {
                                 report.unrepairable_errors += 1;
+                                report.repair_write_failures += 1;
                             }
                         } else {
                             report.unrepairable_errors += 1;
+                            report.repair_write_failures += 1;
                         }
                     }
                 }
@@ -290,7 +375,9 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
     }
 
     // 4. Scrub every stripe segment and every physical mirror of every DATA extent.
-    for (data_exts.items) |ext| {
+    const total_extents = data_exts.items.len;
+    for (data_exts.items, 0..) |ext, ext_idx| {
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
         report.data_extents_checked += 1;
         const num_sectors: usize = @intCast((ext.length + sector_size - 1) / sector_size);
         const expected_csums = try alloc.alloc(u8, num_sectors * csum_sz);
@@ -380,12 +467,15 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
                                         report.repaired_mirrors += 1;
                                     } else |_| {
                                         report.unrepairable_errors += 1;
+                                        report.repair_write_failures += 1;
                                     }
                                 } else {
                                     report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
                                 }
                             } else {
                                 report.unrepairable_errors += 1;
+                                report.repair_write_failures += 1;
                             }
                         }
                     }
@@ -394,6 +484,13 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
 
             pos += seg_len;
         }
+        if (on_progress) |cb| {
+            if (total_extents > 0 and ((ext_idx + 1) % 8 == 0 or ext_idx + 1 == total_extents)) {
+                const rem: u64 = @intCast(total_extents - (ext_idx + 1));
+                const left = (rem * total_chunks) / @as(u64, @intCast(total_extents));
+                cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = left, .bytes_scrubbed = report.bytes_scrubbed, .report = report });
+            }
+        }
     }
 
     if (repair and report.repaired_mirrors > 0) {
@@ -401,6 +498,7 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
         fs.node_cache.clear();
         fs.comp_cache.clear();
     }
+    if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = 0, .bytes_scrubbed = report.bytes_scrubbed, .report = report });
 
     return report;
 }
@@ -410,75 +508,93 @@ pub fn scrub(fs: *FS, repair: bool) !ScrubReport {
 /// Relocates qualifying DATA and/or METADATA block groups to target RAID profiles via atomic COW transactions,
 /// preserving compressed extents, reflinks, snapshots, CSUM_TREE, FREE_SPACE_TREE, BLOCK_GROUP_TREE, and RAID_STRIPE_TREE.
 pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
+    return balanceWithControl(fs, opts, null, null);
+}
+
+/// Online-safe COW balance executing one block group per `commit_lock -> lock -> wb_lock` critical section
+/// so live writers make progress between chunks and cooperative cancellation stops cleanly between chunks.
+pub fn balanceWithControl(
+    fs: *FS,
+    opts: BalanceOptions,
+    cancel: ?*const std.atomic.Value(bool),
+    on_progress: ?BalanceProgressCb,
+) !BalanceReport {
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
-
-    // Serialize Balance against all concurrent decoupled commits, writeback flushes, and wb_lock-only writes!
-    fs.commit_lock.lockExclusive();
-    defer fs.commit_lock.unlockExclusive();
-    fs.lock.lockExclusive();
-    defer fs.lock.unlockExclusive();
-    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
-
-    fs.wb_lock.lockExclusive();
-    _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
-    fs.wb_lock.unlockExclusive();
-    defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
-
-    try write.flushLocked(fs, true);
+    if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
 
     var report: BalanceReport = .{};
     const alloc = fs.allocator;
 
-    // 1. Collect snapshot of candidate DATA and METADATA block groups.
+    // 1. Collect snapshot of candidate DATA and METADATA block groups under commit_lock -> lock -> wb_lock.
     const BgCand = struct { start: u64, length: u64, used: u64, flags: u64 };
     var data_targets: std.ArrayList(BgCand) = .empty;
     defer data_targets.deinit(alloc);
     var meta_targets: std.ArrayList(BgCand) = .empty;
     defer meta_targets.deinit(alloc);
 
-    const bgs = try fs.loadBlockGroupsLocked(alloc);
-    defer alloc.free(bgs);
-
-    // Reject conflicting DATA vs METADATA target profiles on mixed-bg filesystems.
-    if (opts.data_profile != null and opts.meta_profile != null and
-        (opts.data_profile.? & c.block_group_profile_mask) != (opts.meta_profile.? & c.block_group_profile_mask))
     {
-        for (bgs) |bg| {
-            if ((bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0) {
-                return fs_mod.FsError.Unsupported;
+        fs.commit_lock.lockExclusive();
+        defer fs.commit_lock.unlockExclusive();
+        fs.lock.lockExclusive();
+        defer fs.lock.unlockExclusive();
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+        defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+        try write.flushLocked(fs, true);
+
+        const bgs = try fs.loadBlockGroupsLocked(alloc);
+        defer alloc.free(bgs);
+
+        // Reject conflicting DATA vs METADATA target profiles on mixed-bg filesystems.
+        if (opts.data_profile != null and opts.meta_profile != null and
+            (opts.data_profile.? & c.block_group_profile_mask) != (opts.meta_profile.? & c.block_group_profile_mask))
+        {
+            for (bgs) |bg| {
+                if ((bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0) {
+                    return fs_mod.FsError.Unsupported;
+                }
             }
         }
-    }
 
-    for (bgs) |bg| {
-        const cur_prof = bg.flags & c.block_group_profile_mask;
-        const is_mixed = (bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0;
-        if (is_mixed) {
-            const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
-            const target_p = opts.data_profile orelse opts.meta_profile;
-            const need_convert = if (target_p) |tp| (cur_prof != (tp & c.block_group_profile_mask)) else false;
-            const usage_filter_active = (opts.data_usage_max_pct < 100);
-            if ((need_convert and usage_ok) or (target_p == null and usage_filter_active and usage_ok)) {
-                try data_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
-            }
-        } else if ((bg.flags & c.block_group_data) != 0) {
-            const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
-            const need_convert = if (opts.data_profile) |dp| (cur_prof != (dp & c.block_group_profile_mask)) else false;
-            const usage_filter_active = (opts.data_usage_max_pct < 100);
-            if ((need_convert and usage_ok) or (opts.data_profile == null and usage_filter_active and usage_ok)) {
-                try data_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
-            }
-        } else if ((bg.flags & c.block_group_metadata) != 0 and (bg.flags & c.block_group_system) == 0) {
-            if (opts.meta_profile) |mp| {
-                if (cur_prof != (mp & c.block_group_profile_mask)) {
+        const do_data = opts.balance_data orelse (opts.data_profile != null or opts.data_usage_max_pct < 100 or opts.meta_profile == null);
+        const do_meta = opts.balance_meta orelse (opts.meta_profile != null);
+        for (bgs) |bg| {
+            const cur_prof = bg.flags & c.block_group_profile_mask;
+            const is_mixed = (bg.flags & c.block_group_data) != 0 and (bg.flags & c.block_group_metadata) != 0;
+            if (is_mixed) {
+                if (!do_data and !do_meta) continue;
+                const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
+                const target_p = opts.data_profile orelse opts.meta_profile;
+                const need_convert = if (target_p) |tp| (cur_prof != (tp & c.block_group_profile_mask)) else true;
+                if ((need_convert and usage_ok) or (opts.data_usage_max_pct < 100 and usage_ok)) {
+                    try data_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
+                }
+            } else if ((bg.flags & c.block_group_data) != 0 and do_data) {
+                const usage_ok = (bg.length == 0) or (bg.used * 100 <= bg.length * @as(u64, opts.data_usage_max_pct));
+                const need_convert = if (opts.data_profile) |dp| (cur_prof != (dp & c.block_group_profile_mask)) else true;
+                if ((need_convert and usage_ok) or (opts.data_usage_max_pct < 100 and usage_ok)) {
+                    try data_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
+                }
+            } else if ((bg.flags & c.block_group_metadata) != 0 and (bg.flags & c.block_group_system) == 0 and do_meta) {
+                const need_convert = if (opts.meta_profile) |mp| (cur_prof != (mp & c.block_group_profile_mask)) else true;
+                if (need_convert) {
                     try meta_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
                 }
             }
         }
     }
 
-    // 2. Relocate each candidate DATA (or mixed DATA|METADATA) block group in its own atomic COW transaction.
+    const total_chunks: u64 = @intCast(data_targets.items.len + meta_targets.items.len);
+    var chunks_left: u64 = total_chunks;
+    if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
+
+    // 2. Relocate each candidate DATA (or mixed DATA|METADATA) block group in its own critical section.
     for (data_targets.items) |cand| {
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
         const is_mixed = (cand.flags & c.block_group_metadata) != 0;
         const target_prof = if (opts.data_profile) |dp|
             (dp & c.block_group_profile_mask)
@@ -486,22 +602,59 @@ pub fn balance(fs: *FS, opts: BalanceOptions) !BalanceReport {
             (opts.meta_profile.? & c.block_group_profile_mask)
         else
             (cand.flags & c.block_group_profile_mask);
+
+        fs.commit_lock.lockExclusive();
+        defer fs.commit_lock.unlockExclusive();
+        fs.lock.lockExclusive();
+        defer fs.lock.unlockExclusive();
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+        defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+        try write.flushLocked(fs, true);
         const moved = try relocateDataBgLocked(fs, cand.start, cand.length, target_prof, is_mixed);
+        fs.node_cache.clear();
+        fs.comp_cache.clear();
+
         report.data_chunks_relocated += 1;
         if (is_mixed) report.meta_chunks_relocated += 1;
         report.data_extents_moved += moved;
+        if (chunks_left > 0) chunks_left -= 1;
+        if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
     }
 
-    // 3. Relocate each candidate METADATA block group in its own atomic COW transaction.
+    // 3. Relocate each candidate METADATA block group in its own critical section.
     for (meta_targets.items) |cand| {
-        const target_prof = opts.meta_profile.? & c.block_group_profile_mask;
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
+        const target_prof = if (opts.meta_profile) |mp|
+            (mp & c.block_group_profile_mask)
+        else
+            (cand.flags & c.block_group_profile_mask);
+
+        fs.commit_lock.lockExclusive();
+        defer fs.commit_lock.unlockExclusive();
+        fs.lock.lockExclusive();
+        defer fs.lock.unlockExclusive();
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+        defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+        try write.flushLocked(fs, true);
         try relocateMetaBgLocked(fs, cand.start, cand.length, target_prof);
+        fs.node_cache.clear();
+        fs.comp_cache.clear();
+
         report.meta_chunks_relocated += 1;
+        if (chunks_left > 0) chunks_left -= 1;
+        if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
     }
 
-    // Clear caches so subsequent reads never reference old evicted addresses.
-    fs.node_cache.clear();
-    fs.comp_cache.clear();
     return report;
 }
 
@@ -680,7 +833,16 @@ fn removeEmptyBgAfterRelocateLocked(fs: *FS, bg_start: u64, bg_len: u64) !void {
 /// Strictly protects `[0, 1 MiB)`, a 64 KiB guard around every Superblock offset, ALL pinned spans,
 /// and any physical DEV_EXTENTs freed by Balance whose removal superblock is not yet durable!
 pub fn discard(fs: *FS) !DiscardReport {
+    return discardWithControl(fs, null, null);
+}
+
+pub fn discardWithControl(
+    fs: *FS,
+    cancel: ?*const std.atomic.Value(bool),
+    on_progress: ?DiscardProgressCb,
+) !DiscardReport {
     if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+    if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
 
     // Hold commit_lock + fs.lock + wb admission gate across drain, scan, and destructive TRIM I/O!
     fs.commit_lock.lockExclusive();
@@ -778,14 +940,21 @@ pub fn discard(fs: *FS) !DiscardReport {
 
     // 3. Strictly subtract protected regions ([0, 1 MiB) and [sb_off, sb_off + 64 KiB)) then invoke dev.discard().
     var report: DiscardReport = .{};
-    for (fs.devices.items, 0..) |slot, i| {
+    var total_ranges: u64 = 0;
+    for (fs.devices.items, 0..) |_, i| {
         _ = try alloc_mod.removeInterval(alloc, &per_dev_free[i], .{ .start = 0, .end = one_mib });
         for (c.superblock_offsets) |sb_off| {
             _ = try alloc_mod.removeInterval(alloc, &per_dev_free[i], .{ .start = sb_off, .end = sb_off + sb_guard });
         }
+        total_ranges += @intCast(per_dev_free[i].items.len);
+    }
+    var ranges_left: u64 = total_ranges;
+    if (on_progress) |cb| cb.func(cb.ctx, .{ .total_ranges = total_ranges, .ranges_left = ranges_left, .report = report });
 
+    for (fs.devices.items, 0..) |slot, i| {
         const dev_size = slot.dev.size();
         for (per_dev_free[i].items) |iv| {
+            if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
             if (iv.start >= dev_size) continue;
             const end = @min(iv.end, dev_size);
             if (end <= iv.start) continue;
@@ -793,6 +962,8 @@ pub fn discard(fs: *FS) !DiscardReport {
             try slot.dev.discard(iv.start, len);
             report.extents_discarded += 1;
             report.bytes_discarded += len;
+            if (ranges_left > 0) ranges_left -= 1;
+            if (on_progress) |cb| cb.func(cb.ctx, .{ .total_ranges = total_ranges, .ranges_left = ranges_left, .report = report });
         }
     }
 

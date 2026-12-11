@@ -265,12 +265,10 @@ func cmdMount(args []string) error {
 	if enableLiveUpgrade && !host.LiveUpgradeActive() && host.LiveUpgradeFallbackReason() != "" {
 		fmt.Fprintf(os.Stderr, "warning: live upgrade disabled (fallback to standard WinFsp dispatcher): %s\n", host.LiveUpgradeFallbackReason())
 	}
-	if enableLiveUpgrade && host.LiveUpgradeActive() {
-		if cfg.ControlPipe == "" {
-			cfg.ControlPipe = winfsp.DefaultControlPipeName(effectiveMP)
-		}
-	} else {
-		cfg.ControlPipe = ""
+	// Always keep the local control pipe active (even when live upgrade is disabled)
+	// so online scrub/balance/discard RPC commands work on every mounted volume.
+	if cfg.ControlPipe == "" {
+		cfg.ControlPipe = winfsp.DefaultControlPipeName(effectiveMP)
 	}
 	cfg.MountPoint = effectiveMP
 
@@ -611,6 +609,10 @@ func runMountedHostLoop(
 					st := sess.BuildStatus(takeoverTimings)
 					if b, merr := winfsp.MarshalStatusResponse(st); merr == nil {
 						_ = winfsp.WriteControlFrame(srv, "OK\t"+string(b))
+					}
+				case "MAINT_START", "MAINT_STATUS", "MAINT_CANCEL":
+					if reply, handled := winfsp.HandleMaintenanceControlCommand(sess.ActiveFS(), cmd, arg); handled {
+						_ = winfsp.WriteControlFrame(srv, reply)
 					}
 				case "HANDOFF":
 					req, uerr := winfsp.UnmarshalHandoffRequest([]byte(arg))

@@ -12,6 +12,7 @@ const wb = @import("writeback.zig");
 const staged_map_mod = @import("staged_map.zig");
 const tx_mod = @import("tx.zig");
 const metrics_mod = @import("metrics.zig");
+const maint_mgr = @import("maintenance.zig");
 
 pub const FsError = error{
     NotFound,
@@ -33,6 +34,10 @@ pub const FsError = error{
     MismatchedFsid,
     DuplicateDeviceId,
     MissingDevice,
+    MaintenanceBusy,
+    MaintenanceCancelled,
+    MaintenanceNotRunning,
+    MaintenanceAccessDenied,
 };
 
 pub const DeviceSlot = struct {
@@ -563,6 +568,8 @@ pub const FS = struct {
     // Layer 3 zero-overhead observability
     metrics: metrics_mod.BtrfsMetrics = .{},
     event_log: ?*metrics_mod.BtrfsEventLog = null,
+    maint_lock: blockdev.RwLock = .{},
+    maint: ?*maint_mgr.OnlineMaintenanceManager = null,
 
     pub fn open(allocator: std.mem.Allocator, dev: blockdev.Device) !*FS {
         return openMulti(allocator, &.{dev}, .{});
@@ -969,7 +976,27 @@ pub const FS = struct {
         if (self.hasStickyErrorAtomic()) |err| return err;
     }
 
+    pub fn maintenance(self: *FS) !*maint_mgr.OnlineMaintenanceManager {
+        self.maint_lock.lockExclusive();
+        defer self.maint_lock.unlockExclusive();
+        if (self.maint) |m| return m;
+        const m = try maint_mgr.OnlineMaintenanceManager.init(self.allocator, self);
+        self.maint = m;
+        return m;
+    }
+
+    pub fn hasActiveMaintenance(self: *FS) bool {
+        self.maint_lock.lockShared();
+        const m = self.maint;
+        self.maint_lock.unlockShared();
+        return if (m) |mgr| mgr.isRunning() else false;
+    }
+
     pub fn close(self: *FS) void {
+        // Stop and join any active online maintenance thread cleanly before stopping writeback/unmount flush.
+        if (self.maint) |m| {
+            m.shutdown();
+        }
         self.stopBackgroundFlusher();
         if (!self.isReadOnlyAtomic() and
             (self.dirty_count_atomic.load(.acquire) > 0 or
@@ -985,6 +1012,10 @@ pub const FS = struct {
     }
 
     fn deinitInner(self: *FS) void {
+        if (self.maint) |m| {
+            m.deinit(self.allocator);
+            self.maint = null;
+        }
         self.clearStagedStateLocked(true);
         self.in_flight_nodes.deinit();
         self.in_flight_nodes = staged_map_mod.StagedNodeMap.empty();

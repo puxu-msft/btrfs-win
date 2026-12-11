@@ -19,6 +19,7 @@ import (
 	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 	"github.com/puxu/btrfs-win/go/pkg/btrfs"
 	"github.com/puxu/btrfs-win/go/pkg/vhdx"
+	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
 func (s *Server) handleGetSystem(w http.ResponseWriter, r *http.Request) {
@@ -1145,6 +1146,193 @@ func (s *Server) handleDeleteSubvol(w http.ResponseWriter, r *http.Request) {
 
 // --- Maintenance Ops ---
 
+func effectiveMountControlPipe(m *MountInfo) string {
+	if m == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(m.ControlPipe); p != "" {
+		return p
+	}
+	if mp := strings.TrimSpace(m.MountPoint); mp != "" {
+		return winfsp.DefaultControlPipeName(mp)
+	}
+	return ""
+}
+
+func writeMaintenancePipeError(w http.ResponseWriter, err error) {
+	var pe *winfsp.MaintenancePipeError
+	if errors.As(err, &pe) {
+		switch pe.Code {
+		case "BUSY":
+			writeAPIError(w, http.StatusConflict, "MAINTENANCE_BUSY", pe.Message)
+		case "READ_ONLY":
+			writeAPIError(w, http.StatusConflict, "VOLUME_READ_ONLY", pe.Message)
+		case "NOT_RUNNING":
+			writeAPIError(w, http.StatusConflict, "MAINTENANCE_NOT_RUNNING", pe.Message)
+		case "INVALID":
+			writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", pe.Message)
+		default:
+			writeAPIError(w, http.StatusInternalServerError, "ONLINE_MAINTENANCE_FAILED", pe.Message)
+		}
+		return
+	}
+	writeAPIError(w, http.StatusBadGateway, "CONTROL_PIPE_UNAVAILABLE", err.Error())
+}
+
+func (s *Server) runOnlineMaintenanceOp(
+	w http.ResponseWriter,
+	vol VolumeRecord,
+	activeMount *MountInfo,
+	action string,
+	desc string,
+	req btrfs.MaintenanceStartRequest,
+	asyncMode bool,
+) {
+	if activeMount.Status == "stopping" {
+		writeMountConflict(w, vol.Name, activeMount.ID, activeMount.MountPoint, activeMount.Engine, false)
+		return
+	}
+	isWriteOp := (req.Type == btrfs.MaintTypeScrub && req.Repair) || req.Type == btrfs.MaintTypeBalance || req.Type == btrfs.MaintTypeDiscard
+	if isWriteOp && activeMount.ReadOnly {
+		writeAPIError(w, http.StatusConflict, "VOLUME_READ_ONLY", fmt.Sprintf("volume %q is mounted read-only at %s; cannot execute online %s", vol.Name, activeMount.MountPoint, action))
+		return
+	}
+	pipeName := effectiveMountControlPipe(activeMount)
+	if pipeName == "" {
+		writeAPIError(w, http.StatusBadGateway, "CONTROL_PIPE_UNAVAILABLE", fmt.Sprintf("active mount %s has no control pipe configured", activeMount.ID))
+		return
+	}
+
+	eng := activeMount.Engine
+	if eng == "" {
+		eng = "go"
+	}
+	start := time.Now()
+	jobID := s.store.StartJob(action, vol.ID, eng, desc+" (online)")
+
+	if asyncMode {
+		st, err := winfsp.SendMaintenanceStart(pipeName, req, 10*time.Second)
+		dur := time.Since(start)
+		if err != nil {
+			s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
+			writeMaintenancePipeError(w, err)
+			return
+		}
+		out := winfsp.FormatMaintenanceStatusLine(st)
+		s.store.FinishJob(jobID, true, dur, action+" started", out)
+		writeJSON(w, http.StatusOK, OpResult{
+			OK:          true,
+			Output:      out,
+			DurationMs:  dur.Milliseconds(),
+			Online:      true,
+			Maintenance: &st,
+		})
+		return
+	}
+
+	st, err := winfsp.RunMaintenanceViaPipe(pipeName, req, 10*time.Minute)
+	dur := time.Since(start)
+	if err != nil {
+		s.store.FinishJob(jobID, false, dur, action+" failed", err.Error())
+		writeMaintenancePipeError(w, err)
+		return
+	}
+
+	out := st.Summary
+	if out == "" {
+		out = winfsp.FormatMaintenanceStatusLine(st)
+	}
+	if st.Error != "" && !strings.Contains(out, st.Error) {
+		out = out + "\nerror: " + st.Error
+	}
+	okRes := st.State == btrfs.MaintStateCompleted
+	if okRes && req.Type == btrfs.MaintTypeScrub && st.Scrub != nil {
+		if req.Repair {
+			okRes = st.Scrub.Unrepairable == 0
+		} else {
+			okRes = st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.Unrepairable == 0
+		}
+	}
+	s.store.FinishJob(jobID, okRes, dur, out, out)
+	writeJSON(w, http.StatusOK, OpResult{
+		OK:          okRes,
+		Output:      out,
+		DurationMs:  dur.Milliseconds(),
+		Online:      true,
+		Maintenance: &st,
+	})
+}
+
+func (s *Server) handleOpMaintenanceStatus(w http.ResponseWriter, r *http.Request) {
+	vol, ok := s.requireVolume(w, r)
+	if !ok {
+		return
+	}
+	filterType := strings.TrimSpace(r.URL.Query().Get("type"))
+	activeMount, mounted := s.mounts.ActiveForVolume(vol.ID, vol.Devices)
+	if !mounted {
+		writeJSON(w, http.StatusOK, btrfs.MaintenanceStatus{
+			Type:   filterType,
+			State:  btrfs.MaintStateIdle,
+			Online: false,
+		})
+		return
+	}
+	pipeName := effectiveMountControlPipe(activeMount)
+	if pipeName == "" {
+		writeJSON(w, http.StatusOK, btrfs.MaintenanceStatus{
+			Type:     filterType,
+			State:    btrfs.MaintStateIdle,
+			Online:   true,
+			ReadOnly: activeMount.ReadOnly,
+		})
+		return
+	}
+	st, err := winfsp.SendMaintenanceStatus(pipeName, filterType, 3*time.Second)
+	if err != nil {
+		// Return idle snapshot rather than failing UI polling when a mount lacks a live pipe.
+		writeJSON(w, http.StatusOK, btrfs.MaintenanceStatus{
+			Type:     filterType,
+			State:    btrfs.MaintStateIdle,
+			Online:   true,
+			ReadOnly: activeMount.ReadOnly,
+			Error:    err.Error(),
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleOpMaintenanceCancel(w http.ResponseWriter, r *http.Request) {
+	vol, ok := s.requireVolume(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Type string `json:"type"`
+	}
+	if err := decodeOptionalJSONStrict(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
+		return
+	}
+	activeMount, mounted := s.mounts.ActiveForVolume(vol.ID, vol.Devices)
+	if !mounted {
+		writeAPIError(w, http.StatusConflict, "NOT_MOUNTED", "volume is not currently mounted")
+		return
+	}
+	pipeName := effectiveMountControlPipe(activeMount)
+	if pipeName == "" {
+		writeAPIError(w, http.StatusBadGateway, "CONTROL_PIPE_UNAVAILABLE", "active mount has no control pipe")
+		return
+	}
+	st, err := winfsp.SendMaintenanceCancel(pipeName, req.Type, 5*time.Second)
+	if err != nil {
+		writeMaintenancePipeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
 func (s *Server) handleOpScrub(w http.ResponseWriter, r *http.Request) {
 	vol, ok := s.requireVolume(w, r)
 	if !ok {
@@ -1152,12 +1340,28 @@ func (s *Server) handleOpScrub(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Repair bool   `json:"repair"`
+		Async  bool   `json:"async"`
 		Engine string `json:"engine"`
 	}
 	if err := decodeOptionalJSONStrict(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
 		return
 	}
+
+	// Route directly to the active mount's control pipe when mounted (online scrub / scrub -repair).
+	if activeMount, mounted := s.mounts.ActiveForVolume(vol.ID, vol.Devices); mounted {
+		action := "scrub"
+		if req.Repair {
+			action = "scrub.repair"
+		}
+		s.runOnlineMaintenanceOp(w, vol, activeMount, action,
+			fmt.Sprintf("Scrub volume %s (repair=%v)", vol.Name, req.Repair),
+			btrfs.MaintenanceStartRequest{Type: btrfs.MaintTypeScrub, Repair: req.Repair},
+			req.Async,
+		)
+		return
+	}
+
 	if req.Repair {
 		release, ok := s.acquireVolumeWriteLease(w, vol, "scrub.repair")
 		if !ok {
@@ -1233,13 +1437,11 @@ func (s *Server) handleOpBalance(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.requireNotMounted(w, vol) {
-		return
-	}
 	var req struct {
 		DConvert string `json:"dconvert"`
 		MConvert string `json:"mconvert"`
 		DUsage   *int   `json:"dusage"`
+		Async    bool   `json:"async"`
 		Engine   string `json:"engine"`
 	}
 	if err := decodeOptionalJSONStrict(r, &req); err != nil {
@@ -1270,10 +1472,30 @@ func (s *Server) handleOpBalance(w http.ResponseWriter, r *http.Request) {
 		cliArgs = append(cliArgs, "-mconvert", req.MConvert)
 	}
 	if req.DUsage != nil {
+		if *req.DUsage < 0 || *req.DUsage > 100 {
+			writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", fmt.Sprintf("invalid dusage %d (must be 0..100)", *req.DUsage))
+			return
+		}
 		opts.HasDataUsage = true
 		opts.DataUsageMax = *req.DUsage
 		cliArgs = append(cliArgs, "-dusage", strconv.Itoa(*req.DUsage))
 	}
+
+	// Route directly to the active mount's control pipe when mounted (online balance).
+	if activeMount, mounted := s.mounts.ActiveForVolume(vol.ID, vol.Devices); mounted {
+		s.runOnlineMaintenanceOp(w, vol, activeMount, "balance",
+			fmt.Sprintf("Balance %s (d=%s m=%s)", vol.Name, req.DConvert, req.MConvert),
+			btrfs.MaintenanceStartRequest{
+				Type:     btrfs.MaintTypeBalance,
+				DConvert: req.DConvert,
+				MConvert: req.MConvert,
+				DUsage:   req.DUsage,
+			},
+			req.Async,
+		)
+		return
+	}
+
 	cliArgs = append(cliArgs, strings.Join(vol.Devices, ","))
 
 	s.execVolumeOpResult(w, vol, req.Engine, "balance",
@@ -1295,16 +1517,25 @@ func (s *Server) handleOpDiscard(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.requireNotMounted(w, vol) {
-		return
-	}
 	var req struct {
+		Async  bool   `json:"async"`
 		Engine string `json:"engine"`
 	}
 	if err := decodeOptionalJSONStrict(r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "INVALID_REQUEST", "invalid JSON body: "+err.Error())
 		return
 	}
+
+	// Route directly to the active mount's control pipe when mounted (online discard).
+	if activeMount, mounted := s.mounts.ActiveForVolume(vol.ID, vol.Devices); mounted {
+		s.runOnlineMaintenanceOp(w, vol, activeMount, "discard",
+			fmt.Sprintf("Discard free space on %s", vol.Name),
+			btrfs.MaintenanceStartRequest{Type: btrfs.MaintTypeDiscard},
+			req.Async,
+		)
+		return
+	}
+
 	s.execVolumeOpResult(w, vol, req.Engine, "discard", fmt.Sprintf("Discard free space on %s", vol.Name),
 		func(fs *btrfs.FS) (string, error) {
 			rep, err := fs.Discard()

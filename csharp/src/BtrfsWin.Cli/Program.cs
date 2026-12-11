@@ -99,9 +99,9 @@ internal static class Program
         Console.Error.WriteLine("  ln <devices> <existing> <new_link>    Create a hard link");
         Console.Error.WriteLine("  xattr ls|get|set|rm <devices> <path> [name [value]]     Manage extended attributes");
         Console.Error.WriteLine("  chattr <devices> <path> <+C|-C|+m|-m> Change inode flags (NOCOW/NODATASUM/NOCOMPRESS)");
-        Console.Error.WriteLine("  scrub [-repair] <devices>             Verify all replicas and optionally repair corrupt blocks");
-        Console.Error.WriteLine("  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] <devices>  Online COW profile balance");
-        Console.Error.WriteLine("  discard <devices>                     Discard/TRIM free physical space and block-group gaps");
+        Console.Error.WriteLine("  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
+        Console.Error.WriteLine("  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
+        Console.Error.WriteLine("  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
         Console.Error.WriteLine("  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->");
         Console.Error.WriteLine("  receive <devices> <target_dir> <infile|->");
         Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
@@ -655,15 +655,82 @@ internal static class Program
         return 0;
     }
 
+    private static string ResolveOnlineMaintPipe(string? mountPoint, string? controlPipe)
+    {
+        if (!string.IsNullOrWhiteSpace(controlPipe))
+            return controlPipe.Trim();
+        if (!string.IsNullOrWhiteSpace(mountPoint))
+            return WinFspLiveUpgrade.DefaultControlPipeName(mountPoint.Trim());
+        return string.Empty;
+    }
+
+    private static int RunOnlineMaintCli(
+        string pipeName,
+        string taskType,
+        MaintenanceStartRequest req,
+        bool statusOnly,
+        bool cancelOnly,
+        bool asyncMode,
+        int timeoutSec)
+    {
+        if (timeoutSec <= 0) timeoutSec = 600;
+        if (statusOnly)
+        {
+            var st = WinFspMaintenancePipe.SendStatus(pipeName, taskType, 15_000);
+            Console.WriteLine(WinBtrfsIoctl.FormatStatusLine(st));
+            return 0;
+        }
+        if (cancelOnly)
+        {
+            var st = WinFspMaintenancePipe.SendCancel(pipeName, taskType, 15_000);
+            Console.WriteLine(WinBtrfsIoctl.FormatStatusLine(st));
+            return 0;
+        }
+        if (asyncMode)
+        {
+            var st = WinFspMaintenancePipe.SendStart(pipeName, req, 15_000);
+            Console.WriteLine(WinBtrfsIoctl.FormatStatusLine(st));
+            return 0;
+        }
+
+        var done = WinFspMaintenancePipe.RunViaPipe(pipeName, req, TimeSpan.FromSeconds(timeoutSec));
+        Console.WriteLine(!string.IsNullOrEmpty(done.Summary) ? done.Summary : WinBtrfsIoctl.FormatStatusLine(done));
+        if (done.State == OnlineMaintenanceManager.StateCancelled)
+            throw new OperationCanceledException($"online {taskType} cancelled");
+        if (done.State == OnlineMaintenanceManager.StateFailed)
+            throw new IOException($"online {taskType} failed: {done.Error ?? "unknown error"}");
+        if (taskType == OnlineMaintenanceManager.TypeScrub && done.Scrub is { } sc)
+        {
+            if (req.Repair)
+                return sc.Unrepairable == 0 ? 0 : 1;
+            return (sc.MetadataErrors + sc.DataErrors + sc.Unrepairable) == 0 ? 0 : 1;
+        }
+        return 0;
+    }
+
     private static int CmdScrub(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool repair = false;
+        string? mountPoint = null;
+        string? controlPipe = null;
+        bool statusOnly = false;
+        bool cancelOnly = false;
+        bool asyncMode = false;
+        int timeoutSec = 600;
         var pos = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
             if (a is "-repair" or "--repair") repair = true;
+            else if (TryFlagVal(args, ref i, "-mount", "--mount", out string mp)) mountPoint = mp;
+            else if (TryFlagVal(args, ref i, "-control-pipe", "--control-pipe", out string cp)) controlPipe = cp;
+            else if (TryFlagVal(args, ref i, "-pipe", "--pipe", out string cp2)) controlPipe = cp2;
+            else if (a is "-status" or "--status") statusOnly = true;
+            else if (a is "-cancel" or "--cancel") cancelOnly = true;
+            else if (a is "-async" or "--async") asyncMode = true;
+            else if (TryFlagVal(args, ref i, "-timeout-sec", "--timeout-sec", out string ts))
+                timeoutSec = int.Parse(ts, CultureInfo.InvariantCulture);
             else if (a == "--")
             {
                 for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
@@ -674,8 +741,21 @@ internal static class Program
             else
                 pos.Add(a);
         }
+        string onlinePipe = ResolveOnlineMaintPipe(mountPoint, controlPipe);
+        if (!string.IsNullOrEmpty(onlinePipe))
+        {
+            if (pos.Count > 0)
+                throw new ArgumentException("scrub: unexpected positional arguments when using -mount/-control-pipe");
+            return RunOnlineMaintCli(onlinePipe, OnlineMaintenanceManager.TypeScrub, new MaintenanceStartRequest
+            {
+                Type = OnlineMaintenanceManager.TypeScrub,
+                Repair = repair,
+            }, statusOnly, cancelOnly, asyncMode, timeoutSec);
+        }
+        if (statusOnly || cancelOnly || asyncMode)
+            throw new ArgumentException("scrub: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>");
         if (pos.Count != 1)
-            throw new ArgumentException("usage: scrub [-repair] [-part N] <devices>");
+            throw new ArgumentException("usage: scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-part N] [devices]");
 
         using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs);
@@ -693,20 +773,46 @@ internal static class Program
     private static int CmdBalance(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        string? dConvertStr = null;
+        string? mConvertStr = null;
         ulong? dConvert = null;
         ulong? mConvert = null;
+        int? dUsageOpt = null;
         int dUsage = 100;
+        string? mountPoint = null;
+        string? controlPipe = null;
+        bool statusOnly = false;
+        bool cancelOnly = false;
+        bool asyncMode = false;
+        int timeoutSec = 600;
         var pos = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
             if (TryFlagVal(args, ref i, "-dconvert", "--dconvert", out string dc))
+            {
+                dConvertStr = dc;
                 dConvert = BtrfsOptions.ParseProfile(dc);
+            }
             else if (TryFlagVal(args, ref i, "-mconvert", "--mconvert", out string mc))
+            {
+                mConvertStr = mc;
                 mConvert = BtrfsOptions.ParseProfile(mc);
+            }
             else if (TryFlagVal(args, ref i, "-dusage", "--dusage", out string du))
+            {
                 dUsage = int.Parse(du, CultureInfo.InvariantCulture);
+                dUsageOpt = dUsage;
+            }
+            else if (TryFlagVal(args, ref i, "-mount", "--mount", out string mp)) mountPoint = mp;
+            else if (TryFlagVal(args, ref i, "-control-pipe", "--control-pipe", out string cp)) controlPipe = cp;
+            else if (TryFlagVal(args, ref i, "-pipe", "--pipe", out string cp2)) controlPipe = cp2;
+            else if (a is "-status" or "--status") statusOnly = true;
+            else if (a is "-cancel" or "--cancel") cancelOnly = true;
+            else if (a is "-async" or "--async") asyncMode = true;
+            else if (TryFlagVal(args, ref i, "-timeout-sec", "--timeout-sec", out string ts))
+                timeoutSec = int.Parse(ts, CultureInfo.InvariantCulture);
             else if (a == "--")
             {
                 for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
@@ -717,8 +823,23 @@ internal static class Program
             else
                 pos.Add(a);
         }
+        string onlinePipe = ResolveOnlineMaintPipe(mountPoint, controlPipe);
+        if (!string.IsNullOrEmpty(onlinePipe))
+        {
+            if (pos.Count > 0)
+                throw new ArgumentException("balance: unexpected positional arguments when using -mount/-control-pipe");
+            return RunOnlineMaintCli(onlinePipe, OnlineMaintenanceManager.TypeBalance, new MaintenanceStartRequest
+            {
+                Type = OnlineMaintenanceManager.TypeBalance,
+                Dconvert = dConvertStr,
+                Mconvert = mConvertStr,
+                Dusage = dUsageOpt,
+            }, statusOnly, cancelOnly, asyncMode, timeoutSec);
+        }
+        if (statusOnly || cancelOnly || asyncMode)
+            throw new ArgumentException("balance: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>");
         if (pos.Count != 1)
-            throw new ArgumentException("usage: balance [-dconvert PROFILE] [-mconvert PROFILE] [-dusage PCT] [-part N] <devices>");
+            throw new ArgumentException("usage: balance [-dconvert PROFILE] [-mconvert PROFILE] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-part N] [devices]");
 
         using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
@@ -738,8 +859,48 @@ internal static class Program
     private static int CmdDiscard(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
-        if (args.Length != 1) throw new ArgumentException("usage: discard [-part N] <devices>");
-        using var devs = DeviceSet.Open(args[0], readOnly: false, scanDir: scanDir, part: part);
+        string? mountPoint = null;
+        string? controlPipe = null;
+        bool statusOnly = false;
+        bool cancelOnly = false;
+        bool asyncMode = false;
+        int timeoutSec = 600;
+        var pos = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (TryFlagVal(args, ref i, "-mount", "--mount", out string mp)) mountPoint = mp;
+            else if (TryFlagVal(args, ref i, "-control-pipe", "--control-pipe", out string cp)) controlPipe = cp;
+            else if (TryFlagVal(args, ref i, "-pipe", "--pipe", out string cp2)) controlPipe = cp2;
+            else if (a is "-status" or "--status") statusOnly = true;
+            else if (a is "-cancel" or "--cancel") cancelOnly = true;
+            else if (a is "-async" or "--async") asyncMode = true;
+            else if (TryFlagVal(args, ref i, "-timeout-sec", "--timeout-sec", out string ts))
+                timeoutSec = int.Parse(ts, CultureInfo.InvariantCulture);
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a.StartsWith('-'))
+                throw new ArgumentException($"unknown discard flag: {a}");
+            else
+                pos.Add(a);
+        }
+        string onlinePipe = ResolveOnlineMaintPipe(mountPoint, controlPipe);
+        if (!string.IsNullOrEmpty(onlinePipe))
+        {
+            if (pos.Count > 0)
+                throw new ArgumentException("discard: unexpected positional arguments when using -mount/-control-pipe");
+            return RunOnlineMaintCli(onlinePipe, OnlineMaintenanceManager.TypeDiscard, new MaintenanceStartRequest
+            {
+                Type = OnlineMaintenanceManager.TypeDiscard,
+            }, statusOnly, cancelOnly, asyncMode, timeoutSec);
+        }
+        if (statusOnly || cancelOnly || asyncMode)
+            throw new ArgumentException("discard: -status/-cancel/-async require -mount <mountpoint> or -control-pipe <name>");
+        if (pos.Count != 1) throw new ArgumentException("usage: discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-part N] [devices]");
+        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
         using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
         var rep = fs.DiscardFreeSpace();
         Console.WriteLine($"Discard OK: ranges_discarded={rep.RangesDiscarded} bytes_discarded={rep.BytesDiscarded} ranges_skipped={rep.RangesSkipped}");
@@ -1149,9 +1310,11 @@ internal static class Program
         if (enableLiveUpgrade && !host.LiveUpgradeActive && !string.IsNullOrEmpty(host.LiveUpgradeFallbackReason))
             Console.Error.WriteLine($"warning: live upgrade disabled (fallback to standard WinFsp dispatcher): {host.LiveUpgradeFallbackReason}");
 
-        string effectivePipe = enableLiveUpgrade && host.LiveUpgradeActive
-            ? (string.IsNullOrWhiteSpace(controlPipe) ? WinFspLiveUpgrade.DefaultControlPipeName(effectiveMp) : controlPipe.Trim())
-            : string.Empty;
+        // Always keep control pipe active so online scrub/balance/discard RPC commands work
+        // even when -no-live-upgrade is enabled (HANDOFF still checks LiveUpgradeActive).
+        string effectivePipe = string.IsNullOrWhiteSpace(controlPipe)
+            ? WinFspLiveUpgrade.DefaultControlPipeName(effectiveMp)
+            : controlPipe.Trim();
 
         cfg.MountPoint = effectiveMp;
         cfg.ControlPipe = effectivePipe;
@@ -1520,6 +1683,14 @@ internal static class Program
                             };
                             WinFspLiveUpgrade.WriteFrame(srv, "OK\t" + WinFspLiveUpgrade.SerializeStatus(st));
                         }
+                        else if (cmd is "MAINT_START" or "MAINT_STATUS" or "MAINT_CANCEL")
+                        {
+                            BtrfsFileSystem? curFs;
+                            lock (engineLock)
+                                curFs = activeFs;
+                            if (WinFspMaintenancePipe.TryHandleControlCommand(curFs, cmd, arg, out string mReply))
+                                WinFspLiveUpgrade.WriteFrame(srv, mReply);
+                        }
                         else if (cmd == "HANDOFF")
                         {
                             var req = WinFspLiveUpgrade.DeserializeHandoffRequest(arg);
@@ -1565,6 +1736,18 @@ internal static class Program
                     Error = $"live upgrade not active ({host.LiveUpgradeFallbackReason})",
                 };
             }
+            lock (engineLock)
+            {
+                if (activeFs?.Maintenance.IsRunning == true)
+                {
+                    return new WinFspLiveUpgradeHandoffResponse
+                    {
+                        Succeeded = false,
+                        OldPid = Environment.ProcessId,
+                        Error = "live upgrade rejected: online maintenance task is currently running on this volume",
+                    };
+                }
+            }
 
             long dupVol = 0, dupMount = 0;
             try
@@ -1589,6 +1772,42 @@ internal static class Program
             var swDrain = Stopwatch.StartNew();
             host.DrainForLiveHandoff();
             swDrain.Stop();
+
+            // Re-check maintenance AFTER dispatcher drain (eliminates TOCTOU window where an IOCTL
+            // started a maintenance worker just before DrainForLiveHandoff completed).
+            bool maintStartedDuringDrain;
+            BtrfsFileSystem? fsForResume;
+            lock (engineLock)
+            {
+                maintStartedDuringDrain = activeFs?.Maintenance.IsRunning == true;
+                fsForResume = activeFs;
+            }
+            if (maintStartedDuringDrain)
+            {
+                try
+                {
+                    using var qPipe = WinFspLiveUpgrade.ConnectControlPipeClient(req.TakeoverPipe, 3000);
+                    WinFspLiveUpgrade.WriteFrame(qPipe, "QUIT");
+                    _ = WinFspLiveUpgrade.ReadFrame(qPipe);
+                }
+                catch { }
+                bool rolledBack = false;
+                if (fsForResume is not null)
+                {
+                    try { host.ResumeAfterHandoffRollback(fsForResume); rolledBack = true; } catch { }
+                }
+                if (rolledBack) Volatile.Write(ref metricsPaused, 0);
+                swTotal.Stop();
+                return new WinFspLiveUpgradeHandoffResponse
+                {
+                    Succeeded = false,
+                    RolledBack = rolledBack,
+                    OldPid = Environment.ProcessId,
+                    DrainMs = swDrain.Elapsed.TotalMilliseconds,
+                    TotalMs = swTotal.Elapsed.TotalMilliseconds,
+                    Error = "live upgrade rejected: online maintenance task started during handoff drain",
+                };
+            }
 
             var swFlush = Stopwatch.StartNew();
             Exception? flushEx = null;

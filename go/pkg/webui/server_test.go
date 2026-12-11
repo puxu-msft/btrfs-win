@@ -342,10 +342,7 @@ func TestWebUIFullRESTLifecycleAnd409MountedGuard(t *testing.T) {
 	check409(http.MethodPatch, "/api/v1/volumes/"+volID+"/subvols/ro", map[string]any{"path": "/snap1", "readOnly": false})
 	check409(http.MethodPut, "/api/v1/volumes/"+volID+"/subvols/default", map[string]any{"target": "/work"})
 	check409(http.MethodDelete, "/api/v1/volumes/"+volID+"/subvols", map[string]any{"path": "/snap1"})
-	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/scrub", map[string]any{"repair": true})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/check", map[string]any{"repair": true, "data": true})
-	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/balance", map[string]any{"dconvert": "raid1"})
-	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/ops/discard", map[string]any{})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/quota/enable", map[string]any{"simple": true})
 	check409(http.MethodPut, "/api/v1/volumes/"+volID+"/quota/limit", map[string]any{"subvolPath": "/work", "maxReferenced": 1024})
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/files/mkdir", map[string]any{"path": "/blocked_dir"})
@@ -358,9 +355,8 @@ func TestWebUIFullRESTLifecycleAnd409MountedGuard(t *testing.T) {
 	check409(http.MethodPost, "/api/v1/volumes/"+volID+"/receive", ReceiveRequest{TargetDir: "/", InFile: streamFile})
 	check409(http.MethodDelete, "/api/v1/volumes/"+volID, nil)
 
-	// Read-only operations MUST still succeed while mounted!
+	// Read-only inspect MUST still succeed while mounted!
 	doJSON(t, ts, http.MethodGet, "/api/v1/volumes/"+volID+"/inspect", nil, http.StatusOK, nil)
-	doJSON(t, ts, http.MethodPost, "/api/v1/volumes/"+volID+"/ops/scrub", map[string]any{"repair": false}, http.StatusOK, nil)
 
 	// Remove simulated mount
 	srv.mounts.mu.Lock()

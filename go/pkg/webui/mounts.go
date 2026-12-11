@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/puxu/btrfs-win/go/pkg/winfsp"
 )
 
 const maxMountLogLines = 200
@@ -201,6 +203,11 @@ func (mm *MountManager) Start(engineBin string, req MountRequest) (MountInfo, er
 	if req.VolName != "" {
 		args = append(args, "-volname", req.VolName)
 	}
+	ctrlPipe := ""
+	if strings.TrimSpace(req.MountPoint) != "" {
+		ctrlPipe = winfsp.DefaultControlPipeName(req.MountPoint)
+		args = append(args, "-control-pipe", ctrlPipe)
+	}
 	args = append(args, "-ready-file", readyFile, "-stop-file", stopFile)
 	args = append(args, strings.Join(req.Devices, ","))
 	if req.MountPoint != "" {
@@ -246,6 +253,7 @@ func (mm *MountManager) Start(engineBin string, req MountRequest) (MountInfo, er
 			EnableStreams: enableStreams,
 			EnableAcl:     req.EnableAcl,
 			VolName:       req.VolName,
+			ControlPipe:   ctrlPipe,
 			PID:           cmd.Process.Pid,
 			StartedAt:     time.Now().UTC().Format(time.RFC3339),
 			Status:        "mounting",
@@ -294,6 +302,9 @@ func (mm *MountManager) Start(engineBin string, req MountRequest) (MountInfo, er
 			m.mu.Lock()
 			if mp != "" {
 				m.info.MountPoint = mp
+			}
+			if m.info.ControlPipe == "" && m.info.MountPoint != "" {
+				m.info.ControlPipe = winfsp.DefaultControlPipeName(m.info.MountPoint)
 			}
 			if roForced || ro {
 				m.info.ReadOnly = ro

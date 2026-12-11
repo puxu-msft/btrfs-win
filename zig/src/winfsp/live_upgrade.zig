@@ -795,6 +795,192 @@ pub fn terminateProcessBestEffort(pid: u32) void {
     _ = WinPipe.TerminateProcess(h, 1);
 }
 
+// --- Cross-Engine Online Maintenance Control Pipe RPC (MAINT_START / MAINT_STATUS / MAINT_CANCEL) ---
+
+fn parseOptionalMaintTypeArg(allocator: std.mem.Allocator, arg: []const u8) error{InvalidFilter}![]const u8 {
+    const trimmed = std.mem.trim(u8, arg, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    if (trimmed[0] == '{') {
+        const parsed = parseJsonAlloc(btrfs.maintenance.MaintenanceFilterRequest, allocator, trimmed) catch return error.InvalidFilter;
+        defer parsed.deinit();
+        if (parsed.value.type) |t| {
+            const ft = std.mem.trim(u8, t, " \t\r\n");
+            if (ft.len == 0) return "";
+            const k = btrfs.maintenance.StoredStatus.Kind.parse(ft) orelse return error.InvalidFilter;
+            return k.str();
+        }
+        return "";
+    }
+    const k = btrfs.maintenance.StoredStatus.Kind.parse(trimmed) orelse return error.InvalidFilter;
+    return k.str();
+}
+
+pub fn handleMaintenanceControlCommandAlloc(
+    allocator: std.mem.Allocator,
+    fs_opt: ?*btrfs.FS,
+    cmd: []const u8,
+    arg: []const u8,
+) !?[]u8 {
+    const is_start = std.mem.eql(u8, cmd, "MAINT_START");
+    const is_status = std.mem.eql(u8, cmd, "MAINT_STATUS");
+    const is_cancel = std.mem.eql(u8, cmd, "MAINT_CANCEL");
+    if (!is_start and !is_status and !is_cancel) return null;
+
+    const fs = fs_opt orelse return try allocator.dupe(u8, "ERR\tUNAVAILABLE\tmounted filesystem is unavailable");
+    const mgr = try fs.maintenance();
+
+    if (is_start) {
+        const parsed = parseJsonAlloc(btrfs.maintenance.MaintenanceStartRequest, allocator, arg) catch |err| {
+            return try std.fmt.allocPrint(allocator, "ERR\tINVALID\t{s}", .{@errorName(err)});
+        };
+        defer parsed.deinit();
+        const st = mgr.start(parsed.value, "pipe", null) catch |err| {
+            const code: []const u8 = switch (err) {
+                error.MaintenanceBusy => "BUSY",
+                error.ReadOnlyFs => "READ_ONLY",
+                error.InvalidPath => "INVALID",
+                else => "FAILED",
+            };
+            return try std.fmt.allocPrint(allocator, "ERR\t{s}\t{s}", .{ code, @errorName(err) });
+        };
+        const st_json = try st.serializeJsonAlloc(allocator);
+        defer allocator.free(st_json);
+        return try std.fmt.allocPrint(allocator, "OK\t{s}", .{st_json});
+    }
+
+    const filter_type = parseOptionalMaintTypeArg(allocator, arg) catch {
+        return try allocator.dupe(u8, "ERR\tINVALID\tinvalid maintenance filter type");
+    };
+    if (is_status) {
+        const st = mgr.statusSnapshot(filter_type);
+        const st_json = try st.serializeJsonAlloc(allocator);
+        defer allocator.free(st_json);
+        return try std.fmt.allocPrint(allocator, "OK\t{s}", .{st_json});
+    }
+
+    const st = mgr.cancel(filter_type) catch |err| {
+        const code: []const u8 = if (err == error.MaintenanceNotRunning) "NOT_RUNNING" else "FAILED";
+        return try std.fmt.allocPrint(allocator, "ERR\t{s}\t{s}", .{ code, @errorName(err) });
+    };
+    const st_json = try st.serializeJsonAlloc(allocator);
+    defer allocator.free(st_json);
+    return try std.fmt.allocPrint(allocator, "OK\t{s}", .{st_json});
+}
+
+pub const MaintPipeReply = union(enum) {
+    ok: std.json.Parsed(btrfs.maintenance.MaintenanceStatusWire),
+    err: struct { code: []u8, message: []u8 },
+
+    pub fn deinit(self: *MaintPipeReply, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .ok => |*p| p.deinit(),
+            .err => |e| {
+                allocator.free(e.code);
+                allocator.free(e.message);
+            },
+        }
+    }
+};
+
+fn sendMaintFrameAlloc(allocator: std.mem.Allocator, pipe_name: []const u8, frame: []const u8, timeout_ms: u32) !MaintPipeReply {
+    const cli = try connectPipeClient(allocator, pipe_name, timeout_ms);
+    defer closePipe(cli);
+    try writeFrame(cli, frame);
+    const reply = (try readFrameAlloc(allocator, cli)) orelse return error.UnexpectedEof;
+    defer allocator.free(reply);
+
+    if (std.mem.startsWith(u8, reply, "OK\t")) {
+        const parsed = try parseJsonAlloc(btrfs.maintenance.MaintenanceStatusWire, allocator, reply[3..]);
+        return .{ .ok = parsed };
+    }
+    if (std.mem.startsWith(u8, reply, "ERR\t")) {
+        const rest = reply[4..];
+        if (std.mem.indexOfScalar(u8, rest, '\t')) |tab| {
+            return .{ .err = .{
+                .code = try allocator.dupe(u8, rest[0..tab]),
+                .message = try allocator.dupe(u8, rest[tab + 1 ..]),
+            } };
+        }
+        return .{ .err = .{
+            .code = try allocator.dupe(u8, "ERROR"),
+            .message = try allocator.dupe(u8, rest),
+        } };
+    }
+    return error.IoFailed;
+}
+
+pub fn sendMaintenanceStart(allocator: std.mem.Allocator, pipe_name: []const u8, req: btrfs.maintenance.MaintenanceStartRequest, timeout_ms: u32) !MaintPipeReply {
+    const body = try serializeJsonAlloc(allocator, req);
+    defer allocator.free(body);
+    const frame = try std.fmt.allocPrint(allocator, "MAINT_START\t{s}", .{body});
+    defer allocator.free(frame);
+    return sendMaintFrameAlloc(allocator, pipe_name, frame, timeout_ms);
+}
+
+pub fn sendMaintenanceStatus(allocator: std.mem.Allocator, pipe_name: []const u8, filter_type: []const u8, timeout_ms: u32) !MaintPipeReply {
+    if (filter_type.len == 0) {
+        return sendMaintFrameAlloc(allocator, pipe_name, "MAINT_STATUS", timeout_ms);
+    }
+    const body = try serializeJsonAlloc(allocator, btrfs.maintenance.MaintenanceFilterRequest{ .type = filter_type });
+    defer allocator.free(body);
+    const frame = try std.fmt.allocPrint(allocator, "MAINT_STATUS\t{s}", .{body});
+    defer allocator.free(frame);
+    return sendMaintFrameAlloc(allocator, pipe_name, frame, timeout_ms);
+}
+
+pub fn sendMaintenanceCancel(allocator: std.mem.Allocator, pipe_name: []const u8, filter_type: []const u8, timeout_ms: u32) !MaintPipeReply {
+    if (filter_type.len == 0) {
+        return sendMaintFrameAlloc(allocator, pipe_name, "MAINT_CANCEL", timeout_ms);
+    }
+    const body = try serializeJsonAlloc(allocator, btrfs.maintenance.MaintenanceFilterRequest{ .type = filter_type });
+    defer allocator.free(body);
+    const frame = try std.fmt.allocPrint(allocator, "MAINT_CANCEL\t{s}", .{body});
+    defer allocator.free(frame);
+    return sendMaintFrameAlloc(allocator, pipe_name, frame, timeout_ms);
+}
+
+pub fn runMaintenanceViaPipe(
+    allocator: std.mem.Allocator,
+    pipe_name: []const u8,
+    req: btrfs.maintenance.MaintenanceStartRequest,
+    wait_timeout_ms: u64,
+) !MaintPipeReply {
+    var cur = try sendMaintenanceStart(allocator, pipe_name, req, 15_000);
+    if (cur == .err) return cur;
+    const deadline_ms = btrfs.ondisk.monotonicMillis() + @max(wait_timeout_ms, @as(u64, 5_000));
+    while (std.mem.eql(u8, cur.ok.value.state, btrfs.maintenance.state_running)) {
+        if (btrfs.ondisk.monotonicMillis() > deadline_ms) {
+            cur.deinit(allocator);
+            return error.PipeTimeout;
+        }
+        if (comptime builtin.os.tag == .windows) WinPipe.Sleep(40);
+        const next = try sendMaintenanceStatus(allocator, pipe_name, req.type, 10_000);
+        cur.deinit(allocator);
+        cur = next;
+        if (cur == .err) return cur;
+    }
+    return cur;
+}
+
+pub fn formatMaintenanceStatusLine(w: anytype, st: btrfs.maintenance.MaintenanceStatusWire) !void {
+    try w.print("maintenance: id={s} type={s} state={s} progress={d}% chunks_left={d}/{d} duration_ms={d}", .{
+        st.taskId orelse "",
+        st.type orelse "",
+        st.state,
+        st.progressPct,
+        st.chunksLeft,
+        st.totalChunks,
+        st.durationMs,
+    });
+    if (st.cancelRequested) try w.writeAll(" cancel_requested=true");
+    if (st.summary) |sum| {
+        if (sum.len > 0) try w.print(" | {s}", .{sum});
+    }
+    if (st.@"error") |em| {
+        if (em.len > 0) try w.print(" | error={s}", .{em});
+    }
+}
+
 test "LiveUpgrade defaultControlPipeName, config overrides, and JSON roundtrip" {
     const alloc = std.testing.allocator;
     const p1 = try defaultControlPipeName(alloc, "V:");

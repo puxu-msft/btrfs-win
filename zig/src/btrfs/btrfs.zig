@@ -21,6 +21,7 @@ pub const tx = @import("tx.zig");
 pub const write = @import("write.zig");
 pub const subvol = @import("subvol.zig");
 pub const ops = @import("ops.zig");
+pub const maintenance = @import("maintenance.zig");
 pub const quota = @import("quota.zig");
 pub const verity = @import("verity.zig");
 pub const sendrecv = @import("sendrecv.zig");

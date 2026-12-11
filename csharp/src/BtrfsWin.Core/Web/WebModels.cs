@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using BtrfsWin.Core.Btrfs;
 
 namespace BtrfsWin.Core.Web;
 
@@ -277,6 +278,7 @@ public sealed class MountDto
     public bool CaseSensitive { get; init; }
     public bool EnableStreams { get; init; } = true;
     public bool EnableAcl { get; init; }
+    public string? ControlPipe { get; init; }
     public int Pid { get; init; }
     public required string StartedAt { get; init; }
     public required string Status { get; init; }
@@ -397,9 +399,15 @@ public sealed class DefaultSubvolResponse
 
 // --- Maintenance Ops ---
 
+public sealed class MaintenanceCancelRequest
+{
+    public string? Type { get; init; }
+}
+
 public sealed class ScrubRequest
 {
     public bool? Repair { get; init; }
+    public bool Async { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -410,6 +418,8 @@ public sealed class ScrubOpResponse
     public long DurationMs { get; init; }
     public required string Engine { get; init; }
     public bool Repair { get; init; }
+    public bool Online { get; init; }
+    public MaintenanceStatus? Maintenance { get; init; }
     public int? TreeBlocksChecked { get; init; }
     public int? TreeReplicasChecked { get; init; }
     public int? DataExtentsChecked { get; init; }
@@ -428,6 +438,7 @@ public sealed class BalanceRequest
     public string? Mconvert { get; init; }
     public int? DataUsage { get; init; }
     public int? Dusage { get; init; }
+    public bool Async { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -437,6 +448,8 @@ public sealed class BalanceOpResponse
     public string Output { get; init; } = string.Empty;
     public long DurationMs { get; init; }
     public required string Engine { get; init; }
+    public bool Online { get; init; }
+    public MaintenanceStatus? Maintenance { get; init; }
     public int DataChunksRelocated { get; init; }
     public int DataExtentsRelocated { get; init; }
     public int MetadataChunksRelocated { get; init; }
@@ -447,6 +460,7 @@ public sealed class BalanceOpResponse
 
 public sealed class DiscardRequest
 {
+    public bool Async { get; init; }
     public string? Engine { get; init; }
 }
 
@@ -456,6 +470,8 @@ public sealed class DiscardOpResponse
     public string Output { get; init; } = string.Empty;
     public long DurationMs { get; init; }
     public required string Engine { get; init; }
+    public bool Online { get; init; }
+    public MaintenanceStatus? Maintenance { get; init; }
     public int RangesDiscarded { get; init; }
     public int RangesSkipped { get; init; }
     public ulong BytesDiscarded { get; init; }
@@ -808,6 +824,11 @@ internal sealed class PsDiskProbeRoot
 [JsonSerializable(typeof(BalanceOpResponse))]
 [JsonSerializable(typeof(DiscardRequest))]
 [JsonSerializable(typeof(DiscardOpResponse))]
+[JsonSerializable(typeof(MaintenanceCancelRequest))]
+[JsonSerializable(typeof(MaintenanceStatus))]
+[JsonSerializable(typeof(ScrubStatusDetail))]
+[JsonSerializable(typeof(BalanceStatusDetail))]
+[JsonSerializable(typeof(DiscardStatusDetail))]
 [JsonSerializable(typeof(VerifyRequest))]
 [JsonSerializable(typeof(VerifyOpResponse))]
 [JsonSerializable(typeof(CheckRequest))]

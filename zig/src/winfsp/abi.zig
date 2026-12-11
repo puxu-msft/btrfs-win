@@ -83,11 +83,382 @@ pub const status_object_name_collision: NTSTATUS = 0xC0000035;
 pub const status_object_path_not_found: NTSTATUS = 0xC000003A;
 pub const status_disk_full: NTSTATUS = 0xC000007F;
 pub const status_media_write_protected: NTSTATUS = 0xC00000A2;
+pub const status_device_not_ready: NTSTATUS = 0xC00000A3;
 pub const status_file_is_a_directory: NTSTATUS = 0xC00000BA;
 pub const status_not_supported: NTSTATUS = 0xC00000BB;
 pub const status_directory_not_empty: NTSTATUS = 0xC0000101;
 pub const status_not_a_directory: NTSTATUS = 0xC0000103;
+pub const status_cancelled: NTSTATUS = 0xC0000120;
 pub const status_internal_error: NTSTATUS = 0xC00000E5;
+
+// WinBtrfs v1.10 (maharmstone/btrfs src/btrfsioctl.h) and standard Windows maintenance FSCTL/IOCTL codes.
+// WinFsp 2.2 winfsp-x64.sys only forwards custom METHOD_BUFFERED DeviceIoControl codes (DeviceType & 0x8000 != 0);
+// cbControl therefore handles BOTH native WinBtrfs/Windows FSCTL codes AND their WinFsp-forwardable IOCTL_BTRFS_* equivalents.
+pub const fsctl_btrfs_start_balance: u32 = 0x002220C1;
+pub const fsctl_btrfs_query_balance: u32 = 0x002220C6;
+pub const fsctl_btrfs_pause_balance: u32 = 0x002220C9;
+pub const fsctl_btrfs_resume_balance: u32 = 0x002220CD;
+pub const fsctl_btrfs_stop_balance: u32 = 0x002220D1;
+pub const fsctl_btrfs_start_scrub: u32 = 0x002220E6;
+pub const fsctl_btrfs_query_scrub: u32 = 0x002220EA;
+pub const fsctl_btrfs_pause_scrub: u32 = 0x002220EE;
+pub const fsctl_btrfs_resume_scrub: u32 = 0x002220F2;
+pub const fsctl_btrfs_stop_scrub: u32 = 0x002220F6;
+pub const fsctl_file_level_trim: u32 = 0x00098208;
+
+pub const ioctl_btrfs_start_balance: u32 = 0x802220C0;
+pub const ioctl_btrfs_query_balance: u32 = 0x802220C4;
+pub const ioctl_btrfs_pause_balance: u32 = 0x802220C8;
+pub const ioctl_btrfs_resume_balance: u32 = 0x802220CC;
+pub const ioctl_btrfs_stop_balance: u32 = 0x802220D0;
+pub const ioctl_btrfs_start_scrub: u32 = 0x802220E4;
+pub const ioctl_btrfs_query_scrub: u32 = 0x802220E8;
+pub const ioctl_btrfs_pause_scrub: u32 = 0x802220EC;
+pub const ioctl_btrfs_resume_scrub: u32 = 0x802220F0;
+pub const ioctl_btrfs_stop_scrub: u32 = 0x802220F4;
+pub const ioctl_btrfs_discard: u32 = 0x80098208;
+
+pub const btrfs_balance_opts_enabled: u64 = 0x001;
+pub const btrfs_balance_opts_profiles: u64 = 0x002;
+pub const btrfs_balance_opts_devid: u64 = 0x004;
+pub const btrfs_balance_opts_drange: u64 = 0x008;
+pub const btrfs_balance_opts_vrange: u64 = 0x010;
+pub const btrfs_balance_opts_limit: u64 = 0x020;
+pub const btrfs_balance_opts_stripes: u64 = 0x040;
+pub const btrfs_balance_opts_usage: u64 = 0x080;
+pub const btrfs_balance_opts_convert: u64 = 0x100;
+pub const btrfs_balance_opts_soft: u64 = 0x200;
+pub const btrfs_avail_alloc_bit_single: u64 = 0x1000000000000;
+
+pub const btrfs_balance_stopped: u32 = 0;
+pub const btrfs_balance_running: u32 = 1;
+pub const btrfs_balance_paused: u32 = 2;
+pub const btrfs_balance_removal: u32 = 4;
+pub const btrfs_balance_error: u32 = 8;
+pub const btrfs_balance_shrinking: u32 = 16;
+
+pub const btrfs_scrub_stopped: u32 = 0;
+pub const btrfs_scrub_running: u32 = 1;
+pub const btrfs_scrub_paused: u32 = 2;
+pub const btrfs_scrub_flag_readonly: u32 = 0x00000001;
+
+pub const sizeof_btrfs_balance_opts: usize = 88;
+pub const sizeof_btrfs_start_balance: usize = 264;
+pub const sizeof_btrfs_query_balance: usize = 296;
+pub const offsetof_btrfs_query_scrub_errors: usize = 64;
+pub const sizeof_btrfs_scrub_error: usize = 72;
+pub const sizeof_btrfs_query_scrub: usize = 136;
+pub const sizeof_file_level_trim_header: usize = 8;
+pub const sizeof_file_level_trim_range: usize = 16;
+pub const sizeof_file_level_trim_output: usize = 4;
+
+pub const WinBtrfsBalanceOpts = extern struct {
+    flags: u64 = 0,
+    profiles: u64 = 0,
+    devid: u64 = 0,
+    drange_start: u64 = 0,
+    drange_end: u64 = 0,
+    vrange_start: u64 = 0,
+    vrange_end: u64 = 0,
+    limit_start: u64 = 0,
+    limit_end: u64 = 0,
+    stripes_start: u16 = 0,
+    stripes_end: u16 = 0,
+    usage_start: u8 = 0,
+    usage_end: u8 = 0,
+    _pad: u16 = 0,
+    convert: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsBalanceOpts) == sizeof_btrfs_balance_opts);
+        std.debug.assert(@offsetOf(WinBtrfsBalanceOpts, "usage_start") == 76);
+        std.debug.assert(@offsetOf(WinBtrfsBalanceOpts, "convert") == 80);
+    }
+};
+
+pub const WinBtrfsStartBalance = extern struct {
+    opts: [3]WinBtrfsBalanceOpts = .{ .{}, .{}, .{} },
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsStartBalance) == sizeof_btrfs_start_balance);
+    }
+};
+
+pub const WinBtrfsQueryBalance = extern struct {
+    status: u32 = 0,
+    _pad0: u32 = 0,
+    chunks_left: u64 = 0,
+    total_chunks: u64 = 0,
+    err_status: u32 = 0,
+    _pad1: u32 = 0,
+    data_opts: WinBtrfsBalanceOpts = .{},
+    metadata_opts: WinBtrfsBalanceOpts = .{},
+    system_opts: WinBtrfsBalanceOpts = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsQueryBalance) == sizeof_btrfs_query_balance);
+        std.debug.assert(@offsetOf(WinBtrfsQueryBalance, "data_opts") == 32);
+        std.debug.assert(@offsetOf(WinBtrfsQueryBalance, "metadata_opts") == 120);
+        std.debug.assert(@offsetOf(WinBtrfsQueryBalance, "system_opts") == 208);
+    }
+};
+
+pub const WinBtrfsQueryScrubHeader = extern struct {
+    status: u32 = 0,
+    _pad0: u32 = 0,
+    start_time: i64 = 0,
+    finish_time: i64 = 0,
+    chunks_left: u64 = 0,
+    total_chunks: u64 = 0,
+    data_scrubbed: u64 = 0,
+    duration: u64 = 0,
+    err_status: u32 = 0,
+    num_errors: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsQueryScrubHeader) == offsetof_btrfs_query_scrub_errors);
+    }
+};
+
+pub const WinBtrfsScrubError = extern struct {
+    next_entry: u32 = 0,
+    _pad0: u32 = 0,
+    address: u64 = 0,
+    device: u64 = 0,
+    recovered: i32 = 0,
+    is_metadata: i32 = 0,
+    parity: i32 = 0,
+    _pad1: u32 = 0,
+    payload: [32]u8 = @splat(0),
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsScrubError) == sizeof_btrfs_scrub_error);
+    }
+};
+
+pub const WinBtrfsQueryScrub = extern struct {
+    header: WinBtrfsQueryScrubHeader = .{},
+    errors: WinBtrfsScrubError = .{},
+
+    comptime {
+        std.debug.assert(@sizeOf(WinBtrfsQueryScrub) == sizeof_btrfs_query_scrub);
+        std.debug.assert(@offsetOf(WinBtrfsQueryScrub, "errors") == offsetof_btrfs_query_scrub_errors);
+    }
+};
+
+pub const FileLevelTrimHeader = extern struct {
+    key: u32 = 0,
+    num_ranges: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(FileLevelTrimHeader) == sizeof_file_level_trim_header);
+    }
+};
+
+pub const FileLevelTrimRange = extern struct {
+    offset: u64 = 0,
+    length: u64 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(FileLevelTrimRange) == sizeof_file_level_trim_range);
+    }
+};
+
+pub const FileLevelTrimOutput = extern struct {
+    num_ranges_processed: u32 = 0,
+
+    comptime {
+        std.debug.assert(@sizeOf(FileLevelTrimOutput) == sizeof_file_level_trim_output);
+    }
+};
+
+pub fn isMaintenanceIoctl(code: u32) bool {
+    return switch (code) {
+        fsctl_btrfs_start_balance, ioctl_btrfs_start_balance,
+        fsctl_btrfs_query_balance, ioctl_btrfs_query_balance,
+        fsctl_btrfs_pause_balance, ioctl_btrfs_pause_balance,
+        fsctl_btrfs_resume_balance, ioctl_btrfs_resume_balance,
+        fsctl_btrfs_stop_balance, ioctl_btrfs_stop_balance,
+        fsctl_btrfs_start_scrub, ioctl_btrfs_start_scrub,
+        fsctl_btrfs_query_scrub, ioctl_btrfs_query_scrub,
+        fsctl_btrfs_pause_scrub, ioctl_btrfs_pause_scrub,
+        fsctl_btrfs_resume_scrub, ioctl_btrfs_resume_scrub,
+        fsctl_btrfs_stop_scrub, ioctl_btrfs_stop_scrub,
+        fsctl_file_level_trim, ioctl_btrfs_discard => true,
+        else => false,
+    };
+}
+
+pub const ParsedStartBalance = struct {
+    status: NTSTATUS = status_success,
+    noop: bool = false,
+    req: btrfs.maintenance.MaintenanceStartRequest = .{},
+    raw_opts: [3]btrfs.maintenance.WinBtrfsBalanceOptsRecord = .{ .{}, .{}, .{} },
+};
+
+fn decodeWinBtrfsOpts(b: []const u8) btrfs.maintenance.WinBtrfsBalanceOptsRecord {
+    return .{
+        .flags = std.mem.readInt(u64, b[0..8], .little),
+        .profiles = std.mem.readInt(u64, b[8..16], .little),
+        .devid = std.mem.readInt(u64, b[16..24], .little),
+        .drange_start = std.mem.readInt(u64, b[24..32], .little),
+        .drange_end = std.mem.readInt(u64, b[32..40], .little),
+        .vrange_start = std.mem.readInt(u64, b[40..48], .little),
+        .vrange_end = std.mem.readInt(u64, b[48..56], .little),
+        .limit_start = std.mem.readInt(u64, b[56..64], .little),
+        .limit_end = std.mem.readInt(u64, b[64..72], .little),
+        .stripes_start = std.mem.readInt(u16, b[72..74], .little),
+        .stripes_end = std.mem.readInt(u16, b[74..76], .little),
+        .usage_start = b[76],
+        .usage_end = b[77],
+        .convert = std.mem.readInt(u64, b[80..88], .little),
+    };
+}
+
+fn encodeWinBtrfsOpts(dst: []u8, o: btrfs.maintenance.WinBtrfsBalanceOptsRecord) void {
+    std.mem.writeInt(u64, dst[0..8], o.flags, .little);
+    std.mem.writeInt(u64, dst[8..16], o.profiles, .little);
+    std.mem.writeInt(u64, dst[16..24], o.devid, .little);
+    std.mem.writeInt(u64, dst[24..32], o.drange_start, .little);
+    std.mem.writeInt(u64, dst[32..40], o.drange_end, .little);
+    std.mem.writeInt(u64, dst[40..48], o.vrange_start, .little);
+    std.mem.writeInt(u64, dst[48..56], o.vrange_end, .little);
+    std.mem.writeInt(u64, dst[56..64], o.limit_start, .little);
+    std.mem.writeInt(u64, dst[64..72], o.limit_end, .little);
+    std.mem.writeInt(u16, dst[72..74], o.stripes_start, .little);
+    std.mem.writeInt(u16, dst[74..76], o.stripes_end, .little);
+    dst[76] = o.usage_start;
+    dst[77] = o.usage_end;
+    dst[78] = 0;
+    dst[79] = 0;
+    std.mem.writeInt(u64, dst[80..88], o.convert, .little);
+}
+
+fn decodeWinBtrfsConvertName(convert: u64) ?[]const u8 {
+    if (convert == btrfs_avail_alloc_bit_single) return "single";
+    return switch (convert) {
+        btrfs.constants.block_group_dup => "dup",
+        btrfs.constants.block_group_raid0 => "raid0",
+        btrfs.constants.block_group_raid1 => "raid1",
+        btrfs.constants.block_group_raid10 => "raid10",
+        btrfs.constants.block_group_raid1c3 => "raid1c3",
+        btrfs.constants.block_group_raid1c4 => "raid1c4",
+        else => null,
+    };
+}
+
+pub fn parseWinBtrfsStartBalance(input: []const u8) ParsedStartBalance {
+    if (input.len < sizeof_btrfs_start_balance) return .{ .status = status_invalid_parameter };
+    var opts: [3]btrfs.maintenance.WinBtrfsBalanceOptsRecord = undefined;
+    for (0..3) |i| {
+        opts[i] = decodeWinBtrfsOpts(input[i * sizeof_btrfs_balance_opts .. (i + 1) * sizeof_btrfs_balance_opts]);
+    }
+    const data_enabled = (opts[0].flags & btrfs_balance_opts_enabled) != 0;
+    const meta_enabled = (opts[1].flags & btrfs_balance_opts_enabled) != 0;
+    const sys_enabled = (opts[2].flags & btrfs_balance_opts_enabled) != 0;
+    if (!data_enabled and !meta_enabled and !sys_enabled) {
+        return .{ .status = status_success, .noop = true, .raw_opts = opts };
+    }
+
+    const unsupported_flags = btrfs_balance_opts_profiles | btrfs_balance_opts_devid | btrfs_balance_opts_drange |
+        btrfs_balance_opts_vrange | btrfs_balance_opts_limit | btrfs_balance_opts_stripes | btrfs_balance_opts_soft;
+    const known_flags = btrfs_balance_opts_enabled | unsupported_flags | btrfs_balance_opts_usage | btrfs_balance_opts_convert;
+
+    for (opts, 0..) |o, i| {
+        if ((o.flags & btrfs_balance_opts_enabled) == 0) continue;
+        if ((o.flags & ~known_flags) != 0) return .{ .status = status_invalid_parameter };
+        if ((o.flags & btrfs_balance_opts_usage) != 0) {
+            if (o.usage_start > o.usage_end or o.usage_end > 100) return .{ .status = status_invalid_parameter };
+            if (o.usage_start != 0 or i != 0) return .{ .status = status_not_supported };
+        }
+        if ((o.flags & unsupported_flags) != 0) return .{ .status = status_not_supported };
+    }
+
+    if (sys_enabled) {
+        if (!meta_enabled or (opts[2].flags & btrfs_balance_opts_convert) == 0 or (opts[1].flags & btrfs_balance_opts_convert) == 0 or opts[2].convert != opts[1].convert) {
+            return .{ .status = status_not_supported };
+        }
+    }
+
+    var req: btrfs.maintenance.MaintenanceStartRequest = .{
+        .type = btrfs.maintenance.type_balance,
+        .balanceData = data_enabled,
+        .balanceMeta = meta_enabled,
+    };
+    if (data_enabled) {
+        if ((opts[0].flags & btrfs_balance_opts_convert) != 0) {
+            req.dconvert = decodeWinBtrfsConvertName(opts[0].convert) orelse return .{ .status = status_invalid_parameter };
+        }
+        if ((opts[0].flags & btrfs_balance_opts_usage) != 0) {
+            req.dusage = @as(i32, opts[0].usage_end);
+        }
+    }
+    if (meta_enabled and (opts[1].flags & btrfs_balance_opts_convert) != 0) {
+        req.mconvert = decodeWinBtrfsConvertName(opts[1].convert) orelse return .{ .status = status_invalid_parameter };
+    }
+
+    return .{ .status = status_success, .noop = false, .req = req, .raw_opts = opts };
+}
+
+pub fn marshalWinBtrfsQueryBalance(dst: []u8, snap: btrfs.maintenance.WinBtrfsBalanceQuerySnapshot, transferred: *u32) NTSTATUS {
+    transferred.* = 0;
+    if (dst.len < sizeof_btrfs_query_balance) return status_invalid_parameter;
+    @memset(dst[0..sizeof_btrfs_query_balance], 0);
+
+    var st_bits: u32 = if (snap.running) btrfs_balance_running else btrfs_balance_stopped;
+    var err_code: u32 = status_success;
+    if (snap.has_error) {
+        if (snap.err) |e| {
+            st_bits |= btrfs_balance_error;
+            err_code = mapErrorToNtStatus(e);
+        }
+    }
+    std.mem.writeInt(u32, dst[0..4], st_bits, .little);
+    std.mem.writeInt(u64, dst[8..16], snap.chunks_left, .little);
+    std.mem.writeInt(u64, dst[16..24], snap.total_chunks, .little);
+    std.mem.writeInt(u32, dst[24..28], err_code, .little);
+    encodeWinBtrfsOpts(dst[32..120], snap.opts[0]);
+    encodeWinBtrfsOpts(dst[120..208], snap.opts[1]);
+    encodeWinBtrfsOpts(dst[208..296], snap.opts[2]);
+    transferred.* = sizeof_btrfs_query_balance;
+    return status_success;
+}
+
+pub fn marshalWinBtrfsQueryScrub(dst: []u8, snap: btrfs.maintenance.WinBtrfsScrubQuerySnapshot, transferred: *u32) NTSTATUS {
+    transferred.* = 0;
+    if (dst.len < offsetof_btrfs_query_scrub_errors) return status_buffer_too_small;
+    const written: usize = if (dst.len >= sizeof_btrfs_query_scrub) sizeof_btrfs_query_scrub else offsetof_btrfs_query_scrub_errors;
+    @memset(dst[0..written], 0);
+
+    const st_bits: u32 = if (snap.running) btrfs_scrub_running else btrfs_scrub_stopped;
+    const err_code: u32 = if (snap.err) |e| mapErrorToNtStatus(e) else status_success;
+    std.mem.writeInt(u32, dst[0..4], st_bits, .little);
+    std.mem.writeInt(u64, dst[8..16], snap.start_time_ft, .little);
+    std.mem.writeInt(u64, dst[16..24], snap.finish_time_ft, .little);
+    std.mem.writeInt(u64, dst[24..32], snap.chunks_left, .little);
+    std.mem.writeInt(u64, dst[32..40], snap.total_chunks, .little);
+    std.mem.writeInt(u64, dst[40..48], snap.data_scrubbed, .little);
+    std.mem.writeInt(u64, dst[48..56], snap.duration_100ns, .little);
+    std.mem.writeInt(u32, dst[56..60], err_code, .little);
+    std.mem.writeInt(u32, dst[60..64], snap.num_errors, .little);
+    transferred.* = @intCast(written);
+    return status_success;
+}
+
+pub const ParsedFileLevelTrim = struct {
+    status: NTSTATUS = status_success,
+    num_ranges: u32 = 0,
+    full_volume: bool = false,
+};
+
+pub fn parseFileLevelTrim(input: []const u8) ParsedFileLevelTrim {
+    if (input.len == 0) return .{ .status = status_success, .full_volume = true };
+    if (input.len < sizeof_file_level_trim_header) return .{ .status = status_invalid_parameter };
+    const n = std.mem.readInt(u32, input[4..8], .little);
+    const needed: u64 = @as(u64, sizeof_file_level_trim_header) + @as(u64, n) * @as(u64, sizeof_file_level_trim_range);
+    if (needed > input.len) return .{ .status = status_invalid_parameter };
+    return .{ .status = status_success, .num_ranges = n, .full_volume = false };
+}
 
 // Win32 file attributes.
 pub const file_attribute_readonly: u32 = 0x00000001;
@@ -847,6 +1218,9 @@ pub fn mapErrorToNtStatus(err: anyerror) NTSTATUS {
         error.NoSpace => status_disk_full,
         error.InvalidPath => status_object_name_invalid,
         error.Unsupported => status_not_supported,
+        error.MaintenanceBusy, error.MaintenanceNotRunning => status_device_not_ready,
+        error.MaintenanceAccessDenied => status_access_denied,
+        error.MaintenanceCancelled => status_cancelled,
         else => status_internal_error,
     };
 }

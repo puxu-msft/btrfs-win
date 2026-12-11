@@ -16,6 +16,10 @@ public enum BtrfsErrorKind
     UnsupportedProfile,
     UnmappedLogical,
     CorruptData,
+    Busy,
+    Cancelled,
+    NotRunning,
+    AccessDenied,
 }
 
 public sealed class BtrfsException : Exception
