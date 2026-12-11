@@ -155,18 +155,7 @@ func ParseByteSize(s string) (uint64, error) {
 }
 
 func minDevicesForProfile(profile uint64) int {
-	switch profile {
-	case 0, BlockGroupDUP:
-		return 1
-	case BlockGroupRAID0, BlockGroupRAID1:
-		return 2
-	case BlockGroupRAID1C3:
-		return 3
-	case BlockGroupRAID10, BlockGroupRAID1C4:
-		return 4
-	default:
-		return 999
-	}
+	return MinDevicesForProfile(profile)
 }
 
 // PrepareAndFormatPaths creates (if requested) and formats one or more image files, VHDX containers,
@@ -254,6 +243,9 @@ func preflightMkfs(devSizes []uint64, opts MkfsOptions) error {
 		} else {
 			sysProf = 0
 		}
+	}
+	if opts.RaidStripeTree && (IsRaid56Profile(dataProf) || IsRaid56Profile(metaProf) || IsRaid56Profile(sysProf)) {
+		return fmt.Errorf("%w: btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree", ErrUnsupported)
 	}
 
 	const oneMiB uint64 = 1024 * 1024
@@ -345,6 +337,29 @@ func preflightMkfs(devSizes []uint64, opts MkfsOptions) error {
 				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
 				if rem < oneMiB {
 					return fmt.Errorf("%w: insufficient space for RAID10", ErrNoSpace)
+				}
+				if rem < stripeSize {
+					stripeSize = rem
+				}
+			}
+			for _, idx := range order[:usableCount] {
+				devCursors[idx] += stripeSize
+			}
+		case BlockGroupRAID5, BlockGroupRAID6:
+			nrParity := Raid56ParityCount(profile)
+			minDevs := nrParity + 1
+			if numDevs < minDevs {
+				return fmt.Errorf("%w: %s requires at least %d devices", ErrNoSpace, BlockGroupFlagsString(profile), minDevs)
+			}
+			usableCount := numDevs
+			if nrParity == 2 && usableCount-nrParity > raid6MaxData {
+				usableCount = raid6MaxData + nrParity
+			}
+			stripeSize := desiredStripe
+			for _, idx := range order[:usableCount] {
+				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
+				if rem < oneMiB {
+					return fmt.Errorf("%w: insufficient space for %s", ErrNoSpace, BlockGroupFlagsString(profile))
 				}
 				if rem < stripeSize {
 					stripeSize = rem
@@ -707,6 +722,9 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 			sysProf = 0
 		}
 	}
+	if opts.RaidStripeTree && (IsRaid56Profile(dataProf) || IsRaid56Profile(metaProf) || IsRaid56Profile(sysProf)) {
+		return MkfsReport{}, fmt.Errorf("%w: btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree", ErrUnsupported)
+	}
 
 	const oneMiB uint64 = 1024 * 1024
 	const minDevBytes uint64 = 16 * oneMiB
@@ -897,6 +915,32 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 				stripes = append(stripes, Stripe{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID})
 			}
 
+		case BlockGroupRAID5, BlockGroupRAID6:
+			nrParity := Raid56ParityCount(profile)
+			cnt := numDevs
+			if nrParity == 2 && cnt-nrParity > raid6MaxData {
+				cnt = raid6MaxData + nrParity
+			}
+			chosen := order[:cnt]
+			stripeSize = desiredStripe
+			for _, idx := range chosen {
+				rem := ((devTotals[idx] - devCursors[idx]) / oneMiB) * oneMiB
+				if rem < oneMiB {
+					return ChunkItem{}, fmt.Errorf("%w: insufficient space for %s on device %d", ErrNoSpace, BlockGroupFlagsString(profile), idx+1)
+				}
+				if rem < stripeSize {
+					stripeSize = rem
+				}
+			}
+			subStripes = 1
+			logicalLen = stripeSize * uint64(cnt-nrParity)
+			for _, idx := range chosen {
+				off := devCursors[idx]
+				devCursors[idx] += stripeSize
+				m := ds.members[uint64(idx+1)]
+				stripes = append(stripes, Stripe{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID})
+			}
+
 		default:
 			return ChunkItem{}, fmt.Errorf("%w: %s", ErrUnsupportedProfile, BlockGroupFlagsString(profile))
 		}
@@ -982,6 +1026,9 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 	now := TimespecFromTime(time.Now().UTC())
 
 	overlapsAnySB := func(logical, length uint64) bool {
+		if c, err := cm.FindChunk(logical, length); err == nil && IsRaid56Profile(c.Type) {
+			return Raid56FullStripeOverlapsSuperblock(c, logical, length)
+		}
 		segs, err := cm.MapSegments(logical, length)
 		if err != nil {
 			return true
@@ -1354,9 +1401,21 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 	}
 
 	// Write all initial tree blocks to every physical replica.
+	// RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
+	// in unused portions of initial 64 KiB stripes can never violate P/Q parity.
+	var raid56InitItems []Raid56WriteItem
 	for i, sp := range allTreeNodes {
+		if ch, cerr := cm.FindChunk(sp.bytenr, uint64(len(rawNodes[i]))); cerr == nil && IsRaid56Profile(ch.Type) {
+			raid56InitItems = append(raid56InitItems, Raid56WriteItem{Logical: sp.bytenr, Data: rawNodes[i]})
+			continue
+		}
 		if err := cm.WriteLogical(ds, sp.bytenr, rawNodes[i]); err != nil {
 			return MkfsReport{}, fmt.Errorf("btrfs mkfs: write tree %d at 0x%x: %w", sp.owner, sp.bytenr, err)
+		}
+	}
+	if len(raid56InitItems) > 0 {
+		if err := WriteRaid56Batch(ds, cm, raid56InitItems, Raid56WriteOpts{FullZeroInit: true}); err != nil {
+			return MkfsReport{}, fmt.Errorf("btrfs mkfs: write RAID56 initial tree blocks: %w", err)
 		}
 	}
 	if err := ds.SyncAll(); err != nil {
@@ -1386,6 +1445,9 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		metaProf == BlockGroupRAID1C3 || metaProf == BlockGroupRAID1C4 ||
 		sysProf == BlockGroupRAID1C3 || sysProf == BlockGroupRAID1C4 {
 		incompat |= IncompatRAID1C34
+	}
+	if IsRaid56Profile(dataProf) || IsRaid56Profile(metaProf) || IsRaid56Profile(sysProf) {
+		incompat |= IncompatRAID56
 	}
 	if opts.FreeSpaceTree {
 		compatRO |= CompatROFreeSpaceTree | CompatROFreeSpaceTreeValid

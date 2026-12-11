@@ -9,6 +9,7 @@ pub const worker_pool = @import("worker_pool.zig");
 pub const ondisk = @import("ondisk.zig");
 pub const extent_ondisk = @import("extent_ondisk.zig");
 pub const chunk = @import("chunk.zig");
+pub const raid56 = @import("raid56.zig");
 pub const btree = @import("btree.zig");
 pub const cache = @import("cache.zig");
 pub const staged_map = @import("staged_map.zig");
@@ -97,6 +98,7 @@ test {
     _ = compress;
     _ = worker_pool;
     _ = chunk;
+    _ = raid56;
     _ = cache;
     _ = staged_map;
     _ = metrics;
@@ -117,4 +119,5 @@ test {
     _ = @import("parity_test.zig");
     _ = lifecycle;
     _ = @import("inline_rescue_test.zig");
+    _ = @import("raid56_fs_test.zig");
 }

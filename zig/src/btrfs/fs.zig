@@ -5,6 +5,7 @@ const csum = @import("csum.zig");
 const compress = @import("compress.zig");
 const ondisk = @import("ondisk.zig");
 const chunk = @import("chunk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const cache = @import("cache.zig");
 const alloc_mod = @import("allocator.zig");
@@ -631,8 +632,12 @@ pub const FS = struct {
             }
         }.lt);
 
-        // Reject any unknown/unsupported IncompatFlags (including RAID5/6, Zoned, ExtentTreeV2, and future bits).
+        // Reject any unknown/unsupported IncompatFlags (including Zoned, ExtentTreeV2, and future bits).
         if ((sb.incompat_flags & ~c.incompat_flags_supported) != 0) return FsError.Unsupported;
+        // Fail closed: RAID5/6 cannot be combined with RAID_STRIPE_TREE (verified against Linux 6.18).
+        if ((sb.incompat_flags & c.incompat_raid_stripe_tree) != 0 and (sb.incompat_flags & c.incompat_raid56) != 0) {
+            return FsError.Unsupported;
+        }
         if (sb.sectorsize != 4096 and sb.sectorsize != 16384 and sb.sectorsize != 65536) return FsError.Unsupported;
         if (sb.nodesize < sb.sectorsize or sb.nodesize > 65536 or (sb.nodesize & (sb.nodesize - 1)) != 0) {
             return FsError.CorruptFilesystem;
@@ -912,6 +917,7 @@ pub const FS = struct {
             .read_only = self.read_only or self.disable_read_heal,
             .allow_degraded_write = self.allow_degraded_write,
             .healed_counter = &self.healed_blocks,
+            .raid56_rebuilds_counter = &self.metrics.raid56_read_rebuilds,
         };
     }
 
@@ -1973,6 +1979,9 @@ pub const FS = struct {
         for (self.chunks.chunks.items) |ch| {
             if (!chunk.ChunkMap.validateChunkDegraded(ch, pool)) {
                 return FsError.MissingDevice;
+            }
+            if ((self.sb.incompat_flags & c.incompat_raid_stripe_tree) != 0 and raid56.isRaid56Profile(ch.chunk_type)) {
+                return FsError.Unsupported;
             }
             for (ch.stripes) |s| {
                 if (pool.get(s.devid) == null) {
@@ -3229,6 +3238,63 @@ pub const FS = struct {
 
     pub fn readExtentVerifiedLocked(self: *FS, logical: u64, buf: []u8, verify_csum: bool) !void {
         const sector_size: u64 = self.sb.sectorsize;
+        const r56_chunk: ?ondisk.ChunkItem = blk: {
+            self.chunks.lock.lockShared();
+            defer self.chunks.lock.unlockShared();
+            const ch = self.chunks.findChunk(logical, buf.len) catch break :blk null;
+            if (raid56.isRaid56Profile(ch.chunk_type)) break :blk try ch.clone(self.allocator);
+            break :blk null;
+        };
+        if (r56_chunk) |ch_val| {
+            var ch_mut = ch_val;
+            defer ch_mut.deinit(self.allocator);
+            var pool = self.devicePool();
+            pool.read_dev_io_ns = &self.metrics.read_dev_io_ns;
+            if (!verify_csum or self.csum_root.bytenr == 0) {
+                const io_t0 = metrics_mod.monotonicNs();
+                defer _ = self.metrics.read_dev_io_ns.fetchAdd(metrics_mod.elapsedNs(io_t0), .monotonic);
+                return raid56.readBlock(self.allocator, pool, &ch_mut, logical, buf, {}, null, false);
+            }
+            const csum_sz = try csum.csumSize(self.sb.csum_type);
+            const num_sectors: usize = @intCast((buf.len + sector_size - 1) / sector_size);
+            var stack_csums: [16 * 32]u8 = undefined;
+            const need_bytes = num_sectors * csum_sz;
+            const heap_csums: ?[]u8 = if (need_bytes > stack_csums.len) try self.allocator.alloc(u8, need_bytes) else null;
+            defer if (heap_csums) |hc| self.allocator.free(hc);
+            const expected_csums = if (heap_csums) |hc| hc else stack_csums[0..need_bytes];
+            {
+                const lk_t0 = metrics_mod.monotonicNs();
+                defer _ = self.metrics.read_csum_lookup_ns.fetchAdd(metrics_mod.elapsedNs(lk_t0), .monotonic);
+                try self.lookupDataCsumsIntoLocked(logical, num_sectors, csum_sz, expected_csums);
+            }
+            const ExtraCtx = struct {
+                fs: *FS,
+                csum_sz: usize,
+                fn verify(ectx: @This(), other_logical: u64, cand: []const u8) ?bool {
+                    var exp_other: [32]u8 = undefined;
+                    ectx.fs.lookupDataCsumsIntoLocked(other_logical, 1, ectx.csum_sz, exp_other[0..ectx.csum_sz]) catch return null;
+                    csum.verifyCsum(ectx.fs.sb.csum_type, cand, exp_other[0..ectx.csum_sz]) catch return false;
+                    return true;
+                }
+            };
+            const io_t0 = metrics_mod.monotonicNs();
+            defer _ = self.metrics.read_dev_io_ns.fetchAdd(metrics_mod.elapsedNs(io_t0), .monotonic);
+            return raid56.readDataVerified(
+                self.allocator,
+                pool,
+                &ch_mut,
+                logical,
+                buf,
+                self.sb.csum_type,
+                expected_csums,
+                csum_sz,
+                @intCast(sector_size),
+                !self.read_only and !self.disable_read_heal,
+                ExtraCtx{ .fs = self, .csum_sz = csum_sz },
+                ExtraCtx.verify,
+            );
+        }
+
         if (!verify_csum or self.csum_root.bytenr == 0) {
             try self.readDataRangeLocked(logical, buf, {}, null);
             return;

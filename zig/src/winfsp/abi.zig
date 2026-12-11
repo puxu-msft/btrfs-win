@@ -348,6 +348,8 @@ fn decodeWinBtrfsConvertName(convert: u64) ?[]const u8 {
         btrfs.constants.block_group_raid10 => "raid10",
         btrfs.constants.block_group_raid1c3 => "raid1c3",
         btrfs.constants.block_group_raid1c4 => "raid1c4",
+        btrfs.constants.block_group_raid5 => "raid5",
+        btrfs.constants.block_group_raid6 => "raid6",
         else => null,
     };
 }

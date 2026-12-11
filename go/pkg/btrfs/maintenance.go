@@ -71,6 +71,8 @@ type ScrubStatusDetail struct {
 	DataSectorsChecked  int    `json:"dataSectorsChecked"`
 	MetadataErrors      int    `json:"metadataErrors"`
 	DataErrors          int    `json:"dataErrors"`
+	ParityErrors        int    `json:"parityErrors,omitempty"`
+	ParityRepaired      int    `json:"parityRepaired,omitempty"`
 	Repaired            int    `json:"repaired"`
 	Unrepairable        int    `json:"unrepairable"`
 	BytesScrubbed       uint64 `json:"bytesScrubbed"`
@@ -607,6 +609,8 @@ func (m *OnlineMaintenanceManager) updateScrubProgress(p ScrubProgress) {
 		DataSectorsChecked:  p.Report.DataSectorsChecked,
 		MetadataErrors:      p.Report.TreeErrorsFound,
 		DataErrors:          p.Report.DataErrorsFound,
+		ParityErrors:        p.Report.ParityErrorsFound,
+		ParityRepaired:      p.Report.ParityErrorsRepaired,
 		Repaired:            p.Report.TotalRepaired(),
 		Unrepairable:        p.Report.TotalUnrepairable(),
 		BytesScrubbed:       p.BytesScrubbed,
@@ -737,9 +741,10 @@ func (m *OnlineMaintenanceManager) runWorker(
 			}
 			errStr = err.Error()
 		}
-		summary := fmt.Sprintf("scrub: tree_blocks=%d tree_copies=%d tree_errors=%d tree_repaired=%d data_extents=%d data_sectors=%d data_errors=%d data_repaired=%d unrepairable=%d",
+		summary := fmt.Sprintf("scrub: tree_blocks=%d tree_copies=%d tree_errors=%d tree_repaired=%d data_extents=%d data_sectors=%d data_errors=%d data_repaired=%d parity_errors=%d parity_repaired=%d unrepairable=%d",
 			rep.TreeBlocksScanned, rep.TreeCopiesChecked, rep.TreeErrorsFound, rep.TreeErrorsRepaired,
 			rep.DataExtentsScanned, rep.DataSectorsChecked, rep.DataErrorsFound, rep.DataErrorsRepaired,
+			rep.ParityErrorsFound, rep.ParityErrorsRepaired,
 			rep.TotalUnrepairable())
 
 		m.mu.Lock()
@@ -762,6 +767,8 @@ func (m *OnlineMaintenanceManager) runWorker(
 			DataSectorsChecked:  rep.DataSectorsChecked,
 			MetadataErrors:      rep.TreeErrorsFound,
 			DataErrors:          rep.DataErrorsFound,
+			ParityErrors:        rep.ParityErrorsFound,
+			ParityRepaired:      rep.ParityErrorsRepaired,
 			Repaired:            rep.TotalRepaired(),
 			Unrepairable:        rep.TotalUnrepairable(),
 			BytesScrubbed:       lastBytes,

@@ -6,6 +6,7 @@ const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
 const extent_ondisk = @import("extent_ondisk.zig");
 const chunk = @import("chunk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
@@ -86,6 +87,8 @@ fn stripeByteLen(ch: ondisk.ChunkItem) u64 {
             const data_stripes: u64 = @max(@as(u64, 1), ch.num_stripes / ss);
             break :blk ch.length / data_stripes;
         },
+        c.block_group_raid5 => if (ch.num_stripes >= 2) ch.length / (ch.num_stripes - 1) else ch.length,
+        c.block_group_raid6 => if (ch.num_stripes >= 3) ch.length / (ch.num_stripes - 2) else ch.length,
         else => ch.length,
     };
 }
@@ -631,6 +634,119 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                             }
                         }
                     } else |_| {}
+                }
+                return;
+            }
+
+            // RAID5/6 tree block check: direct read with parity fallback (and repair if requested).
+            const r56_ch_opt: ?ondisk.ChunkItem = blk: {
+                self.fs.chunks.lock.lockShared();
+                defer self.fs.chunks.lock.unlockShared();
+                const ch = self.fs.chunks.findChunk(logical, self.node_size) catch break :blk null;
+                if (raid56.isRaid56Profile(ch.chunk_type)) break :blk try ch.clone(self.alloc);
+                break :blk null;
+            };
+            if (r56_ch_opt) |ch_val| {
+                var ch_mut = ch_val;
+                defer ch_mut.deinit(self.alloc);
+                const slices = raid56.splitSlices(self.alloc, &ch_mut, logical, self.node_size) catch |err| {
+                    try self.report.record(self.alloc, 3, false, "RAID56 tree block 0x{x} slice map failed: {s}", .{ logical, @errorName(err) });
+                    return;
+                };
+                defer self.alloc.free(slices);
+                if (slices.len != 1) {
+                    try self.report.record(self.alloc, 3, false, "RAID56 tree block 0x{x} crosses stripe boundary", .{logical});
+                    return;
+                }
+                const sl = slices[0];
+                const checkValid = struct {
+                    fn ok(w: anytype, buf: []const u8, log: u64, exp_lvl: u8, exp_g: ?u64, exp_fk: ?ondisk.DiskKey) bool {
+                        if (!validateRawBlockForCheck(buf, w.csum_type, w.meta_uuid, log, exp_lvl)) return false;
+                        const hdr = ondisk.Header.parse(buf) catch return false;
+                        if (hdr.generation > w.sb_gen) return false;
+                        if (exp_g) |eg| {
+                            if (hdr.generation != eg) return false;
+                        }
+                        if (exp_fk) |efk| {
+                            if (hdr.nritems > 0) {
+                                const fk = if (hdr.level == 0)
+                                    ondisk.ItemHeader.parse(buf[c.header_size .. c.header_size + c.item_size]).key
+                                else
+                                    ondisk.KeyPtr.parse(buf[c.header_size .. c.header_size + c.key_ptr_size]).key;
+                                if (fk.order(efk) != .eq) return false;
+                            }
+                        }
+                        return true;
+                    }
+                }.ok;
+
+                var direct_ok = false;
+                var direct_missing = false;
+                if (self.pool.get(sl.devid)) |dev| {
+                    if (dev.readAt(self.good_buf, sl.phys_off)) |nr| {
+                        if (nr == self.node_size and checkValid(self, self.good_buf, logical, expected_level, expected_gen, expected_first_key)) {
+                            direct_ok = true;
+                        }
+                    } else |_| {}
+                } else {
+                    direct_missing = true;
+                }
+
+                if (!direct_ok) {
+                    const ValWrap = struct {
+                        w: *@TypeOf(self.*),
+                        log: u64,
+                        exp_lvl: u8,
+                        exp_g: ?u64,
+                        exp_fk: ?ondisk.DiskKey,
+                        fn check(vw: @This(), _: usize, cand: []const u8) anyerror!void {
+                            if (!checkValid(vw.w, cand, vw.log, vw.exp_lvl, vw.exp_g, vw.exp_fk)) return error.InvalidTreeBlock;
+                        }
+                    };
+                    raid56.readBlock(
+                        self.alloc,
+                        self.pool,
+                        &ch_mut,
+                        logical,
+                        self.good_buf,
+                        ValWrap{ .w = self, .log = logical, .exp_lvl = expected_level, .exp_g = expected_gen, .exp_fk = expected_first_key },
+                        ValWrap.check,
+                        false,
+                    ) catch |err| {
+                        try self.report.record(self.alloc, 3, false, "RAID56 tree block 0x{x} unrecoverable: {s}", .{ logical, @errorName(err) });
+                        return;
+                    };
+                    if (!(direct_missing and self.opts.degraded)) {
+                        var fixed = false;
+                        if (self.opts.repair and !direct_missing) {
+                            if (self.pool.get(sl.devid)) |dev| {
+                                if (!dev.readOnly()) {
+                                    if (dev.writeAt(self.good_buf, sl.phys_off)) |_| {
+                                        fixed = true;
+                                        self.repaired_any.* = true;
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                        try self.report.record(self.alloc, 3, fixed, "RAID56 tree block 0x{x} (devid={d} off=0x{x}) corrupt", .{ logical, sl.devid, sl.phys_off });
+                    }
+                }
+
+                // Register validated block and recurse into children (identical to mirror path below).
+                const hdr = ondisk.Header.parse(self.good_buf) catch return;
+                try self.blocks.put(self.alloc, logical, .{ .level = hdr.level, .owner = hdr.owner, .ref_count = 1 });
+                if (parent_bytenr) |pb| try self.edges.put(self.alloc, .{ .parent = pb, .child = logical }, {});
+                if (hdr.level > 0) {
+                    const n_items: usize = hdr.nritems;
+                    const child_ptrs = try self.alloc.alloc(ondisk.KeyPtr, n_items);
+                    defer self.alloc.free(child_ptrs);
+                    for (0..n_items) |ci| {
+                        const off = c.header_size + ci * c.key_ptr_size;
+                        child_ptrs[ci] = ondisk.KeyPtr.parse(self.good_buf[off .. off + c.key_ptr_size]);
+                    }
+                    for (child_ptrs) |kp| {
+                        try self.walk(kp.blockptr, hdr.level - 1, logical, kp.generation, kp.key, depth + 1);
+                    }
                 }
                 return;
             }
@@ -2098,6 +2214,70 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
             if (!opts.check_data or csum_lookup_err) continue;
             if (!is_nodatasum_only and !has_full_csum) continue;
 
+            // RAID5/6 data extent verification (handles degraded parity reconstruction + repair).
+            const r56_data_ch: ?ondisk.ChunkItem = blk: {
+                fs.chunks.lock.lockShared();
+                defer fs.chunks.lock.unlockShared();
+                const ch = fs.chunks.findChunk(span.start, span_len) catch break :blk null;
+                if (raid56.isRaid56Profile(ch.chunk_type)) break :blk try ch.clone(allocator);
+                break :blk null;
+            };
+            if (r56_data_ch) |ch_val| {
+                var ch_mut = ch_val;
+                defer ch_mut.deinit(allocator);
+                const slices = raid56.splitSlices(allocator, &ch_mut, span.start, span_len) catch |err| {
+                    try report.record(allocator, 6, false, "RAID56 DATA extent 0x{x} slice map failed: {s}", .{ span.start, @errorName(err) });
+                    continue;
+                };
+                defer allocator.free(slices);
+                for (slices) |sl| {
+                    const start_sec = sl.buf_off / sector_size;
+                    const sl_sectors = (sl.length + sector_size - 1) / sector_size;
+                    const sl_exp = if (has_full_csum) expected_csums[start_sec * csum_sz .. (start_sec + sl_sectors) * csum_sz] else &.{};
+                    try seg_raw_buf.resize(allocator, sl.length);
+                    const sl_raw = seg_raw_buf.items;
+
+                    if (pool.get(sl.devid)) |dev| {
+                        const ok_read = if (dev.readAt(sl_raw, sl.phys_off)) |n| n == sl_raw.len else |_| false;
+                        if (ok_read and (!has_full_csum or validateDataSegmentCsums(sl_raw, csum_type, sector_size, csum_sz, expected_csums, sl.buf_off))) {
+                            continue;
+                        }
+                        var off_s: usize = 0;
+                        while (off_s < sl.length) : (off_s += sector_size) {
+                            const s_len = @min(sector_size, sl.length - off_s);
+                            const s_idx = start_sec + (off_s / sector_size);
+                            const s_exp = if (has_full_csum) expected_csums[s_idx * csum_sz .. (s_idx + 1) * csum_sz] else &.{};
+                            if (ok_read and (!has_full_csum or (if (csum.verifyCsum(csum_type, sl_raw[off_s .. off_s + s_len], s_exp)) |_| true else |_| false))) {
+                                continue;
+                            }
+                            var fixed = false;
+                            if (opts.repair and has_full_csum) {
+                                const rec_sec = try allocator.alloc(u8, s_len);
+                                defer allocator.free(rec_sec);
+                                if (raid56.readDataVerified(allocator, pool, &ch_mut, sl.logical + off_s, rec_sec, csum_type, s_exp, csum_sz, sector_size, true, {}, null)) |_| {
+                                    fixed = true;
+                                    data_repaired_any = true;
+                                } else |_| {}
+                            }
+                            try report.record(allocator, 6, fixed, "RAID56 DATA sector 0x{x} (devid={d} off=0x{x}) corrupt", .{ sl.logical + off_s, sl.devid, sl.phys_off + off_s });
+                        }
+                    } else if (opts.degraded) {
+                        if (has_full_csum) {
+                            raid56.readDataVerified(allocator, pool, &ch_mut, sl.logical, sl_raw, csum_type, sl_exp, csum_sz, sector_size, false, {}, null) catch |err| {
+                                try report.record(allocator, 6, false, "degraded RAID56 DATA slice 0x{x} recovery failed: {s}", .{ sl.logical, @errorName(err) });
+                            };
+                        } else {
+                            raid56.readBlock(allocator, pool, &ch_mut, sl.logical, sl_raw, {}, null, false) catch |err| {
+                                try report.record(allocator, 6, false, "degraded RAID56 NODATASUM slice 0x{x} recovery failed: {s}", .{ sl.logical, @errorName(err) });
+                            };
+                        }
+                    } else {
+                        try report.record(allocator, 6, false, "missing device devid={d} for RAID56 DATA slice 0x{x}", .{ sl.devid, sl.logical });
+                    }
+                }
+                continue;
+            }
+
             var pos: usize = 0;
             const total_len: usize = @intCast(span_len);
             while (pos < total_len) {
@@ -2212,6 +2392,154 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
             }
         }
     }
+    // Dimension 6b: RAID5/6 P & Q parity consistency check across allocated Full Stripes.
+    if (opts.check_data and !opts.degraded) {
+        for (bgs, 0..) |bg, bgi| {
+            if (!raid56.isRaid56Profile(bg.flags)) continue;
+            if (bg_allocs[bgi].items.len == 0) continue;
+            const ch_copy = blk: {
+                fs.chunks.lock.lockShared();
+                defer fs.chunks.lock.unlockShared();
+                const ch = fs.chunks.findChunk(bg.start, bg.length) catch break :blk null;
+                break :blk try ch.clone(allocator);
+            };
+            if (ch_copy == null) continue;
+            var ch_mut = ch_copy.?;
+            defer ch_mut.deinit(allocator);
+
+            const nr_data = raid56.dataStripes(&ch_mut) catch continue;
+            const nr_parity = raid56.parityCount(ch_mut.chunk_type);
+            const sl: u64 = if (ch_mut.stripe_len > 0) ch_mut.stripe_len else raid56.default_stripe_len;
+            const sl_usize: usize = @intCast(sl);
+            const full_len = @as(u64, nr_data) * sl;
+            var u_size: usize = if ((ch_mut.chunk_type & c.block_group_data) != 0) sector_size else node_size;
+            if (u_size == 0 or sl_usize % u_size != 0) u_size = sector_size;
+            const units_per_stripe = sl_usize / u_size;
+
+            var active_units: std.AutoHashMapUnmanaged(u64, []bool) = .empty;
+            defer {
+                var vit = active_units.valueIterator();
+                while (vit.next()) |mp| allocator.free(mp.*);
+                active_units.deinit(allocator);
+            }
+            for (bg_allocs[bgi].items) |iv| {
+                const st = @max(iv.start, ch_mut.logical);
+                const en = @min(iv.end, ch_mut.logical + ch_mut.length);
+                var addr = st;
+                while (addr < en) : (addr += u_size) {
+                    const rel = addr - ch_mut.logical;
+                    const sn = rel / full_len;
+                    const u_idx: usize = @intCast(((rel % full_len) % sl) / u_size);
+                    const gop = try active_units.getOrPut(allocator, sn);
+                    if (!gop.found_existing) {
+                        const mask = try allocator.alloc(bool, units_per_stripe);
+                        @memset(mask, false);
+                        gop.value_ptr.* = mask;
+                    }
+                    gop.value_ptr.*[u_idx] = true;
+                }
+            }
+            if (active_units.count() == 0) continue;
+
+            var sn_list: std.ArrayList(u64) = .empty;
+            defer sn_list.deinit(allocator);
+            {
+                var kit = active_units.keyIterator();
+                while (kit.next()) |sp| try sn_list.append(allocator, sp.*);
+                std.mem.sort(u64, sn_list.items, {}, std.sort.asc(u64));
+            }
+
+            const d_bufs = try allocator.alloc([]u8, nr_data);
+            var alloced_d: usize = 0;
+            defer {
+                for (0..alloced_d) |j| allocator.free(d_bufs[j]);
+                allocator.free(d_bufs);
+            }
+            for (0..nr_data) |j| {
+                d_bufs[j] = try allocator.alloc(u8, sl_usize);
+                alloced_d = j + 1;
+            }
+            const p_buf = try allocator.alloc(u8, sl_usize);
+            defer allocator.free(p_buf);
+            const q_buf: ?[]u8 = if (nr_parity == 2) try allocator.alloc(u8, sl_usize) else null;
+            defer if (q_buf) |qb| allocator.free(qb);
+            const exp_p = try allocator.alloc(u8, u_size);
+            defer allocator.free(exp_p);
+            const exp_q = try allocator.alloc(u8, u_size);
+            defer allocator.free(exp_q);
+            const u_views = try allocator.alloc([]const u8, nr_data);
+            defer allocator.free(u_views);
+
+            for (sn_list.items) |sn| {
+                var rfs = raid56.mapFullStripe(allocator, &ch_mut, sn) catch continue;
+                defer rfs.deinit(allocator);
+                var data_ok = true;
+                for (0..nr_data) |j| {
+                    const dev = pool.get(rfs.data[j].devid) orelse {
+                        data_ok = false;
+                        break;
+                    };
+                    if (dev.readAt(d_bufs[j], rfs.data[j].phys_off)) |nr| {
+                        if (nr != sl_usize) {
+                            data_ok = false;
+                            break;
+                        }
+                    } else |_| {
+                        data_ok = false;
+                        break;
+                    }
+                }
+                if (!data_ok) continue;
+
+                const p_ok_read = if (pool.get(rfs.p.devid)) |pd| (if (pd.readAt(p_buf, rfs.p.phys_off)) |nr| nr == sl_usize else |_| false) else false;
+                const q_ok_read = if (nr_parity == 2)
+                    (if (pool.get(rfs.q.devid)) |qd| (if (qd.readAt(q_buf.?, rfs.q.phys_off)) |nr| nr == sl_usize else |_| false) else false)
+                else
+                    true;
+
+                const mask = active_units.get(sn).?;
+                for (0..units_per_stripe) |u_idx| {
+                    if (!mask[u_idx]) continue;
+                    const off = u_idx * u_size;
+                    for (0..nr_data) |j| u_views[j] = d_bufs[j][off .. off + u_size];
+                    if (nr_parity == 1) {
+                        try raid56.genRaid5Parity(u_views, exp_p);
+                    } else {
+                        try raid56.genRaid6Parity(u_views, exp_p, exp_q);
+                    }
+                    if (!p_ok_read or !std.mem.eql(u8, p_buf[off .. off + u_size], exp_p)) {
+                        var fixed = false;
+                        if (opts.repair and report.remaining == 0) {
+                            if (pool.get(rfs.p.devid)) |pd| {
+                                if (!pd.readOnly()) {
+                                    if (pd.writeAt(exp_p, rfs.p.phys_off + off)) |_| {
+                                        fixed = true;
+                                        data_repaired_any = true;
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                        try report.record(allocator, 6, fixed, "RAID56 parity P mismatch chunk=0x{x} stripe={d} off=0x{x} devid={d}", .{ ch_mut.logical, sn, off, rfs.p.devid });
+                    }
+                    if (nr_parity == 2 and (!q_ok_read or !std.mem.eql(u8, q_buf.?[off .. off + u_size], exp_q))) {
+                        var fixed = false;
+                        if (opts.repair and report.remaining == 0) {
+                            if (pool.get(rfs.q.devid)) |qd| {
+                                if (!qd.readOnly()) {
+                                    if (qd.writeAt(exp_q, rfs.q.phys_off + off)) |_| {
+                                        fixed = true;
+                                        data_repaired_any = true;
+                                    } else |_| {}
+                                }
+                            }
+                        }
+                        try report.record(allocator, 6, fixed, "RAID56 parity Q mismatch chunk=0x{x} stripe={d} off=0x{x} devid={d}", .{ ch_mut.logical, sn, off, rfs.q.devid });
+                    }
+                }
+            }
+        }
+    }
+
     if (data_repaired_any) {
         fs.syncAllDevices() catch |sync_err| {
             report.downgradeRepairedFrom(0);

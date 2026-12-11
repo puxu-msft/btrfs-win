@@ -999,8 +999,8 @@ func runOnlineMaintCLI(pipeName, taskType string, req btrfs.MaintenanceStartRequ
 			if st.Scrub.Unrepairable > 0 {
 				return fmt.Errorf("scrub -repair finished with %d unrepairable errors", st.Scrub.Unrepairable)
 			}
-		} else if st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.Unrepairable > 0 {
-			return fmt.Errorf("scrub found %d errors (run with -repair to fix)", st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.Unrepairable)
+		} else if st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.ParityErrors+st.Scrub.Unrepairable > 0 {
+			return fmt.Errorf("scrub found %d errors (run with -repair to fix)", st.Scrub.MetadataErrors+st.Scrub.DataErrors+st.Scrub.ParityErrors+st.Scrub.Unrepairable)
 		}
 	}
 	return nil
@@ -1053,9 +1053,10 @@ func cmdScrub(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("scrub: tree_blocks=%d tree_copies=%d tree_errors=%d tree_repaired=%d data_extents=%d data_sectors=%d data_errors=%d data_repaired=%d unrepairable=%d\n",
+	fmt.Printf("scrub: tree_blocks=%d tree_copies=%d tree_errors=%d tree_repaired=%d data_extents=%d data_sectors=%d data_errors=%d data_repaired=%d parity_errors=%d parity_repaired=%d unrepairable=%d\n",
 		rep.TreeBlocksScanned, rep.TreeCopiesChecked, rep.TreeErrorsFound, rep.TreeErrorsRepaired,
 		rep.DataExtentsScanned, rep.DataSectorsChecked, rep.DataErrorsFound, rep.DataErrorsRepaired,
+		rep.ParityErrorsFound, rep.ParityErrorsRepaired,
 		rep.TotalUnrepairable())
 
 	if *repair {
@@ -1072,8 +1073,8 @@ func cmdScrub(args []string) error {
 
 func cmdBalance(args []string) error {
 	fl := flag.NewFlagSet("balance", flag.ContinueOnError)
-	dconvert := fl.String("dconvert", "", "convert DATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
-	mconvert := fl.String("mconvert", "", "convert METADATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
+	dconvert := fl.String("dconvert", "", "convert DATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4|raid5|raid6")
+	mconvert := fl.String("mconvert", "", "convert METADATA profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4|raid5|raid6")
 	dusage := fl.Int("dusage", -1, "only balance DATA block groups with usage <= PCT (0..100)")
 	mountPoint := fl.String("mount", "", "mounted drive/path (e.g. U:) for online balance via control pipe")
 	controlPipe := fl.String("control-pipe", "", "explicit control pipe name for online balance")
@@ -1378,8 +1379,8 @@ func cmdMkfs(args []string) error {
 	fl := flag.NewFlagSet("mkfs", flag.ContinueOnError)
 	label := fl.String("label", "", "filesystem volume label (max 255 bytes)")
 	csumStr := fl.String("csum", "crc32c", "checksum algorithm: crc32c|xxhash|sha256|blake2")
-	dataStr := fl.String("data", "", "data RAID profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4")
-	metaStr := fl.String("metadata", "", "metadata RAID profile: dup|single|raid0|raid1|raid10|raid1c3|raid1c4")
+	dataStr := fl.String("data", "", "data RAID profile: single|dup|raid0|raid1|raid10|raid1c3|raid1c4|raid5|raid6")
+	metaStr := fl.String("metadata", "", "metadata RAID profile: dup|single|raid0|raid1|raid10|raid1c3|raid1c4|raid5|raid6")
 	features := fl.String("features", "", "comma-separated features (default: free-space-tree,no-holes,skinny-metadata; optional: block-group-tree,squota,mixed-bg,raid-stripe-tree, or ^feature)")
 	sectorSize := fl.Uint("sectorsize", 4096, "sector size in bytes (4096|16384|65536)")
 	nodeSize := fl.Uint("nodesize", 0, "B-tree node size in bytes (power of 2 in 4096..65536; default max(16384, sectorsize))")

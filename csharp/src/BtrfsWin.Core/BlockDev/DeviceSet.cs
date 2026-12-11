@@ -64,6 +64,15 @@ public sealed class DeviceSet : IDisposable
         _ownsDevices = ownsDevices;
     }
 
+    internal static DeviceSet FromRawForMkfs(IReadOnlyList<IBlockDevice> devices)
+    {
+        var members = new MemberDevice[devices.Count];
+        var dummySb = new Superblock();
+        for (int i = 0; i < devices.Count; i++)
+            members[i] = new MemberDevice((ulong)(i + 1), devices[i], $"mkfs#{i + 1}", dummySb);
+        return new DeviceSet(members, dummySb, ownsDevices: false);
+    }
+
     public static DeviceSet FromSingle(IBlockDevice dev, string path = "", bool allowDegraded = false)
     {
         var sb = BtrfsFileSystem.ReadBestSuperblock(dev);

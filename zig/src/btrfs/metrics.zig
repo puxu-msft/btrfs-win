@@ -549,6 +549,13 @@ pub const BtrfsMetrics = struct {
     maint_ioctl_calls: std.atomic.Value(u64) = .init(0),
     maint_ioctl_denied: std.atomic.Value(u64) = .init(0),
 
+    // RAID5/6 parity & recovery observability (zero overhead on non-RAID5/6 volumes)
+    raid56_full_stripe_writes: std.atomic.Value(u64) align(64) = .init(0),
+    raid56_rmw_writes: std.atomic.Value(u64) = .init(0),
+    raid56_read_rebuilds: std.atomic.Value(u64) = .init(0),
+    raid56_scrub_parity_errors: std.atomic.Value(u64) = .init(0),
+    raid56_scrub_parity_repaired: std.atomic.Value(u64) = .init(0),
+
     pub fn init() BtrfsMetrics {
         return .{ .start_ns = monotonicNs() };
     }
@@ -1604,6 +1611,24 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             m.maint_busy_rejected_total.load(.monotonic),
             m.maint_ioctl_calls.load(.monotonic),
             m.maint_ioctl_denied.load(.monotonic),
+        },
+    );
+
+    // raid56
+    try w.print(
+        "  \"raid56\": {{\n" ++
+            "    \"full_stripe_writes\": {d},\n" ++
+            "    \"rmw_writes\": {d},\n" ++
+            "    \"read_rebuilds\": {d},\n" ++
+            "    \"scrub_parity_errors\": {d},\n" ++
+            "    \"scrub_parity_repaired\": {d}\n" ++
+            "  }},\n",
+        .{
+            m.raid56_full_stripe_writes.load(.monotonic),
+            m.raid56_rmw_writes.load(.monotonic),
+            m.raid56_read_rebuilds.load(.monotonic),
+            m.raid56_scrub_parity_errors.load(.monotonic),
+            m.raid56_scrub_parity_repaired.load(.monotonic),
         },
     );
 

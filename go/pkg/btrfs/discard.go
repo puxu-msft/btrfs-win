@@ -137,9 +137,19 @@ func (fs *FS) DiscardWithControl(cancel <-chan struct{}, onProgress func(Discard
 	}
 
 	// 2. Collect free space intervals inside every block group and map them to physical stripes.
+	//    For RAID5/6 block groups, ONLY completely-free Full Stripes may be discarded (all data + P/Q
+	//    stripes together); discarding a partial Full Stripe would corrupt P/Q parity for live neighbors.
 	for _, bg := range alloc.groups {
 		if isCancelled(cancel) {
 			return DiscardReport{}, ErrMaintenanceCancelled
+		}
+		if IsRaid56Profile(bg.item.Flags) {
+			ch, err := fs.chunks.FindChunk(bg.item.Start, bg.item.Length)
+			if err != nil {
+				continue
+			}
+			collectRaid56SafeDiscardRanges(ch, freeSpaceIntervals(bg), candidatesByDev)
+			continue
 		}
 		for _, freeIV := range freeSpaceIntervals(bg) {
 			segs, err := fs.chunks.MapSegments(freeIV.start, freeIV.end-freeIV.start)
@@ -256,6 +266,14 @@ func (fs *FS) discardLogicalIntervalsLocked(ivs []interval) {
 		freeSub = subtractIntervals(freeSub, bg.pinned)
 		freeSub = subtractIntervals(freeSub, bg.pinnedInFlight)
 		freeSub = subtractIntervals(freeSub, bg.pinnedAwaitingFlat)
+		if IsRaid56Profile(bg.item.Flags) {
+			// Online discard on RAID5/6: only discard Full Stripes that are 100% free across all slots.
+			ch, err := fs.chunks.FindChunk(bg.item.Start, bg.item.Length)
+			if err == nil {
+				collectRaid56SafeDiscardRanges(ch, freeSpaceIntervals(bg), candidatesByDev)
+			}
+			continue
+		}
 		for _, fiv := range freeSub {
 			segs, err := fs.chunks.MapSegments(fiv.start, fiv.end-fiv.start)
 			if err != nil {
@@ -288,6 +306,50 @@ func (fs *FS) discardLogicalIntervalsLocked(ivs []interval) {
 		safe := safeSubtractProtected(cands, uint64(m.Dev.Size()), devAlign)
 		for _, iv := range safe {
 			_ = m.Dev.Discard(int64(iv.start), int64(iv.end-iv.start))
+		}
+	}
+}
+
+// collectRaid56SafeDiscardRanges maps only 100%-free Full Stripes inside RAID5/6 chunk ch
+// into physical discard ranges across all nrData + nrParity stripes (preserving P/Q=0 parity).
+func collectRaid56SafeDiscardRanges(ch ChunkItem, freeIvs []interval, candidatesByDev map[uint64][]interval) {
+	nrData, err := Raid56DataStripes(ch)
+	if err != nil || nrData <= 0 {
+		return
+	}
+	sl := ch.StripeLen
+	if sl == 0 {
+		sl = defaultStripe
+	}
+	fullLen := uint64(nrData) * sl
+	for _, iv := range freeIvs {
+		if iv.end <= ch.Logical || iv.start >= ch.Logical+ch.Length {
+			continue
+		}
+		relStart := max(iv.start, ch.Logical) - ch.Logical
+		relEnd := min(iv.end, ch.Logical+ch.Length) - ch.Logical
+		firstFull := alignUp(relStart, fullLen)
+		lastFull := (relEnd / fullLen) * fullLen
+		if lastFull <= firstFull {
+			continue
+		}
+		startNr := firstFull / fullLen
+		endNr := lastFull / fullLen
+		for fsNr := startNr; fsNr < endNr; fsNr++ {
+			fs, err := MapRaid56FullStripe(ch, fsNr)
+			if err != nil {
+				break
+			}
+			for _, loc := range fs.AllSlots() {
+				if loc.PhysOff < 0 {
+					continue
+				}
+				pStart := uint64(loc.PhysOff)
+				candidatesByDev[loc.DevID] = insertInterval(candidatesByDev[loc.DevID], interval{
+					start: pStart,
+					end:   pStart + sl,
+				})
+			}
 		}
 	}
 }

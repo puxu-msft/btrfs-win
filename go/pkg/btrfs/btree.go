@@ -179,7 +179,7 @@ func (fs *FS) readNodeExpected(logical uint64, exp TreeExpectation) (*TreeNode, 
 	// any parent-supplied generation/level/first-key expectation (and only when an expectation
 	// was supplied or on a single-copy chunk so an unverified stale replica is never propagated).
 	heal := !fs.readOnly && !fs.suppressSelfHeal && (exp.HasExpectedGen || exp.ExpectedLevel >= 0)
-	err := fs.chunks.ReadLogical(fs.devices, logical, buf, func(b []byte) error {
+	err := fs.chunks.ReadLogicalWithMetrics(fs.devices, logical, buf, func(b []byte) error {
 		attempts++
 		n, err := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
 		if err != nil {
@@ -190,7 +190,7 @@ func (fs *FS) readNodeExpected(logical uint64, exp TreeExpectation) (*TreeNode, 
 		}
 		parsed = n
 		return nil
-	}, heal)
+	}, heal, fs.metrics)
 	if err != nil {
 		return nil, err
 	}

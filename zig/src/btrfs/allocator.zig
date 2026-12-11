@@ -1,6 +1,8 @@
 const std = @import("std");
 const c = @import("constants.zig");
 const ondisk = @import("ondisk.zig");
+const chunk = @import("chunk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
@@ -1038,6 +1040,16 @@ pub const SpaceAllocator = struct {
     }
 
     fn overlapsSuperblock(self: *const SpaceAllocator, logical: u64, length: u64) bool {
+        {
+            const mut_cm: *chunk.ChunkMap = @constCast(&self.fs.chunks);
+            mut_cm.lock.lockShared();
+            defer mut_cm.lock.unlockShared();
+            if (self.fs.chunks.findChunk(logical, length)) |ch| {
+                if (raid56.isRaid56Profile(ch.chunk_type)) {
+                    return raid56.fullStripeOverlapsSuperblock(ch, logical, length);
+                }
+            } else |_| {}
+        }
         var pos: u64 = 0;
         while (pos < length) {
             const seg = self.fs.chunks.mapSegment(logical + pos, length - pos) catch return true;

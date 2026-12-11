@@ -835,7 +835,7 @@ internal sealed class BtrfsTransaction
     internal void WriteDataLogicalWithMetrics(ulong logical, ReadOnlySpan<byte> data, ChunkMap? chunks = null)
     {
         long t0 = Stopwatch.GetTimestamp();
-        (chunks ?? ActiveChunks).WriteLogical(Fs.Devices, logical, data);
+        (chunks ?? ActiveChunks).WriteLogical(Fs.Devices, logical, data, Fs.Metrics);
         long dt = Stopwatch.GetTimestamp() - t0;
         Interlocked.Add(ref Fs.Metrics.DataWriteTicks, dt);
         Interlocked.Increment(ref Fs.Metrics.DataWriteCalls);
@@ -1385,6 +1385,12 @@ internal sealed class BtrfsTransaction
 
         if (profile is BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid1C4)
             ExtraIncompatFlags |= BtrfsConstants.IncompatRaid1C34;
+        if (Raid56.IsRaid56Profile(profile))
+        {
+            if (BaseSnap.HasRaidStripeTree || (BaseSnap.Sb.IncompatFlags & BtrfsConstants.IncompatRaidStripeTree) != 0)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs: RAID5/6 cannot be combined with RAID_STRIPE_TREE");
+            ExtraIncompatFlags |= BtrfsConstants.IncompatRaid56;
+        }
 
         // Gather existing physical DEV_EXTENT intervals per member device.
         const ulong oneMiB = 1024 * 1024;
@@ -1602,6 +1608,32 @@ internal sealed class BtrfsTransaction
                 for (int i = 0; i < n; i++)
                     stripeSize = Math.Min(stripeSize, candidates[i].GapLen);
                 chunkLen = stripeSize * (ulong)(n / 2);
+                stripes = new Stripe[n];
+                for (int i = 0; i < n; i++)
+                {
+                    var ci = candidates[i];
+                    stripes[i] = new Stripe { DevId = ci.DevId, Offset = ci.GapOff, DevUuid = (byte[])_devItems[ci.DevId].Uuid.Clone() };
+                }
+                break;
+            }
+            case BtrfsConstants.BlockGroupRaid5:
+            case BtrfsConstants.BlockGroupRaid6:
+            {
+                int nrParity = Raid56.ParityCount(profile);
+                int minDevs = nrParity + 1;
+                if (candidates.Count < minDevs)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: {BtrfsOptions.ProfileName(profile)} requires at least {minDevs} devices with free space (available: {candidates.Count})");
+                int n = candidates.Count;
+                if (nrParity == 2 && n - nrParity > Raid56.Raid6MaxData)
+                    n = Raid56.Raid6MaxData + nrParity;
+                subStripes = 1;
+                stripeSize = ulong.MaxValue;
+                for (int i = 0; i < n; i++)
+                    stripeSize = Math.Min(stripeSize, candidates[i].GapLen);
+                stripeSize = (stripeSize / 65536UL) * 65536UL;
+                if (stripeSize < 65536UL)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs: insufficient aligned space for {BtrfsOptions.ProfileName(profile)}");
+                chunkLen = stripeSize * (ulong)(n - nrParity);
                 stripes = new Stripe[n];
                 for (int i = 0; i < n; i++)
                 {
@@ -2322,13 +2354,23 @@ internal sealed class BtrfsTransaction
             }
 
             // Coalesce contiguous tree blocks within the SAME chunk (up to 1 MiB per run) into single sequential WriteLogical calls.
+            // RAID5/6 tree blocks are grouped per Full Stripe via Raid56.WriteBatch so multiple nodes in a 64 KiB stripe coalesce!
             const int maxCoalesceBytes = 1024 * 1024;
             int maxNodesPerRun = Math.Max(1, maxCoalesceBytes / nodeSizeInt);
+            List<Raid56WriteItem>? raid56TreeItems = null;
             int iNode = 0;
             while (iNode < sortedNodes.Length)
             {
                 ulong runStart = sortedNodes[iNode].Bytenr;
                 var runChunk = ActiveChunks.FindChunk(runStart, (ulong)nodeSizeInt);
+                if (Raid56.IsRaid56Profile(runChunk.Type))
+                {
+                    raid56TreeItems ??= [];
+                    raid56TreeItems.Add(new Raid56WriteItem(runStart, rawNodes[iNode], 0, rawNodes[iNode].Length));
+                    Fs.NodeCache.Put(runStart, frozenNodes[iNode], 1);
+                    iNode++;
+                    continue;
+                }
                 ulong runChunkEnd = runChunk.Logical + runChunk.Length;
                 int runCount = 1;
                 while (iNode + runCount < sortedNodes.Length &&
@@ -2362,6 +2404,10 @@ internal sealed class BtrfsTransaction
                 for (int k = 0; k < runCount; k++)
                     Fs.NodeCache.Put(sortedNodes[iNode + k].Bytenr, frozenNodes[iNode + k], 1);
                 iNode += runCount;
+            }
+            if (raid56TreeItems is not null)
+            {
+                Raid56.WriteBatch(Fs.Devices, ActiveChunks, raid56TreeItems, new Raid56WriteOptions(FullZeroInit: false, Metrics: Fs.Metrics));
             }
         }
         // All tree blocks are now written to the OS page cache and populated into NodeCache; safe to drop _inFlightNodes.
@@ -2429,10 +2475,21 @@ internal sealed class BtrfsTransaction
 
         const int smallWriteThreshold = 256 * 1024;
         const int maxCoalesceBytes = 1024 * 1024;
+        List<Raid56WriteItem>? raid56Items = null;
+        long raid56Bytes = 0;
         int i = 0;
         while (i < writes.Length)
         {
             ref readonly var first = ref writes[i];
+            var firstChunk = chunks.FindChunk(first.Logical, (ulong)first.Length);
+            if (Raid56.IsRaid56Profile(firstChunk.Type))
+            {
+                raid56Items ??= [];
+                raid56Items.Add(new Raid56WriteItem(first.Logical, first.Buffer, first.Offset, first.Length));
+                raid56Bytes += first.Length;
+                i++;
+                continue;
+            }
             if (first.Length >= smallWriteThreshold || i + 1 >= writes.Length)
             {
                 WriteDataLogicalWithMetrics(first.Logical, first.Buffer.AsSpan(first.Offset, first.Length), chunks);
@@ -2442,8 +2499,7 @@ internal sealed class BtrfsTransaction
 
             // Coalesce contiguous small data writes (< 256 KiB) inside the same chunk up to 1 MiB.
             ulong runStart = first.Logical;
-            var runChunk = chunks.FindChunk(runStart, (ulong)first.Length);
-            ulong runChunkEnd = runChunk.Logical + runChunk.Length;
+            ulong runChunkEnd = firstChunk.Logical + firstChunk.Length;
             ulong runEnd = runStart + (ulong)first.Length;
             int runBytes = first.Length;
             int j = i + 1;
@@ -2486,6 +2542,14 @@ internal sealed class BtrfsTransaction
                 }
             }
             i = j;
+        }
+        if (raid56Items is not null)
+        {
+            long t0 = Stopwatch.GetTimestamp();
+            Raid56.WriteBatch(Fs.Devices, chunks, raid56Items, new Raid56WriteOptions(FullZeroInit: false, Metrics: Fs.Metrics));
+            Interlocked.Add(ref Fs.Metrics.DataWriteTicks, Stopwatch.GetTimestamp() - t0);
+            Interlocked.Add(ref Fs.Metrics.DataWriteCalls, raid56Items.Count);
+            Interlocked.Add(ref Fs.Metrics.DataWriteBytes, raid56Bytes);
         }
     }
 

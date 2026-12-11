@@ -144,6 +144,14 @@ func ChunkStripeSize(c ChunkItem) uint64 {
 		if groups > 0 {
 			return c.Length / groups
 		}
+	case BlockGroupRAID5:
+		if len(c.Stripes) >= 2 {
+			return c.Length / uint64(len(c.Stripes)-1)
+		}
+	case BlockGroupRAID6:
+		if len(c.Stripes) >= 3 {
+			return c.Length / uint64(len(c.Stripes)-2)
+		}
 	}
 	return c.Length
 }
@@ -153,9 +161,9 @@ func MinDevicesForProfile(profile uint64) int {
 	switch profile & BlockGroupProfileMask {
 	case 0, BlockGroupDUP:
 		return 1
-	case BlockGroupRAID0, BlockGroupRAID1:
+	case BlockGroupRAID0, BlockGroupRAID1, BlockGroupRAID5:
 		return 2
-	case BlockGroupRAID1C3:
+	case BlockGroupRAID1C3, BlockGroupRAID6:
 		return 3
 	case BlockGroupRAID10, BlockGroupRAID1C4:
 		return 4
@@ -252,6 +260,30 @@ func ValidateChunkDegraded(c ChunkItem, hasDev func(uint64) bool) ([]uint64, err
 		sort.Slice(missingList, func(i, j int) bool { return missingList[i] < missingList[j] })
 		return missingList, badGroupErr
 
+	case BlockGroupRAID5, BlockGroupRAID6:
+		maxMissing := Raid56ParityCount(profile)
+		minStripes := maxMissing + 1
+		if len(c.Stripes) < minStripes {
+			return nil, fmt.Errorf("btrfs: invalid %s chunk 0x%x (stripes=%d < minimum %d)",
+				BlockGroupFlagsString(c.Type), c.Logical, len(c.Stripes), minStripes)
+		}
+		missingCount := 0
+		healthyCount := 0
+		for _, s := range c.Stripes {
+			if hasDev(s.DevID) {
+				healthyCount++
+			} else {
+				missingCount++
+				recordMissing(s.DevID)
+			}
+		}
+		sort.Slice(missingList, func(i, j int) bool { return missingList[i] < missingList[j] })
+		if missingCount > maxMissing || healthyCount < len(c.Stripes)-maxMissing {
+			return missingList, fmt.Errorf("btrfs: chunk 0x%x (%s) has %d missing / %d healthy stripes (max tolerated missing=%d); missing dev_id=%v",
+				c.Logical, BlockGroupFlagsString(c.Type), missingCount, healthyCount, maxMissing, missingList)
+		}
+		return missingList, nil
+
 	default:
 		return nil, fmt.Errorf("%w: chunk 0x%x has profile %s", ErrUnsupportedProfile, c.Logical, BlockGroupFlagsString(c.Type))
 	}
@@ -274,8 +306,12 @@ func ParseBlockGroupProfile(s string) (uint64, error) {
 		return BlockGroupRAID1C3, nil
 	case "raid1c4":
 		return BlockGroupRAID1C4, nil
+	case "raid5":
+		return BlockGroupRAID5, nil
+	case "raid6":
+		return BlockGroupRAID6, nil
 	default:
-		return 0, fmt.Errorf("btrfs: unsupported profile %q (expected single|dup|raid0|raid1|raid10|raid1c3|raid1c4)", s)
+		return 0, fmt.Errorf("btrfs: unsupported profile %q (expected single|dup|raid0|raid1|raid10|raid1c3|raid1c4|raid5|raid6)", s)
 	}
 }
 
@@ -416,6 +452,26 @@ func (m *ChunkMap) MapSegments(logical, length uint64) ([]MappedSegment, error) 
 		}
 		return segs, nil
 
+	case BlockGroupRAID5, BlockGroupRAID6:
+		slices, err := SplitRaid56Slices(c, logical, length)
+		if err != nil {
+			return nil, err
+		}
+		segs := make([]MappedSegment, len(slices))
+		for i, sl := range slices {
+			if m.devID != 0 && sl.Target.DevID != m.devID {
+				return nil, fmt.Errorf("%w: stripe references devid=%d (expected single device %d)",
+					ErrUnsupportedProfile, sl.Target.DevID, m.devID)
+			}
+			segs[i] = MappedSegment{
+				Logical: sl.Logical,
+				BufOff:  sl.BufOff,
+				Length:  sl.Length,
+				Targets: []PhysTarget{sl.Target},
+			}
+		}
+		return segs, nil
+
 	default:
 		return nil, fmt.Errorf("%w: chunk at 0x%x has profile %s",
 			ErrUnsupportedProfile, c.Logical, BlockGroupFlagsString(c.Type))
@@ -448,9 +504,24 @@ func (m *ChunkMap) MapPhysical(logical, length uint64) ([]int64, error) {
 	return offsets, nil
 }
 
-// ReadLogical reads len(buf) bytes from logical across all mirrors (supporting cross-stripe RAID0/RAID10),
-// validating via validate and self-healing any failed replicas when heal is true.
+// ReadLogical reads len(buf) bytes from logical across all mirrors (supporting cross-stripe RAID0/RAID10
+// and RAID5/RAID6 parity reconstruction), validating via validate and self-healing any failed replicas when heal is true.
 func (m *ChunkMap) ReadLogical(ds *DeviceSet, logical uint64, buf []byte, validate func([]byte) error, heal bool) error {
+	return m.ReadLogicalWithMetrics(ds, logical, buf, validate, heal, nil)
+}
+
+// ReadLogicalWithMetrics is like ReadLogical with optional atomic RAID5/6 rebuild counters.
+func (m *ChunkMap) ReadLogicalWithMetrics(ds *DeviceSet, logical uint64, buf []byte, validate func([]byte) error, heal bool, metrics *Metrics) error {
+	if len(buf) == 0 {
+		return nil
+	}
+	c, err := m.FindChunk(logical, uint64(len(buf)))
+	if err != nil {
+		return err
+	}
+	if IsRaid56Profile(c.Type) {
+		return ReadRaid56Block(ds, c, logical, buf, validate, heal, metrics)
+	}
 	segs, err := m.MapSegments(logical, uint64(len(buf)))
 	if err != nil {
 		return err
@@ -578,7 +649,18 @@ func ReadSegmentsWhole(ds *DeviceSet, segs []MappedSegment, buf []byte, validate
 }
 
 // WriteLogical writes data to every physical replica of every stripe segment covering [logical, logical+len(data)).
+// For RAID5/6 chunks, executes full-stripe parity generation or controlled RMW automatically.
 func (m *ChunkMap) WriteLogical(ds *DeviceSet, logical uint64, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	c, err := m.FindChunk(logical, uint64(len(data)))
+	if err != nil {
+		return err
+	}
+	if IsRaid56Profile(c.Type) {
+		return WriteRaid56Batch(ds, m, []Raid56WriteItem{{Logical: logical, Data: data}}, Raid56WriteOpts{})
+	}
 	segs, err := m.MapSegments(logical, uint64(len(data)))
 	if err != nil {
 		return err

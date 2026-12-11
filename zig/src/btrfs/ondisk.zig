@@ -1158,6 +1158,8 @@ pub fn parseRaidProfile(name: []const u8) ?u64 {
     if (std.ascii.eqlIgnoreCase(name, "raid10")) return c.block_group_raid10;
     if (std.ascii.eqlIgnoreCase(name, "raid1c3")) return c.block_group_raid1c3;
     if (std.ascii.eqlIgnoreCase(name, "raid1c4")) return c.block_group_raid1c4;
+    if (std.ascii.eqlIgnoreCase(name, "raid5")) return c.block_group_raid5;
+    if (std.ascii.eqlIgnoreCase(name, "raid6")) return c.block_group_raid6;
     return null;
 }
 
@@ -1167,6 +1169,8 @@ pub fn stripeEncodingFromChunkType(chunk_type: u64) u8 {
         c.block_group_raid1 => c.stripe_encoding_raid1,
         c.block_group_dup => c.stripe_encoding_dup,
         c.block_group_raid10 => c.stripe_encoding_raid10,
+        c.block_group_raid5 => c.stripe_encoding_raid5,
+        c.block_group_raid6 => c.stripe_encoding_raid6,
         c.block_group_raid1c3 => c.stripe_encoding_raid1c3,
         c.block_group_raid1c4 => c.stripe_encoding_raid1c4,
         else => c.stripe_encoding_none,

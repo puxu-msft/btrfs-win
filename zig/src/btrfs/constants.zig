@@ -194,6 +194,7 @@ pub const incompat_flags_supported: u64 =
     incompat_compress_zstd |
     incompat_big_metadata |
     incompat_extended_iref |
+    incompat_raid56 |
     incompat_skinny_metadata |
     incompat_no_holes |
     incompat_metadata_uuid |

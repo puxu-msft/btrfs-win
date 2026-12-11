@@ -445,7 +445,12 @@ func (a *spaceAllocator) totalUsedBytes() uint64 {
 }
 
 // overlapsSuperblock checks whether any physical stripe of [logical, logical+length) overlaps any superblock copy.
+// For RAID5/6 chunks, checks ALL data, P, and Q stripes of every touched Full Stripe so parity writes
+// can never overwrite any superblock mirror.
 func (a *spaceAllocator) overlapsSuperblock(logical, length uint64) bool {
+	if c, err := a.fs.chunks.FindChunk(logical, length); err == nil && IsRaid56Profile(c.Type) {
+		return Raid56FullStripeOverlapsSuperblock(c, logical, length)
+	}
 	segs, err := a.fs.chunks.MapSegments(logical, length)
 	if err != nil {
 		return true

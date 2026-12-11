@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using BtrfsWin.Core.BlockDev;
 
@@ -199,6 +200,24 @@ public sealed class ChunkMap
                 return sub;
             }
 
+            case BtrfsConstants.BlockGroupRaid5:
+            case BtrfsConstants.BlockGroupRaid6:
+            {
+                int nrData = Raid56.DataStripes(c);
+                ulong n = (ulong)c.Stripes.Length;
+                ulong fullLen = (ulong)nrData * stripeLen;
+                ulong stripeNr = rel / fullLen;
+                ulong inFull = rel % fullLen;
+                int dataSlot = (int)(inFull / stripeLen);
+                ulong stripeOff = inFull % stripeLen;
+                ulong rot = stripeNr % n;
+                int stripeIdx = (int)((rot + (ulong)dataSlot) % n);
+                segLen = Math.Min(remaining, stripeLen - stripeOff);
+                var s = c.Stripes[stripeIdx];
+                replicas[0] = new PhysicalLocation(s.DevId, checked((long)(s.Offset + stripeNr * stripeLen + stripeOff)));
+                return 1;
+            }
+
             default:
                 throw new BtrfsException(
                     BtrfsErrorKind.UnsupportedProfile,
@@ -208,12 +227,17 @@ public sealed class ChunkMap
 
     /// <summary>
     /// Checks whether any physical replica of any stripe segment in [logical, logical + length) overlaps any superblock window.
+    /// For RAID5/6 chunks, checks ALL data, P, and Q stripes of every touched Full Stripe so parity writes
+    /// can never overwrite any superblock mirror.
     /// </summary>
     public bool OverlapsSuperblock(ulong logical, ulong length)
     {
         ChunkItem c;
         try { c = FindChunk(logical, length); }
         catch { return true; }
+
+        if (Raid56.IsRaid56Profile(c.Type))
+            return Raid56.FullStripeOverlapsSuperblock(c, logical, length);
 
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         ulong pos = 0;
@@ -242,6 +266,9 @@ public sealed class ChunkMap
     public int MapPhysical(ulong logical, ulong length, Span<long> dest)
     {
         var c = FindChunk(logical, length);
+        ulong profile = c.Type & BtrfsConstants.BlockGroupProfileMask;
+        if (profile != 0 && profile != BtrfsConstants.BlockGroupDup)
+            throw new BtrfsException(BtrfsErrorKind.UnsupportedProfile, $"btrfs: chunk at 0x{c.Logical:x} has striped/multi-dev profile {BtrfsFormatting.BlockGroupFlagsString(c.Type)}");
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         int count = MapStripeSegment(c, logical, length, reps, out ulong segLen);
         if (segLen != length)
@@ -261,13 +288,19 @@ public sealed class ChunkMap
     }
 
     /// <summary>
-    /// Reads a logical range across one or more RAID stripes with per-segment replica failover.
+    /// Reads a logical range across one or more RAID stripes with per-segment replica failover
+    /// or RAID5/6 parity reconstruction.
     /// </summary>
     public void ReadLogical(DeviceSet devs, ulong logical, Span<byte> buf)
     {
         if (buf.Length == 0)
             return;
         var c = FindChunk(logical, (ulong)buf.Length);
+        if (Raid56.IsRaid56Profile(c.Type))
+        {
+            Raid56.ReadBlock(devs, c, logical, buf);
+            return;
+        }
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         ulong pos = 0;
         ulong total = (ulong)buf.Length;
@@ -300,8 +333,8 @@ public sealed class ChunkMap
     public static int MinDevicesForProfile(ulong profile) => (profile & BtrfsConstants.BlockGroupProfileMask) switch
     {
         0 or BtrfsConstants.BlockGroupDup => 1,
-        BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid1 => 2,
-        BtrfsConstants.BlockGroupRaid1C3 => 3,
+        BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid1 or BtrfsConstants.BlockGroupRaid5 => 2,
+        BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid6 => 3,
         BtrfsConstants.BlockGroupRaid10 or BtrfsConstants.BlockGroupRaid1C4 => 4,
         _ => 999,
     };
@@ -401,6 +434,31 @@ public sealed class ChunkMap
                 return error is null;
             }
 
+            case BtrfsConstants.BlockGroupRaid5:
+            case BtrfsConstants.BlockGroupRaid6:
+            {
+                int maxMissing = Raid56.ParityCount(profile);
+                int minStripes = maxMissing + 1;
+                if (c.Stripes.Length < minStripes)
+                {
+                    error = $"btrfs: invalid {BtrfsFormatting.BlockGroupFlagsString(c.Type)} chunk 0x{c.Logical:x} (stripes={c.Stripes.Length} < minimum {minStripes})";
+                    return false;
+                }
+                int miss = 0, healthy = 0;
+                foreach (var s in c.Stripes)
+                {
+                    if (hasDev(s.DevId)) healthy++;
+                    else { miss++; AddMissing(s.DevId); }
+                }
+                missingDevIds.Sort();
+                if (miss > maxMissing || healthy < c.Stripes.Length - maxMissing)
+                {
+                    error = $"btrfs: chunk 0x{c.Logical:x} ({BtrfsFormatting.BlockGroupFlagsString(c.Type)}) has {miss} missing / {healthy} healthy stripes (max tolerated missing={maxMissing}); missing dev_id=[{string.Join(",", missingDevIds)}]";
+                    return false;
+                }
+                return true;
+            }
+
             default:
                 error = $"btrfs: chunk 0x{c.Logical:x} has unsupported profile {BtrfsFormatting.BlockGroupFlagsString(c.Type)}";
                 return false;
@@ -409,14 +467,29 @@ public sealed class ChunkMap
 
     /// <summary>
     /// Writes a logical range across all stripes and all mirror replicas on their respective member devices.
+    /// For RAID5/6 chunks, executes full-stripe parity generation or controlled RMW automatically.
     /// In degraded-write mode (<see cref="DeviceSet.AllowDegradedWrite"/>), missing devices are skipped while
     /// enforcing at least one healthy replica write per segment.
     /// </summary>
-    public void WriteLogical(DeviceSet devs, ulong logical, ReadOnlySpan<byte> data)
+    public void WriteLogical(DeviceSet devs, ulong logical, ReadOnlySpan<byte> data, BtrfsMetrics? metrics = null)
     {
         if (data.Length == 0)
             return;
         var c = FindChunk(logical, (ulong)data.Length);
+        if (Raid56.IsRaid56Profile(c.Type))
+        {
+            byte[] copy = ArrayPool<byte>.Shared.Rent(data.Length);
+            try
+            {
+                data.CopyTo(copy);
+                Raid56.WriteBatch(devs, this, [new Raid56WriteItem(logical, copy, 0, data.Length)], new Raid56WriteOptions(FullZeroInit: false, Metrics: metrics));
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(copy);
+            }
+            return;
+        }
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         ulong pos = 0;
         ulong total = (ulong)data.Length;

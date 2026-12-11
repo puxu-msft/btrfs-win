@@ -96,6 +96,7 @@ type tx struct {
 	usedCompressMask  uint8 // bitmask of (1 << CompressAlgo)
 	usedExtRef        bool
 	usedRAID1C34      bool
+	usedRAID56        bool
 	usedVerity        bool
 	usedSimpleQuota   bool
 	clearLogRoot      bool
@@ -155,6 +156,7 @@ type txOpUndo struct {
 	usedCompressMask  uint8
 	usedExtRef        bool
 	usedRAID1C34      bool
+	usedRAID56        bool
 	usedVerity        bool
 	usedSimpleQuota   bool
 	uuidTreeDirty     bool
@@ -184,6 +186,7 @@ func (t *tx) beginOp() {
 		usedCompressMask:  t.usedCompressMask,
 		usedExtRef:        t.usedExtRef,
 		usedRAID1C34:      t.usedRAID1C34,
+		usedRAID56:        t.usedRAID56,
 		usedVerity:        t.usedVerity,
 		usedSimpleQuota:   t.usedSimpleQuota,
 		uuidTreeDirty:     t.uuidTreeDirty,
@@ -296,6 +299,7 @@ func (t *tx) rollbackOp() {
 	t.usedCompressMask = u.usedCompressMask
 	t.usedExtRef = u.usedExtRef
 	t.usedRAID1C34 = u.usedRAID1C34
+	t.usedRAID56 = u.usedRAID56
 	t.usedVerity = u.usedVerity
 	t.usedSimpleQuota = u.usedSimpleQuota
 	t.uuidTreeDirty = u.uuidTreeDirty
@@ -1167,6 +1171,42 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID})
 		}
 
+	case BlockGroupRAID5, BlockGroupRAID6:
+		if t.fs.hasRaidStripe || (t.fs.sb.IncompatFlags&IncompatRAIDStripeTree) != 0 {
+			return ChunkItem{}, fmt.Errorf("%w: RAID5/6 cannot be combined with RAID_STRIPE_TREE", ErrUnsupported)
+		}
+		nrParity := Raid56ParityCount(profile)
+		minDevs := nrParity + 1
+		var usable []*devGap
+		for _, c := range candidates {
+			if c.bestLen >= minStripe {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < minDevs {
+			return ChunkItem{}, fmt.Errorf("%w: %s requires at least %d devices with free space (have %d)",
+				ErrNoSpace, BlockGroupFlagsString(profile), minDevs, len(usable))
+		}
+		if nrParity == 2 && len(usable)-nrParity > raid6MaxData {
+			usable = usable[:raid6MaxData+nrParity]
+		}
+		stripeSize = desiredStripe
+		for _, c := range usable {
+			if c.bestLen < stripeSize {
+				stripeSize = c.bestLen
+			}
+		}
+		stripeSize = (stripeSize / stripeAlign) * stripeAlign
+		if stripeSize < stripeAlign {
+			return ChunkItem{}, fmt.Errorf("%w: insufficient aligned space for %s", ErrNoSpace, BlockGroupFlagsString(profile))
+		}
+		subStripes = 1
+		logicalLen = stripeSize * uint64(len(usable)-nrParity)
+		for _, c := range usable {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.bestStart, DevUUID: c.member.DevItem.UUID})
+		}
+		t.usedRAID56 = true
+
 	default:
 		return ChunkItem{}, fmt.Errorf("%w: cannot allocate chunk with profile %s", ErrUnsupportedProfile, BlockGroupFlagsString(profile))
 	}
@@ -1291,11 +1331,13 @@ func (t *tx) flushPendingDataIO() error {
 		return nil
 	}
 	if len(t.pendingDataIO) > 1 {
-		sort.Slice(t.pendingDataIO, func(i, j int) bool {
+		sort.SliceStable(t.pendingDataIO, func(i, j int) bool {
 			return t.pendingDataIO[i].logical < t.pendingDataIO[j].logical
 		})
 	}
 	const maxCoalescedData = 8 * 1024 * 1024
+	var raid56Items []Raid56WriteItem
+	var raid56Bytes int64
 	i := 0
 	for i < len(t.pendingDataIO) {
 		runStart := t.pendingDataIO[i].logical
@@ -1303,6 +1345,12 @@ func (t *tx) flushPendingDataIO() error {
 		runChunk, err := t.fs.chunks.FindChunk(runStart, runLen)
 		if err != nil {
 			return err
+		}
+		if IsRaid56Profile(runChunk.Type) {
+			raid56Items = append(raid56Items, Raid56WriteItem{Logical: runStart, Data: t.pendingDataIO[i].data})
+			raid56Bytes += int64(runLen)
+			i++
+			continue
 		}
 		runChunkEnd := runChunk.Logical + runChunk.Length
 		j := i + 1
@@ -1333,6 +1381,18 @@ func (t *tx) flushPendingDataIO() error {
 			}
 		}
 		i = j
+	}
+	if len(raid56Items) > 0 {
+		t0 := time.Now()
+		err := WriteRaid56Batch(t.fs.devices, t.fs.chunks, raid56Items, Raid56WriteOpts{Metrics: t.fs.metrics})
+		if t.fs.metrics != nil {
+			t.fs.metrics.DataWriteNs.Add(time.Since(t0).Nanoseconds())
+			t.fs.metrics.DataWriteCalls.Add(int64(len(raid56Items)))
+			t.fs.metrics.DataWriteBytes.Add(raid56Bytes)
+		}
+		if err != nil {
+			return err
+		}
 	}
 	t.pendingDataIO = nil
 	t.releasePooledCompBufs()
@@ -1941,6 +2001,9 @@ func (t *tx) commitPhase1PrepareInMemory() (*preparedCommitPlan, error) {
 	if t.usedRAID1C34 {
 		newSB.IncompatFlags |= IncompatRAID1C34
 	}
+	if t.usedRAID56 {
+		newSB.IncompatFlags |= IncompatRAID56
+	}
 	if t.usedSimpleQuota {
 		newSB.IncompatFlags |= IncompatSimpleQuota
 	}
@@ -2083,7 +2146,9 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 		return err
 	}
 
-	// 2. Write all dirty tree blocks in sorted coalesced runs (up to 1 MiB).
+	// 2. Write all dirty tree blocks in sorted coalesced runs (up to 1 MiB);
+	//    RAID5/6 tree blocks are grouped per Full Stripe via WriteRaid56Batch so multiple
+	//    16 KiB nodes in the same 64 KiB stripe coalesce into a single parity update.
 	treeWriteT0 := time.Now()
 	nodeSize := int(plan.newSB.NodeSize)
 	if len(plan.sortedNodes) > 0 {
@@ -2091,12 +2156,18 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 		if maxNodesPerRun < 1 {
 			maxNodesPerRun = 1
 		}
+		var raid56TreeItems []Raid56WriteItem
 		iNode := 0
 		for iNode < len(plan.sortedNodes) {
 			runStart := plan.sortedNodes[iNode].bytenr
 			runChunk, err := t.fs.chunks.FindChunk(runStart, uint64(nodeSize))
 			if err != nil {
 				return fmt.Errorf("btrfs: find chunk for tree block 0x%x: %w", runStart, err)
+			}
+			if IsRaid56Profile(runChunk.Type) {
+				raid56TreeItems = append(raid56TreeItems, Raid56WriteItem{Logical: runStart, Data: plan.rawNodes[iNode]})
+				iNode++
+				continue
 			}
 			runChunkEnd := runChunk.Logical + runChunk.Length
 			runCount := 1
@@ -2124,6 +2195,11 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 				}
 			}
 			iNode += runCount
+		}
+		if len(raid56TreeItems) > 0 {
+			if err := WriteRaid56Batch(t.fs.devices, t.fs.chunks, raid56TreeItems, Raid56WriteOpts{Metrics: t.fs.metrics}); err != nil {
+				return fmt.Errorf("btrfs: write RAID56 tree blocks (%d blocks): %w", len(raid56TreeItems), err)
+			}
 		}
 	}
 	plan.treeWriteNs = time.Since(treeWriteT0).Nanoseconds()

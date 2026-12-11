@@ -840,6 +840,76 @@ public sealed partial class BtrfsFileSystem
                     {
                         var chunk = snap.ChunksMap.FindChunk(extStart + pos, sectorSize);
                         ulong maxInChunk = Math.Min(extLen - pos, (chunk.Logical + chunk.Length) - (extStart + pos));
+
+                        if (Raid56.IsRaid56Profile(chunk.Type))
+                        {
+                            var r56Slices = Raid56.SplitSlices(chunk, extStart + pos, maxInChunk);
+                            foreach (var sl in r56Slices)
+                            {
+                                int slLen = checked((int)sl.Length);
+                                int slSectors = slLen / sectorSizeInt;
+                                int slStartSec = (int)((pos + sl.BufOff) / sectorSize);
+                                report.DataSectorsChecked += slSectors;
+                                ReadOnlySpan<byte> slExp = expectedCsums.Slice(slStartSec * csumSz, slSectors * csumSz);
+
+                                if (!Devices.TryGetDevice(sl.Target.DevId, out var dDev) || dDev is null)
+                                {
+                                    if (Degraded)
+                                    {
+                                        byte[] recBuf = ArrayPool<byte>.Shared.Rent(slLen);
+                                        try
+                                        {
+                                            Raid56.ReadDataVerified(Devices, chunk, sl.Logical, recBuf.AsSpan(0, slLen), csumType, slExp, csumSz, sectorSizeInt, heal: false, metrics: null, extraLogicalVerify: null);
+                                        }
+                                        catch (Exception ex)
+                                        {
+                                            report.AddFinding(6, "data_csum", $"degraded RAID56 data slice logical 0x{sl.Logical:x} recovery failed: {ex.Message}");
+                                        }
+                                        finally { ArrayPool<byte>.Shared.Return(recBuf); }
+                                        continue;
+                                    }
+                                    for (int s = 0; s < slSectors; s++)
+                                        report.AddFinding(6, "data_csum", $"missing device devid={sl.Target.DevId} for RAID56 data sector 0x{sl.Logical + (ulong)(s * sectorSizeInt):x}");
+                                    continue;
+                                }
+
+                                byte[] slBuf = ArrayPool<byte>.Shared.Rent(slLen);
+                                try
+                                {
+                                    bool readOk = true;
+                                    try { dDev.ReadAt(slBuf.AsSpan(0, slLen), sl.Target.PhysOffset); }
+                                    catch { readOk = false; }
+                                    if (readOk && Checksums.VerifySectorsFirstBad(csumType, slBuf.AsSpan(0, slLen), slExp, sectorSizeInt, csumSz) < 0)
+                                        continue;
+
+                                    for (int s = 0; s < slSectors; s++)
+                                    {
+                                        int sOff = s * sectorSizeInt;
+                                        ReadOnlySpan<byte> sExp = slExp.Slice(s * csumSz, csumSz);
+                                        if (readOk && Checksums.TryVerifySectorCsum(csumType, slBuf.AsSpan(sOff, sectorSizeInt), sExp))
+                                            continue;
+                                        bool healed = false;
+                                        if (repair)
+                                        {
+                                            byte[] recSec = ArrayPool<byte>.Shared.Rent(sectorSizeInt);
+                                            try
+                                            {
+                                                Raid56.ReadDataVerified(Devices, chunk, sl.Logical + (ulong)sOff, recSec.AsSpan(0, sectorSizeInt), csumType, sExp, csumSz, sectorSizeInt, heal: true, metrics: null, extraLogicalVerify: null);
+                                                dirtyPhysDevs.Add(sl.Target.DevId);
+                                                healed = true;
+                                            }
+                                            catch { }
+                                            finally { ArrayPool<byte>.Shared.Return(recSec); }
+                                        }
+                                        report.AddFinding(6, "data_csum", $"RAID56 data checksum mismatch at logical 0x{sl.Logical + (ulong)sOff:x} (devid={sl.Target.DevId})", repaired: healed);
+                                    }
+                                }
+                                finally { ArrayPool<byte>.Shared.Return(slBuf); }
+                            }
+                            pos += maxInChunk;
+                            continue;
+                        }
+
                         int repCount = ResolveDataSegmentSnap(snap, chunk, extStart + pos, maxInChunk, reps, out ulong segLen);
                         int segLenInt = checked((int)segLen);
                         int startSec = (int)(pos / sectorSize);
@@ -1082,6 +1152,121 @@ public sealed partial class BtrfsFileSystem
                 }
             }
 
+            // Dimension 6b: RAID5/6 P & Q parity consistency verification across allocated Full Stripes.
+            if (checkData && !Degraded)
+            {
+                foreach (var ch in snap.ChunksMap.Chunks)
+                {
+                    if (!Raid56.IsRaid56Profile(ch.Type)) continue;
+                    int nrData = Raid56.DataStripes(ch);
+                    int nrParity = Raid56.ParityCount(ch.Type);
+                    ulong sl = ch.StripeLen > 0 ? ch.StripeLen : Raid56.DefaultStripeLen;
+                    int slInt = checked((int)sl);
+                    ulong fullLen = (ulong)nrData * sl;
+                    ulong uSize = (ch.Type & BtrfsConstants.BlockGroupData) != 0 ? sectorSize : nodeSize;
+                    if (uSize == 0 || sl % uSize != 0) uSize = sectorSize;
+                    int uSizeInt = checked((int)uSize);
+                    int unitsPerStripe = (int)(sl / uSize);
+
+                    if (!bgActualExtents.TryGetValue(ch.Logical, out var allocList) || allocList.Count == 0)
+                        continue;
+
+                    var activeUnits = new Dictionary<ulong, bool[]>();
+                    foreach (var iv in allocList)
+                    {
+                        ulong st = Math.Max(iv.Start, ch.Logical);
+                        ulong en = Math.Min(iv.End, ch.Logical + ch.Length);
+                        for (ulong addr = st; addr < en; addr += uSize)
+                        {
+                            ulong rel = addr - ch.Logical;
+                            ulong sn = rel / fullLen;
+                            int uIdx = (int)(((rel % fullLen) % sl) / uSize);
+                            if (!activeUnits.TryGetValue(sn, out var mask))
+                            {
+                                mask = new bool[unitsPerStripe];
+                                activeUnits[sn] = mask;
+                            }
+                            mask[uIdx] = true;
+                        }
+                    }
+                    if (activeUnits.Count == 0) continue;
+
+                    var dBufs = new byte[nrData][];
+                    var uBufs = new byte[nrData][];
+                    for (int j = 0; j < nrData; j++)
+                    {
+                        dBufs[j] = new byte[slInt];
+                        uBufs[j] = new byte[uSizeInt];
+                    }
+                    byte[] pBuf = new byte[slInt];
+                    byte[]? qBuf = nrParity == 2 ? new byte[slInt] : null;
+                    byte[] expP = new byte[uSizeInt];
+                    byte[] expQ = new byte[uSizeInt];
+
+                    foreach (ulong sn in activeUnits.Keys.Order())
+                    {
+                        var rfs = Raid56.MapFullStripe(ch, sn);
+                        bool dataReadOk = true;
+                        for (int j = 0; j < nrData; j++)
+                        {
+                            if (!Devices.TryGetDevice(rfs.Data[j].DevId, out var d) || d is null) { dataReadOk = false; break; }
+                            try { d.ReadAt(dBufs[j], rfs.Data[j].PhysOff); }
+                            catch { dataReadOk = false; break; }
+                        }
+                        if (!dataReadOk) continue;
+
+                        bool pReadOk = false;
+                        if (Devices.TryGetDevice(rfs.P.DevId, out var pd) && pd is not null)
+                        {
+                            try { pd.ReadAt(pBuf, rfs.P.PhysOff); pReadOk = true; }
+                            catch { }
+                        }
+                        bool qReadOk = nrParity < 2;
+                        if (nrParity == 2 && Devices.TryGetDevice(rfs.Q.DevId, out var qd) && qd is not null)
+                        {
+                            try { qd.ReadAt(qBuf!, rfs.Q.PhysOff); qReadOk = true; }
+                            catch { }
+                        }
+
+                        var mask = activeUnits[sn];
+                        for (int uIdx = 0; uIdx < unitsPerStripe; uIdx++)
+                        {
+                            if (!mask[uIdx]) continue;
+                            int off = uIdx * uSizeInt;
+                            for (int j = 0; j < nrData; j++)
+                                Buffer.BlockCopy(dBufs[j], off, uBufs[j], 0, uSizeInt);
+                            if (nrParity == 1)
+                                Raid56.GenRaid5Parity(uBufs, uSizeInt, expP);
+                            else
+                                Raid56.GenRaid6Parity(uBufs, uSizeInt, expP, expQ);
+
+                            if (!pReadOk || !pBuf.AsSpan(off, uSizeInt).SequenceEqual(expP))
+                            {
+                                bool healed = false;
+                                if (repair && report.Remaining == 0 && Devices.TryGetDevice(rfs.P.DevId, out var hp) && hp is not null && !hp.ReadOnly)
+                                {
+                                    hp.WriteAt(expP, rfs.P.PhysOff + off);
+                                    dirtyPhysDevs.Add(rfs.P.DevId);
+                                    healed = true;
+                                }
+                                report.AddFinding(6, "data_csum", $"RAID56 parity P mismatch chunk=0x{ch.Logical:x} stripe={sn} off=0x{off:x} devid={rfs.P.DevId}", repaired: healed);
+                            }
+                            if (nrParity == 2 && (!qReadOk || !qBuf.AsSpan(off, uSizeInt).SequenceEqual(expQ)))
+                            {
+                                bool healed = false;
+                                if (repair && report.Remaining == 0 && Devices.TryGetDevice(rfs.Q.DevId, out var hq) && hq is not null && !hq.ReadOnly)
+                                {
+                                    hq.WriteAt(expQ, rfs.Q.PhysOff + off);
+                                    dirtyPhysDevs.Add(rfs.Q.DevId);
+                                    healed = true;
+                                }
+                                report.AddFinding(6, "data_csum", $"RAID56 parity Q mismatch chunk=0x{ch.Logical:x} stripe={sn} off=0x{off:x} devid={rfs.Q.DevId}", repaired: healed);
+                            }
+                        }
+                    }
+                }
+            }
+
             if (repair && dirtyPhysDevs.Count > 0)
             {
                 foreach (ulong id in dirtyPhysDevs)
@@ -1186,6 +1371,123 @@ public sealed partial class BtrfsFileSystem
         {
             corruptTrees.Add(treeId);
             report.AddFinding(3, "tree_block", $"tree {treeId} block 0x{bytenr:x} unmapped: {ex.Message}");
+            return;
+        }
+
+        if (Raid56.IsRaid56Profile(chunk.Type))
+        {
+            var r56Slices = Raid56.SplitSlices(chunk, bytenr, (ulong)nodeSize);
+            if (r56Slices.Count != 1)
+            {
+                corruptTrees.Add(treeId);
+                report.AddFinding(3, "tree_block", $"tree {treeId} RAID56 block 0x{bytenr:x} slice map invalid");
+                return;
+            }
+            var sl = r56Slices[0];
+            TreeNode? r56Node = null;
+            byte[]? r56Raw = null;
+            bool directMissing = false;
+            string? directErr = null;
+            if (!Devices.TryGetDevice(sl.Target.DevId, out var dDev) || dDev is null)
+            {
+                directMissing = true;
+            }
+            else
+            {
+                var buf = new byte[nodeSize];
+                try
+                {
+                    dDev.ReadAt(buf, sl.Target.PhysOffset);
+                    var parsed = TreeNode.ParseOwned(buf, csumType, expectedUuid, bytenr);
+                    if (parsed.Header.Level != expectedLevel)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"level mismatch (got {parsed.Header.Level}, want {expectedLevel})");
+                    if (expectedGen != 0 && parsed.Header.Generation != expectedGen)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"generation mismatch (got {parsed.Header.Generation}, want {expectedGen})");
+                    if (expectedFirstKey.HasValue && parsed.FirstKey() != expectedFirstKey.Value)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"first_key mismatch ({parsed.FirstKey()} != {expectedFirstKey.Value})");
+                    ValidateTreeNodeKeyOrderAndLayout(parsed, nodeSize);
+                    r56Node = parsed;
+                    r56Raw = buf;
+                }
+                catch (Exception ex)
+                {
+                    directErr = ex.Message;
+                }
+            }
+
+            if (r56Node is null)
+            {
+                var recBuf = new byte[nodeSize];
+                TreeNode? recParsed = null;
+                try
+                {
+                    Raid56.ReadBlock(Devices, chunk, bytenr, recBuf, cand =>
+                    {
+                        try
+                        {
+                            var n = TreeNode.ParseOwned(cand.ToArray(), csumType, expectedUuid, bytenr);
+                            if (n.Header.Level != expectedLevel) return false;
+                            if (expectedGen != 0 && n.Header.Generation != expectedGen) return false;
+                            if (expectedFirstKey.HasValue && n.FirstKey() != expectedFirstKey.Value) return false;
+                            ValidateTreeNodeKeyOrderAndLayout(n, nodeSize);
+                            recParsed = n;
+                            return true;
+                        }
+                        catch { return false; }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    corruptTrees.Add(treeId);
+                    report.AddFinding(3, "tree_block", $"tree {treeId} RAID56 block 0x{bytenr:x} unrecoverable: {ex.Message}");
+                    return;
+                }
+                if (recParsed is null)
+                {
+                    corruptTrees.Add(treeId);
+                    report.AddFinding(3, "tree_block", $"tree {treeId} RAID56 block 0x{bytenr:x} unrecoverable");
+                    return;
+                }
+                r56Node = recParsed;
+                r56Raw = recBuf;
+                if (!(directMissing && Degraded))
+                {
+                    bool healed = false;
+                    if (repair && !directMissing && Devices.TryGetDevice(sl.Target.DevId, out var hDev) && hDev is not null && !hDev.ReadOnly)
+                    {
+                        hDev.WriteAt(r56Raw, sl.Target.PhysOffset);
+                        dirtyPhysDevs.Add(sl.Target.DevId);
+                        healed = true;
+                    }
+                    report.AddFinding(3, "tree_block", $"tree {treeId} RAID56 block 0x{bytenr:x} (devid={sl.Target.DevId}) corrupt: {directErr ?? "missing"}", repaired: healed);
+                }
+            }
+
+            if (r56Node.Header.Level == 0)
+            {
+                if (isFsTree && fsLeafBytenrsVisited.Add(bytenr))
+                {
+                    foreach (var item in r56Node.Items)
+                    {
+                        if (item.Key.Type != BtrfsConstants.ExtentDataKey) continue;
+                        var fe = FileExtent.Parse(item.Key.Offset, item.Span);
+                        if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
+                        {
+                            var extKey = (fe.DiskBytenr, fe.DiskNumBytes);
+                            actualLeafDataRefs[extKey] = actualLeafDataRefs.GetValueOrDefault(extKey) + 1;
+                        }
+                    }
+                }
+                return;
+            }
+
+            byte r56ChildLvl = (byte)(r56Node.Header.Level - 1);
+            foreach (var kp in r56Node.KeyPtrs)
+            {
+                expectedTreeBlockRefs[kp.BlockPtr] = expectedTreeBlockRefs.GetValueOrDefault(kp.BlockPtr) + 1;
+                CheckTreeBlockRecursive(snap, kp.BlockPtr, r56ChildLvl, kp.Generation, kp.Key, visited,
+                    expectedTreeBlockRefs, fsLeafBytenrsVisited, actualLeafDataRefs, corruptTrees, treeId, isFsTree, repair, report, dirtyPhysDevs);
+            }
             return;
         }
 
@@ -1357,6 +1659,8 @@ public sealed partial class BtrfsFileSystem
         {
             BtrfsConstants.BlockGroupRaid0 when c.NumStripes > 0 => c.Length / c.NumStripes,
             BtrfsConstants.BlockGroupRaid10 when c.NumStripes > 0 && c.SubStripes > 0 => c.Length / (uint)(c.NumStripes / c.SubStripes),
+            BtrfsConstants.BlockGroupRaid5 when c.NumStripes >= 2 => c.Length / (ulong)(c.NumStripes - 1),
+            BtrfsConstants.BlockGroupRaid6 when c.NumStripes >= 3 => c.Length / (ulong)(c.NumStripes - 2),
             _ => c.Length,
         };
     }

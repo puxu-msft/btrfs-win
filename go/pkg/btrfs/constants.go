@@ -208,7 +208,7 @@ const (
 
 	IncompatSupportedMask uint64 = IncompatMixedBackref | IncompatDefaultSubvol |
 		IncompatMixedGroups | IncompatCompressLZO | IncompatCompressZstd |
-		IncompatBigMetadata | IncompatExtendedIref | IncompatSkinnyMetadata |
+		IncompatBigMetadata | IncompatExtendedIref | IncompatRAID56 | IncompatSkinnyMetadata |
 		IncompatNoHoles | IncompatMetadataUUID | IncompatRAID1C34 |
 		IncompatRAIDStripeTree | IncompatSimpleQuota
 )

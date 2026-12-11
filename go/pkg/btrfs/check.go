@@ -200,10 +200,10 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	reachableTreeBlocks := make(map[uint64]uint8) // bytenr -> level
 
 	checkTreeBlock := func(logical uint64, expectedLevel int, expectedGen uint64, hasExpectedGen bool, expectedFirstKey *DiskKey) (*TreeNode, error) {
-		segs, err := fs.chunks.MapSegments(logical, nodeSize)
-		if err != nil {
-			rep.addIssue("tree", fmt.Sprintf("tree block 0x%x chunk map failed: %v", logical, err), false)
-			return nil, err
+		ch, chErr := fs.chunks.FindChunk(logical, nodeSize)
+		if chErr != nil {
+			rep.addIssue("tree", fmt.Sprintf("tree block 0x%x chunk map failed: %v", logical, chErr), false)
+			return nil, chErr
 		}
 		rep.TreeBlocksChecked++
 
@@ -224,99 +224,165 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 		var firstUnverifiedNode *TreeNode
 		var ambiguousReplicaGen bool
 
-		if len(segs) == 1 {
-			seg := segs[0]
-			for _, tgt := range seg.Targets {
-				dev, derr := fs.devices.Get(tgt.DevID)
-				if derr != nil {
-					if fs.degraded {
+		if IsRaid56Profile(ch.Type) {
+			slices, serr := SplitRaid56Slices(ch, logical, nodeSize)
+			if serr != nil || len(slices) != 1 {
+				rep.addIssue("tree", fmt.Sprintf("RAID56 tree block 0x%x slice map failed: %v", logical, serr), false)
+				return nil, fmt.Errorf("RAID56 tree block 0x%x map failed: %w", logical, serr)
+			}
+			sl := slices[0]
+			directOK := false
+			directMissing := false
+			if dev, derr := fs.devices.Get(sl.Target.DevID); derr != nil {
+				directMissing = true
+			} else {
+				rep.TreeCopiesChecked++
+				buf := make([]byte, nodeSize)
+				if _, rerr := dev.ReadAt(buf, sl.Target.Offset); rerr == nil {
+					if n, perr := ParseTreeNode(buf, fs.sb.CsumType, metaUUID, logical); perr == nil {
+						if verr := validateTreeNodeExpectation(n, exp); verr == nil {
+							goodNode = n
+							goodRaw = buf
+							directOK = true
+						}
+					}
+				}
+			}
+			if !directOK {
+				buf := make([]byte, nodeSize)
+				var recNode *TreeNode
+				recErr := ReadRaid56Block(fs.devices, ch, logical, buf, func(b []byte) error {
+					n, perr := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
+					if perr != nil {
+						return perr
+					}
+					if verr := validateTreeNodeExpectation(n, exp); verr != nil {
+						return verr
+					}
+					recNode = n
+					return nil
+				}, false, nil)
+				if recErr == nil && recNode != nil {
+					goodNode = recNode
+					goodRaw = buf
+					if !(directMissing && fs.degraded) {
+						repaired := false
+						if opts.Repair && !directMissing {
+							if dev, derr := fs.devices.Get(sl.Target.DevID); derr == nil && !dev.ReadOnly() {
+								if _, werr := dev.WriteAt(goodRaw, sl.Target.Offset); werr == nil {
+									repaired = true
+									healedDevs[sl.Target.DevID] = struct{}{}
+								}
+							}
+						}
+						rep.addIssue("tree", fmt.Sprintf("corrupt RAID56 tree block logical=0x%x devid=%d phys=0x%x", logical, sl.Target.DevID, sl.Target.Offset), repaired)
+					}
+				} else {
+					rep.addIssue("tree", fmt.Sprintf("unrecoverable RAID56 tree block logical=0x%x: %v", logical, recErr), false)
+					return nil, recErr
+				}
+			}
+		} else {
+			segs, err := fs.chunks.MapSegments(logical, nodeSize)
+			if err != nil {
+				rep.addIssue("tree", fmt.Sprintf("tree block 0x%x chunk map failed: %v", logical, err), false)
+				return nil, err
+			}
+
+			if len(segs) == 1 {
+				seg := segs[0]
+				for _, tgt := range seg.Targets {
+					dev, derr := fs.devices.Get(tgt.DevID)
+					if derr != nil {
+						if fs.degraded {
+							continue
+						}
+						rep.TreeCopiesChecked++
+						badTargets = append(badTargets, tgt)
 						continue
 					}
 					rep.TreeCopiesChecked++
-					badTargets = append(badTargets, tgt)
-					continue
+					buf := make([]byte, nodeSize)
+					if _, rerr := dev.ReadAt(buf, tgt.Offset); rerr != nil {
+						badTargets = append(badTargets, tgt)
+						continue
+					}
+					n, perr := ParseTreeNode(buf, fs.sb.CsumType, metaUUID, logical)
+					if perr != nil {
+						badTargets = append(badTargets, tgt)
+						continue
+					}
+					if verr := validateTreeNodeExpectation(n, exp); verr != nil {
+						staleTargets = append(staleTargets, struct {
+							tgt PhysTarget
+							msg string
+						}{tgt: tgt, msg: verr.Error()})
+						if firstUnverifiedNode == nil {
+							firstUnverifiedNode = n
+						}
+						continue
+					}
+					if goodNode == nil {
+						goodNode = n
+						goodRaw = buf
+					} else if !hasExpectedGen && n.Header.Generation != goodNode.Header.Generation {
+						// Without an authoritative expected generation, diverging replicas cannot be safely repaired!
+						ambiguousReplicaGen = true
+					}
 				}
+
+				if ambiguousReplicaGen {
+					rep.addIssue("tree", fmt.Sprintf("tree block 0x%x replicas have conflicting generations without authoritative expected generation; refusing blind repair", logical), false)
+				}
+
+				canRepairReplica := goodNode != nil && opts.Repair && !ambiguousReplicaGen && (hasExpectedGen || expectedLevel >= 0 || len(staleTargets) == 0)
+				for _, bt := range badTargets {
+					msg := fmt.Sprintf("corrupt tree block replica logical=0x%x devid=%d phys=0x%x", logical, bt.DevID, bt.Offset)
+					repaired := false
+					if canRepairReplica {
+						if dev, derr := fs.devices.Get(bt.DevID); derr == nil && !dev.ReadOnly() {
+							if _, werr := dev.WriteAt(goodRaw, bt.Offset); werr == nil {
+								repaired = true
+								healedDevs[bt.DevID] = struct{}{}
+							}
+						}
+					}
+					rep.addIssue("tree", msg, repaired)
+				}
+				for _, st := range staleTargets {
+					msg := fmt.Sprintf("stale/mismatched tree block replica logical=0x%x devid=%d phys=0x%x (%s)", logical, st.tgt.DevID, st.tgt.Offset, st.msg)
+					repaired := false
+					if goodNode != nil && opts.Repair && !ambiguousReplicaGen {
+						if dev, derr := fs.devices.Get(st.tgt.DevID); derr == nil && !dev.ReadOnly() {
+							if _, werr := dev.WriteAt(goodRaw, st.tgt.Offset); werr == nil {
+								repaired = true
+								healedDevs[st.tgt.DevID] = struct{}{}
+							}
+						}
+					}
+					rep.addIssue("tree", msg, repaired)
+				}
+			} else {
 				rep.TreeCopiesChecked++
 				buf := make([]byte, nodeSize)
-				if _, rerr := dev.ReadAt(buf, tgt.Offset); rerr != nil {
-					badTargets = append(badTargets, tgt)
-					continue
-				}
-				n, perr := ParseTreeNode(buf, fs.sb.CsumType, metaUUID, logical)
-				if perr != nil {
-					badTargets = append(badTargets, tgt)
-					continue
-				}
-				if verr := validateTreeNodeExpectation(n, exp); verr != nil {
-					staleTargets = append(staleTargets, struct {
-						tgt PhysTarget
-						msg string
-					}{tgt: tgt, msg: verr.Error()})
-					if firstUnverifiedNode == nil {
-						firstUnverifiedNode = n
+				var parsed *TreeNode
+				rerr := ReadSegmentsWhole(fs.devices, segs, buf, func(b []byte) error {
+					n, perr := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
+					if perr != nil {
+						return perr
 					}
-					continue
-				}
-				if goodNode == nil {
-					goodNode = n
-					goodRaw = buf
-				} else if !hasExpectedGen && n.Header.Generation != goodNode.Header.Generation {
-					// Without an authoritative expected generation, diverging replicas cannot be safely repaired!
-					ambiguousReplicaGen = true
-				}
-			}
-
-			if ambiguousReplicaGen {
-				rep.addIssue("tree", fmt.Sprintf("tree block 0x%x replicas have conflicting generations without authoritative expected generation; refusing blind repair", logical), false)
-			}
-
-			canRepairReplica := goodNode != nil && opts.Repair && !ambiguousReplicaGen && (hasExpectedGen || expectedLevel >= 0 || len(staleTargets) == 0)
-			for _, bt := range badTargets {
-				msg := fmt.Sprintf("corrupt tree block replica logical=0x%x devid=%d phys=0x%x", logical, bt.DevID, bt.Offset)
-				repaired := false
-				if canRepairReplica {
-					if dev, derr := fs.devices.Get(bt.DevID); derr == nil && !dev.ReadOnly() {
-						if _, werr := dev.WriteAt(goodRaw, bt.Offset); werr == nil {
-							repaired = true
-							healedDevs[bt.DevID] = struct{}{}
-						}
+					if verr := validateTreeNodeExpectation(n, exp); verr != nil {
+						return verr
 					}
+					parsed = n
+					return nil
+				}, false)
+				if rerr != nil {
+					rep.addIssue("tree", fmt.Sprintf("corrupt multi-segment tree block 0x%x: %v", logical, rerr), false)
+					return nil, rerr
 				}
-				rep.addIssue("tree", msg, repaired)
+				goodNode = parsed
 			}
-			for _, st := range staleTargets {
-				msg := fmt.Sprintf("stale/mismatched tree block replica logical=0x%x devid=%d phys=0x%x (%s)", logical, st.tgt.DevID, st.tgt.Offset, st.msg)
-				repaired := false
-				if goodNode != nil && opts.Repair && !ambiguousReplicaGen {
-					if dev, derr := fs.devices.Get(st.tgt.DevID); derr == nil && !dev.ReadOnly() {
-						if _, werr := dev.WriteAt(goodRaw, st.tgt.Offset); werr == nil {
-							repaired = true
-							healedDevs[st.tgt.DevID] = struct{}{}
-						}
-					}
-				}
-				rep.addIssue("tree", msg, repaired)
-			}
-		} else {
-			rep.TreeCopiesChecked++
-			buf := make([]byte, nodeSize)
-			var parsed *TreeNode
-			rerr := ReadSegmentsWhole(fs.devices, segs, buf, func(b []byte) error {
-				n, perr := ParseTreeNode(b, fs.sb.CsumType, metaUUID, logical)
-				if perr != nil {
-					return perr
-				}
-				if verr := validateTreeNodeExpectation(n, exp); verr != nil {
-					return verr
-				}
-				parsed = n
-				return nil
-			}, false)
-			if rerr != nil {
-				rep.addIssue("tree", fmt.Sprintf("corrupt multi-segment tree block 0x%x: %v", logical, rerr), false)
-				return nil, rerr
-			}
-			goodNode = parsed
 		}
 
 		if goodNode == nil {
@@ -559,14 +625,17 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 		}
 	}
 
-	// Verify every CHUNK_ITEM stripe has a matching DEV_EXTENT.
+	// Verify every CHUNK_ITEM stripe has a matching DEV_EXTENT with exact physical stripe length.
 	for logical, ci := range chunkItems {
+		wantStripeLen := ChunkStripeSize(ci)
 		for si, st := range ci.Stripes {
 			de, ok := devExtents[devExtKey{devID: st.DevID, offset: st.Offset}]
 			if !ok {
 				rep.addIssue("chunk", fmt.Sprintf("chunk 0x%x stripe[%d] (dev=%d off=0x%x) missing matching DEV_EXTENT", logical, si, st.DevID, st.Offset), false)
 			} else if de.ChunkOffset != logical {
 				rep.addIssue("chunk", fmt.Sprintf("chunk 0x%x stripe[%d] DEV_EXTENT points to wrong chunk 0x%x", logical, si, de.ChunkOffset), false)
+			} else if de.Length != wantStripeLen {
+				rep.addIssue("chunk", fmt.Sprintf("chunk 0x%x stripe[%d] DEV_EXTENT length=%d != expected stripeSize=%d", logical, si, de.Length, wantStripeLen), false)
 			}
 		}
 	}
@@ -1075,6 +1144,65 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 			continue
 		}
 
+		// RAID5/6 data extent verification: handles degraded parity reconstruction and reports any
+		// sector corruption on non-degraded volumes (with optional parity repair).
+		if r56Chunk, cerr := fs.chunks.FindChunk(de.diskBytenr, de.diskLen); cerr == nil && IsRaid56Profile(r56Chunk.Type) {
+			slices, serr := SplitRaid56Slices(r56Chunk, de.diskBytenr, de.diskLen)
+			if serr != nil {
+				rep.addIssue("csum", fmt.Sprintf("RAID56 data extent 0x%x slice map failed: %v", de.diskBytenr, serr), false)
+				continue
+			}
+			for _, sl := range slices {
+				slSectors := int((sl.Length + sectorSize - 1) / sectorSize)
+				baseSecIdx := int(sl.BufOff / sectorSize)
+				rep.DataSectorsChecked += slSectors
+				dev, derr := fs.devices.Get(sl.Target.DevID)
+				if derr != nil {
+					if fs.degraded {
+						recBuf := make([]byte, sl.Length)
+						slCsums := expectedCsums[baseSecIdx*csumSz : (baseSecIdx+slSectors)*csumSz]
+						if rerr := ReadRaid56DataVerified(fs.devices, r56Chunk, sl.Logical, recBuf, fs.sb.CsumType, slCsums, csumSz, sectorSize, false, nil, nil); rerr != nil {
+							rep.addIssue("csum", fmt.Sprintf("degraded RAID56 data slice logical=0x%x recovery failed: %v", sl.Logical, rerr), false)
+						}
+						continue
+					}
+					for s := 0; s < slSectors; s++ {
+						off := uint64(s) * sectorSize
+						rep.addIssue("csum", fmt.Sprintf("corrupt RAID56 data sector logical=0x%x devid=%d phys=0x%x", sl.Logical+off, sl.Target.DevID, sl.Target.Offset+int64(off)), false)
+					}
+					continue
+				}
+				if uint64(len(checkReadBuf)) < sl.Length {
+					checkReadBuf = make([]byte, sl.Length)
+				}
+				buf := checkReadBuf[:sl.Length]
+				_, rerr := dev.ReadAt(buf, sl.Target.Offset)
+				for s := 0; s < slSectors; s++ {
+					off := uint64(s) * sectorSize
+					sLen := min(sectorSize, sl.Length-off)
+					wantSum := expectedCsums[(baseSecIdx+s)*csumSz : (baseSecIdx+s+1)*csumSz]
+					ok := false
+					if rerr == nil {
+						gotSum, gotLen, herr := ComputeCsum(fs.sb.CsumType, buf[off:off+sLen])
+						ok = herr == nil && bytes.Equal(gotSum[:gotLen], wantSum)
+					}
+					if ok {
+						continue
+					}
+					repaired := false
+					if opts.Repair {
+						recSec := make([]byte, sLen)
+						if recErr := ReadRaid56DataVerified(fs.devices, r56Chunk, sl.Logical+off, recSec, fs.sb.CsumType, wantSum, csumSz, sectorSize, true, nil, nil); recErr == nil {
+							repaired = true
+							healedDevs[sl.Target.DevID] = struct{}{}
+						}
+					}
+					rep.addIssue("csum", fmt.Sprintf("corrupt RAID56 data sector logical=0x%x devid=%d phys=0x%x", sl.Logical+off, sl.Target.DevID, sl.Target.Offset+int64(off)), repaired)
+				}
+			}
+			continue
+		}
+
 		segs, merr := fs.mapLogicalForRead(de.diskBytenr, de.diskLen)
 		if merr != nil {
 			rep.addIssue("csum", fmt.Sprintf("data extent 0x%x map failed: %v", de.diskBytenr, merr), false)
@@ -1247,6 +1375,148 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 							}
 						}
 						rep.addIssue("csum", msg, repaired)
+					}
+				}
+			}
+		}
+	}
+
+	// Dimension 6b: RAID5/6 P & Q parity consistency verification across all allocated Full Stripes.
+	if opts.CheckData && !fs.degraded {
+		for _, ch := range fs.chunks.Chunks() {
+			if !IsRaid56Profile(ch.Type) {
+				continue
+			}
+			nrData, err := Raid56DataStripes(ch)
+			if err != nil {
+				rep.addIssue("csum", fmt.Sprintf("invalid RAID56 chunk 0x%x: %v", ch.Logical, err), false)
+				continue
+			}
+			nrParity := Raid56ParityCount(ch.Type)
+			sl := ch.StripeLen
+			if sl == 0 {
+				sl = defaultStripe
+			}
+			fullLen := uint64(nrData) * sl
+			unitSize := nodeSize
+			if (ch.Type & BlockGroupData) != 0 {
+				unitSize = sectorSize
+			}
+			if unitSize == 0 || sl%unitSize != 0 {
+				unitSize = sectorSize
+			}
+			unitsPerStripe := int(sl / unitSize)
+
+			// Collect active (stripeNr, unitIdx) from allocated extents in this BG.
+			activeUnits := make(map[uint64][]bool)
+			for _, iv := range bgAllocated[ch.Logical] {
+				start := max(iv.start, ch.Logical)
+				end := min(iv.end, ch.Logical+ch.Length)
+				for addr := start; addr < end; addr += unitSize {
+					rel := addr - ch.Logical
+					sn := rel / fullLen
+					uIdx := int(((rel % fullLen) % sl) / unitSize)
+					mask := activeUnits[sn]
+					if mask == nil {
+						mask = make([]bool, unitsPerStripe)
+						activeUnits[sn] = mask
+					}
+					mask[uIdx] = true
+				}
+			}
+			if len(activeUnits) == 0 {
+				continue
+			}
+			stripeNrs := make([]uint64, 0, len(activeUnits))
+			for sn := range activeUnits {
+				stripeNrs = append(stripeNrs, sn)
+			}
+			sort.Slice(stripeNrs, func(i, j int) bool { return stripeNrs[i] < stripeNrs[j] })
+
+			dataBufs := make([][]byte, nrData)
+			for j := 0; j < nrData; j++ {
+				dataBufs[j] = make([]byte, sl)
+			}
+			pBuf := make([]byte, sl)
+			var qBuf []byte
+			if nrParity == 2 {
+				qBuf = make([]byte, sl)
+			}
+			expP := make([]byte, unitSize)
+			expQ := make([]byte, unitSize)
+			uData := make([][]byte, nrData)
+
+			for _, sn := range stripeNrs {
+				rfs, err := MapRaid56FullStripe(ch, sn)
+				if err != nil {
+					continue
+				}
+				allDataRead := true
+				for j := 0; j < nrData; j++ {
+					dev, derr := fs.devices.Get(rfs.Data[j].DevID)
+					if derr != nil {
+						allDataRead = false
+						break
+					}
+					if _, rerr := dev.ReadAt(dataBufs[j], rfs.Data[j].PhysOff); rerr != nil {
+						allDataRead = false
+						break
+					}
+				}
+				if !allDataRead {
+					continue
+				}
+				pReadOK := false
+				if dev, derr := fs.devices.Get(rfs.P.DevID); derr == nil {
+					if _, rerr := dev.ReadAt(pBuf, rfs.P.PhysOff); rerr == nil {
+						pReadOK = true
+					}
+				}
+				qReadOK := nrParity < 2
+				if nrParity == 2 {
+					if dev, derr := fs.devices.Get(rfs.Q.DevID); derr == nil {
+						if _, rerr := dev.ReadAt(qBuf, rfs.Q.PhysOff); rerr == nil {
+							qReadOK = true
+						}
+					}
+				}
+				mask := activeUnits[sn]
+				for uIdx := 0; uIdx < unitsPerStripe; uIdx++ {
+					if !mask[uIdx] {
+						continue
+					}
+					off := uint64(uIdx) * unitSize
+					for j := 0; j < nrData; j++ {
+						uData[j] = dataBufs[j][off : off+unitSize]
+					}
+					if nrParity == 1 {
+						_ = GenRaid5Parity(uData, expP)
+					} else {
+						_ = GenRaid6Parity(uData, expP, expQ)
+					}
+					if !pReadOK || !bytes.Equal(pBuf[off:off+unitSize], expP) {
+						repaired := false
+						if opts.Repair && rep.Remaining == 0 {
+							if dev, derr := fs.devices.Get(rfs.P.DevID); derr == nil && !dev.ReadOnly() {
+								if _, werr := dev.WriteAt(expP, rfs.P.PhysOff+int64(off)); werr == nil {
+									repaired = true
+									healedDevs[rfs.P.DevID] = struct{}{}
+								}
+							}
+						}
+						rep.addIssue("csum", fmt.Sprintf("RAID56 parity P mismatch chunk=0x%x stripe=%d off=0x%x devid=%d", ch.Logical, sn, off, rfs.P.DevID), repaired)
+					}
+					if nrParity == 2 && (!qReadOK || !bytes.Equal(qBuf[off:off+unitSize], expQ)) {
+						repaired := false
+						if opts.Repair && rep.Remaining == 0 {
+							if dev, derr := fs.devices.Get(rfs.Q.DevID); derr == nil && !dev.ReadOnly() {
+								if _, werr := dev.WriteAt(expQ, rfs.Q.PhysOff+int64(off)); werr == nil {
+									repaired = true
+									healedDevs[rfs.Q.DevID] = struct{}{}
+								}
+							}
+						}
+						rep.addIssue("csum", fmt.Sprintf("RAID56 parity Q mismatch chunk=0x%x stripe=%d off=0x%x devid=%d", ch.Logical, sn, off, rfs.Q.DevID), repaired)
 					}
 				}
 			}

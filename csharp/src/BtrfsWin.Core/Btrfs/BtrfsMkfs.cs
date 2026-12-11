@@ -144,14 +144,7 @@ public static class BtrfsMkfs
         return checked(val * mult);
     }
 
-    private static int MinDevicesForProfile(ulong profile) => profile switch
-    {
-        0 or BtrfsConstants.BlockGroupDup => 1,
-        BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid1 => 2,
-        BtrfsConstants.BlockGroupRaid1C3 => 3,
-        BtrfsConstants.BlockGroupRaid10 or BtrfsConstants.BlockGroupRaid1C4 => 4,
-        _ => int.MaxValue,
-    };
+    private static int MinDevicesForProfile(ulong profile) => ChunkMap.MinDevicesForProfile(profile);
 
     private static ulong ClampMiB(ulong val, ulong lo, ulong hi)
     {
@@ -237,6 +230,8 @@ public static class BtrfsMkfs
         ulong sysProf = metaProf;
         if (sysProf is BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid10)
             sysProf = numDevs >= 2 ? BtrfsConstants.BlockGroupRaid1 : 0UL;
+        if (opts.RaidStripeTree && (Raid56.IsRaid56Profile(dataProf) || Raid56.IsRaid56Profile(metaProf) || Raid56.IsRaid56Profile(sysProf)))
+            throw new ArgumentException("btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree");
 
         var devTotals = new ulong[numDevs];
         var devCursors = new ulong[numDevs];
@@ -327,6 +322,25 @@ public static class BtrfsMkfs
                         ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
                         if (rem < OneMiB)
                             throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for RAID10 {label} chunk");
+                        if (rem < stripe) stripe = rem;
+                    }
+                    for (int i = 0; i < cnt; i++) devCursors[order[i]] += stripe;
+                    break;
+                }
+                case BtrfsConstants.BlockGroupRaid5:
+                case BtrfsConstants.BlockGroupRaid6:
+                {
+                    int nrParity = Raid56.ParityCount(profile);
+                    int cnt = numDevs;
+                    if (nrParity == 2 && cnt - nrParity > Raid56.Raid6MaxData)
+                        cnt = Raid56.Raid6MaxData + nrParity;
+                    ulong stripe = desiredStripe;
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        int idx = order[i];
+                        ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                        if (rem < OneMiB)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for {BtrfsOptions.ProfileName(profile)} {label} chunk");
                         if (rem < stripe) stripe = rem;
                     }
                     for (int i = 0; i < cnt; i++) devCursors[order[i]] += stripe;
@@ -670,6 +684,8 @@ public static class BtrfsMkfs
         ulong sysProf = metaProf;
         if (sysProf is BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid10)
             sysProf = numDevs >= 2 ? BtrfsConstants.BlockGroupRaid1 : 0UL;
+        if (opts.RaidStripeTree && (Raid56.IsRaid56Profile(dataProf) || Raid56.IsRaid56Profile(metaProf) || Raid56.IsRaid56Profile(sysProf)))
+            throw new ArgumentException("btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree");
 
         var devTotals = new ulong[numDevs];
         ulong totalBytes = 0;
@@ -832,6 +848,33 @@ public static class BtrfsMkfs
                     }
                     subStripes = 2;
                     logicalLen = stripeSize * (ulong)(cnt / 2);
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        int idx = order[i];
+                        ulong off = devCursors[idx];
+                        devCursors[idx] += stripeSize;
+                        stripes.Add(new Stripe { DevId = devItems[idx].DevId, Offset = off, DevUuid = (byte[])devItems[idx].Uuid.Clone() });
+                    }
+                    break;
+                }
+                case BtrfsConstants.BlockGroupRaid5:
+                case BtrfsConstants.BlockGroupRaid6:
+                {
+                    int nrParity = Raid56.ParityCount(profile);
+                    int cnt = numDevs;
+                    if (nrParity == 2 && cnt - nrParity > Raid56.Raid6MaxData)
+                        cnt = Raid56.Raid6MaxData + nrParity;
+                    stripeSize = desiredStripe;
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        int idx = order[i];
+                        ulong rem = ((devTotals[idx] - devCursors[idx]) / OneMiB) * OneMiB;
+                        if (rem < OneMiB)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: insufficient space for {BtrfsOptions.ProfileName(profile)} on device {idx + 1}");
+                        if (rem < stripeSize) stripeSize = rem;
+                    }
+                    subStripes = 1;
+                    logicalLen = stripeSize * (ulong)(cnt - nrParity);
                     for (int i = 0; i < cnt; i++)
                     {
                         int idx = order[i];
@@ -1201,10 +1244,20 @@ public static class BtrfsMkfs
         }
 
         // 11. Serialize and write all initial tree blocks to every physical replica on every device.
+        // RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
+        // in unused portions of initial 64 KiB stripes never breaks P/Q parity.
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
+        List<Raid56WriteItem>? r56InitItems = null;
         foreach (var sp in allTreeNodes)
         {
             byte[] raw = sp.Node.MarshalAndFreeze((int)nodeSizeU32, opts.CsumType);
+            var ch = cm.FindChunk(sp.Bytenr, (ulong)raw.Length);
+            if (Raid56.IsRaid56Profile(ch.Type))
+            {
+                r56InitItems ??= [];
+                r56InitItems.Add(new Raid56WriteItem(sp.Bytenr, raw, 0, raw.Length));
+                continue;
+            }
             ulong pos = 0;
             while (pos < (ulong)raw.Length)
             {
@@ -1215,6 +1268,11 @@ public static class BtrfsMkfs
                     devs[(int)(reps[r].DevId - 1)].WriteAt(slice, reps[r].PhysOffset);
                 pos += segLen;
             }
+        }
+        if (r56InitItems is not null)
+        {
+            using var mkfsDs = DeviceSet.FromRawForMkfs(devs);
+            Raid56.WriteBatch(mkfsDs, cm, r56InitItems, new Raid56WriteOptions(FullZeroInit: true));
         }
         foreach (var d in devs) d.Sync();
 
@@ -1233,6 +1291,8 @@ public static class BtrfsMkfs
         {
             incompat |= BtrfsConstants.IncompatRaid1C34;
         }
+        if (Raid56.IsRaid56Profile(dataProf) || Raid56.IsRaid56Profile(metaProf) || Raid56.IsRaid56Profile(sysProf))
+            incompat |= BtrfsConstants.IncompatRaid56;
         if (opts.FreeSpaceTree) compatRo |= BtrfsConstants.CompatRoFreeSpaceTree | BtrfsConstants.CompatRoFreeSpaceTreeValid;
         if (opts.BlockGroupTree) compatRo |= BtrfsConstants.CompatRoBlockGroupTree;
 

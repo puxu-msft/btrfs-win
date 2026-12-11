@@ -64,6 +64,8 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 	var dataTargets []BlockGroupItem
 	var metaTargets []BlockGroupItem
 	var mixedTargets []BlockGroupItem
+	var sysTargets []BlockGroupItem
+	sysTargetProf := opts.MetaProfile
 	if err := func() error {
 		fs.commitMu.Lock()
 		defer fs.commitMu.Unlock()
@@ -77,6 +79,19 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 		defer fs.mu.Unlock()
 		if fs.readOnly {
 			return ErrReadOnlyFS
+		}
+		if (fs.hasRaidStripe || (fs.sb.IncompatFlags&IncompatRAIDStripeTree) != 0) &&
+			((opts.HasDataConvert && IsRaid56Profile(opts.DataProfile)) || (opts.HasMetaConvert && IsRaid56Profile(opts.MetaProfile))) {
+			return fmt.Errorf("%w: RAID5/6 cannot be combined with RAID_STRIPE_TREE", ErrUnsupported)
+		}
+		if opts.HasMetaConvert {
+			if sysTargetProf == BlockGroupRAID0 || sysTargetProf == BlockGroupRAID10 {
+				if fs.devices.Count() >= 2 {
+					sysTargetProf = BlockGroupRAID1
+				} else {
+					sysTargetProf = 0
+				}
+			}
 		}
 		if fs.hasDirtyLocked() {
 			if err := fs.commitUnderCommitAndMuLocked(TriggerExplicitFlush); err != nil {
@@ -140,6 +155,11 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 					continue
 				}
 				metaTargets = append(metaTargets, item)
+			} else if item.Flags&BlockGroupSystem != 0 && opts.HasMetaConvert {
+				if (item.Flags & BlockGroupProfileMask) == sysTargetProf {
+					continue
+				}
+				sysTargets = append(sysTargets, item)
 			}
 		}
 		return nil
@@ -148,7 +168,7 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 	}
 
 	var rep BalanceReport
-	totalChunks := uint64(len(mixedTargets) + len(dataTargets) + len(metaTargets))
+	totalChunks := uint64(len(mixedTargets) + len(dataTargets) + len(metaTargets) + len(sysTargets))
 	chunksLeft := totalChunks
 	emitProgress := func() {
 		if onProgress != nil {
@@ -262,6 +282,28 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 		}
 		if err := runChunkStep(func() error {
 			removed, err := fs.relocateMetaBGLocked(bg, targetProfile)
+			if err != nil {
+				return err
+			}
+			rep.MetaChunksRelocated++
+			if removed {
+				rep.ChunksRemoved++
+			}
+			return nil
+		}); err != nil {
+			return rep, err
+		}
+		if chunksLeft > 0 {
+			chunksLeft--
+		}
+		emitProgress()
+	}
+
+	// 3. Relocate SYSTEM block groups when -mconvert changes the metadata profile
+	//    (keeps SYSTEM profile aligned, e.g. converting raid6 -> raid1 before device remove).
+	for _, bg := range sysTargets {
+		if err := runChunkStep(func() error {
+			removed, err := fs.relocateSystemBGWithConstraintsLocked(bg, sysTargetProf, nil)
 			if err != nil {
 				return err
 			}

@@ -181,6 +181,7 @@ public static class BtrfsConstants
         IncompatCompressZstd |
         IncompatBigMetadata |
         IncompatExtendedIref |
+        IncompatRaid56 |
         IncompatSkinnyMetadata |
         IncompatNoHoles |
         IncompatMetadataUuid |

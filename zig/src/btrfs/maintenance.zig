@@ -935,14 +935,16 @@ pub const OnlineMaintenanceManager = struct {
                     err_msg = @errorName(err);
                 }
 
-                var sum_buf: [256]u8 = undefined;
-                const sum_str = std.fmt.bufPrint(&sum_buf, "scrub: meta_blocks={d} data_extents={d} mirrors={d} bytes={d} corrupt={d} repaired={d} unrepairable={d}", .{
+                var sum_buf: [320]u8 = undefined;
+                const sum_str = std.fmt.bufPrint(&sum_buf, "scrub: meta_blocks={d} data_extents={d} mirrors={d} bytes={d} corrupt={d} repaired={d} parity_errors={d} parity_repaired={d} unrepairable={d}", .{
                     rep.meta_blocks_checked,
                     rep.data_extents_checked,
                     rep.mirrors_checked,
                     rep.bytes_scrubbed,
                     rep.corrupt_mirrors,
                     rep.repaired_mirrors,
+                    rep.parity_errors,
+                    rep.parity_repaired,
                     rep.unrepairable_errors,
                 }) catch "scrub";
 

@@ -149,6 +149,8 @@ public static class WinBtrfsIoctl
             BtrfsConstants.BlockGroupRaid10 => "raid10",
             BtrfsConstants.BlockGroupRaid1C3 => "raid1c3",
             BtrfsConstants.BlockGroupRaid1C4 => "raid1c4",
+            BtrfsConstants.BlockGroupRaid5 => "raid5",
+            BtrfsConstants.BlockGroupRaid6 => "raid6",
             _ => string.Empty,
         };
         return name.Length > 0;

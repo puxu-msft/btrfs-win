@@ -240,6 +240,10 @@ func decodeWinBtrfsConvertProfileName(convert uint64) (string, bool) {
 		return "raid1c3", true
 	case btrfs.BlockGroupRAID1C4:
 		return "raid1c4", true
+	case btrfs.BlockGroupRAID5:
+		return "raid5", true
+	case btrfs.BlockGroupRAID6:
+		return "raid6", true
 	default:
 		return "", false
 	}

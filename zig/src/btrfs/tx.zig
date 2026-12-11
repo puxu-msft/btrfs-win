@@ -3,6 +3,7 @@ const c = @import("constants.zig");
 const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
 const extent_ondisk = @import("extent_ondisk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
@@ -536,7 +537,18 @@ pub const Tx = struct {
     pub fn writeDataLogicalWithMetrics(self: *Tx, logical: u64, data: []const u8) !void {
         const pool = self.fs.devicePool();
         const t0 = metrics.monotonicNs();
-        try self.fs.chunks.writeLogical(pool, logical, data);
+        const is_r56 = blk: {
+            self.fs.chunks.lock.lockShared();
+            defer self.fs.chunks.lock.unlockShared();
+            const ch = try self.fs.chunks.findChunk(logical, data.len);
+            break :blk raid56.isRaid56Profile(ch.chunk_type);
+        };
+        if (is_r56) {
+            const items = [_]raid56.WriteItem{.{ .logical = logical, .data = data }};
+            try raid56.writeBatch(self.fs.allocator, pool, &self.fs.chunks, &items, .{ .metrics = &self.fs.metrics });
+        } else {
+            try self.fs.chunks.writeLogical(pool, logical, data);
+        }
         const dt = metrics.elapsedNs(t0);
         _ = self.fs.metrics.data_write_ns.fetchAdd(dt, .monotonic);
         _ = self.fs.metrics.data_write_calls.fetchAdd(1, .monotonic);
@@ -1196,6 +1208,28 @@ pub const Tx = struct {
                     try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
                 }
             },
+            c.block_group_raid5, c.block_group_raid6 => {
+                if (self.fs.has_raid_stripe or (self.fs.sb.incompat_flags & c.incompat_raid_stripe_tree) != 0) {
+                    return fs_mod.FsError.Unsupported;
+                }
+                const nr_parity = raid56.parityCount(profile);
+                const min_devs = nr_parity + 1;
+                if (usable_count < min_devs) return fs_mod.FsError.NoSpace;
+                var n_devs = usable_count;
+                if (nr_parity == 2 and n_devs - nr_parity > raid56.raid6_max_data) {
+                    n_devs = raid56.raid6_max_data + nr_parity;
+                }
+                var min_len = cands[0].best_len;
+                for (cands[1..n_devs]) |d| min_len = @min(min_len, d.best_len);
+                stripe_size = (min_len / 65536) * 65536;
+                if (stripe_size < 65536) return fs_mod.FsError.NoSpace;
+                sub_stripes = 1;
+                chunk_len = stripe_size * (n_devs - nr_parity);
+                for (cands[0..n_devs]) |d| {
+                    try stripes_list.append(self.allocator, .{ .devid = d.devid, .offset = d.best_off, .dev_uuid = d.dev_uuid });
+                }
+                self.setIncompatFlag(c.incompat_raid56);
+            },
             else => return fs_mod.FsError.Unsupported,
         }
 
@@ -1296,6 +1330,8 @@ pub const Tx = struct {
                 const sub: u64 = if (ch.sub_stripes >= 2) ch.sub_stripes else 2;
                 break :blk ch.length / (stripes_copy.len / sub);
             },
+            c.block_group_raid5 => ch.length / (stripes_copy.len - 1),
+            c.block_group_raid6 => ch.length / (stripes_copy.len - 2),
             else => ch.length,
         };
 
@@ -1397,7 +1433,7 @@ pub const Tx = struct {
         if (self.pending_data_io.items.len == 0) return;
         const items = self.pending_data_io.items;
         if (items.len > 1) {
-            std.mem.sort(DataWrite, items, {}, struct {
+            std.sort.block(DataWrite, items, {}, struct {
                 fn lt(_: void, a: DataWrite, b: DataWrite) bool {
                     return a.logical < b.logical;
                 }
@@ -1406,11 +1442,26 @@ pub const Tx = struct {
         const max_coalesced_bytes: usize = 8 * 1024 * 1024;
         var batch_buf: ?[]u8 = null;
         defer if (batch_buf) |bb| self.fs.allocator.free(bb);
+        var r56_items: std.ArrayList(raid56.WriteItem) = .empty;
+        defer r56_items.deinit(self.fs.allocator);
+        var r56_bytes: u64 = 0;
 
         var i: usize = 0;
         while (i < items.len) {
             const run_start = items[i].logical;
             var run_len: usize = items[i].data.len;
+            const is_r56 = blk: {
+                self.fs.chunks.lock.lockShared();
+                defer self.fs.chunks.lock.unlockShared();
+                const ch = try self.fs.chunks.findChunk(run_start, run_len);
+                break :blk raid56.isRaid56Profile(ch.chunk_type);
+            };
+            if (is_r56) {
+                try r56_items.append(self.fs.allocator, .{ .logical = run_start, .data = items[i].data });
+                r56_bytes += run_len;
+                i += 1;
+                continue;
+            }
             const cr = try self.fs.chunks.findChunkRange(run_start, run_len);
             const run_chunk_end = cr.logical + cr.length;
             var j: usize = i + 1;
@@ -1441,6 +1492,13 @@ pub const Tx = struct {
                 try self.writeDataLogicalWithMetrics(run_start, dst);
             }
             i = j;
+        }
+        if (r56_items.items.len > 0) {
+            const dw_t0 = metrics.monotonicNs();
+            try raid56.writeBatch(self.fs.allocator, self.fs.devicePool(), &self.fs.chunks, r56_items.items, .{ .metrics = &self.fs.metrics });
+            _ = self.fs.metrics.data_write_ns.fetchAdd(metrics.elapsedNs(dw_t0), .monotonic);
+            _ = self.fs.metrics.data_write_calls.fetchAdd(r56_items.items.len, .monotonic);
+            _ = self.fs.metrics.data_write_bytes.fetchAdd(r56_bytes, .monotonic);
         }
         self.pending_data_io.clearRetainingCapacity();
     }
@@ -1733,10 +1791,23 @@ pub const Tx = struct {
                 const max_nodes_per_run = @max(@as(usize, 1), max_coalesce_bytes / self.node_size);
                 var coal_buf: ?[]u8 = null;
                 defer if (coal_buf) |cb| tx.fs.allocator.free(cb);
+                var r56_tree_items: std.ArrayList(raid56.WriteItem) = .empty;
+                defer r56_tree_items.deinit(tx.fs.allocator);
 
                 var i_node: usize = 0;
                 while (i_node < self.staged.items.len) {
                     const run_start = self.staged.items[i_node].bytenr;
+                    const is_r56 = blk: {
+                        tx.fs.chunks.lock.lockShared();
+                        defer tx.fs.chunks.lock.unlockShared();
+                        const ch = try tx.fs.chunks.findChunk(run_start, self.node_size);
+                        break :blk raid56.isRaid56Profile(ch.chunk_type);
+                    };
+                    if (is_r56) {
+                        try r56_tree_items.append(tx.fs.allocator, .{ .logical = run_start, .data = self.staged.items[i_node].blk.rawBuf() });
+                        i_node += 1;
+                        continue;
+                    }
                     const cr = try tx.fs.chunks.findChunkRange(run_start, self.node_size);
                     const run_chunk_end = cr.logical + cr.length;
                     var run_cnt: usize = 1;
@@ -1763,6 +1834,9 @@ pub const Tx = struct {
                         try tx.fs.chunks.writeLogical(dev_pool, run_start, dst);
                     }
                     i_node += run_cnt;
+                }
+                if (r56_tree_items.items.len > 0) {
+                    try raid56.writeBatch(tx.fs.allocator, dev_pool, &tx.fs.chunks, r56_tree_items.items, .{ .metrics = &tx.fs.metrics });
                 }
             }
             timings.tree_write_ns = metrics.elapsedNs(tw_t0);

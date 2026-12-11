@@ -568,6 +568,11 @@ public sealed partial class BtrfsFileSystem : IDisposable
             throw new BtrfsException(
                 BtrfsErrorKind.Unsupported,
                 $"btrfs: unsupported incompat_flags 0x{unknownIncompat:x}");
+        if ((sb.IncompatFlags & BtrfsConstants.IncompatRaidStripeTree) != 0 &&
+            (sb.IncompatFlags & BtrfsConstants.IncompatRaid56) != 0)
+            throw new BtrfsException(
+                BtrfsErrorKind.Unsupported,
+                $"btrfs: RAID5/6 cannot be combined with RAID_STRIPE_TREE (incompat_flags=0x{sb.IncompatFlags:x})");
 
         ulong unknownCompatRo = sb.CompatRoFlags & ~BtrfsConstants.SupportedCompatRoFlags;
         bool hasDirtyLog = sb.LogRoot != 0;
@@ -653,6 +658,14 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     missingSet.Add(id);
             }
             ValidateAllChunksDegraded(chunks, devices, allowDegraded, out var chunkMissing);
+            if ((sb.IncompatFlags & BtrfsConstants.IncompatRaidStripeTree) != 0)
+            {
+                foreach (var ch in chunks.Chunks)
+                {
+                    if (Raid56.IsRaid56Profile(ch.Type))
+                        throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: RAID5/6 chunk 0x{ch.Logical:x} cannot be combined with RAID_STRIPE_TREE");
+                }
+            }
             foreach (ulong id in chunkMissing)
                 missingSet.Add(id);
 
@@ -1118,6 +1131,60 @@ public sealed partial class BtrfsFileSystem : IDisposable
         var buf = new byte[snap.Sb.NodeSize];
         ReadOnlySpan<byte> metaUuid = snap.Sb.EffectiveMetadataUuid;
         var chunk = snap.ChunksMap.FindChunk(logical, (ulong)buf.Length);
+
+        if (Raid56.IsRaid56Profile(chunk.Type))
+        {
+            byte[] metaUuidArr = metaUuid.ToArray();
+            ushort csumType = snap.Sb.CsumType;
+            TreeNode? parsed = null;
+            bool allowHeal = !ReadOnly && Volatile.Read(ref _commitIndeterminate) == 0 && !_metaLock.IsHeldByCurrentThread;
+            // Read with parity reconstruction (deferring self-heal write under TryEnter(_commitLock) to preserve lock order).
+            bool neededRebuild = false;
+            long prevRebuilds = Volatile.Read(ref Metrics.Raid56ReadRebuilds);
+            Raid56.ReadBlock(
+                Devices, chunk, logical, buf,
+                cand =>
+                {
+                    try
+                    {
+                        var n = TreeNode.ParseOwned(cand.ToArray(), csumType, metaUuidArr, logical);
+                        if (expectedGen != 0 && n.Header.Generation != expectedGen)
+                            return false;
+                        parsed = n;
+                        return true;
+                    }
+                    catch { return false; }
+                },
+                heal: false,
+                metrics: Metrics);
+            neededRebuild = Volatile.Read(ref Metrics.Raid56ReadRebuilds) > prevRebuilds;
+            if (neededRebuild && allowHeal && _commitLock.TryEnter())
+            {
+                try
+                {
+                    if (!ReadOnly && (_committedSnap is null || ReferenceEquals(snap, _committedSnap)))
+                    {
+                        var slices = Raid56.SplitSlices(chunk, logical, (ulong)buf.Length);
+                        if (slices.Count == 1 && Devices.TryGetDevice(slices[0].Target.DevId, out var badDev) && badDev is not null && !badDev.ReadOnly)
+                        {
+                            try
+                            {
+                                badDev.WriteAt(buf, slices[0].Target.PhysOffset);
+                                badDev.Sync();
+                                Interlocked.Increment(ref _selfHealedBlocks);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                finally { _commitLock.Exit(); }
+            }
+            if (parsed is null)
+                parsed = TreeNode.ParseOwned(buf, csumType, metaUuidArr, logical);
+            NodeCache.Put(logical, parsed, 1);
+            return parsed;
+        }
+
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         int count = ChunkMap.MapStripeSegment(chunk, logical, (ulong)buf.Length, reps, out ulong segLen);
 
@@ -3137,6 +3204,74 @@ public sealed partial class BtrfsFileSystem : IDisposable
     {
         ulong sectorSize = snap.Sb.SectorSize;
         var chunk = snap.ChunksMap.FindChunk(logical, (ulong)buf.Length);
+
+        if (Raid56.IsRaid56Profile(chunk.Type))
+        {
+            if (!verifyCsum || snap.CsumRoot.Bytenr == 0)
+            {
+                long ioT0 = Stopwatch.GetTimestamp();
+                try { Raid56.ReadBlock(Devices, chunk, logical, buf, null, heal: false, metrics: Metrics); }
+                finally { Interlocked.Add(ref Metrics.ReadVhdxIoTicks, Stopwatch.GetTimestamp() - ioT0); }
+                return;
+            }
+            int r56CsumSz = Checksums.CsumSize(snap.Sb.CsumType);
+            int r56NumSectors = checked((int)(((ulong)buf.Length + sectorSize - 1) / sectorSize));
+            int r56CsumBytes = r56NumSectors * r56CsumSz;
+            byte[]? r56Rented = r56CsumBytes > 512 ? ArrayPool<byte>.Shared.Rent(r56CsumBytes) : null;
+            try
+            {
+                Span<byte> expCsums = r56Rented is not null ? r56Rented.AsSpan(0, r56CsumBytes) : stackalloc byte[r56CsumBytes];
+                long csumT0 = Stopwatch.GetTimestamp();
+                try { LookupDataCsumsSnap(snap, logical, r56NumSectors, r56CsumSz, expCsums); }
+                finally { Interlocked.Add(ref Metrics.ReadCsumLookupTicks, Stopwatch.GetTimestamp() - csumT0); }
+
+                ushort r56CsumType = snap.Sb.CsumType;
+                int r56SectorSizeInt = (int)sectorSize;
+                bool canHeal = !ReadOnly && Volatile.Read(ref _commitIndeterminate) == 0 && !_metaLock.IsHeldByCurrentThread;
+                bool healLockHeld = false;
+                if (canHeal && _commitLock.TryEnter())
+                {
+                    if (!ReadOnly && (_committedSnap is null || ReferenceEquals(snap, _committedSnap)))
+                        healLockHeld = true;
+                    else
+                        _commitLock.Exit();
+                }
+                try
+                {
+                    long ioT0 = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        Raid56.ReadDataVerified(
+                            Devices, chunk, logical, buf, r56CsumType, expCsums, r56CsumSz, r56SectorSizeInt,
+                            heal: healLockHeld,
+                            metrics: Metrics,
+                            extraLogicalVerify: (ulong otherLogical, ReadOnlySpan<byte> cand, out bool checkedSlot) =>
+                            {
+                                Span<byte> otherExp = stackalloc byte[32];
+                                if (!TryLookupDataCsumsSnap(snap, otherLogical, 1, r56CsumSz, otherExp[..r56CsumSz]))
+                                {
+                                    checkedSlot = false;
+                                    return false;
+                                }
+                                checkedSlot = true;
+                                try { Checksums.VerifySectorCsum(r56CsumType, cand, otherExp[..r56CsumSz], otherLogical); return true; }
+                                catch { return false; }
+                            },
+                            onHealedDev: _ => Interlocked.Increment(ref _selfHealedBlocks));
+                    }
+                    finally { Interlocked.Add(ref Metrics.ReadVhdxIoTicks, Stopwatch.GetTimestamp() - ioT0); }
+                }
+                finally
+                {
+                    if (healLockHeld) _commitLock.Exit();
+                }
+            }
+            finally
+            {
+                if (r56Rented is not null) ArrayPool<byte>.Shared.Return(r56Rented);
+            }
+            return;
+        }
 
         if (!verifyCsum || snap.CsumRoot.Bytenr == 0)
         {

@@ -1174,20 +1174,22 @@ fn cmdScrub(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     defer vol.close();
 
     const rep = try vol.fs.scrub(repair);
-    try out.print("scrub: meta_blocks={d} data_extents={d} mirrors={d} bytes={d} corrupt={d} repaired={d} unrepairable={d}\n", .{
+    try out.print("scrub: meta_blocks={d} data_extents={d} mirrors={d} bytes={d} corrupt={d} repaired={d} parity_errors={d} parity_repaired={d} unrepairable={d}\n", .{
         rep.meta_blocks_checked,
         rep.data_extents_checked,
         rep.mirrors_checked,
         rep.bytes_scrubbed,
         rep.corrupt_mirrors,
         rep.repaired_mirrors,
+        rep.parity_errors,
+        rep.parity_repaired,
         rep.unrepairable_errors,
     });
 
     if (repair) {
         if (rep.unrepairable_errors > 0) return error.ScrubUnrepairableErrors;
     } else {
-        if (rep.corrupt_mirrors > 0 or rep.unrepairable_errors > 0) return error.ScrubErrorsFound;
+        if (rep.totalErrors() > 0) return error.ScrubErrorsFound;
     }
 }
 

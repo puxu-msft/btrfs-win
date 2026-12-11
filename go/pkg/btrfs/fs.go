@@ -354,6 +354,9 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 	if unknownIncompat := sb.IncompatFlags &^ IncompatSupportedMask; unknownIncompat != 0 {
 		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, unknownIncompat)
 	}
+	if (sb.IncompatFlags&IncompatRAIDStripeTree) != 0 && (sb.IncompatFlags&IncompatRAID56) != 0 {
+		return nil, fmt.Errorf("%w: RAID5/6 cannot be combined with RAID_STRIPE_TREE (incompat_flags=0x%x)", ErrUnsupported, sb.IncompatFlags)
+	}
 
 	def := DefaultFSOptions()
 	if opts.DirtyFlushThresholdBytes <= 0 {
@@ -453,6 +456,13 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 	// Enforce per-profile RAID missing-device tolerance across ALL loaded chunks (SYSTEM/METADATA/DATA/MIXED).
 	if err := fs.validateChunksDegradedLocked(allowDegraded); err != nil {
 		return nil, err
+	}
+	if (sb.IncompatFlags & IncompatRAIDStripeTree) != 0 {
+		for _, ch := range fs.chunks.Chunks() {
+			if IsRaid56Profile(ch.Type) {
+				return nil, fmt.Errorf("%w: RAID5/6 chunk 0x%x cannot be combined with RAID_STRIPE_TREE", ErrUnsupported, ch.Logical)
+			}
+		}
 	}
 	if len(fs.missingDevIDs) > 0 {
 		fs.degraded = true
@@ -2563,12 +2573,58 @@ func (fs *FS) readExtentVerified(logical uint64, buf []byte, verifyCsum bool) er
 	if len(buf) == 0 {
 		return nil
 	}
+	sectorSize := uint64(fs.sb.SectorSize)
+	csumRoot := fs.liveCsumRootLocked()
+
+	if c, cerr := fs.chunks.FindChunk(logical, uint64(len(buf))); cerr == nil && IsRaid56Profile(c.Type) {
+		if !verifyCsum || csumRoot == 0 {
+			ioT0 := time.Now()
+			err := ReadRaid56Block(fs.devices, c, logical, buf, nil, false, fs.metrics)
+			if fs.metrics != nil {
+				fs.metrics.ReadDevIoNs.Add(time.Since(ioT0).Nanoseconds())
+			}
+			return err
+		}
+		csumSz, err := CsumSize(fs.sb.CsumType)
+		if err != nil {
+			return err
+		}
+		numSectors := int((uint64(len(buf)) + sectorSize - 1) / sectorSize)
+		var stackCsums [128 * 32]byte
+		var expectedCsums []byte
+		if numSectors <= 128 {
+			expectedCsums = stackCsums[:numSectors*csumSz]
+		} else {
+			expectedCsums = make([]byte, numSectors*csumSz)
+		}
+		csumT0 := time.Now()
+		err = fs.lookupDataCsumsInto(csumRoot, logical, numSectors, csumSz, expectedCsums)
+		if fs.metrics != nil {
+			fs.metrics.ReadCsumLookupNs.Add(time.Since(csumT0).Nanoseconds())
+		}
+		if err != nil {
+			return err
+		}
+		heal := !fs.readOnly && !fs.suppressSelfHeal
+		extraVerify := func(otherLogical uint64, cand []byte) (bool, bool) {
+			expOther, hasOther, lerr := fs.lookupDataCsumsPartial(csumRoot, otherLogical, 1, csumSz)
+			if lerr != nil || len(hasOther) == 0 || !hasOther[0] {
+				return false, false
+			}
+			return true, VerifyCsum(fs.sb.CsumType, cand, expOther[:csumSz]) == nil
+		}
+		ioT0 := time.Now()
+		err = ReadRaid56DataVerified(fs.devices, c, logical, buf, fs.sb.CsumType, expectedCsums, csumSz, sectorSize, heal, fs.metrics, extraVerify)
+		if fs.metrics != nil {
+			fs.metrics.ReadDevIoNs.Add(time.Since(ioT0).Nanoseconds())
+		}
+		return err
+	}
+
 	segs, err := fs.mapLogicalForRead(logical, uint64(len(buf)))
 	if err != nil {
 		return err
 	}
-	sectorSize := uint64(fs.sb.SectorSize)
-	csumRoot := fs.liveCsumRootLocked()
 	if !verifyCsum || csumRoot == 0 {
 		ioT0 := time.Now()
 		err := ReadSegmentsWhole(fs.devices, segs, buf, nil, false)

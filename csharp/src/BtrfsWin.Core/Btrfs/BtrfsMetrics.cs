@@ -126,6 +126,13 @@ public sealed class BtrfsMetrics
     public long MaintIoctlCalls;
     public long MaintIoctlDenied;
 
+    // RAID5/6 parity & recovery observability (zero overhead on non-RAID5/6 volumes)
+    public long Raid56FullStripeWrites;
+    public long Raid56RmwWrites;
+    public long Raid56ReadRebuilds;
+    public long Raid56ScrubParityErrors;
+    public long Raid56ScrubParityRepaired;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long ToMicroseconds(long ticks) => (long)(ticks * TicksToUs);
 
@@ -384,6 +391,15 @@ public sealed class BtrfsMetrics
             w.WriteNumber("pending_pin_bytes", fs.TotalPinnedBytes);
             WriteHistogram(w, "commit_total_latency", m.CommitTotalLatency.Snapshot());
             WriteHistogram(w, "pre_sb_sync_latency", m.PreSbSyncLatency.Snapshot());
+            w.WriteEndObject();
+
+            // RAID5/6 observability
+            w.WriteStartObject("raid56");
+            w.WriteNumber("full_stripe_writes", Volatile.Read(ref m.Raid56FullStripeWrites));
+            w.WriteNumber("rmw_writes", Volatile.Read(ref m.Raid56RmwWrites));
+            w.WriteNumber("read_rebuilds", Volatile.Read(ref m.Raid56ReadRebuilds));
+            w.WriteNumber("scrub_parity_errors", Volatile.Read(ref m.Raid56ScrubParityErrors));
+            w.WriteNumber("scrub_parity_repaired", Volatile.Read(ref m.Raid56ScrubParityRepaired));
             w.WriteEndObject();
 
             // VHDX layer (aggregated across any VhdxBlockDevice members)

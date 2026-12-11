@@ -741,7 +741,7 @@ internal static partial class Program
         {
             if (req.Repair)
                 return sc.Unrepairable == 0 ? 0 : 1;
-            return (sc.MetadataErrors + sc.DataErrors + sc.Unrepairable) == 0 ? 0 : 1;
+            return (sc.MetadataErrors + sc.DataErrors + sc.ParityErrors + sc.Unrepairable) == 0 ? 0 : 1;
         }
         return 0;
     }
@@ -801,7 +801,7 @@ internal static partial class Program
         Console.WriteLine(
             $"Scrub {(repair ? "(repair)" : "(readonly)")}: tree_blocks={rep.TreeBlocksChecked} tree_replicas={rep.TreeReplicasChecked} " +
             $"data_extents={rep.DataExtentsChecked} data_sectors={rep.DataSectorsChecked} " +
-            $"meta_errors={rep.MetadataErrors} data_errors={rep.DataErrors} repaired={rep.RepairedCount} unrepairable={rep.UnrepairableCount}");
+            $"meta_errors={rep.MetadataErrors} data_errors={rep.DataErrors} parity_errors={rep.ParityErrors} parity_repaired={rep.ParityRepaired} repaired={rep.RepairedCount} unrepairable={rep.UnrepairableCount}");
 
         if (repair)
             return rep.UnrepairableCount == 0 ? 0 : 1;

@@ -602,6 +602,10 @@ public sealed class ChunkItem
                 int sets = Math.Max(1, Stripes.Length / sub);
                 return Length / (ulong)sets;
             }
+            if (profile == BtrfsConstants.BlockGroupRaid5 && Stripes.Length >= 2)
+                return Length / (ulong)(Stripes.Length - 1);
+            if (profile == BtrfsConstants.BlockGroupRaid6 && Stripes.Length >= 3)
+                return Length / (ulong)(Stripes.Length - 2);
             return Length;
         }
     }

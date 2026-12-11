@@ -382,9 +382,11 @@ public sealed class BtrfsOptions
             "raid10" => BtrfsConstants.BlockGroupRaid10,
             "raid1c3" => BtrfsConstants.BlockGroupRaid1C3,
             "raid1c4" => BtrfsConstants.BlockGroupRaid1C4,
+            "raid5" => BtrfsConstants.BlockGroupRaid5,
+            "raid6" => BtrfsConstants.BlockGroupRaid6,
             _ => throw new BtrfsException(
                 BtrfsErrorKind.UnsupportedProfile,
-                $"btrfs: unsupported RAID profile '{value}' (supported: single, dup, raid0, raid1, raid10, raid1c3, raid1c4)"),
+                $"btrfs: unsupported RAID profile '{value}' (supported: single, dup, raid0, raid1, raid10, raid1c3, raid1c4, raid5, raid6)"),
         };
     }
 
@@ -397,6 +399,8 @@ public sealed class BtrfsOptions
         BtrfsConstants.BlockGroupRaid10 => "raid10",
         BtrfsConstants.BlockGroupRaid1C3 => "raid1c3",
         BtrfsConstants.BlockGroupRaid1C4 => "raid1c4",
+        BtrfsConstants.BlockGroupRaid5 => "raid5",
+        BtrfsConstants.BlockGroupRaid6 => "raid6",
         _ => $"0x{profile:x}",
     };
 
@@ -406,6 +410,8 @@ public sealed class BtrfsOptions
         BtrfsConstants.BlockGroupRaid1 => BtrfsConstants.StripeRaid1,
         BtrfsConstants.BlockGroupDup => BtrfsConstants.StripeDup,
         BtrfsConstants.BlockGroupRaid10 => BtrfsConstants.StripeRaid10,
+        BtrfsConstants.BlockGroupRaid5 => BtrfsConstants.StripeRaid5,
+        BtrfsConstants.BlockGroupRaid6 => BtrfsConstants.StripeRaid6,
         BtrfsConstants.BlockGroupRaid1C3 => BtrfsConstants.StripeRaid1C3,
         BtrfsConstants.BlockGroupRaid1C4 => BtrfsConstants.StripeRaid1C4,
         _ => 0,

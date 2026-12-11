@@ -4,6 +4,7 @@ const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
 const extent_ondisk = @import("extent_ondisk.zig");
 const chunk = @import("chunk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const fs_mod = @import("fs.zig");
 const FS = fs_mod.FS;
@@ -20,11 +21,13 @@ pub const ScrubReport = struct {
     bytes_scrubbed: u64 = 0,
     corrupt_mirrors: usize = 0,
     repaired_mirrors: usize = 0,
+    parity_errors: usize = 0,
+    parity_repaired: usize = 0,
     unrepairable_errors: usize = 0,
     repair_write_failures: usize = 0,
 
     pub fn totalErrors(self: ScrubReport) usize {
-        return self.corrupt_mirrors + self.unrepairable_errors - @min(self.repair_write_failures, self.unrepairable_errors);
+        return self.corrupt_mirrors + self.parity_errors + self.unrepairable_errors - @min(self.repair_write_failures, self.unrepairable_errors);
     }
 };
 
@@ -223,7 +226,7 @@ pub fn scrubWithControl(
     if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = total_chunks, .bytes_scrubbed = 0, .report = report });
 
     // Ensure partially repaired mirrors are synced and caches invalidated even on cancel/error.
-    defer if (repair and report.repaired_mirrors > 0) {
+    defer if (repair and (report.repaired_mirrors > 0 or report.parity_repaired > 0)) {
         fs.syncAllDevices() catch {};
         fs.node_cache.clear();
         fs.comp_cache.clear();
@@ -279,6 +282,10 @@ pub fn scrubWithControl(
     }
 
     // 2. Scrub every physical mirror of every metadata block directly from disk (bypassing cache!).
+    //    Tree blocks belonging to RAID5/6 chunks are collected for the Full-Stripe parity pass below.
+    var r56_tree_blocks: std.AutoHashMapUnmanaged(u64, btree.NodeExpectation) = .empty;
+    defer r56_tree_blocks.deinit(alloc);
+
     const raw_buf = try alloc.alloc(u8, node_size);
     defer alloc.free(raw_buf);
     const good_buf = try alloc.alloc(u8, node_size);
@@ -287,6 +294,16 @@ pub fn scrubWithControl(
     for (meta_blocks.items) |target| {
         if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
         const logical = target.logical;
+        const is_r56_tree = blk: {
+            fs.chunks.lock.lockShared();
+            defer fs.chunks.lock.unlockShared();
+            const ch = fs.chunks.findChunk(logical, node_size) catch break :blk false;
+            break :blk raid56.isRaid56Profile(ch.chunk_type);
+        };
+        if (is_r56_tree) {
+            try r56_tree_blocks.put(alloc, logical, target.exp);
+            continue;
+        }
         report.meta_blocks_checked += 1;
         if (on_progress) |cb| {
             if (report.meta_blocks_checked % 16 == 0) {
@@ -351,20 +368,35 @@ pub fn scrubWithControl(
     const DataExt = struct { bytenr: u64, length: u64 };
     var data_exts: std.ArrayList(DataExt) = .empty;
     defer data_exts.deinit(alloc);
+    var r56_data_exts: std.ArrayList(DataExt) = .empty;
+    defer r56_data_exts.deinit(alloc);
     {
         const ScanData = struct {
             alloc: std.mem.Allocator,
+            fs: *FS,
             node_size: u64,
             list: *std.ArrayList(DataExt),
+            r56_list: *std.ArrayList(DataExt),
             fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.key_type != c.extent_item_key) return;
                 if (item.data.len < c.extent_item_size) return;
                 const flags = std.mem.readInt(u64, item.data[16..24], .little);
                 if ((flags & c.extent_flag_data) == 0) return;
-                try ctx.list.append(ctx.alloc, .{ .bytenr = item.key.objectid, .length = item.key.offset });
+                const ext: DataExt = .{ .bytenr = item.key.objectid, .length = item.key.offset };
+                const is_r56 = blk: {
+                    ctx.fs.chunks.lock.lockShared();
+                    defer ctx.fs.chunks.lock.unlockShared();
+                    const ch = ctx.fs.chunks.findChunk(ext.bytenr, ext.length) catch break :blk false;
+                    break :blk raid56.isRaid56Profile(ch.chunk_type);
+                };
+                if (is_r56) {
+                    try ctx.r56_list.append(ctx.alloc, ext);
+                } else {
+                    try ctx.list.append(ctx.alloc, ext);
+                }
             }
         };
-        var sd: ScanData = .{ .alloc = alloc, .node_size = node_size, .list = &data_exts };
+        var sd: ScanData = .{ .alloc = alloc, .fs = fs, .node_size = node_size, .list = &data_exts, .r56_list = &r56_data_exts };
         try fs.scanRange(
             fs.extent_root.bytenr,
             .{ .objectid = 0, .key_type = 0, .offset = 0 },
@@ -493,7 +525,37 @@ pub fn scrubWithControl(
         }
     }
 
-    if (repair and report.repaired_mirrors > 0) {
+    // 5. Full-Stripe RAID5/6 scrub & repair pass (SYSTEM/METADATA/DATA/MIXED).
+    if (r56_tree_blocks.count() > 0 or r56_data_exts.items.len > 0) {
+        const R56DataSpan = struct { bytenr: u64, length: u64 };
+        const spans = try alloc.alloc(R56DataSpan, r56_data_exts.items.len);
+        defer alloc.free(spans);
+        for (r56_data_exts.items, 0..) |e, idx| spans[idx] = .{ .bytenr = e.bytenr, .length = e.length };
+        try scrubRaid56ChunksLocked(
+            fs,
+            alloc,
+            pool,
+            &r56_tree_blocks,
+            spans,
+            node_size,
+            sector_size,
+            csum_type,
+            csum_sz,
+            meta_uuid,
+            repair,
+            cancel,
+            &report,
+        );
+    }
+
+    if (report.parity_errors > 0) {
+        _ = fs.metrics.raid56_scrub_parity_errors.fetchAdd(report.parity_errors, .monotonic);
+    }
+    if (report.parity_repaired > 0) {
+        _ = fs.metrics.raid56_scrub_parity_repaired.fetchAdd(report.parity_repaired, .monotonic);
+    }
+
+    if (repair and (report.repaired_mirrors > 0 or report.parity_repaired > 0)) {
         try fs.syncAllDevices();
         fs.node_cache.clear();
         fs.comp_cache.clear();
@@ -501,6 +563,515 @@ pub fn scrubWithControl(
     if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = 0, .bytes_scrubbed = report.bytes_scrubbed, .report = report });
 
     return report;
+}
+
+const Raid56UnitKind = enum(u8) { none, tree, data_csum, data_nocsum };
+
+const Raid56ScrubUnit = struct {
+    kind: Raid56UnitKind = .none,
+    logical: u64 = 0,
+    tree_exp: btree.NodeExpectation = .{},
+    exp_csum: [32]u8 = @splat(0),
+};
+
+fn scrubRaid56ChunksLocked(
+    fs: *FS,
+    alloc: std.mem.Allocator,
+    pool: chunk.DevicePool,
+    tree_blocks: *const std.AutoHashMapUnmanaged(u64, btree.NodeExpectation),
+    data_exts: anytype,
+    node_size: usize,
+    sector_size: usize,
+    csum_type: u16,
+    csum_sz: usize,
+    meta_uuid: [16]u8,
+    repair: bool,
+    cancel: ?*const std.atomic.Value(bool),
+    report: *ScrubReport,
+) !void {
+    // Snapshot RAID5/6 chunks so we don't hold chunks.lock while doing disk I/O.
+    var r56_chunks: std.ArrayList(ondisk.ChunkItem) = .empty;
+    defer {
+        for (r56_chunks.items) |*ch| ch.deinit(alloc);
+        r56_chunks.deinit(alloc);
+    }
+    {
+        fs.chunks.lock.lockShared();
+        defer fs.chunks.lock.unlockShared();
+        for (fs.chunks.chunks.items) |ch| {
+            if (raid56.isRaid56Profile(ch.chunk_type)) {
+                try r56_chunks.append(alloc, try ch.clone(alloc));
+            }
+        }
+    }
+
+    for (r56_chunks.items) |ch| {
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
+        const nr_data = try raid56.dataStripes(&ch);
+        const nr_parity = raid56.parityCount(ch.chunk_type);
+        const sl: u64 = if (ch.stripe_len > 0) ch.stripe_len else raid56.default_stripe_len;
+        const sl_usize: usize = @intCast(sl);
+        const full_len = @as(u64, nr_data) * sl;
+        var unit_size: usize = if ((ch.chunk_type & c.block_group_data) != 0) sector_size else node_size;
+        if (unit_size == 0 or sl_usize % unit_size != 0) unit_size = sector_size;
+        const units_per_stripe = sl_usize / unit_size;
+
+        // stripe_nr -> flat array [nr_data * units_per_stripe]Raid56ScrubUnit
+        var active: std.AutoHashMapUnmanaged(u64, []Raid56ScrubUnit) = .empty;
+        defer {
+            var vit = active.valueIterator();
+            while (vit.next()) |grid_ptr| alloc.free(grid_ptr.*);
+            active.deinit(alloc);
+        }
+
+        const getGrid = struct {
+            fn call(a: std.mem.Allocator, map: *std.AutoHashMapUnmanaged(u64, []Raid56ScrubUnit), sn: u64, count: usize) ![]Raid56ScrubUnit {
+                const gop = try map.getOrPut(a, sn);
+                if (!gop.found_existing) {
+                    const g = try a.alloc(Raid56ScrubUnit, count);
+                    @memset(g, .{});
+                    gop.value_ptr.* = g;
+                }
+                return gop.value_ptr.*;
+            }
+        }.call;
+
+        const ch_end = ch.logical + ch.length;
+        {
+            var tit = tree_blocks.iterator();
+            while (tit.next()) |e| {
+                const bytenr = e.key_ptr.*;
+                if (bytenr < ch.logical or bytenr + node_size > ch_end) continue;
+                const rel = bytenr - ch.logical;
+                const sn = rel / full_len;
+                const in_full = rel % full_len;
+                const d_slot: usize = @intCast(in_full / sl);
+                const u_idx: usize = @intCast((in_full % sl) / unit_size);
+                const g = try getGrid(alloc, &active, sn, nr_data * units_per_stripe);
+                g[d_slot * units_per_stripe + u_idx] = .{
+                    .kind = .tree,
+                    .logical = bytenr,
+                    .tree_exp = e.value_ptr.*,
+                };
+            }
+        }
+        for (data_exts) |ext| {
+            if (ext.bytenr < ch.logical or ext.bytenr + ext.length > ch_end) continue;
+            report.data_extents_checked += 1;
+            const num_sectors: usize = @intCast((ext.length + sector_size - 1) / sector_size);
+            const exp_all = try alloc.alloc(u8, num_sectors * csum_sz);
+            defer alloc.free(exp_all);
+            const has_all: bool = if (num_sectors > 0 and fs.csum_root.bytenr != 0) blk: {
+                fs.lookupDataCsumsIntoLocked(ext.bytenr, num_sectors, csum_sz, exp_all) catch break :blk false;
+                break :blk true;
+            } else false;
+
+            for (0..num_sectors) |s| {
+                const sec_log = ext.bytenr + @as(u64, s) * sector_size;
+                const rel = sec_log - ch.logical;
+                const sn = rel / full_len;
+                const in_full = rel % full_len;
+                const d_slot: usize = @intCast(in_full / sl);
+                const u_idx: usize = @intCast((in_full % sl) / unit_size);
+                const g = try getGrid(alloc, &active, sn, nr_data * units_per_stripe);
+                var um: Raid56ScrubUnit = .{ .kind = .data_nocsum, .logical = sec_log };
+                if (has_all) {
+                    um.kind = .data_csum;
+                    @memcpy(um.exp_csum[0..csum_sz], exp_all[s * csum_sz .. (s + 1) * csum_sz]);
+                } else if (fs.csum_root.bytenr != 0) {
+                    if (fs.lookupDataCsumsIntoLocked(sec_log, 1, csum_sz, um.exp_csum[0..csum_sz])) |_| {
+                        um.kind = .data_csum;
+                    } else |_| {}
+                }
+                g[d_slot * units_per_stripe + u_idx] = um;
+            }
+        }
+
+        if (active.count() == 0) continue;
+
+        var stripe_nrs: std.ArrayList(u64) = .empty;
+        defer stripe_nrs.deinit(alloc);
+        {
+            var kit = active.keyIterator();
+            while (kit.next()) |sn_ptr| try stripe_nrs.append(alloc, sn_ptr.*);
+            std.mem.sort(u64, stripe_nrs.items, {}, std.sort.asc(u64));
+        }
+
+        const total_slots = nr_data + nr_parity;
+        const slot_p = nr_data;
+        const slot_q = nr_data + 1;
+
+        const data_bufs = try alloc.alloc([]u8, nr_data);
+        var alloced_d: usize = 0;
+        defer {
+            for (0..alloced_d) |j| alloc.free(data_bufs[j]);
+            alloc.free(data_bufs);
+        }
+        for (0..nr_data) |j| {
+            data_bufs[j] = try alloc.alloc(u8, sl_usize);
+            alloced_d = j + 1;
+        }
+        const p_buf = try alloc.alloc(u8, sl_usize);
+        defer alloc.free(p_buf);
+        const q_buf: ?[]u8 = if (nr_parity == 2) try alloc.alloc(u8, sl_usize) else null;
+        defer if (q_buf) |qb| alloc.free(qb);
+
+        const exp_p = try alloc.alloc(u8, unit_size);
+        defer alloc.free(exp_p);
+        const exp_q = try alloc.alloc(u8, unit_size);
+        defer alloc.free(exp_q);
+        const rec_a = try alloc.alloc(u8, unit_size);
+        defer alloc.free(rec_a);
+        const rec_b = try alloc.alloc(u8, unit_size);
+        defer alloc.free(rec_b);
+        const u_data = try alloc.alloc([]const u8, nr_data);
+        defer alloc.free(u_data);
+        const u_data_opt = try alloc.alloc(?[]const u8, nr_data);
+        defer alloc.free(u_data_opt);
+        const merged = try alloc.alloc([]const u8, nr_data);
+        defer alloc.free(merged);
+        const io_err = try alloc.alloc(bool, total_slots);
+        defer alloc.free(io_err);
+        const dev_missing = try alloc.alloc(bool, total_slots);
+        defer alloc.free(dev_missing);
+
+        for (stripe_nrs.items) |sn| {
+            if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
+            var rfs = try raid56.mapFullStripe(alloc, &ch, sn);
+            defer rfs.deinit(alloc);
+
+            @memset(io_err, false);
+            @memset(dev_missing, false);
+
+            for (0..nr_data) |j| {
+                const dev = pool.get(rfs.data[j].devid) orelse {
+                    io_err[j] = true;
+                    dev_missing[j] = true;
+                    continue;
+                };
+                if (dev.readAt(data_bufs[j], rfs.data[j].phys_off)) |nr| {
+                    if (nr != sl_usize) io_err[j] = true;
+                } else |_| io_err[j] = true;
+            }
+            if (pool.get(rfs.p.devid)) |pd| {
+                if (pd.readAt(p_buf, rfs.p.phys_off)) |nr| {
+                    if (nr != sl_usize) io_err[slot_p] = true;
+                } else |_| io_err[slot_p] = true;
+            } else {
+                io_err[slot_p] = true;
+                dev_missing[slot_p] = true;
+            }
+            if (nr_parity == 2) {
+                if (pool.get(rfs.q.devid)) |qd| {
+                    if (qd.readAt(q_buf.?, rfs.q.phys_off)) |nr| {
+                        if (nr != sl_usize) io_err[slot_q] = true;
+                    } else |_| io_err[slot_q] = true;
+                } else {
+                    io_err[slot_q] = true;
+                    dev_missing[slot_q] = true;
+                }
+            }
+            report.bytes_scrubbed += @as(u64, total_slots) * sl;
+
+            const grid = active.get(sn).?;
+            for (0..units_per_stripe) |u_idx| {
+                var has_alloc = false;
+                for (0..nr_data) |j| {
+                    if (grid[j * units_per_stripe + u_idx].kind != .none) {
+                        has_alloc = true;
+                        break;
+                    }
+                }
+                if (!has_alloc) continue;
+
+                const off = u_idx * unit_size;
+                for (0..nr_data) |j| {
+                    u_data[j] = data_bufs[j][off .. off + unit_size];
+                    u_data_opt[j] = if (io_err[j]) null else u_data[j];
+                }
+                const u_p = p_buf[off .. off + unit_size];
+                const u_q: ?[]const u8 = if (q_buf) |qb| qb[off .. off + unit_size] else null;
+
+                const verifyUnitSlot = struct {
+                    fn ok(um: Raid56ScrubUnit, cand: []const u8, ct: u16, csz: usize, mu: [16]u8) bool {
+                        return switch (um.kind) {
+                            .tree => validateRawTreeBlock(cand, ct, mu, um.logical, um.tree_exp),
+                            .data_csum => if (csum.verifyCsum(ct, cand, um.exp_csum[0..csz])) |_| true else |_| false,
+                            else => true,
+                        };
+                    }
+                }.ok;
+                const writeSlot = struct {
+                    fn doWrite(p_pool: chunk.DevicePool, loc: raid56.StripeLoc, u_off: usize, data: []const u8) bool {
+                        const dev = p_pool.get(loc.devid) orelse return false;
+                        if (dev.readOnly()) return false;
+                        _ = dev.writeAt(data, loc.phys_off + u_off) catch return false;
+                        return true;
+                    }
+                }.doWrite;
+
+                var bad_data: std.ArrayList(usize) = .empty;
+                defer bad_data.deinit(alloc);
+
+                for (0..nr_data) |j| {
+                    const um = grid[j * units_per_stripe + u_idx];
+                    if (um.kind == .tree) {
+                        report.meta_blocks_checked += 1;
+                        report.mirrors_checked += 1;
+                    } else if (um.kind == .data_csum) {
+                        report.mirrors_checked += 1;
+                    }
+                    if (io_err[j]) {
+                        try bad_data.append(alloc, j);
+                    } else if ((um.kind == .tree or um.kind == .data_csum) and !verifyUnitSlot(um, u_data[j], csum_type, csum_sz, meta_uuid)) {
+                        try bad_data.append(alloc, j);
+                    }
+                }
+
+                if (bad_data.items.len == 0) {
+                    if (nr_parity == 1) {
+                        try raid56.genRaid5Parity(u_data, exp_p);
+                        if (io_err[slot_p] or !std.mem.eql(u8, u_p, exp_p)) {
+                            report.parity_errors += 1;
+                            if (repair) {
+                                if (!dev_missing[slot_p] and writeSlot(pool, rfs.p, off, exp_p)) {
+                                    report.parity_repaired += 1;
+                                } else {
+                                    report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
+                                }
+                            }
+                        }
+                    } else {
+                        try raid56.genRaid6Parity(u_data, exp_p, exp_q);
+                        const p_ok = !io_err[slot_p] and std.mem.eql(u8, u_p, exp_p);
+                        const q_ok = !io_err[slot_q] and std.mem.eql(u8, u_q.?, exp_q);
+                        if (p_ok and q_ok) continue;
+
+                        if (!p_ok and q_ok) {
+                            report.parity_errors += 1;
+                            if (repair) {
+                                if (!dev_missing[slot_p] and writeSlot(pool, rfs.p, off, exp_p)) {
+                                    report.parity_repaired += 1;
+                                } else {
+                                    report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
+                                }
+                            }
+                        } else if (p_ok and !q_ok) {
+                            report.parity_errors += 1;
+                            if (repair) {
+                                if (!dev_missing[slot_q] and writeSlot(pool, rfs.q, off, exp_q)) {
+                                    report.parity_repaired += 1;
+                                } else {
+                                    report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
+                                }
+                            }
+                        } else {
+                            // Both P and Q disagree: check if a unique unchecksummed slot reconciles P & Q.
+                            var unique_u: ?usize = null;
+                            var unique_rec: ?[]u8 = null;
+                            defer if (unique_rec) |ur| alloc.free(ur);
+                            if (!io_err[slot_p] and !io_err[slot_q]) {
+                                var matches: usize = 0;
+                                for (0..nr_data) |u| {
+                                    const k = grid[u * units_per_stripe + u_idx].kind;
+                                    if (k != .none and k != .data_nocsum) continue;
+                                    raid56.recoverRaid5Single(u_data_opt, u_p, u, rec_a) catch continue;
+                                    for (0..nr_data) |j| merged[j] = if (j == u) rec_a else u_data[j];
+                                    raid56.genRaid6Parity(merged, rec_b, exp_q) catch continue;
+                                    if (std.mem.eql(u8, exp_q, u_q.?)) {
+                                        matches += 1;
+                                        unique_u = u;
+                                        if (unique_rec) |old| alloc.free(old);
+                                        unique_rec = try alloc.dupe(u8, rec_a);
+                                    }
+                                }
+                                if (matches != 1) unique_u = null;
+                            }
+                            if (unique_u) |u_slot| {
+                                report.corrupt_mirrors += 1;
+                                if (repair) {
+                                    if (!dev_missing[u_slot] and writeSlot(pool, rfs.data[u_slot], off, unique_rec.?)) {
+                                        report.repaired_mirrors += 1;
+                                    } else {
+                                        report.unrepairable_errors += 1;
+                                        report.repair_write_failures += 1;
+                                    }
+                                }
+                            } else {
+                                try raid56.genRaid6Parity(u_data, exp_p, exp_q);
+                                report.parity_errors += 2;
+                                if (repair) {
+                                    if (!dev_missing[slot_p] and writeSlot(pool, rfs.p, off, exp_p)) {
+                                        report.parity_repaired += 1;
+                                    } else {
+                                        report.unrepairable_errors += 1;
+                                        report.repair_write_failures += 1;
+                                    }
+                                    if (!dev_missing[slot_q] and writeSlot(pool, rfs.q, off, exp_q)) {
+                                        report.parity_repaired += 1;
+                                    } else {
+                                        report.unrepairable_errors += 1;
+                                        report.repair_write_failures += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (bad_data.items.len == 1) {
+                    const bad_a = bad_data.items[0];
+                    const um_a = grid[bad_a * units_per_stripe + u_idx];
+                    report.corrupt_mirrors += 1;
+                    if (nr_parity == 1) {
+                        if (io_err[slot_p]) {
+                            report.parity_errors += 1;
+                            report.unrepairable_errors += 2;
+                            continue;
+                        }
+                        if (raid56.recoverRaid5Single(u_data_opt, u_p, bad_a, rec_a)) |_| {
+                            if (verifyUnitSlot(um_a, rec_a, csum_type, csum_sz, meta_uuid)) {
+                                if (repair) {
+                                    if (!dev_missing[bad_a] and writeSlot(pool, rfs.data[bad_a], off, rec_a)) {
+                                        report.repaired_mirrors += 1;
+                                    } else {
+                                        report.unrepairable_errors += 1;
+                                        report.repair_write_failures += 1;
+                                    }
+                                }
+                            } else {
+                                report.unrepairable_errors += 1;
+                            }
+                        } else |_| {
+                            report.unrepairable_errors += 1;
+                        }
+                    } else {
+                        var repaired_a = false;
+                        if (!io_err[slot_p]) {
+                            if (raid56.recoverRaid5Single(u_data_opt, u_p, bad_a, rec_a)) |_| {
+                                if (verifyUnitSlot(um_a, rec_a, csum_type, csum_sz, meta_uuid)) {
+                                    repaired_a = true;
+                                    if (repair) {
+                                        if (!dev_missing[bad_a] and writeSlot(pool, rfs.data[bad_a], off, rec_a)) {
+                                            report.repaired_mirrors += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                            report.repair_write_failures += 1;
+                                        }
+                                    }
+                                    for (0..nr_data) |j| merged[j] = if (j == bad_a) rec_a else u_data[j];
+                                    try raid56.genRaid6Parity(merged, exp_p, exp_q);
+                                    if (io_err[slot_q] or !std.mem.eql(u8, u_q.?, exp_q)) {
+                                        report.parity_errors += 1;
+                                        if (repair) {
+                                            if (!dev_missing[slot_q] and writeSlot(pool, rfs.q, off, exp_q)) {
+                                                report.parity_repaired += 1;
+                                            } else {
+                                                report.unrepairable_errors += 1;
+                                                report.repair_write_failures += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            } else |_| {}
+                        }
+                        if (!repaired_a and !io_err[slot_q]) {
+                            if (raid56.recoverRaid6Dual(alloc, u_data_opt, null, u_q, bad_a, slot_p, rec_a, rec_b)) |_| {
+                                if (verifyUnitSlot(um_a, rec_a, csum_type, csum_sz, meta_uuid)) {
+                                    repaired_a = true;
+                                    report.parity_errors += 1;
+                                    if (repair) {
+                                        if (!dev_missing[bad_a] and writeSlot(pool, rfs.data[bad_a], off, rec_a)) {
+                                            report.repaired_mirrors += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                            report.repair_write_failures += 1;
+                                        }
+                                        if (!dev_missing[slot_p] and writeSlot(pool, rfs.p, off, rec_b)) {
+                                            report.parity_repaired += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                            report.repair_write_failures += 1;
+                                        }
+                                    }
+                                }
+                            } else |_| {}
+                        }
+                        if (!repaired_a and !io_err[slot_p] and !io_err[slot_q]) {
+                            for (0..nr_data) |u| {
+                                if (u == bad_a) continue;
+                                const k = grid[u * units_per_stripe + u_idx].kind;
+                                if (k != .none and k != .data_nocsum) continue;
+                                const fa = @min(bad_a, u);
+                                const fb = @max(bad_a, u);
+                                raid56.recoverRaid6Dual(alloc, u_data_opt, u_p, u_q, fa, fb, rec_a, rec_b) catch continue;
+                                const cand_bad = if (fb == bad_a) rec_b else rec_a;
+                                const cand_u = if (fb == bad_a) rec_a else rec_b;
+                                if (verifyUnitSlot(um_a, cand_bad, csum_type, csum_sz, meta_uuid)) {
+                                    repaired_a = true;
+                                    report.corrupt_mirrors += 1;
+                                    if (repair) {
+                                        if (!dev_missing[bad_a] and writeSlot(pool, rfs.data[bad_a], off, cand_bad)) {
+                                            report.repaired_mirrors += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                            report.repair_write_failures += 1;
+                                        }
+                                        if (!dev_missing[u] and writeSlot(pool, rfs.data[u], off, cand_u)) {
+                                            report.repaired_mirrors += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                            report.repair_write_failures += 1;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        if (!repaired_a) report.unrepairable_errors += 1;
+                    }
+                } else if (bad_data.items.len == 2) {
+                    const bad_a = bad_data.items[0];
+                    const bad_b = bad_data.items[1];
+                    const um_a = grid[bad_a * units_per_stripe + u_idx];
+                    const um_b = grid[bad_b * units_per_stripe + u_idx];
+                    report.corrupt_mirrors += 2;
+                    if (nr_parity < 2 or io_err[slot_p] or io_err[slot_q]) {
+                        report.unrepairable_errors += 2;
+                        continue;
+                    }
+                    if (raid56.recoverRaid6Dual(alloc, u_data_opt, u_p, u_q, bad_a, bad_b, rec_a, rec_b)) |_| {
+                        if (verifyUnitSlot(um_a, rec_a, csum_type, csum_sz, meta_uuid) and
+                            verifyUnitSlot(um_b, rec_b, csum_type, csum_sz, meta_uuid))
+                        {
+                            if (repair) {
+                                if (!dev_missing[bad_a] and writeSlot(pool, rfs.data[bad_a], off, rec_a)) {
+                                    report.repaired_mirrors += 1;
+                                } else {
+                                    report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
+                                }
+                                if (!dev_missing[bad_b] and writeSlot(pool, rfs.data[bad_b], off, rec_b)) {
+                                    report.repaired_mirrors += 1;
+                                } else {
+                                    report.unrepairable_errors += 1;
+                                    report.repair_write_failures += 1;
+                                }
+                            }
+                        } else {
+                            report.unrepairable_errors += 2;
+                        }
+                    } else |_| {
+                        report.unrepairable_errors += 2;
+                    }
+                } else {
+                    report.corrupt_mirrors += bad_data.items.len;
+                    report.unrepairable_errors += bad_data.items.len;
+                }
+            }
+        }
+    }
 }
 
 // --- Online Balance (Profile Conversion & Usage Compaction) ---
@@ -525,12 +1096,15 @@ pub fn balanceWithControl(
     var report: BalanceReport = .{};
     const alloc = fs.allocator;
 
-    // 1. Collect snapshot of candidate DATA and METADATA block groups under commit_lock -> lock -> wb_lock.
+    // 1. Collect snapshot of candidate DATA, METADATA, and SYSTEM block groups under commit_lock -> lock -> wb_lock.
     const BgCand = struct { start: u64, length: u64, used: u64, flags: u64 };
     var data_targets: std.ArrayList(BgCand) = .empty;
     defer data_targets.deinit(alloc);
     var meta_targets: std.ArrayList(BgCand) = .empty;
     defer meta_targets.deinit(alloc);
+    var sys_targets: std.ArrayList(BgCand) = .empty;
+    defer sys_targets.deinit(alloc);
+    var sys_target_prof: u64 = 0;
 
     {
         fs.commit_lock.lockExclusive();
@@ -538,6 +1112,22 @@ pub fn balanceWithControl(
         fs.lock.lockExclusive();
         defer fs.lock.unlockExclusive();
         if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        // Fail closed: RAID5/6 cannot be combined with RAID_STRIPE_TREE.
+        if (fs.has_raid_stripe or (fs.sb.incompat_flags & c.incompat_raid_stripe_tree) != 0) {
+            if (opts.data_profile) |dp| {
+                if (raid56.isRaid56Profile(dp)) return fs_mod.FsError.Unsupported;
+            }
+            if (opts.meta_profile) |mp| {
+                if (raid56.isRaid56Profile(mp)) return fs_mod.FsError.Unsupported;
+            }
+        }
+        if (opts.meta_profile) |mp| {
+            sys_target_prof = mp & c.block_group_profile_mask;
+            if (sys_target_prof == c.block_group_raid0 or sys_target_prof == c.block_group_raid10) {
+                sys_target_prof = if (fs.devices.items.len >= 2) c.block_group_raid1 else 0;
+            }
+        }
 
         fs.wb_lock.lockExclusive();
         _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
@@ -584,11 +1174,15 @@ pub fn balanceWithControl(
                 if (need_convert) {
                     try meta_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
                 }
+            } else if ((bg.flags & c.block_group_system) != 0 and opts.meta_profile != null) {
+                if (cur_prof != sys_target_prof) {
+                    try sys_targets.append(alloc, .{ .start = bg.start, .length = bg.length, .used = bg.used, .flags = bg.flags });
+                }
             }
         }
     }
 
-    const total_chunks: u64 = @intCast(data_targets.items.len + meta_targets.items.len);
+    const total_chunks: u64 = @intCast(data_targets.items.len + meta_targets.items.len + sys_targets.items.len);
     var chunks_left: u64 = total_chunks;
     if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
 
@@ -655,7 +1249,74 @@ pub fn balanceWithControl(
         if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
     }
 
+    // 4. Relocate SYSTEM block groups when -mconvert changes metadata profile.
+    for (sys_targets.items) |cand| {
+        if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
+        fs.commit_lock.lockExclusive();
+        defer fs.commit_lock.unlockExclusive();
+        fs.lock.lockExclusive();
+        defer fs.lock.unlockExclusive();
+        if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+        fs.wb_lock.lockExclusive();
+        _ = fs.wb_ro_subvol_transition.fetchAdd(1, .acq_rel);
+        fs.wb_lock.unlockExclusive();
+        defer _ = fs.wb_ro_subvol_transition.fetchSub(1, .release);
+
+        try write.flushLocked(fs, true);
+        try relocateSystemBgLocked(fs, cand.start, cand.length, sys_target_prof);
+        fs.node_cache.clear();
+        fs.comp_cache.clear();
+
+        report.meta_chunks_relocated += 1;
+        if (chunks_left > 0) chunks_left -= 1;
+        if (on_progress) |cb| cb.func(cb.ctx, .{ .total_chunks = total_chunks, .chunks_left = chunks_left, .report = report });
+    }
+
     return report;
+}
+
+fn relocateSystemBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64) !void {
+    {
+        const sp = try fs.ensureSpaceAllocatorLocked();
+        var has_other = false;
+        for (sp.groups.items) |g| {
+            if (g.item.start != bg_start and (g.item.flags & c.block_group_system) != 0 and
+                (g.item.flags & c.block_group_profile_mask) == target_profile)
+            {
+                has_other = true;
+                break;
+            }
+        }
+        if (!has_other) {
+            const t0 = try Tx.begin(fs);
+            defer t0.deinit();
+            t0.allow_ro_subvol_write = true;
+            try t0.allocateNewChunkWithProfile(c.block_group_system, target_profile);
+            try t0.commit(true);
+        }
+    }
+    {
+        const t1 = try Tx.begin(fs);
+        defer t1.deinit();
+        if (t1.space.findBg(bg_start)) |old| old.ro_relocating = true;
+        defer if (t1.space.findBg(bg_start)) |old| {
+            old.ro_relocating = false;
+        };
+        t1.allow_ro_subvol_write = true;
+        t1.force_sys_profile = target_profile;
+        t1.relocating_sys_bg = .{ .start = bg_start, .end = bg_start + bg_len };
+        t1.force_commit = true;
+        try t1.commit(true);
+    }
+    {
+        const t2 = try Tx.begin(fs);
+        defer t2.deinit();
+        t2.allow_ro_subvol_write = true;
+        t2.force_sys_profile = target_profile;
+        try t2.removeEmptyBlockGroupTx(bg_start, bg_len);
+        try t2.commit(true);
+    }
 }
 
 fn relocateDataBgLocked(fs: *FS, bg_start: u64, bg_len: u64, target_profile: u64, is_mixed: bool) !usize {
@@ -917,9 +1578,44 @@ pub fn discardWithControl(
     }
 
     // 2. Discard-safe free intervals inside every Block Group (strictly excluding allocated ∪ pinned ∪ pinned_awaiting_sync!).
+    //    For RAID5/6 block groups, ONLY 100%-free Full Stripes may be discarded (all data + P/Q stripes together).
     for (space.groups.items) |bg| {
         const free_ivs = try alloc_mod.discardableFreeSpaceIntervals(alloc, bg, fs.retained_pinned_awaiting_sync.items);
         defer alloc.free(free_ivs);
+        if (raid56.isRaid56Profile(bg.item.flags)) {
+            const ch_copy = blk: {
+                fs.chunks.lock.lockShared();
+                defer fs.chunks.lock.unlockShared();
+                const ch = fs.chunks.findChunk(bg.item.start, bg.item.length) catch break :blk null;
+                break :blk try ch.clone(alloc);
+            };
+            if (ch_copy) |ch_val| {
+                var ch_mut = ch_val;
+                defer ch_mut.deinit(alloc);
+                const nr_data = raid56.dataStripes(&ch_mut) catch continue;
+                const sl: u64 = if (ch_mut.stripe_len > 0) ch_mut.stripe_len else raid56.default_stripe_len;
+                const full_len = @as(u64, nr_data) * sl;
+                for (free_ivs) |iv| {
+                    if (iv.end <= ch_mut.logical or iv.start >= ch_mut.logical + ch_mut.length) continue;
+                    const rel_s = @max(iv.start, ch_mut.logical) - ch_mut.logical;
+                    const rel_e = @min(iv.end, ch_mut.logical + ch_mut.length) - ch_mut.logical;
+                    const first_full = alloc_mod.alignUp(rel_s, full_len);
+                    const last_full = (rel_e / full_len) * full_len;
+                    if (last_full <= first_full) continue;
+                    var sn = first_full / full_len;
+                    const end_sn = last_full / full_len;
+                    while (sn < end_sn) : (sn += 1) {
+                        for (ch_mut.stripes) |st| {
+                            if (fs.dev_by_id.get(st.devid)) |slot_idx| {
+                                const p_s = st.offset + sn * sl;
+                                try alloc_mod.insertInterval(alloc, &per_dev_free[slot_idx], .{ .start = p_s, .end = p_s + sl });
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         for (free_ivs) |iv| {
             var pos = iv.start;
             while (pos < iv.end) {

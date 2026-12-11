@@ -8,6 +8,7 @@ const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
 const extent_ondisk = @import("extent_ondisk.zig");
 const chunk = @import("chunk.zig");
+const raid56 = @import("raid56.zig");
 const btree = @import("btree.zig");
 const alloc_mod = @import("allocator.zig");
 const subvol = @import("subvol.zig");
@@ -254,13 +255,7 @@ pub fn parseByteSize(s: []const u8) MkfsError!u64 {
 }
 
 fn minDevicesForProfile(profile: u64) usize {
-    return switch (profile) {
-        0, c.block_group_dup => 1,
-        c.block_group_raid0, c.block_group_raid1 => 2,
-        c.block_group_raid1c3 => 3,
-        c.block_group_raid10, c.block_group_raid1c4 => 4,
-        else => 999,
-    };
+    return chunk.ChunkMap.minDevicesForProfile(profile);
 }
 
 fn hasValidSuperblock(dev: blockdev.Device) bool {
@@ -471,6 +466,9 @@ pub fn prepareAndFormatPaths(
         var sys_prof = meta_prof;
         if (sys_prof == c.block_group_raid0 or sys_prof == c.block_group_raid10) {
             sys_prof = if (num_devs >= 2) c.block_group_raid1 else 0;
+        }
+        if (opts.raid_stripe_tree and (raid56.isRaid56Profile(data_prof) or raid56.isRaid56Profile(meta_prof) or raid56.isRaid56Profile(sys_prof))) {
+            return MkfsError.InvalidFeature;
         }
         return .{
             .opts = opts,
@@ -713,6 +711,9 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     if (sys_prof == c.block_group_raid0 or sys_prof == c.block_group_raid10) {
         sys_prof = if (num_devs >= 2) c.block_group_raid1 else 0;
     }
+    if (opts.raid_stripe_tree and (raid56.isRaid56Profile(data_prof) or raid56.isRaid56Profile(meta_prof) or raid56.isRaid56Profile(sys_prof))) {
+        return MkfsError.InvalidFeature;
+    }
 
     const one_mib: u64 = 1024 * 1024;
     const min_dev_bytes: u64 = 16 * one_mib;
@@ -924,6 +925,31 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
                         });
                     }
                 },
+                c.block_group_raid5, c.block_group_raid6 => {
+                    const nr_parity = raid56.parityCount(profile);
+                    var cnt = n;
+                    if (nr_parity == 2 and cnt - nr_parity > raid56.raid6_max_data) {
+                        cnt = raid56.raid6_max_data + nr_parity;
+                    }
+                    const chosen = order[0..cnt];
+                    stripe_size = desired_stripe;
+                    for (chosen) |idx| {
+                        const rem = ((self.dev_totals[idx] - self.slots[idx].cursor) / one_mib) * one_mib;
+                        if (rem < one_mib) return MkfsError.NoSpace;
+                        stripe_size = @min(stripe_size, rem);
+                    }
+                    sub_stripes = 1;
+                    logical_len = stripe_size * (cnt - nr_parity);
+                    for (chosen) |idx| {
+                        const off = self.slots[idx].cursor;
+                        self.slots[idx].cursor += stripe_size;
+                        try stripes.append(self.arena, .{
+                            .devid = self.slots[idx].dev_item.devid,
+                            .offset = off,
+                            .dev_uuid = self.slots[idx].dev_item.uuid,
+                        });
+                    }
+                },
                 else => return MkfsError.InvalidProfile,
             }
 
@@ -1023,6 +1049,16 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         node_size: u64,
 
         fn overlapsAnySb(self: *const @This(), logical: u64, length: u64) bool {
+            {
+                const mut_cm: *chunk.ChunkMap = @constCast(self.cm);
+                mut_cm.lock.lockShared();
+                defer mut_cm.lock.unlockShared();
+                if (self.cm.findChunk(logical, length)) |ch| {
+                    if (raid56.isRaid56Profile(ch.chunk_type)) {
+                        return raid56.fullStripeOverlapsSuperblock(ch, logical, length);
+                    }
+                } else |_| {}
+            }
             var pos: u64 = 0;
             while (pos < length) {
                 const seg = self.cm.mapSegment(logical + pos, length - pos) catch return true;
@@ -1395,10 +1431,35 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     }
 
     // 11. Serialize and write every initial tree block to all physical replicas, then barrier sync.
+    // RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
+    // in unused portions of initial 64 KiB stripes never breaks P/Q parity.
+    var r56_blks: std.ArrayList(*btree.BlockNode) = .empty;
+    defer {
+        for (r56_blks.items) |b| b.release();
+        r56_blks.deinit(allocator);
+    }
+    var r56_items: std.ArrayList(raid56.WriteItem) = .empty;
+    defer r56_items.deinit(allocator);
+
     for (all_tree_nodes.items) |sp| {
         const blk = try btree.marshalToBlockNode(allocator, sp.node, @intCast(opts.node_size), opts.csum_type);
-        defer blk.release();
-        try cm.writeLogical(pool, sp.bytenr, blk.rawBuf());
+        const is_r56 = blk_r56: {
+            cm.lock.lockShared();
+            defer cm.lock.unlockShared();
+            const ch = try cm.findChunk(sp.bytenr, blk.rawBuf().len);
+            break :blk_r56 raid56.isRaid56Profile(ch.chunk_type);
+        };
+        if (is_r56) {
+            errdefer blk.release();
+            try r56_blks.append(allocator, blk);
+            try r56_items.append(allocator, .{ .logical = sp.bytenr, .data = blk.rawBuf() });
+        } else {
+            defer blk.release();
+            try cm.writeLogical(pool, sp.bytenr, blk.rawBuf());
+        }
+    }
+    if (r56_items.items.len > 0) {
+        try raid56.writeBatch(allocator, pool, &cm, r56_items.items, .{ .full_zero_init = true });
     }
     for (devs) |d| try d.sync();
 
@@ -1416,6 +1477,9 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         sys_prof == c.block_group_raid1c3 or sys_prof == c.block_group_raid1c4)
     {
         incompat |= c.incompat_raid1c34;
+    }
+    if (raid56.isRaid56Profile(data_prof) or raid56.isRaid56Profile(meta_prof) or raid56.isRaid56Profile(sys_prof)) {
+        incompat |= c.incompat_raid56;
     }
     if (opts.free_space_tree) compat_ro |= c.compat_ro_free_space_tree | c.compat_ro_free_space_tree_valid;
     if (opts.block_group_tree) compat_ro |= c.compat_ro_block_group_tree;

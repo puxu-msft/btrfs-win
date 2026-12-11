@@ -49,6 +49,8 @@ public sealed class ScrubStatusDetail
     public long DataSectorsChecked { get; set; }
     public int MetadataErrors { get; set; }
     public int DataErrors { get; set; }
+    public int ParityErrors { get; set; }
+    public int ParityRepaired { get; set; }
     public int Repaired { get; set; }
     public int Unrepairable { get; set; }
     public ulong BytesScrubbed { get; set; }
@@ -594,6 +596,8 @@ public sealed class OnlineMaintenanceManager
                 DataSectorsChecked = p.Report.DataSectorsChecked,
                 MetadataErrors = p.Report.MetadataErrors,
                 DataErrors = p.Report.DataErrors,
+                ParityErrors = p.Report.ParityErrors,
+                ParityRepaired = p.Report.ParityRepaired,
                 Repaired = p.Report.RepairedCount,
                 Unrepairable = p.Report.UnrepairableCount,
                 BytesScrubbed = p.BytesScrubbed,
@@ -758,7 +762,7 @@ public sealed class OnlineMaintenanceManager
             string summary =
                 $"Scrub {(req.Repair ? "(repair)" : "(readonly)")}: tree_blocks={rep.TreeBlocksChecked} tree_replicas={rep.TreeReplicasChecked} " +
                 $"data_extents={rep.DataExtentsChecked} data_sectors={rep.DataSectorsChecked} " +
-                $"meta_errors={rep.MetadataErrors} data_errors={rep.DataErrors} repaired={rep.RepairedCount} unrepairable={rep.UnrepairableCount}";
+                $"meta_errors={rep.MetadataErrors} data_errors={rep.DataErrors} parity_errors={rep.ParityErrors} parity_repaired={rep.ParityRepaired} repaired={rep.RepairedCount} unrepairable={rep.UnrepairableCount}";
 
             lock (_lock)
             {
@@ -783,6 +787,8 @@ public sealed class OnlineMaintenanceManager
                     DataSectorsChecked = rep.DataSectorsChecked,
                     MetadataErrors = rep.MetadataErrors,
                     DataErrors = rep.DataErrors,
+                    ParityErrors = rep.ParityErrors,
+                    ParityRepaired = rep.ParityRepaired,
                     Repaired = rep.RepairedCount,
                     Unrepairable = rep.UnrepairableCount,
                     BytesScrubbed = lastBytes,

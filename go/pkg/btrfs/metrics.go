@@ -135,6 +135,13 @@ type Metrics struct {
 	MaintBusyRejectedTotal      atomic.Int64
 	MaintIoctlCalls             atomic.Int64
 	MaintIoctlDenied            atomic.Int64
+
+	// RAID5/6 parity & recovery observability (zero overhead on non-RAID5/6 volumes)
+	Raid56FullStripeWrites    atomic.Int64
+	Raid56RmwWrites           atomic.Int64
+	Raid56ReadRebuilds        atomic.Int64
+	Raid56ScrubParityErrors   atomic.Int64
+	Raid56ScrubParityRepaired atomic.Int64
 }
 
 func newMetrics() *Metrics {
@@ -477,6 +484,14 @@ func SerializeMetricsSnapshotJSON(
 		"busy_rejected_total":      m.MaintBusyRejectedTotal.Load(),
 		"ioctl_calls":              m.MaintIoctlCalls.Load(),
 		"ioctl_denied":             m.MaintIoctlDenied.Load(),
+	}
+
+	root["raid56"] = map[string]any{
+		"full_stripe_writes":    m.Raid56FullStripeWrites.Load(),
+		"rmw_writes":            m.Raid56RmwWrites.Load(),
+		"read_rebuilds":         m.Raid56ReadRebuilds.Load(),
+		"scrub_parity_errors":   m.Raid56ScrubParityErrors.Load(),
+		"scrub_parity_repaired": m.Raid56ScrubParityRepaired.Load(),
 	}
 
 	ds := devices

@@ -1448,7 +1448,7 @@ public sealed class BtrfsControlPlane : IDisposable
                 bool ok = asyncMode
                     ? true
                     : (st.State == OnlineMaintenanceManager.StateCompleted &&
-                       (st.Scrub is null || (repair ? st.Scrub.Unrepairable == 0 : (st.Scrub.MetadataErrors + st.Scrub.DataErrors + st.Scrub.Unrepairable) == 0)));
+                       (st.Scrub is null || (repair ? st.Scrub.Unrepairable == 0 : (st.Scrub.MetadataErrors + st.Scrub.DataErrors + st.Scrub.ParityErrors + st.Scrub.Unrepairable) == 0)));
                 string outStr = !string.IsNullOrEmpty(st.Summary) ? st.Summary : WinBtrfsIoctl.FormatStatusLine(st);
                 if (!string.IsNullOrEmpty(st.Error) && !outStr.Contains(st.Error, StringComparison.Ordinal))
                     outStr += "\nerror: " + st.Error;

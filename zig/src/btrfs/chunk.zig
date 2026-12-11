@@ -3,6 +3,7 @@ const blockdev = @import("../blockdev.zig");
 const c = @import("constants.zig");
 const metrics_mod = @import("metrics.zig");
 const ondisk = @import("ondisk.zig");
+const raid56 = @import("raid56.zig");
 
 pub const ChunkError = error{
     UnsupportedProfile,
@@ -37,6 +38,7 @@ pub const DevicePool = struct {
     read_only: bool = false,
     allow_degraded_write: bool = false,
     healed_counter: ?*std.atomic.Value(u64) = null,
+    raid56_rebuilds_counter: ?*std.atomic.Value(u64) = null,
     read_dev_io_ns: ?*std.atomic.Value(u64) = null,
 
     pub fn get(self: DevicePool, devid: u64) ?blockdev.Device {
@@ -254,6 +256,25 @@ pub const ChunkMap = struct {
                 seg.length = @min(rem_len, stripe_len - stripe_off);
                 return seg;
             },
+            c.block_group_raid5, c.block_group_raid6 => {
+                const nr_data = raid56.dataStripes(ch) catch return ChunkError.UnsupportedProfile;
+                const n_stripes: u64 = ch.stripes.len;
+                const full_len = @as(u64, nr_data) * stripe_len;
+                const stripe_nr = rel / full_len;
+                const in_full = rel % full_len;
+                const data_slot = in_full / stripe_len;
+                const stripe_off = in_full % stripe_len;
+                const rot = stripe_nr % n_stripes;
+                const stripe_idx: usize = @intCast((rot + data_slot) % n_stripes);
+                const s = ch.stripes[stripe_idx];
+                seg.copies[0] = .{
+                    .devid = s.devid,
+                    .offset = s.offset + stripe_nr * stripe_len + stripe_off,
+                };
+                seg.count = 1;
+                seg.length = @min(rem_len, stripe_len - stripe_off);
+                return seg;
+            },
             else => return ChunkError.UnsupportedProfile,
         }
     }
@@ -362,6 +383,22 @@ pub const ChunkMap = struct {
         comptime validateFn: ?fn (@TypeOf(ctx), usize, []const u8) anyerror!void,
         allow_heal: bool,
     ) anyerror!void {
+        if (buf.len == 0) return;
+        const r56_chunk: ?ondisk.ChunkItem = blk: {
+            const mut_self: *ChunkMap = @constCast(self);
+            mut_self.lock.lockShared();
+            defer mut_self.lock.unlockShared();
+            const ch = try self.findChunk(logical, buf.len);
+            if (raid56.isRaid56Profile(ch.chunk_type)) {
+                break :blk try ch.clone(self.allocator);
+            }
+            break :blk null;
+        };
+        if (r56_chunk) |ch_val| {
+            var ch_mut = ch_val;
+            defer ch_mut.deinit(self.allocator);
+            return raid56.readBlock(self.allocator, pool, &ch_mut, logical, buf, ctx, validateFn, allow_heal);
+        }
         var pos: usize = 0;
         while (pos < buf.len) {
             const seg = try self.mapSegment(logical + pos, buf.len - pos);
@@ -371,8 +408,20 @@ pub const ChunkMap = struct {
         }
     }
 
-    /// Writes `data` across stripe boundaries to every physical mirror of `logical`.
+    /// Writes `data` across stripe boundaries to every physical mirror (or RAID5/6 parity stripes) of `logical`.
     pub fn writeLogical(self: *const ChunkMap, pool: DevicePool, logical: u64, data: []const u8) anyerror!void {
+        if (data.len == 0) return;
+        const is_r56 = blk: {
+            const mut_self: *ChunkMap = @constCast(self);
+            mut_self.lock.lockShared();
+            defer mut_self.lock.unlockShared();
+            const ch = try self.findChunk(logical, data.len);
+            break :blk raid56.isRaid56Profile(ch.chunk_type);
+        };
+        if (is_r56) {
+            const items = [_]raid56.WriteItem{.{ .logical = logical, .data = data }};
+            return raid56.writeBatch(self.allocator, pool, self, &items, .{});
+        }
         var pos: usize = 0;
         while (pos < data.len) {
             const seg = try self.mapSegment(logical + pos, data.len - pos);
@@ -398,8 +447,8 @@ pub const ChunkMap = struct {
     pub fn minDevicesForProfile(profile: u64) usize {
         return switch (profile & c.block_group_profile_mask) {
             0, c.block_group_dup => 1,
-            c.block_group_raid0, c.block_group_raid1 => 2,
-            c.block_group_raid1c3 => 3,
+            c.block_group_raid0, c.block_group_raid1, c.block_group_raid5 => 2,
+            c.block_group_raid1c3, c.block_group_raid6 => 3,
             c.block_group_raid10, c.block_group_raid1c4 => 4,
             else => 999,
         };
@@ -444,22 +493,32 @@ pub const ChunkMap = struct {
                 }
                 return true;
             },
+            c.block_group_raid5, c.block_group_raid6 => {
+                const max_missing = raid56.parityCount(profile);
+                if (ch.stripes.len < max_missing + 1) return false;
+                var miss: usize = 0;
+                var healthy: usize = 0;
+                for (ch.stripes) |s| {
+                    if (pool.get(s.devid) != null) healthy += 1 else miss += 1;
+                }
+                return miss <= max_missing and healthy >= ch.stripes.len - max_missing;
+            },
             else => return false,
         }
     }
 };
 
-test "ChunkMap supports SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, RAID1C4, rejects RAID5, and self-heals 2 bad mirrors on RAID1C3" {
+test "ChunkMap supports SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, RAID1C4, RAID5/6, rejects unknown profile, and self-heals 2 bad mirrors on RAID1C3" {
     const alloc = std.testing.allocator;
     var cm = ChunkMap.init(alloc);
     defer cm.deinit();
 
-    // 1. Reject RAID5
+    // 1. RAID5 maps cleanly; unknown/combined profile bits fail closed.
     {
         const s = try alloc.alloc(ondisk.Stripe, 3);
-        s[0] = .{ .devid = 1, .offset = 0 };
-        s[1] = .{ .devid = 2, .offset = 0 };
-        s[2] = .{ .devid = 3, .offset = 0 };
+        s[0] = .{ .devid = 1, .offset = 0x100000 };
+        s[1] = .{ .devid = 2, .offset = 0x200000 };
+        s[2] = .{ .devid = 3, .offset = 0x300000 };
         try cm.addOwned(.{
             .logical = 0x1000000,
             .length = 0x1000000,
@@ -468,7 +527,22 @@ test "ChunkMap supports SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, RAID1C4, rej
             .num_stripes = 3,
             .stripes = s,
         });
-        try std.testing.expectError(ChunkError.UnsupportedProfile, cm.mapSegment(0x1000000, 4096));
+        const m5 = try cm.mapSegment(0x1000000, 4096);
+        try std.testing.expectEqual(@as(u64, 1), m5.copies[0].devid);
+        try std.testing.expectEqual(@as(u64, 0x100000), m5.copies[0].offset);
+
+        const s_bad = try alloc.alloc(ondisk.Stripe, 2);
+        s_bad[0] = .{ .devid = 1, .offset = 0 };
+        s_bad[1] = .{ .devid = 2, .offset = 0 };
+        try cm.addOwned(.{
+            .logical = 0x2000000,
+            .length = 0x1000000,
+            .stripe_len = 65536,
+            .chunk_type = c.block_group_data | c.block_group_raid0 | c.block_group_raid1,
+            .num_stripes = 2,
+            .stripes = s_bad,
+        });
+        try std.testing.expectError(ChunkError.UnsupportedProfile, cm.mapSegment(0x2000000, 4096));
     }
 
     // 2. RAID10 (4 stripes, sub_stripes=2) cross-64KiB-stripe mapping
