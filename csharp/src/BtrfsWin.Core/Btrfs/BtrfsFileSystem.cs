@@ -133,6 +133,16 @@ internal delegate bool CaseInsensitiveDirLookup(
     FsSnapshot snap,
     out string? matchedName);
 
+internal delegate bool PerDirCaseLookup(
+    ulong subvolId,
+    ulong dirIno,
+    DirStamp dirStamp,
+    ReadOnlySpan<char> requestedName,
+    BtrfsFileSystem fs,
+    FsSnapshot snap,
+    out string? matchedName,
+    out bool dirIsCaseSensitive);
+
 internal readonly record struct CompressedExtentKey(ulong DiskBytenr, ulong Generation, ulong DiskNumBytes, byte Algo);
 
 [SkipLocalsInit]
@@ -1960,12 +1970,15 @@ public sealed partial class BtrfsFileSystem : IDisposable
                     }
                     else
                     {
-                        foreach (string cand in ReadDirNamesByInoSnap(snap, curSubvol, curIno))
+                        if (!IsDirCaseSensitiveSnap(snap, curSubvol, curIno))
                         {
-                            if (CpuCapabilities.EqualsDirectoryNameIgnoreCase(cand, partSpan))
+                            foreach (string cand in ReadDirNamesByInoSnap(snap, curSubvol, curIno))
                             {
-                                matchedName = cand;
-                                break;
+                                if (CpuCapabilities.EqualsDirectoryNameIgnoreCase(cand, partSpan))
+                                {
+                                    matchedName = cand;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2106,6 +2119,9 @@ public sealed partial class BtrfsFileSystem : IDisposable
             }
             return false;
         }
+
+        if (IsDirCaseSensitiveSnap(snap, subvolId, dirIno))
+            return false;
 
         if (!snap.Subvols.TryGetValue(subvolId, out var ri))
             return false;

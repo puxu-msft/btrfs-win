@@ -41,6 +41,7 @@ pub const DirCaseCache = struct {
     const DirEntry = struct {
         key: DirKey,
         stamp: DirStamp,
+        case_sensitive: bool = false,
         map: std.StringHashMapUnmanaged(CaseBucket) = .empty, // ASCII-lowered key -> CaseBucket
         entry_count: usize = 0,
         prev: ?*DirEntry = null,
@@ -117,6 +118,25 @@ pub const DirCaseCache = struct {
         scan_ctx: anytype,
         comptime scan_fn: fn (@TypeOf(scan_ctx), std.mem.Allocator) anyerror![][]u8,
     ) !?[]u8 {
+        const DummyCs = struct {
+            fn load(_: @TypeOf(scan_ctx)) bool {
+                return false;
+            }
+        };
+        return self.lookupOrLoadWithCaseFlag(out_alloc, subvol_id, dir_ino, current_stamp, requested_name, scan_ctx, DummyCs.load, scan_fn);
+    }
+
+    pub fn lookupOrLoadWithCaseFlag(
+        self: *DirCaseCache,
+        out_alloc: std.mem.Allocator,
+        subvol_id: u64,
+        dir_ino: u64,
+        current_stamp: DirStamp,
+        requested_name: []const u8,
+        scan_ctx: anytype,
+        comptime load_cs_fn: fn (@TypeOf(scan_ctx)) bool,
+        comptime scan_fn: fn (@TypeOf(scan_ctx), std.mem.Allocator) anyerror![][]u8,
+    ) !?[]u8 {
         const key: DirKey = .{ .subvol_id = subvol_id, .dir_ino = dir_ino };
         var stack_lower: [512]u8 = undefined;
         const heap_lower: ?[]u8 = if (requested_name.len > stack_lower.len)
@@ -136,6 +156,7 @@ pub const DirCaseCache = struct {
                 if (existing.stamp.eql(current_stamp)) {
                     self.moveToHeadLocked(existing);
                     if (self.metrics) |m| _ = m.case_cache_hits.fetchAdd(1, .monotonic);
+                    if (existing.case_sensitive) return null;
                     if (existing.map.getPtr(lower_req)) |bucket| {
                         return try out_alloc.dupe(u8, bucket.match(requested_name));
                     }
@@ -149,6 +170,39 @@ pub const DirCaseCache = struct {
 
         if (self.metrics) |m| {
             _ = m.case_cache_misses.fetchAdd(1, .monotonic);
+        }
+
+        if (load_cs_fn(scan_ctx)) {
+            const new_entry = try self.allocator.create(DirEntry);
+            new_entry.* = .{
+                .key = key,
+                .stamp = current_stamp,
+                .case_sensitive = true,
+                .entry_count = 0,
+            };
+            self.lock.lockExclusive();
+            defer self.lock.unlockExclusive();
+            if (self.dirs.get(key)) |race_entry| {
+                if (race_entry.stamp.eql(current_stamp) or
+                    (race_entry.stamp.inode_gen == current_stamp.inode_gen and race_entry.stamp.sequence > current_stamp.sequence))
+                {
+                    self.moveToHeadLocked(race_entry);
+                    self.allocator.destroy(new_entry);
+                    return null;
+                }
+                self.removeEntryLocked(race_entry);
+            }
+            self.dirs.put(self.allocator, key, new_entry) catch {
+                self.allocator.destroy(new_entry);
+                return null;
+            };
+            self.addToHeadLocked(new_entry);
+            self.evictIfOverBudgetLocked(new_entry);
+            self.publishEntryMetricLocked();
+            return null;
+        }
+
+        if (self.metrics) |m| {
             _ = m.case_cache_dir_scans.fetchAdd(1, .monotonic);
         }
 
@@ -201,6 +255,7 @@ pub const DirCaseCache = struct {
         new_entry.* = .{
             .key = key,
             .stamp = current_stamp,
+            .case_sensitive = false,
             .map = map,
             .entry_count = entry_count,
         };
@@ -238,6 +293,11 @@ pub const DirCaseCache = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         const entry = self.dirs.get(key) orelse return;
+        if (entry.case_sensitive) {
+            entry.stamp = new_stamp;
+            self.moveToHeadLocked(entry);
+            return;
+        }
         if (addNameToMap(self.allocator, &entry.map, exact_name) catch {
             self.removeEntryLocked(entry);
             self.publishEntryMetricLocked();
@@ -262,6 +322,11 @@ pub const DirCaseCache = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         const entry = self.dirs.get(key) orelse return;
+        if (entry.case_sensitive) {
+            entry.stamp = new_stamp;
+            self.moveToHeadLocked(entry);
+            return;
+        }
         if (removeNameFromMap(self.allocator, &entry.map, exact_name)) {
             entry.entry_count -|= 1;
             self.total_entries -|= 1;
@@ -283,6 +348,11 @@ pub const DirCaseCache = struct {
         self.lock.lockExclusive();
         defer self.lock.unlockExclusive();
         const entry = self.dirs.get(key) orelse return;
+        if (entry.case_sensitive) {
+            entry.stamp = new_stamp;
+            self.moveToHeadLocked(entry);
+            return;
+        }
         if (old_name.len > 0 and removeNameFromMap(self.allocator, &entry.map, old_name)) {
             entry.entry_count -|= 1;
             self.total_entries -|= 1;

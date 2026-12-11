@@ -47,18 +47,20 @@ internal sealed class WinFspDirCaseCache
     {
         public readonly (ulong SubvolId, ulong DirIno) Key;
         public DirStamp Stamp;
-        public readonly Dictionary<string, CaseBucket> Map;
+        public readonly bool CaseSensitive;
+        public readonly Dictionary<string, CaseBucket>? Map;
         public readonly Dictionary<string, CaseBucket>.AlternateLookup<ReadOnlySpan<char>> SpanLookup;
         public int EntryCount;
         public int Referenced;
         public long TouchOrder;
 
-        public DirCacheEntry((ulong SubvolId, ulong DirIno) key, DirStamp stamp, Dictionary<string, CaseBucket> map, int entryCount, long touchOrder)
+        public DirCacheEntry((ulong SubvolId, ulong DirIno) key, DirStamp stamp, bool caseSensitive, Dictionary<string, CaseBucket>? map, int entryCount, long touchOrder)
         {
             Key = key;
             Stamp = stamp;
+            CaseSensitive = caseSensitive;
             Map = map;
-            SpanLookup = map.GetAlternateLookup<ReadOnlySpan<char>>();
+            SpanLookup = map is not null ? map.GetAlternateLookup<ReadOnlySpan<char>>() : default;
             EntryCount = entryCount;
             Referenced = 1;
             TouchOrder = touchOrder;
@@ -121,14 +123,16 @@ internal sealed class WinFspDirCaseCache
         BtrfsFileSystem fs,
         FsSnapshot snap,
         out string? matchedName) =>
-        LookupOrLoad(
+        LookupOrLoadWithCaseFlag(
             subvolId,
             dirIno,
             currentStamp,
             requestedName,
             (fs, snap, subvolId, dirIno),
+            static s => s.fs.IsDirCaseSensitiveSnap(s.snap, s.subvolId, s.dirIno),
             static s => s.fs.ReadDirNamesByInoSnap(s.snap, s.subvolId, s.dirIno),
-            out matchedName);
+            out matchedName,
+            out _);
 
     public bool LookupOrLoad<TState>(
         ulong subvolId,
@@ -137,7 +141,28 @@ internal sealed class WinFspDirCaseCache
         ReadOnlySpan<char> requestedName,
         TState scanState,
         Func<TState, List<string>> scanDirNames,
-        out string? matchedName)
+        out string? matchedName) =>
+        LookupOrLoadWithCaseFlag(
+            subvolId,
+            dirIno,
+            currentStamp,
+            requestedName,
+            scanState,
+            loadCaseSensitive: null,
+            scanDirNames,
+            out matchedName,
+            out _);
+
+    public bool LookupOrLoadWithCaseFlag<TState>(
+        ulong subvolId,
+        ulong dirIno,
+        DirStamp currentStamp,
+        ReadOnlySpan<char> requestedName,
+        TState scanState,
+        Func<TState, bool>? loadCaseSensitive,
+        Func<TState, List<string>> scanDirNames,
+        out string? matchedName,
+        out bool dirIsCaseSensitive)
     {
         var key = (subvolId, dirIno);
         var shard = _shards[ShardIndex(subvolId, dirIno)];
@@ -153,7 +178,14 @@ internal sealed class WinFspDirCaseCache
                 {
                     if (Volatile.Read(ref existing.Referenced) == 0)
                         Volatile.Write(ref existing.Referenced, 1);
-                    matchedName = existing.SpanLookup.TryGetValue(requestedName, out var bucket)
+                    dirIsCaseSensitive = existing.CaseSensitive;
+                    if (existing.CaseSensitive)
+                    {
+                        matchedName = null;
+                        Interlocked.Increment(ref _metrics.CaseCacheHits);
+                        return true;
+                    }
+                    matchedName = existing.Map is not null && existing.SpanLookup.TryGetValue(requestedName, out var bucket)
                         ? bucket.Match(requestedName)
                         : null;
                     Interlocked.Increment(ref _metrics.CaseCacheHits);
@@ -178,7 +210,14 @@ internal sealed class WinFspDirCaseCache
                     {
                         if (Volatile.Read(ref existing.Referenced) == 0)
                             Volatile.Write(ref existing.Referenced, 1);
-                        matchedName = existing.SpanLookup.TryGetValue(requestedName, out var bucket)
+                        dirIsCaseSensitive = existing.CaseSensitive;
+                        if (existing.CaseSensitive)
+                        {
+                            matchedName = null;
+                            Interlocked.Increment(ref _metrics.CaseCacheHits);
+                            return true;
+                        }
+                        matchedName = existing.Map is not null && existing.SpanLookup.TryGetValue(requestedName, out var bucket)
                             ? bucket.Match(requestedName)
                             : null;
                         Interlocked.Increment(ref _metrics.CaseCacheHits);
@@ -194,6 +233,42 @@ internal sealed class WinFspDirCaseCache
         }
 
         Interlocked.Increment(ref _metrics.CaseCacheMisses);
+
+        dirIsCaseSensitive = loadCaseSensitive is not null && loadCaseSensitive(scanState);
+        if (dirIsCaseSensitive)
+        {
+            matchedName = null;
+            bool needEvictCs;
+            shard.RwLock.EnterWriteLock();
+            try
+            {
+                if (shard.Dirs.TryGetValue(key, out var raceEntry))
+                {
+                    if (raceEntry.Stamp == currentStamp)
+                    {
+                        Volatile.Write(ref raceEntry.Referenced, 1);
+                        dirIsCaseSensitive = raceEntry.CaseSensitive;
+                        return true;
+                    }
+                    if (raceEntry.Stamp.InodeGen == currentStamp.InodeGen && raceEntry.Stamp.Sequence > currentStamp.Sequence)
+                        return true;
+                    RemoveEntryFromShardLocked(shard, raceEntry);
+                }
+                long order = Interlocked.Increment(ref _touchSeq);
+                var newEntry = new DirCacheEntry(key, currentStamp, caseSensitive: true, map: null, entryCount: 0, order);
+                shard.Dirs[key] = newEntry;
+                long dirsNow = Interlocked.Increment(ref _totalDirs);
+                needEvictCs = dirsNow > _maxDirs;
+            }
+            finally
+            {
+                shard.RwLock.ExitWriteLock();
+            }
+            if (needEvictCs)
+                EvictIfOverBudget(protectKey: key);
+            return true;
+        }
+
         Interlocked.Increment(ref _metrics.CaseCacheDirScans);
 
         // Perform the B-tree directory scan and map construction completely outside any cache lock.
@@ -234,7 +309,7 @@ internal sealed class WinFspDirCaseCache
             }
 
             long order = Interlocked.Increment(ref _touchSeq);
-            var newEntry = new DirCacheEntry(key, currentStamp, map, entryCount, order);
+            var newEntry = new DirCacheEntry(key, currentStamp, caseSensitive: false, map, entryCount, order);
             shard.Dirs[key] = newEntry;
             long dirsNow = Interlocked.Increment(ref _totalDirs);
             long entriesNow = Interlocked.Add(ref _totalEntries, entryCount);
@@ -268,6 +343,13 @@ internal sealed class WinFspDirCaseCache
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
                 RemoveEntryFromShardLocked(shard, entry);
+                return;
+            }
+            if (entry.CaseSensitive || entry.Map is null)
+            {
+                entry.Stamp = mut.NewStamp;
+                Volatile.Write(ref entry.Referenced, 1);
+                entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
                 return;
             }
 
@@ -314,6 +396,13 @@ internal sealed class WinFspDirCaseCache
                 RemoveEntryFromShardLocked(shard, entry);
                 return;
             }
+            if (entry.CaseSensitive || entry.Map is null)
+            {
+                entry.Stamp = mut.NewStamp;
+                Volatile.Write(ref entry.Referenced, 1);
+                entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
+                return;
+            }
 
             if (RemoveNameFromMap(entry.Map, exactName))
             {
@@ -345,6 +434,13 @@ internal sealed class WinFspDirCaseCache
             if (entry.Stamp.InodeGen != mut.NewStamp.InodeGen || entry.Stamp.Sequence != mut.PrevSeq)
             {
                 RemoveEntryFromShardLocked(shard, entry);
+                return;
+            }
+            if (entry.CaseSensitive || entry.Map is null)
+            {
+                entry.Stamp = mut.NewStamp;
+                Volatile.Write(ref entry.Referenced, 1);
+                entry.TouchOrder = Interlocked.Increment(ref _touchSeq);
                 return;
             }
 

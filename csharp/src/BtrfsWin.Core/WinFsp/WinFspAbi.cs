@@ -39,6 +39,13 @@ public static class WinFspAbi
     public const uint FsctlDuplicateExtentsToFile = 0x00098344u;
     public const uint IoctlBtrfsDuplicateExtents = 0x80098344u;
     public const uint IoctlBtrfsCloneRange = 0x80422004u;
+    public const uint IoctlBtrfsGetCaseSensitive = 0x80422008u;
+    public const uint IoctlBtrfsSetCaseSensitive = 0x8042200Cu;
+
+    public const uint FileCsFlagCaseSensitiveDir = 0x00000001u;
+    public const uint OwnerSecurityInformation = 0x00000001u;
+    public const uint GroupSecurityInformation = 0x00000002u;
+    public const uint FileWriteAttributes = 0x00000100u;
     public const uint StatusObjectNameInvalid = 0xC0000033u;
     public const uint StatusObjectNameNotFound = 0xC0000034u;
     public const uint StatusObjectNameCollision = 0xC0000035u;

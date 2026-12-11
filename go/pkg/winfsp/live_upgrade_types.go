@@ -73,6 +73,9 @@ type LiveUpgradeMountConfig struct {
 	EnableStreams          bool    `json:"enableStreams"`
 	AdsLayout              string  `json:"adsLayout,omitempty"`
 	EnableACL              bool    `json:"enableAcl"`
+	DefaultUid             *uint32 `json:"defaultUid,omitempty"`
+	DefaultGid             *uint32 `json:"defaultGid,omitempty"`
+	UidMapPath             string  `json:"uidMapPath,omitempty"`
 	DebugLog               bool    `json:"debugLog"`
 	Compression            uint8   `json:"compression"`
 	ControlPipe            string  `json:"controlPipe"`
@@ -234,6 +237,17 @@ func (c LiveUpgradeMountConfig) ApplyOverrides(req *LiveUpgradeHandoffRequest, e
 	if req.OverrideEventLog != nil {
 		out.EventLog = *req.OverrideEventLog
 	}
+	if req.OverrideDefaultUid != nil {
+		v := *req.OverrideDefaultUid
+		out.DefaultUid = &v
+	}
+	if req.OverrideDefaultGid != nil {
+		v := *req.OverrideDefaultGid
+		out.DefaultGid = &v
+	}
+	if req.OverrideUidMapPath != nil {
+		out.UidMapPath = *req.OverrideUidMapPath
+	}
 	return out
 }
 
@@ -303,6 +317,9 @@ type LiveUpgradeHandoffRequest struct {
 	OverrideDirCaseCacheMaxDirs    *int    `json:"overrideDirCaseCacheMaxDirs,omitempty"`
 	OverrideDirCaseCacheMaxEntries *int    `json:"overrideDirCaseCacheMaxEntries,omitempty"`
 	OverrideEventLog               *string `json:"overrideEventLog,omitempty"`
+	OverrideDefaultUid             *uint32 `json:"overrideDefaultUid,omitempty"`
+	OverrideDefaultGid             *uint32 `json:"overrideDefaultGid,omitempty"`
+	OverrideUidMapPath             *string `json:"overrideUidMapPath,omitempty"`
 }
 
 // LiveUpgradeHandoffResponse returns full 15-stage timing breakdown and outcome to `upgrade`.

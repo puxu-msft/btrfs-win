@@ -49,6 +49,12 @@ public sealed class WinFspLiveUpgradeMountConfig
     public bool EnableStreams { get; set; } = true;
     public string AdsLayout { get; set; } = string.Empty;
     public bool EnableAcl { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? DefaultUid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? DefaultGid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public string UidMapPath { get; set; } = string.Empty;
     public bool DebugLog { get; set; }
     public byte Compression { get; set; }
     public string ControlPipe { get; set; } = string.Empty;
@@ -125,6 +131,9 @@ public sealed class WinFspLiveUpgradeMountConfig
         EnableStreams = EnableStreams,
         AdsLayout = AdsLayout,
         EnableAcl = EnableAcl,
+        DefaultUid = req.OverrideDefaultUid ?? DefaultUid,
+        DefaultGid = req.OverrideDefaultGid ?? DefaultGid,
+        UidMapPath = req.OverrideUidMapPath is not null ? req.OverrideUidMapPath : UidMapPath,
         DebugLog = DebugLog,
         Compression = req.OverrideCompression ?? Compression,
         ControlPipe = ControlPipe,
@@ -238,6 +247,12 @@ public sealed class WinFspLiveUpgradeHandoffRequest
     public string? OverrideEventLog { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? OverridePostSbSync { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? OverrideDefaultUid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public uint? OverrideDefaultGid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? OverrideUidMapPath { get; set; }
 }
 
 public sealed class WinFspLiveUpgradeHandoffResponse
@@ -1144,6 +1159,7 @@ public sealed unsafe partial class WinFspHost
             ? payload.VolumeLabel
             : (!string.IsNullOrEmpty(cfg.VolumeName) ? cfg.VolumeName : (!string.IsNullOrEmpty(fs.Superblock.LabelString) ? fs.Superblock.LabelString : "Btrfs"));
         var (resolvedFileInfoTimeout, maxDirs, maxEntries) = cfg.ResolveWinFspTuning();
+        var uidMap = WinFspUidMap.Load(cfg.UidMapPath, cfg.DefaultUid, cfg.DefaultGid);
 
         var effectiveOpts = new WinFspMountOptions
         {
@@ -1158,6 +1174,10 @@ public sealed unsafe partial class WinFspHost
             EnableStreams = cfg.EnableStreams,
             AdsLayout = cfg.EffectiveAdsLayout,
             EnableAcl = cfg.EnableAcl,
+            DefaultUid = cfg.DefaultUid,
+            DefaultGid = cfg.DefaultGid,
+            UidMapPath = cfg.UidMapPath,
+            UidMap = uidMap,
             DebugLog = cfg.DebugLog,
             FileInfoTimeoutMs = resolvedFileInfoTimeout ?? (syncMode ? 1000u : WinFspAbi.FileInfoTimeoutInfinite),
             DirCaseCacheMaxDirs = maxDirs,

@@ -50,6 +50,9 @@ pub const RawMountSpec = struct {
     vhdxLog: bool = false,
     streams: ?bool = null,
     acl: bool = false,
+    uid: ?i64 = null,
+    gid: ?i64 = null,
+    uidMap: []const u8 = "",
     caseSensitive: bool = false,
     hideDotFiles: bool = false,
     volname: []const u8 = "",
@@ -85,6 +88,9 @@ pub const NormalizedMount = struct {
     vhdx_log: bool,
     streams: bool,
     acl: bool,
+    uid: ?u32,
+    gid: ?u32,
+    uid_map: []u8,
     case_sensitive: bool,
     hide_dot_files: bool,
     volname: []u8,
@@ -109,6 +115,7 @@ pub const NormalizedMount = struct {
         allocator.free(self.control_pipe);
         allocator.free(self.ready_file);
         allocator.free(self.stop_file);
+        allocator.free(self.uid_map);
     }
 };
 
@@ -152,6 +159,9 @@ pub const ResolvedRunSpec = struct {
             .enableStreams = m.streams,
             .adsLayout = m.ads_layout.name(),
             .enableAcl = m.acl,
+            .defaultUid = m.uid,
+            .defaultGid = m.gid,
+            .uidMapPath = m.uid_map,
             .compression = m.compress_algo,
             .controlPipe = m.control_pipe,
             .readyFile = m.ready_file,
@@ -377,6 +387,24 @@ pub fn parseAndValidateManifest(allocator: std.mem.Allocator, raw_in: []const u8
         const control_pipe = std.mem.trim(u8, raw_mt.controlPipe, " \t\r\n");
         if (control_pipe.len > 0) try validateControlPipeName(control_pipe);
 
+        var parsed_uid: ?u32 = null;
+        if (raw_mt.uid) |u| {
+            if (u < 0 or u > std.math.maxInt(u32)) return LauncherError.InvalidOptionValue;
+            parsed_uid = @intCast(u);
+        }
+        var parsed_gid: ?u32 = null;
+        if (raw_mt.gid) |g| {
+            if (g < 0 or g > std.math.maxInt(u32)) return LauncherError.InvalidOptionValue;
+            parsed_gid = @intCast(g);
+        }
+        const uid_map_str = std.mem.trim(u8, raw_mt.uidMap, " \t\r\n");
+        if (uid_map_str.len > 0) {
+            try validateSafePath(uid_map_str);
+            const has_json = uid_map_str.len >= 5 and std.ascii.eqlIgnoreCase(uid_map_str[uid_map_str.len - 5 ..], ".json");
+            const has_toml = uid_map_str.len >= 5 and std.ascii.eqlIgnoreCase(uid_map_str[uid_map_str.len - 5 ..], ".toml");
+            if (!has_json and !has_toml) return LauncherError.InvalidOptionValue;
+        }
+
         var item: NormalizedMount = .{
             .name = allocator.dupe(u8, name) catch return LauncherError.OutOfMemory,
             .devices = allocator.dupe(u8, devices) catch return LauncherError.OutOfMemory,
@@ -395,6 +423,9 @@ pub fn parseAndValidateManifest(allocator: std.mem.Allocator, raw_in: []const u8
             .vhdx_log = raw_mt.vhdxLog,
             .streams = raw_mt.streams orelse true,
             .acl = raw_mt.acl,
+            .uid = parsed_uid,
+            .gid = parsed_gid,
+            .uid_map = allocator.dupe(u8, uid_map_str) catch return LauncherError.OutOfMemory,
             .case_sensitive = raw_mt.caseSensitive,
             .hide_dot_files = raw_mt.hideDotFiles,
             .volname = allocator.dupe(u8, volname) catch return LauncherError.OutOfMemory,
@@ -1105,4 +1136,33 @@ test "Launcher manifest validation, profile spec resolution, .reg export, and gu
     try std.testing.expect(st.registry.registered);
     try std.testing.expectError(LauncherError.ConfirmationRequired, unregisterService(fb, alloc, "btrfs-win", false));
     try std.testing.expect(try unregisterService(fb, alloc, "btrfs-win", true));
+}
+
+test "Launcher manifest uid/gid/uidMap validation and LiveUpgradeMountConfig propagation" {
+    const alloc = std.testing.allocator;
+    const raw =
+        \\{
+        \\  "version": 1,
+        \\  "mounts": [{
+        \\    "name": "mapped",
+        \\    "devices": "E:\\data\\disk.vhdx",
+        \\    "mountPoint": "Z:",
+        \\    "uid": 1000,
+        \\    "gid": 1001,
+        \\    "uidMap": "C:\\ProgramData\\btrfs-win\\uid-map.toml"
+        \\  }]
+        \\}
+    ;
+    var m = try parseAndValidateManifest(alloc, raw);
+    defer m.deinit(alloc);
+    var res = try resolveProfileSpec(alloc, &m, "mapped", "");
+    defer res.deinit(alloc);
+    const cfg = res.toMountConfig(&m);
+    try std.testing.expectEqual(@as(?u32, 1000), cfg.defaultUid);
+    try std.testing.expectEqual(@as(?u32, 1001), cfg.defaultGid);
+    try std.testing.expectEqualStrings("C:\\ProgramData\\btrfs-win\\uid-map.toml", cfg.uidMapPath);
+
+    try std.testing.expectError(LauncherError.InvalidOptionValue, parseAndValidateManifest(alloc, "{\"version\":1,\"mounts\":[{\"name\":\"a\",\"devices\":\"a.img\",\"uidMap\":\"C:\\\\x.yaml\"}]}"));
+    try std.testing.expectError(LauncherError.PathTraversal, parseAndValidateManifest(alloc, "{\"version\":1,\"mounts\":[{\"name\":\"a\",\"devices\":\"a.img\",\"uidMap\":\"..\\\\x.json\"}]}"));
+    try std.testing.expectError(LauncherError.InvalidOptionValue, parseAndValidateManifest(alloc, "{\"version\":1,\"mounts\":[{\"name\":\"a\",\"devices\":\"a.img\",\"uid\":-1}]}"));
 }

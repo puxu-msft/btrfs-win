@@ -238,10 +238,15 @@ func isWinBtrfsEAXattrName(xattrName string) bool {
 	return strings.EqualFold(xattrName, btrfs.XattrWinBtrfsEA)
 }
 
+func isCaseSensitiveXattrName(xattrName string) bool {
+	return strings.EqualFold(xattrName, btrfs.XattrWinBtrfsCaseSensitive)
+}
+
 // isHiddenInternalUserXattr reports whether xattrName is an internal user.* xattr
-// (user.DOSATTRIB or user.ads.*) that must NOT appear in NT Extended Attributes lists in default layout.
+// (user.DOSATTRIB, user.casesensitive, or user.ads.*) that must NOT appear in NT Extended Attributes lists in default layout.
 func isHiddenInternalUserXattr(xattrName string) bool {
 	return isDosAttribName(xattrName) ||
+		isCaseSensitiveXattrName(xattrName) ||
 		(len(xattrName) >= len(AdsXattrPrefix) && strings.EqualFold(xattrName[:len(AdsXattrPrefix)], AdsXattrPrefix))
 }
 
@@ -431,7 +436,7 @@ func ApplyEAsToFSWithLayout(fs *btrfs.FS, subvolID, ino uint64, entries []EAEntr
 		if e.Name == "" || len(e.Name) > 250 || strings.ContainsAny(e.Name, "\x00\\/") {
 			return fmt.Errorf("%w: invalid EA name %q", btrfs.ErrInvalidPath, e.Name)
 		}
-		if strings.EqualFold(e.Name, "DOSATTRIB") || strings.HasPrefix(strings.ToLower(e.Name), "ads.") {
+		if strings.EqualFold(e.Name, "DOSATTRIB") || strings.EqualFold(e.Name, "casesensitive") || strings.HasPrefix(strings.ToLower(e.Name), "ads.") {
 			return fmt.Errorf("%w: reserved internal attribute %q cannot be modified via EA", btrfs.ErrInvalidPath, e.Name)
 		}
 		lower := strings.ToLower(e.Name)
@@ -499,7 +504,7 @@ func ValidateEAsForFSWithLayout(fs *btrfs.FS, entries []EAEntry, layout btrfs.Ad
 		if e.Name == "" || len(e.Name) > 250 || strings.ContainsAny(e.Name, "\x00\\/") {
 			return fmt.Errorf("%w: invalid EA name %q", btrfs.ErrInvalidPath, e.Name)
 		}
-		if strings.EqualFold(e.Name, "DOSATTRIB") || strings.HasPrefix(strings.ToLower(e.Name), "ads.") {
+		if strings.EqualFold(e.Name, "DOSATTRIB") || strings.EqualFold(e.Name, "casesensitive") || strings.HasPrefix(strings.ToLower(e.Name), "ads.") {
 			return fmt.Errorf("%w: reserved internal attribute %q cannot be modified via EA", btrfs.ErrInvalidPath, e.Name)
 		}
 		if len(e.Value) > 0 {

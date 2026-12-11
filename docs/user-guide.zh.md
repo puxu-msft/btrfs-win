@@ -165,7 +165,8 @@ Pop-Location
 ### Windows 文件系统语义开关
 
 - **NTFS 备用数据流 ADS（`-streams` / `-no-streams`）**：默认开启，底层存储于 `user.ads.<name>` xattr，开箱兼容资源管理器与 SmartScreen（`Zone.Identifier`）；不需要时可传 `-no-streams` 关闭。
-- **大小写策略（`-case-sensitive`）**：默认挂载大小写不敏感，并内置有界目录缓存（`-case-cache-dirs`、`-case-cache-entries`）；传 `-case-sensitive` 可开启整卷严格大小写敏感（`VolFlagCaseSensitiveSearch`）。
+- **大小写策略（`-case-sensitive` 与按目录 `case-sensitive get|set`）**：默认挂载采用 `DirStamp` 校验的有界目录缓存（`-case-cache-dirs`、`-case-cache-entries`）执行大小写不敏感查找，并支持与 WinBtrfs 对齐的目录级持久化标记 `user.casesensitive = "1"`（通过在线/离线 CLI `case-sensitive get|set [-mount Z:] <devices_or_mount> <dir> [on|off]` 或自定义 WinFsp IOCTL `0x80422008`/`0x8042200C` 控制；由于 WinFsp 2.2 内核驱动尚未实现信息类 71 `FileCaseSensitiveInformation`，Windows `fsutil` 实测返回 Error 144）。开启要求目录为空，关闭时若存在大小写冲突兄弟项会 fail-closed 拒绝；传 `-case-sensitive` 则整卷强制大小写敏感。
+- **SID ↔ UID/GID 双向映射（`-uid`、`-gid`、`-uid-map`）**：默认关闭且不绑定 Windows 注册表。传入 `-uid <uint32>` / `-gid <uint32>` 或 v1 `.json`/`.toml` 映射文件 `-uid-map <path>` 可在创建、`SetSecurity` 与无 `security.NTACL` 时的 `GetSecurity` 间执行 Windows SID 与 Btrfs `INODE_ITEM` `uid`/`gid` 双向映射（同时接入 `launcher` 清单与 `upgrade` 热升级透传，并严格保持 `-acl` 优先级与损坏 NTACL fail-closed 行为）。
 - **NTFS ACL 持久化（`-acl`）**：默认关闭，按需显式开启后通过 `security.NTACL` xattr 持久化 Windows 安全描述符。
 - **隐藏点文件（`-hide-dot-files`）**：自动为点号开头条目（不含 `.` 和 `..`）设置 `FILE_ATTRIBUTE_HIDDEN`。
 - **扩展属性与 Inode 标志**：Windows EA 映射至 `user.*`（同时保护内部元数据命名空间），DOS 属性映射至 `user.DOSATTRIB`；离线 CLI 提供 `xattr ls|get|set|rm` 与 `chattr <devices> <path> <+C|-C|+m|-m>`（`+C` 置 `NOCOW`+`NODATASUM`，`+m` 置 `NOCOMPRESS`）。

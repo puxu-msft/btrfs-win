@@ -3124,7 +3124,9 @@ public sealed partial class BtrfsFileSystem
         uint mode,
         byte ftype,
         Timespec now,
-        ulong extraFlags = 0)
+        ulong extraFlags = 0,
+        uint uid = 0,
+        uint gid = 0)
     {
         const ulong inheritableMask = BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum | BtrfsConstants.InodeNoCompress;
         var parentInode = GetInodeTx(ct, parentIno);
@@ -3138,6 +3140,8 @@ public sealed partial class BtrfsFileSystem
             Size = 0,
             NBytes = 0,
             NLink = 1,
+            Uid = uid,
+            Gid = gid,
             Mode = mode,
             Flags = inheritedFlags,
             Sequence = 1,

@@ -41,9 +41,12 @@ type MountSpec struct {
 	PostSbSync    string `json:"postSbSync,omitempty"`
 	AdsLayout     string `json:"adsLayout,omitempty"`
 	VhdxLog       bool   `json:"vhdxLog,omitempty"`
-	Streams       *bool  `json:"streams,omitempty"`
-	ACL           bool   `json:"acl,omitempty"`
-	CaseSensitive bool   `json:"caseSensitive,omitempty"`
+	Streams       *bool   `json:"streams,omitempty"`
+	ACL           bool    `json:"acl,omitempty"`
+	Uid           *uint32 `json:"uid,omitempty"`
+	Gid           *uint32 `json:"gid,omitempty"`
+	UidMap        string  `json:"uidMap,omitempty"`
+	CaseSensitive bool    `json:"caseSensitive,omitempty"`
 	HideDotFiles  bool   `json:"hideDotFiles,omitempty"`
 	VolName       string `json:"volname,omitempty"`
 	Sync          bool   `json:"sync,omitempty"`
@@ -74,6 +77,9 @@ type NormalizedMount struct {
 	VhdxLog         bool
 	Streams         bool
 	ACL             bool
+	Uid             *uint32
+	Gid             *uint32
+	UidMap          string
 	CaseSensitive   bool
 	HideDotFiles    bool
 	VolName         string
@@ -288,6 +294,27 @@ func ValidateManifest(m *Manifest) (*NormalizedManifest, error) {
 			}
 		}
 
+		uidMap := strings.TrimSpace(raw.UidMap)
+		if uidMap != "" {
+			if err := validateSafePath("uidMap", uidMap); err != nil {
+				return nil, fmt.Errorf("launcher: %s: %w", prefix, err)
+			}
+			lowMap := strings.ToLower(uidMap)
+			if !strings.HasSuffix(lowMap, ".json") && !strings.HasSuffix(lowMap, ".toml") {
+				return nil, fmt.Errorf("launcher: %s: uidMap %q must end with .json or .toml", prefix, uidMap)
+			}
+		}
+
+		var uidCopy, gidCopy *uint32
+		if raw.Uid != nil {
+			v := *raw.Uid
+			uidCopy = &v
+		}
+		if raw.Gid != nil {
+			v := *raw.Gid
+			gidCopy = &v
+		}
+
 		norm.Mounts = append(norm.Mounts, NormalizedMount{
 			Name:          name,
 			Devices:       devices,
@@ -306,6 +333,9 @@ func ValidateManifest(m *Manifest) (*NormalizedManifest, error) {
 			VhdxLog:       raw.VhdxLog,
 			Streams:       streamsEnabled,
 			ACL:           raw.ACL,
+			Uid:           uidCopy,
+			Gid:           gidCopy,
+			UidMap:        uidMap,
 			CaseSensitive: raw.CaseSensitive,
 			HideDotFiles:  raw.HideDotFiles,
 			VolName:       volName,
@@ -423,6 +453,9 @@ func (r ResolvedRunSpec) ToLiveUpgradeMountConfig() winfsp.LiveUpgradeMountConfi
 		EnableStreams:      m.Streams,
 		AdsLayout:          btrfs.AdsLayoutName(m.AdsLayout),
 		EnableACL:          m.ACL,
+		DefaultUid:         m.Uid,
+		DefaultGid:         m.Gid,
+		UidMapPath:         m.UidMap,
 		Compression:        m.CompressAlgo,
 		ControlPipe:        m.ControlPipe,
 		ReadyFile:          m.ReadyFile,

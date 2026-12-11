@@ -124,6 +124,13 @@ func (s *mountSession) ActiveFS() *btrfs.FS {
 	return fs
 }
 
+func (s *mountSession) ActiveHost() *winfsp.Host {
+	s.mu.Lock()
+	host := s.activeHost
+	s.mu.Unlock()
+	return host
+}
+
 func (s *mountSession) WriteReadyFile() {
 	if s.cfg.ReadyFile == "" {
 		return

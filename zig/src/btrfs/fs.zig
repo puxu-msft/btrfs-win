@@ -1332,8 +1332,10 @@ pub const FS = struct {
             if (di_opt == null and !case_sensitive) {
                 const exact_opt = if (use_external_hook)
                     try hook_fn(hook_ctx, allocator, self, cur_subvol, cur_ino, DirStamp.fromInode(dir_in), comp)
-                else
-                    try self.lookupCaseInsensitiveInDirLocked(allocator, cur_subvol, cur_ino, comp);
+                else blk: {
+                    if (self.isDirCaseSensitiveByInoLocked(cur_subvol, cur_ino)) break :blk null;
+                    break :blk try self.lookupCaseInsensitiveInDirLocked(allocator, cur_subvol, cur_ino, comp);
+                };
                 if (exact_opt) |exact| {
                     exact_owned = exact;
                     matched_comp = exact;
@@ -1437,6 +1439,28 @@ pub const FS = struct {
         name: []const u8,
         case_sensitive: bool,
     ) !DirEntryLookup {
+        const Dummy = struct {
+            fn lookup(_: *const @This(), _: std.mem.Allocator, _: *FS, _: u64, _: u64, _: DirStamp, _: []const u8) anyerror!?[]u8 {
+                return null;
+            }
+        };
+        const d: Dummy = .{};
+        return self.lookupDirEntryByNameWithHook(allocator, subvol_id, dir_ino, dir_path, is_stub, name, case_sensitive, false, &d, Dummy.lookup);
+    }
+
+    pub fn lookupDirEntryByNameWithHook(
+        self: *FS,
+        allocator: std.mem.Allocator,
+        subvol_id: u64,
+        dir_ino: u64,
+        dir_path: []const u8,
+        is_stub: bool,
+        name: []const u8,
+        case_sensitive: bool,
+        use_external_hook: bool,
+        hook_ctx: anytype,
+        comptime hook_fn: fn (@TypeOf(hook_ctx), std.mem.Allocator, *FS, u64, u64, DirStamp, []const u8) anyerror!?[]u8,
+    ) !DirEntryLookup {
         self.lock.lockShared();
         defer self.lock.unlockShared();
         if (is_stub) return FsError.NotFound;
@@ -1447,7 +1471,14 @@ pub const FS = struct {
         var di_opt = try self.lookupInDirLocked(subvol_id, dir_ino, name);
         var matched: []const u8 = name;
         if (di_opt == null and !case_sensitive) {
-            if (try self.lookupCaseInsensitiveInDirLocked(allocator, subvol_id, dir_ino, name)) |exact| {
+            const exact_opt = if (use_external_hook) blk: {
+                const dir_in = self.getInodeLocked(subvol_id, dir_ino) catch break :blk null;
+                break :blk try hook_fn(hook_ctx, allocator, self, subvol_id, dir_ino, DirStamp.fromInode(dir_in), name);
+            } else blk: {
+                if (self.isDirCaseSensitiveByInoLocked(subvol_id, dir_ino)) break :blk null;
+                break :blk try self.lookupCaseInsensitiveInDirLocked(allocator, subvol_id, dir_ino, name);
+            };
+            if (exact_opt) |exact| {
                 exact_owned = exact;
                 matched = exact;
                 di_opt = try self.lookupInDirLocked(subvol_id, dir_ino, exact);
@@ -3793,6 +3824,8 @@ pub const FS = struct {
                                 ctx.meta.ea_size = packed_sz;
                             }
                         }
+                    } else if (std.ascii.eqlIgnoreCase(name, ads_mod.xattr_winbtrfs_case_sensitive)) {
+                        // Hide user.casesensitive (per-dir case sensitivity marker) from NT EA size.
                     } else if (name.len > 9 and std.ascii.eqlIgnoreCase(name[0..9], "user.ads.")) {
                         // Named streams (`user.ads.*`) are internal ADS backing store; never count in NT EA size.
                     } else if (std.mem.startsWith(u8, name, "user.") and name.len > 5) {
@@ -3989,6 +4022,106 @@ pub const FS = struct {
 
     pub fn applyEaBatchByIno(self: *FS, subvol_id: u64, ino: u64, ops: []const write_ops.EaOp) !XattrMeta {
         return write_ops.applyEaBatchByIno(self, subvol_id, ino, ops);
+    }
+
+    pub fn createFileReturningStatWithOwner(self: *FS, p: []const u8, mode: u32, uid: u32, gid: u32) !StatInfo {
+        return write_ops.createFileReturningStatWithOwner(self, p, mode, uid, gid);
+    }
+
+    pub fn mkdirReturningStatWithOwner(self: *FS, p: []const u8, mode: u32, uid: u32, gid: u32) !StatInfo {
+        return write_ops.mkdirReturningStatWithOwner(self, p, mode, uid, gid);
+    }
+
+    pub fn createSymlinkFullWithOwner(
+        self: *FS,
+        target_path: []const u8,
+        symlink_target: []const u8,
+        is_dir_symlink: bool,
+        dos_attrib: ?u32,
+        acl_bytes: ?[]const u8,
+        uid: u32,
+        gid: u32,
+    ) !write_ops.CreateFullResult {
+        return write_ops.createSymlinkFullWithOwner(self, target_path, symlink_target, is_dir_symlink, dos_attrib, acl_bytes, uid, gid);
+    }
+
+    pub fn createInodeFullWithOwner(
+        self: *FS,
+        target_path: []const u8,
+        mode: u32,
+        is_dir: bool,
+        dos_attrib: ?u32,
+        ea_ops: []const write_ops.EaOp,
+        acl_bytes: ?[]const u8,
+        uid: u32,
+        gid: u32,
+    ) !write_ops.CreateFullResult {
+        return write_ops.createInodeFullWithOwner(self, target_path, mode, is_dir, dos_attrib, ea_ops, acl_bytes, uid, gid);
+    }
+
+    pub fn chownByIno(self: *FS, subvol_id: u64, ino: u64, new_uid: ?u32, new_gid: ?u32) !void {
+        return write_ops.chownByIno(self, subvol_id, ino, new_uid, new_gid);
+    }
+
+    pub fn isDirCaseSensitiveByInoLocked(self: *FS, subvol_id: u64, ino: u64) bool {
+        if (ino == c.empty_subvol_dir_objectid) return false;
+        const ri = self.getSubvolRootLocked(subvol_id) orelse return false;
+        const key: ondisk.DiskKey = .{
+            .objectid = ino,
+            .key_type = c.xattr_item_key,
+            .offset = csum.nameHash(ads_mod.xattr_winbtrfs_case_sensitive),
+        };
+        const hit = (self.search(ri.bytenr, key) catch return false) orelse return false;
+        defer hit.deinit();
+        var pos: usize = 0;
+        while (pos + c.dir_item_hdr_size <= hit.data.len) {
+            const data_len = std.mem.readInt(u16, hit.data[pos + 25 ..][0..2], .little);
+            const name_len = std.mem.readInt(u16, hit.data[pos + 27 ..][0..2], .little);
+            const end = pos + c.dir_item_hdr_size + @as(usize, name_len) + @as(usize, data_len);
+            if (end > hit.data.len) break;
+            const name = hit.data[pos + c.dir_item_hdr_size .. pos + c.dir_item_hdr_size + name_len];
+            const val = hit.data[pos + c.dir_item_hdr_size + name_len .. end];
+            pos = end;
+            if (std.mem.eql(u8, name, ads_mod.xattr_winbtrfs_case_sensitive)) {
+                return val.len == 1 and val[0] == '1';
+            }
+        }
+        return false;
+    }
+
+    pub fn getDirCaseSensitiveByIno(self: *FS, subvol_id: u64, ino: u64, is_stub: bool) !bool {
+        if (is_stub or ino == c.empty_subvol_dir_objectid) return false;
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        const in = try self.getInodeLocked(subvol_id, ino);
+        if (!in.isDir()) return FsError.NotDir;
+        return self.isDirCaseSensitiveByInoLocked(subvol_id, ino);
+    }
+
+    pub fn getDirCaseSensitiveInSubvol(self: *FS, allocator: std.mem.Allocator, subvol_id: u64, p: []const u8) !bool {
+        self.lock.lockShared();
+        defer self.lock.unlockShared();
+        var r = try self.resolvePathLocked(allocator, subvol_id, p);
+        defer r.deinit(allocator);
+        if (!r.item.isDir()) return FsError.NotDir;
+        if (r.is_empty_subvol_stub or r.ino == c.empty_subvol_dir_objectid) return false;
+        return self.isDirCaseSensitiveByInoLocked(r.subvol_id, r.ino);
+    }
+
+    pub fn getDirCaseSensitive(self: *FS, allocator: std.mem.Allocator, p: []const u8) !bool {
+        return self.getDirCaseSensitiveInSubvol(allocator, self.defaultSubvolId(), p);
+    }
+
+    pub fn setDirCaseSensitiveByIno(self: *FS, subvol_id: u64, ino: u64, enable: bool) !void {
+        return write_ops.setDirCaseSensitiveByIno(self, subvol_id, ino, enable);
+    }
+
+    pub fn setDirCaseSensitiveInSubvol(self: *FS, subvol_id: u64, p: []const u8, enable: bool) !void {
+        return write_ops.setDirCaseSensitiveInSubvol(self, subvol_id, p, enable);
+    }
+
+    pub fn setDirCaseSensitive(self: *FS, p: []const u8, enable: bool) !void {
+        return write_ops.setDirCaseSensitive(self, p, enable);
     }
 
     pub fn setBasicWithDosAttribByIno(

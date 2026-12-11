@@ -31,6 +31,9 @@ public sealed class LauncherMountSpec
     public bool VhdxLog { get; set; }
     public bool? Streams { get; set; }
     public bool Acl { get; set; }
+    public uint? Uid { get; set; }
+    public uint? Gid { get; set; }
+    public string? UidMap { get; set; }
     public bool CaseSensitive { get; set; }
     public bool HideDotFiles { get; set; }
     public string? Volname { get; set; }
@@ -71,6 +74,9 @@ public sealed class NormalizedLauncherMount
     public bool VhdxLog { get; init; }
     public bool Streams { get; init; } = true;
     public bool Acl { get; init; }
+    public uint? Uid { get; init; }
+    public uint? Gid { get; init; }
+    public string UidMap { get; init; } = string.Empty;
     public bool CaseSensitive { get; init; }
     public bool HideDotFiles { get; init; }
     public string VolName { get; init; } = string.Empty;
@@ -115,6 +121,9 @@ public sealed class ResolvedLauncherRunSpec
         EnableStreams = Mount.Streams,
         AdsLayout = AdsLayoutHelpers.Format(Mount.AdsLayout),
         EnableAcl = Mount.Acl,
+        DefaultUid = Mount.Uid,
+        DefaultGid = Mount.Gid,
+        UidMapPath = Mount.UidMap,
         Compression = Mount.CompressAlgo,
         ControlPipe = Mount.ControlPipe,
         ReadyFile = Mount.ReadyFile,
@@ -247,6 +256,15 @@ public static class LauncherManifestParser
             string controlPipe = (raw.ControlPipe ?? string.Empty).Trim();
             if (controlPipe.Length > 0) ValidateControlPipeName(controlPipe, prefix);
 
+            string uidMap = (raw.UidMap ?? string.Empty).Trim();
+            if (uidMap.Length > 0)
+            {
+                ValidateSafePath("uidMap", uidMap, prefix);
+                if (!uidMap.EndsWith(".json", StringComparison.OrdinalIgnoreCase) &&
+                    !uidMap.EndsWith(".toml", StringComparison.OrdinalIgnoreCase))
+                    throw new ArgumentException($"launcher: {prefix}: uidMap '{uidMap}' must end with .json or .toml");
+            }
+
             norm.Mounts.Add(new NormalizedLauncherMount
             {
                 Name = name,
@@ -266,6 +284,9 @@ public static class LauncherManifestParser
                 VhdxLog = raw.VhdxLog,
                 Streams = raw.Streams ?? true,
                 Acl = raw.Acl,
+                Uid = raw.Uid,
+                Gid = raw.Gid,
+                UidMap = uidMap,
                 CaseSensitive = raw.CaseSensitive,
                 HideDotFiles = raw.HideDotFiles,
                 VolName = volName,

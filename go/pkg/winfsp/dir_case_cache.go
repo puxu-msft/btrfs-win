@@ -35,11 +35,12 @@ func (b *caseBucket) match(requested string) string {
 }
 
 type dirCacheEntry struct {
-	key        dirCacheKey
-	stamp      btrfs.DirStamp
-	byLower    map[string]caseBucket
-	entryCount int
-	prev, next *dirCacheEntry
+	key           dirCacheKey
+	stamp         btrfs.DirStamp
+	caseSensitive bool
+	byLower       map[string]caseBucket
+	entryCount    int
+	prev, next    *dirCacheEntry
 }
 
 // DirCaseCache is a bounded LRU directory case-folding index cache for WinFsp case-insensitive
@@ -102,6 +103,20 @@ func (c *DirCaseCache) LookupOrLoad(
 	requestedName string,
 	scanDirNames func() ([]string, error),
 ) (string, bool, error) {
+	matched, found, _, err := c.LookupOrLoadWithCaseFlag(subvolID, dirIno, currentStamp, requestedName, nil, scanDirNames)
+	return matched, found, err
+}
+
+// LookupOrLoadWithCaseFlag resolves requestedName inside (subvolID, dirIno) while caching the
+// directory's persisted per-directory caseSensitive boolean alongside its DirStamp-validated
+// lowercase lookup table. Eliminates per-lookup xattr reads on hot paths.
+func (c *DirCaseCache) LookupOrLoadWithCaseFlag(
+	subvolID, dirIno uint64,
+	currentStamp btrfs.DirStamp,
+	requestedName string,
+	loadCaseSensitive func() (bool, error),
+	scanDirNames func() ([]string, error),
+) (string, bool, bool, error) {
 	key := dirCacheKey{subvolID: subvolID, dirIno: dirIno}
 	lowerReq := strings.ToLower(requestedName)
 
@@ -109,6 +124,13 @@ func (c *DirCaseCache) LookupOrLoad(
 	if existing, ok := c.dirs[key]; ok {
 		if existing.stamp == currentStamp {
 			c.moveToHeadLocked(existing)
+			if existing.caseSensitive {
+				c.mu.Unlock()
+				if c.metrics != nil {
+					c.metrics.CaseCacheHits.Add(1)
+				}
+				return "", false, true, nil
+			}
 			var matched string
 			var found bool
 			if bucket, ok := existing.byLower[lowerReq]; ok {
@@ -119,7 +141,7 @@ func (c *DirCaseCache) LookupOrLoad(
 			if c.metrics != nil {
 				c.metrics.CaseCacheHits.Add(1)
 			}
-			return matched, found, nil
+			return matched, found, false, nil
 		}
 		// Stamp changed externally: evict stale entry.
 		c.removeEntryLocked(existing)
@@ -129,13 +151,52 @@ func (c *DirCaseCache) LookupOrLoad(
 
 	if c.metrics != nil {
 		c.metrics.CaseCacheMisses.Add(1)
+	}
+
+	dirCS := false
+	if loadCaseSensitive != nil {
+		cs, err := loadCaseSensitive()
+		if err != nil {
+			return "", false, false, err
+		}
+		dirCS = cs
+	}
+
+	if dirCS {
+		c.mu.Lock()
+		if raceEntry, ok := c.dirs[key]; ok {
+			if raceEntry.stamp == currentStamp {
+				c.moveToHeadLocked(raceEntry)
+				c.mu.Unlock()
+				return "", false, raceEntry.caseSensitive, nil
+			}
+			if raceEntry.stamp.InodeGen == currentStamp.InodeGen && raceEntry.stamp.Sequence > currentStamp.Sequence {
+				c.mu.Unlock()
+				return "", false, true, nil
+			}
+			c.removeEntryLocked(raceEntry)
+		}
+		newEntry := &dirCacheEntry{
+			key:           key,
+			stamp:         currentStamp,
+			caseSensitive: true,
+		}
+		c.dirs[key] = newEntry
+		c.addToHeadLocked(newEntry)
+		c.evictIfOverBudgetLocked(newEntry)
+		c.setMetricsEntries(c.totalEntries)
+		c.mu.Unlock()
+		return "", false, true, nil
+	}
+
+	if c.metrics != nil {
 		c.metrics.CaseCacheDirScans.Add(1)
 	}
 
 	// Scan B-tree directory entries and build case map completely outside c.mu!
 	names, err := scanDirNames()
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
 	capHint := len(names)
 	if capHint < 8 {
@@ -157,7 +218,7 @@ func (c *DirCaseCache) LookupOrLoad(
 	}
 
 	if entryCount > c.maxTotalEntries {
-		return matched, found, nil
+		return matched, found, false, nil
 	}
 
 	c.mu.Lock()
@@ -165,20 +226,21 @@ func (c *DirCaseCache) LookupOrLoad(
 		if raceEntry.stamp == currentStamp {
 			c.moveToHeadLocked(raceEntry)
 			c.mu.Unlock()
-			return matched, found, nil
+			return matched, found, false, nil
 		}
 		if raceEntry.stamp.InodeGen == currentStamp.InodeGen && raceEntry.stamp.Sequence > currentStamp.Sequence {
 			// Another goroutine already published a strictly newer stamp; preserve it.
 			c.mu.Unlock()
-			return matched, found, nil
+			return matched, found, false, nil
 		}
 		c.removeEntryLocked(raceEntry)
 	}
 	newEntry := &dirCacheEntry{
-		key:        key,
-		stamp:      currentStamp,
-		byLower:    byLower,
-		entryCount: entryCount,
+		key:           key,
+		stamp:         currentStamp,
+		caseSensitive: false,
+		byLower:       byLower,
+		entryCount:    entryCount,
 	}
 	c.dirs[key] = newEntry
 	c.addToHeadLocked(newEntry)
@@ -186,7 +248,7 @@ func (c *DirCaseCache) LookupOrLoad(
 	c.evictIfOverBudgetLocked(newEntry)
 	c.setMetricsEntries(c.totalEntries)
 	c.mu.Unlock()
-	return matched, found, nil
+	return matched, found, false, nil
 }
 
 // OnEntryAdded incrementally updates a cached directory after Create/Mkdir/Symlink, or evicts on sequence gap.
@@ -204,6 +266,12 @@ func (c *DirCaseCache) OnEntryAdded(mut btrfs.DirMutationStamp, exactName string
 	if entry.stamp.InodeGen != mut.NewStamp.InodeGen || entry.stamp.Sequence != mut.PrevSeq {
 		c.removeEntryLocked(entry)
 		c.setMetricsEntries(c.totalEntries)
+		c.mu.Unlock()
+		return
+	}
+	if entry.caseSensitive {
+		entry.stamp = mut.NewStamp
+		c.moveToHeadLocked(entry)
 		c.mu.Unlock()
 		return
 	}
@@ -240,6 +308,12 @@ func (c *DirCaseCache) OnEntryRemoved(mut btrfs.DirMutationStamp, exactName stri
 		c.mu.Unlock()
 		return
 	}
+	if entry.caseSensitive {
+		entry.stamp = mut.NewStamp
+		c.moveToHeadLocked(entry)
+		c.mu.Unlock()
+		return
+	}
 	if removeNameFromCaseMap(entry.byLower, exactName) {
 		entry.entryCount--
 		c.totalEntries--
@@ -262,6 +336,12 @@ func (c *DirCaseCache) OnEntryRenamedSameDir(mut btrfs.DirMutationStamp, oldExac
 	if entry.stamp.InodeGen != mut.NewStamp.InodeGen || entry.stamp.Sequence != mut.PrevSeq {
 		c.removeEntryLocked(entry)
 		c.setMetricsEntries(c.totalEntries)
+		c.mu.Unlock()
+		return
+	}
+	if entry.caseSensitive {
+		entry.stamp = mut.NewStamp
+		c.moveToHeadLocked(entry)
 		c.mu.Unlock()
 		return
 	}

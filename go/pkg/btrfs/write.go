@@ -693,10 +693,20 @@ func (fs *FS) CreateFileInSubvol(subvolID uint64, p string, mode uint32) error {
 
 // CreateFileReturnInfo creates a new empty regular file at p and returns its FileInfo under one lock.
 func (fs *FS) CreateFileReturnInfo(p string, mode uint32) (FileInfo, error) {
-	return fs.CreateFileInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+	return fs.CreateFileInSubvolWithOwnerReturnInfo(fs.defaultSubvol, p, mode, 0, 0)
+}
+
+// CreateFileWithOwnerReturnInfo creates a new empty regular file at p with explicit Linux uid/gid
+// written in the same metadata transaction.
+func (fs *FS) CreateFileWithOwnerReturnInfo(p string, mode, uid, gid uint32) (FileInfo, error) {
+	return fs.CreateFileInSubvolWithOwnerReturnInfo(fs.defaultSubvol, p, mode, uid, gid)
 }
 
 func (fs *FS) CreateFileInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (FileInfo, error) {
+	return fs.CreateFileInSubvolWithOwnerReturnInfo(subvolID, p, mode, 0, 0)
+}
+
+func (fs *FS) CreateFileInSubvolWithOwnerReturnInfo(subvolID uint64, p string, mode, uid, gid uint32) (FileInfo, error) {
 	if mode == 0 {
 		mode = defaultFileMode
 	} else {
@@ -726,7 +736,7 @@ func (fs *FS) CreateFileInSubvolReturnInfo(subvolID uint64, p string, mode uint3
 		}
 		now := TimespecFromTime(time.Now().UTC())
 		t.beginOp()
-		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTRegFile, now)
+		ino, in, err := t.createInodeInDirWithOwner(fsTree, parent.ino, name, mode, FTRegFile, now, uid, gid)
 		if err != nil {
 			t.rollbackOp()
 			return autoCommitDecision{}, err
@@ -1465,10 +1475,19 @@ func (fs *FS) MkdirInSubvol(subvolID uint64, p string, mode uint32) error {
 
 // MkdirReturnInfo creates a new directory at p and returns its FileInfo under one lock.
 func (fs *FS) MkdirReturnInfo(p string, mode uint32) (FileInfo, error) {
-	return fs.MkdirInSubvolReturnInfo(fs.defaultSubvol, p, mode)
+	return fs.MkdirInSubvolWithOwnerReturnInfo(fs.defaultSubvol, p, mode, 0, 0)
+}
+
+// MkdirWithOwnerReturnInfo creates a new directory at p with explicit Linux uid/gid.
+func (fs *FS) MkdirWithOwnerReturnInfo(p string, mode, uid, gid uint32) (FileInfo, error) {
+	return fs.MkdirInSubvolWithOwnerReturnInfo(fs.defaultSubvol, p, mode, uid, gid)
 }
 
 func (fs *FS) MkdirInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (FileInfo, error) {
+	return fs.MkdirInSubvolWithOwnerReturnInfo(subvolID, p, mode, 0, 0)
+}
+
+func (fs *FS) MkdirInSubvolWithOwnerReturnInfo(subvolID uint64, p string, mode, uid, gid uint32) (FileInfo, error) {
 	if mode == 0 {
 		mode = defaultDirMode
 	} else {
@@ -1498,7 +1517,7 @@ func (fs *FS) MkdirInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (F
 		}
 		now := TimespecFromTime(time.Now().UTC())
 		t.beginOp()
-		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, mode, FTDir, now)
+		ino, in, err := t.createInodeInDirWithOwner(fsTree, parent.ino, name, mode, FTDir, now, uid, gid)
 		if err != nil {
 			t.rollbackOp()
 			return autoCommitDecision{}, err
@@ -1515,10 +1534,19 @@ func (fs *FS) MkdirInSubvolReturnInfo(subvolID uint64, p string, mode uint32) (F
 
 // Symlink creates a symbolic link at linkPath pointing to target.
 func (fs *FS) Symlink(target, linkPath string) error {
-	return fs.SymlinkInSubvol(fs.defaultSubvol, target, linkPath)
+	return fs.SymlinkInSubvolWithOwner(fs.defaultSubvol, target, linkPath, 0, 0)
+}
+
+// SymlinkWithOwner creates a symbolic link with explicit Linux uid/gid.
+func (fs *FS) SymlinkWithOwner(target, linkPath string, uid, gid uint32) error {
+	return fs.SymlinkInSubvolWithOwner(fs.defaultSubvol, target, linkPath, uid, gid)
 }
 
 func (fs *FS) SymlinkInSubvol(subvolID uint64, target, linkPath string) error {
+	return fs.SymlinkInSubvolWithOwner(subvolID, target, linkPath, 0, 0)
+}
+
+func (fs *FS) SymlinkInSubvolWithOwner(subvolID uint64, target, linkPath string, uid, gid uint32) error {
 	if uint64(len(target)) >= uint64(fs.sb.SectorSize) {
 		return fmt.Errorf("btrfs: symlink target too long (%d bytes)", len(target))
 	}
@@ -1545,7 +1573,7 @@ func (fs *FS) SymlinkInSubvol(subvolID uint64, target, linkPath string) error {
 		}
 		now := TimespecFromTime(time.Now().UTC())
 		t.beginOp()
-		ino, in, err := t.createInodeInDir(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now)
+		ino, in, err := t.createInodeInDirWithOwner(fsTree, parent.ino, name, ModeSymlink|0o777, FTSymlink, now, uid, gid)
 		if err != nil {
 			t.rollbackOp()
 			return autoCommitDecision{}, err
@@ -2151,6 +2179,96 @@ func (fs *FS) chmodByInoLocked(subvolID, ino uint64, perm uint32) (autoCommitDec
 	return fs.checkAutoCommitLocked(), nil
 }
 
+// Chown updates UID and/or GID on path p (nil leaves the corresponding field unchanged).
+func (fs *FS) Chown(p string, uid, gid *uint32) error {
+	return fs.ChownInSubvol(fs.defaultSubvol, p, uid, gid)
+}
+
+// ChownInSubvol updates UID and/or GID on path p within subvolID.
+func (fs *FS) ChownInSubvol(subvolID uint64, p string, uid, gid *uint32) error {
+	if uid == nil && gid == nil {
+		return nil
+	}
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		t, err := fs.ensureActiveTxLocked()
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		r, err := t.resolvePathTx(subvolID, p)
+		if err != nil {
+			return autoCommitDecision{}, err
+		}
+		if r.isEmptySubvolStub || r.ino == emptySubvolDirObjectID {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.chownByInoLocked(r.subvolID, r.ino, uid, gid)
+	})
+}
+
+// ChownByIno updates UID and/or GID on (subvolID, ino). Nil pointer leaves that field unchanged.
+func (fs *FS) ChownByIno(subvolID, ino uint64, uid, gid *uint32) error {
+	if uid == nil && gid == nil {
+		return nil
+	}
+	return fs.runWithWriteLock(func() (autoCommitDecision, error) {
+		if fs.readOnly {
+			return autoCommitDecision{}, ErrReadOnlyFS
+		}
+		if ino == emptySubvolDirObjectID {
+			return autoCommitDecision{}, fmt.Errorf("%w: empty subvol stub", ErrReadOnlyFS)
+		}
+		return fs.chownByInoLocked(subvolID, ino, uid, gid)
+	})
+}
+
+func (fs *FS) chownByInoLocked(subvolID, ino uint64, uid, gid *uint32) (autoCommitDecision, error) {
+	t, err := fs.ensureActiveTxLocked()
+	if err != nil {
+		return autoCommitDecision{}, err
+	}
+	fsTree, err := t.tree(subvolID)
+	if err != nil {
+		return autoCommitDecision{}, err
+	}
+	in, err := t.getInodeTx(fsTree, ino)
+	if err != nil {
+		return autoCommitDecision{}, err
+	}
+	changed := false
+	if uid != nil && in.UID != *uid {
+		in.UID = *uid
+		changed = true
+	}
+	if gid != nil && in.GID != *gid {
+		in.GID = *gid
+		changed = true
+	}
+	if !changed {
+		return autoCommitDecision{}, nil
+	}
+	now := TimespecFromTime(time.Now().UTC())
+	in.CTime = now
+	in.TransID = t.gen
+	in.Sequence++
+	if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(in)); err != nil {
+		return autoCommitDecision{}, err
+	}
+	fs.wbMu.Lock()
+	if df, ok := fs.dirtyFiles[inodeKey{subvolID: subvolID, ino: ino}]; ok {
+		df.baseInode.UID = in.UID
+		df.baseInode.GID = in.GID
+		df.ctime = now
+		df.baseInode.CTime = now
+		df.hasTimes = true
+	}
+	fs.wbMu.Unlock()
+	fs.dirtyMetaOps++
+	return fs.checkAutoCommitLocked(), nil
+}
+
 // --- Internal tx helpers ---
 
 func (t *tx) resolveParent(startSubvol uint64, p string) (resolvedInode, string, error) {
@@ -2360,6 +2478,10 @@ func (t *tx) nextDirIndexTx(ct *cowTree, dirIno uint64) (uint64, error) {
 }
 
 func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode uint32, ftype uint8, now Timespec) (uint64, InodeItem, error) {
+	return t.createInodeInDirWithOwner(ct, parentIno, name, mode, ftype, now, 0, 0)
+}
+
+func (t *tx) createInodeInDirWithOwner(ct *cowTree, parentIno uint64, name string, mode uint32, ftype uint8, now Timespec, uid, gid uint32) (uint64, InodeItem, error) {
 	ino, err := t.allocInodeNumberTx(ct)
 	if err != nil {
 		return 0, InodeItem{}, err
@@ -2375,6 +2497,8 @@ func (t *tx) createInodeInDir(ct *cowTree, parentIno uint64, name string, mode u
 		Size:       0,
 		NBytes:     0,
 		NLink:      1,
+		UID:        uid,
+		GID:        gid,
 		Mode:       mode,
 		Flags:      inheritedFlags,
 		Sequence:   1,

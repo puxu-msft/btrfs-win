@@ -1020,17 +1020,23 @@ pub fn createFile(fs: *FS, p: []const u8, mode: u32) !void {
 }
 
 pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.StatInfo {
+    return createFileReturningStatWithOwner(fs, p, mode_in, 0, 0);
+}
+
+pub fn createFileReturningStatWithOwner(fs: *FS, p: []const u8, mode_in: u32, uid: u32, gid: u32) !fs_mod.StatInfo {
     const mode = if (mode_in == 0) default_file_mode else (c.mode_reg | (mode_in & 0o7777));
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     var out_sv: u64 = 0;
     var out_ino: u64 = 0;
     var out_inode: ondisk.InodeItem = .{};
-    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out_sv: *u64, out_ino: *u64, out_inode: *ondisk.InodeItem };
+    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, uid: u32, gid: u32, out_sv: *u64, out_ino: *u64, out_inode: *ondisk.InodeItem };
     try runMetadataTxLocked(fs, Ctx{
         .subvol_id = fs.default_subvol,
         .p = p,
         .mode = mode,
+        .uid = uid,
+        .gid = gid,
         .out_sv = &out_sv,
         .out_ino = &out_ino,
         .out_inode = &out_inode,
@@ -1042,7 +1048,7 @@ pub fn createFileReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.Sta
                 return fs_mod.FsError.AlreadyExists;
             }
             const now = ondisk.Timespec.nowUtc();
-            const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now);
+            const created = try createInodeInDirWithOwner(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_reg_file, now, ctx.uid, ctx.gid);
             ctx.out_sv.* = parent.parent.subvol_id;
             ctx.out_ino.* = created.ino;
             ctx.out_inode.* = created.inode;
@@ -1690,10 +1696,14 @@ pub fn mkdir(fs: *FS, p: []const u8, mode: u32) !void {
 }
 
 pub fn mkdirReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.StatInfo {
+    return mkdirReturningStatWithOwner(fs, p, mode_in, 0, 0);
+}
+
+pub fn mkdirReturningStatWithOwner(fs: *FS, p: []const u8, mode_in: u32, uid: u32, gid: u32) !fs_mod.StatInfo {
     const mode = if (mode_in == 0) default_dir_mode else (c.mode_dir | (mode_in & 0o7777));
     var out_stat: fs_mod.StatInfo = .{};
-    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, out: *fs_mod.StatInfo };
-    try runMetadataTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .out = &out_stat }, struct {
+    const Ctx = struct { subvol_id: u64, p: []const u8, mode: u32, uid: u32, gid: u32, out: *fs_mod.StatInfo };
+    try runMetadataTx(fs, Ctx{ .subvol_id = fs.defaultSubvolId(), .p = p, .mode = mode, .uid = uid, .gid = gid, .out = &out_stat }, struct {
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const parent = try resolveParent(t, ctx.subvol_id, ctx.p);
             const fs_tree = try t.tree(parent.parent.subvol_id);
@@ -1701,7 +1711,7 @@ pub fn mkdirReturningStat(fs: *FS, p: []const u8, mode_in: u32) !fs_mod.StatInfo
                 return fs_mod.FsError.AlreadyExists;
             }
             const now = ondisk.Timespec.nowUtc();
-            const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_dir, now);
+            const created = try createInodeInDirWithOwner(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, c.ft_dir, now, ctx.uid, ctx.gid);
             ctx.out.* = fs_mod.statInfoFromInode(parent.parent.subvol_id, created.ino, created.inode);
         }
     }.exec);
@@ -1938,6 +1948,7 @@ pub const RenameOrphanResult = struct {
 
 pub fn isInternalEaName(ea_name: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(ea_name, "DOSATTRIB")) return true;
+    if (std.ascii.eqlIgnoreCase(ea_name, "casesensitive")) return true;
     if (ea_name.len >= 4 and std.ascii.eqlIgnoreCase(ea_name[0..4], "ads.")) return true;
     return false;
 }
@@ -2186,6 +2197,179 @@ pub fn removeXattrByIno(fs: *FS, subvol_id: u64, ino: u64, name: []const u8) !bo
     return removed;
 }
 
+pub fn chownByIno(fs: *FS, subvol_id: u64, ino: u64, new_uid: ?u32, new_gid: ?u32) !void {
+    if (new_uid == null and new_gid == null) return;
+    if (ino == c.empty_subvol_dir_objectid) return fs_mod.FsError.ReadOnlyFs;
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    try fs.checkStickyErrorLocked();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    var upd_inode: ?ondisk.InodeItem = null;
+    const Ctx = struct { subvol_id: u64, ino: u64, uid: ?u32, gid: ?u32, upd_inode: *?ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .uid = new_uid, .gid = new_gid, .upd_inode = &upd_inode }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const fs_tree = try t.tree(ctx.subvol_id);
+            var in = try getInodeTx(fs_tree, ctx.ino);
+            var changed = false;
+            if (ctx.uid) |u| {
+                if (in.uid != u) {
+                    in.uid = u;
+                    changed = true;
+                }
+            }
+            if (ctx.gid) |g| {
+                if (in.gid != g) {
+                    in.gid = g;
+                    changed = true;
+                }
+            }
+            if (!changed) return;
+            in.ctime = ondisk.Timespec.nowUtc();
+            in.transid = t.gen;
+            in.sequence += 1;
+            const in_bytes = in.toBytes();
+            try fs_tree.put(.{ .objectid = ctx.ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            ctx.upd_inode.* = in;
+        }
+    }.exec);
+    if (upd_inode) |fresh| refreshDirtyBaseInodeLocked(fs, subvol_id, ino, fresh);
+}
+
+fn readDirNamesTx(t: *Tx, fs_tree: *CowTree, dir_ino: u64) ![][]u8 {
+    var list: std.ArrayList([]u8) = .empty;
+    const ScanCtx = struct {
+        alloc: std.mem.Allocator,
+        list: *std.ArrayList([]u8),
+        fn onItem(sctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+            const dis = try ondisk.DirItem.parseAll(sctx.alloc, item.data);
+            for (dis) |di| {
+                try sctx.list.append(sctx.alloc, try sctx.alloc.dupe(u8, di.name));
+            }
+        }
+    };
+    var sctx: ScanCtx = .{ .alloc = t.allocator, .list = &list };
+    try fs_tree.scanRange(
+        .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = 0 },
+        .{ .objectid = dir_ino, .key_type = c.dir_index_key, .offset = std.math.maxInt(u64) },
+        &sctx,
+        ScanCtx.onItem,
+    );
+    return list.items;
+}
+
+fn hasCaseCollision(alloc: std.mem.Allocator, names: []const []const u8) !bool {
+    var seen: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (names) |nm| {
+        const lower = try alloc.alloc(u8, nm.len);
+        for (nm, 0..) |ch, i| lower[i] = std.ascii.toLower(ch);
+        if (seen.get(lower)) |prev| {
+            if (!std.mem.eql(u8, prev, nm)) return true;
+        } else {
+            try seen.put(alloc, lower, nm);
+        }
+    }
+    return false;
+}
+
+fn setDirCaseSensitiveTx(t: *Tx, subvol_id: u64, ino: u64, enable: bool, out_inode: *?ondisk.InodeItem) !void {
+    const fs_tree = try t.tree(subvol_id);
+    var in = try getInodeTx(fs_tree, ino);
+    if (!in.isDir()) return fs_mod.FsError.NotDir;
+
+    const key: ondisk.DiskKey = .{
+        .objectid = ino,
+        .key_type = c.xattr_item_key,
+        .offset = csum.nameHash(ads_mod.xattr_winbtrfs_case_sensitive),
+    };
+    var has_xattr = false;
+    var currently_enabled = false;
+    if (try fs_tree.get(key)) |hit| {
+        const raw_copy = blk: {
+            defer hit.deinit();
+            break :blk try t.allocator.dupe(u8, hit.data);
+        };
+        const dis = try ondisk.DirItem.parseAll(t.allocator, raw_copy);
+        for (dis) |di| {
+            if (std.mem.eql(u8, di.name, ads_mod.xattr_winbtrfs_case_sensitive)) {
+                has_xattr = true;
+                currently_enabled = (di.data.len == 1 and di.data[0] == '1');
+                break;
+            }
+        }
+    }
+
+    if (enable) {
+        if (currently_enabled) return;
+        const names = try readDirNamesTx(t, fs_tree, ino);
+        if (names.len > 0) return fs_mod.FsError.NotEmpty;
+        try setXattrTx(t, fs_tree, ino, ads_mod.xattr_winbtrfs_case_sensitive, "1");
+    } else {
+        const names = try readDirNamesTx(t, fs_tree, ino);
+        if (try hasCaseCollision(t.allocator, names)) return fs_mod.FsError.AlreadyExists;
+        if (!has_xattr) return;
+        _ = try removeXattrTx(t, fs_tree, ino, ads_mod.xattr_winbtrfs_case_sensitive);
+    }
+
+    in.ctime = ondisk.Timespec.nowUtc();
+    in.transid = t.gen;
+    in.sequence += 1;
+    const in_bytes = in.toBytes();
+    try fs_tree.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+    out_inode.* = in;
+}
+
+pub fn setDirCaseSensitiveByIno(fs: *FS, subvol_id: u64, ino: u64, enable: bool) !void {
+    if (ino == c.empty_subvol_dir_objectid) return fs_mod.FsError.ReadOnlyFs;
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    try fs.checkStickyErrorLocked();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    var upd_inode: ?ondisk.InodeItem = null;
+    const Ctx = struct { subvol_id: u64, ino: u64, enable: bool, upd_inode: *?ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{ .subvol_id = subvol_id, .ino = ino, .enable = enable, .upd_inode = &upd_inode }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            try setDirCaseSensitiveTx(t, ctx.subvol_id, ctx.ino, ctx.enable, ctx.upd_inode);
+        }
+    }.exec);
+    if (upd_inode) |fresh| refreshDirtyBaseInodeLocked(fs, subvol_id, ino, fresh);
+}
+
+pub fn setDirCaseSensitiveInSubvol(fs: *FS, subvol_id: u64, p: []const u8, enable: bool) !void {
+    fs.lock.lockExclusive();
+    defer fs.lock.unlockExclusive();
+    try fs.checkStickyErrorLocked();
+    if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
+
+    var upd_sv: u64 = 0;
+    var upd_ino: u64 = 0;
+    var upd_inode: ?ondisk.InodeItem = null;
+    const Ctx = struct { subvol_id: u64, p: []const u8, enable: bool, upd_sv: *u64, upd_ino: *u64, upd_inode: *?ondisk.InodeItem };
+    try runMetadataTxLocked(fs, Ctx{
+        .subvol_id = subvol_id,
+        .p = p,
+        .enable = enable,
+        .upd_sv = &upd_sv,
+        .upd_ino = &upd_ino,
+        .upd_inode = &upd_inode,
+    }, struct {
+        fn exec(t: *Tx, ctx: Ctx) anyerror!void {
+            const r = try resolvePathTx(t, ctx.subvol_id, ctx.p);
+            if (!r.item.isDir()) return fs_mod.FsError.NotDir;
+            if (r.is_empty_subvol_stub or r.ino == c.empty_subvol_dir_objectid) return fs_mod.FsError.ReadOnlyFs;
+            ctx.upd_sv.* = r.subvol_id;
+            ctx.upd_ino.* = r.ino;
+            try setDirCaseSensitiveTx(t, r.subvol_id, r.ino, ctx.enable, ctx.upd_inode);
+        }
+    }.exec);
+    if (upd_inode) |fresh| refreshDirtyBaseInodeLocked(fs, upd_sv, upd_ino, fresh);
+}
+
+pub fn setDirCaseSensitive(fs: *FS, p: []const u8, enable: bool) !void {
+    return setDirCaseSensitiveInSubvol(fs, fs.defaultSubvolId(), p, enable);
+}
+
 /// Atomically creates a Btrfs symlink inode together with its inline target and optional
 /// `user.btrfs_win.dir_symlink`, `user.DOSATTRIB`, and `security.NTACL` in ONE COW transaction
 /// (used by WinFsp `cbCreateEx` when `ExtraBufferIsReparsePoint != 0`, ZIG-WIN-REPARSE-CREATE).
@@ -2196,6 +2380,19 @@ pub fn createSymlinkFull(
     is_dir_symlink: bool,
     dos_attrib: ?u32,
     acl_bytes: ?[]const u8,
+) !CreateFullResult {
+    return createSymlinkFullWithOwner(fs, target_path, symlink_target, is_dir_symlink, dos_attrib, acl_bytes, 0, 0);
+}
+
+pub fn createSymlinkFullWithOwner(
+    fs: *FS,
+    target_path: []const u8,
+    symlink_target: []const u8,
+    is_dir_symlink: bool,
+    dos_attrib: ?u32,
+    acl_bytes: ?[]const u8,
+    uid: u32,
+    gid: u32,
 ) !CreateFullResult {
     if (symlink_target.len == 0 or symlink_target.len >= @min(fs.superblock().sectorsize, @as(u32, 4096))) {
         return fs_mod.FsError.InvalidPath;
@@ -2222,6 +2419,8 @@ pub fn createSymlinkFull(
         target: []const u8,
         dos_str: ?[]const u8,
         acl_bytes: ?[]const u8,
+        uid: u32,
+        gid: u32,
         out_sv: *u64,
         out_ino: *u64,
         out_inode: *ondisk.InodeItem,
@@ -2232,6 +2431,8 @@ pub fn createSymlinkFull(
         .target = symlink_target,
         .dos_str = dos_str_opt,
         .acl_bytes = acl_bytes,
+        .uid = uid,
+        .gid = gid,
         .out_sv = &out_subvol,
         .out_ino = &out_ino,
         .out_inode = &out_inode,
@@ -2243,7 +2444,7 @@ pub fn createSymlinkFull(
                 return fs_mod.FsError.AlreadyExists;
             }
             const now = ondisk.Timespec.nowUtc();
-            const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, c.mode_symlink | 0o777, c.ft_symlink, now);
+            const created = try createInodeInDirWithOwner(t, fs_tree, parent.parent.ino, parent.name, c.mode_symlink | 0o777, c.ft_symlink, now, ctx.uid, ctx.gid);
             const ino = created.ino;
 
             const fe: ondisk.FileExtent = .{
@@ -2296,6 +2497,20 @@ pub fn createInodeFull(
     ea_ops: []const EaOp,
     acl_bytes: ?[]const u8,
 ) !CreateFullResult {
+    return createInodeFullWithOwner(fs, target_path, mode_in, is_dir, dos_attrib, ea_ops, acl_bytes, 0, 0);
+}
+
+pub fn createInodeFullWithOwner(
+    fs: *FS,
+    target_path: []const u8,
+    mode_in: u32,
+    is_dir: bool,
+    dos_attrib: ?u32,
+    ea_ops: []const EaOp,
+    acl_bytes: ?[]const u8,
+    uid: u32,
+    gid: u32,
+) !CreateFullResult {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     try fs.checkStickyErrorLocked();
@@ -2322,6 +2537,8 @@ pub fn createInodeFull(
         dos_str: ?[]const u8,
         ea_ops: []const EaOp,
         acl_bytes: ?[]const u8,
+        uid: u32,
+        gid: u32,
         out_sv: *u64,
         out_ino: *u64,
         out_inode: *ondisk.InodeItem,
@@ -2334,6 +2551,8 @@ pub fn createInodeFull(
         .dos_str = dos_str_opt,
         .ea_ops = ea_ops,
         .acl_bytes = acl_bytes,
+        .uid = uid,
+        .gid = gid,
         .out_sv = &out_subvol,
         .out_ino = &out_ino,
         .out_inode = &out_inode,
@@ -2345,7 +2564,7 @@ pub fn createInodeFull(
                 return fs_mod.FsError.AlreadyExists;
             }
             const now = ondisk.Timespec.nowUtc();
-            const created = try createInodeInDir(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, ctx.ftype, now);
+            const created = try createInodeInDirWithOwner(t, fs_tree, parent.parent.ino, parent.name, ctx.mode, ctx.ftype, now, ctx.uid, ctx.gid);
             if (ctx.dos_str) |ds| {
                 try setXattrTx(t, fs_tree, created.ino, "user.DOSATTRIB", ds);
             }
@@ -4055,6 +4274,10 @@ pub const CreatedInode = struct {
 };
 
 pub fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mode: u32, ftype: u8, now: ondisk.Timespec) !CreatedInode {
+    return createInodeInDirWithOwner(t, ct, parent_ino, name, mode, ftype, now, 0, 0);
+}
+
+pub fn createInodeInDirWithOwner(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mode: u32, ftype: u8, now: ondisk.Timespec, uid: u32, gid: u32) !CreatedInode {
     const ino = try allocInodeNumberTx(ct);
     const parent_in = try getInodeTx(ct, parent_ino);
     const inherited_flags = parent_in.flags & (c.inode_nodatacow | c.inode_nodatasum | c.inode_nocompress);
@@ -4064,6 +4287,8 @@ pub fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8,
         .size = 0,
         .nbytes = 0,
         .nlink = 1,
+        .uid = uid,
+        .gid = gid,
         .mode = mode,
         .flags = inherited_flags,
         .sequence = 1,

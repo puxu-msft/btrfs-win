@@ -101,7 +101,7 @@ public sealed unsafe partial class WinFspHost
             *pFileAttrs = attrs;
         }
 
-        return CopySdForInode(null, fi.SubvolId, fi.Ino, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId, secDesc, pSecDescSize);
+        return CopySdForInode(null, fi.SubvolId, fi.Ino, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId, secDesc, pSecDescSize, fi);
     }
 
     internal uint HandleOpen(string rawWinPath, uint createOptions, out nint fileCtx, FspOpenFileInfo* openFileInfo = null, uint grantedAccess = WinFspAbi.GenericAll)
@@ -137,7 +137,10 @@ public sealed unsafe partial class WinFspHost
                 return WinFspAbi.StatusFileIsADirectory;
         }
 
-        fileCtx = AllocHandle(resolved, fi, grantedAccess: grantedAccess);
+        if (SyncKernelAliasOnOpen(fi.SubvolId, fi.Ino, baseWinPath, fi.IsDir))
+            fi = _fs.StatByIno(fi.SubvolId, fi.Ino, fi.Name, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId);
+
+        fileCtx = AllocHandle(resolved, fi, grantedAccess: grantedAccess, winPath: baseWinPath);
         if (TryGetHandle(fileCtx, out var oh))
             FillOpenFileInfo(openFileInfo, oh, resolved, fi);
         return WinFspAbi.StatusSuccess;
@@ -196,6 +199,7 @@ public sealed unsafe partial class WinFspHost
                         continue;
                     string suffix = name[5..];
                     if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
+                        suffix.Equals("casesensitive", StringComparison.OrdinalIgnoreCase) ||
                         suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
                         continue;
                     combinedChanges.Add((name, null));
@@ -716,7 +720,7 @@ public sealed unsafe partial class WinFspHost
         return false;
     }
 
-    private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo, uint grantedAccess = WinFspAbi.GenericAll)
+    private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo, uint grantedAccess = WinFspAbi.GenericAll, uint createUid = 0, uint createGid = 0)
     {
         fileCtx = 0;
         if (!AdsLayoutHelpers.IsValidStreamName(streamName, _opts.AdsLayout))
@@ -744,7 +748,9 @@ public sealed unsafe partial class WinFspHost
                 isDir: false,
                 symlinkTarget: null,
                 [(xattrKey, [])],
-                out var parentMut);
+                out var parentMut,
+                createUid,
+                createGid);
             if (!_opts.CaseSensitive)
                 _caseCache.OnEntryAdded(parentMut, fi.Name);
 
@@ -979,45 +985,77 @@ public sealed unsafe partial class WinFspHost
     {
         if (_opts.ReadOnly) return WinFspAbi.StatusMediaWriteProtected;
         if (!TryGetHandle(fileCtx, out var oh)) return WinFspAbi.StatusInvalidParameter;
-        if (!_opts.EnableAcl) return WinFspAbi.StatusSuccess;
+        bool uidMapActive = _uidMap is not null;
+        if (!_opts.EnableAcl && !uidMapActive) return WinFspAbi.StatusSuccess;
         if (modDesc == null) return WinFspAbi.StatusInvalidParameter;
 
-        byte[] curSd = GetEffectiveSdForInode(oh, oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
-        byte[] mergedSd;
-
-        if (_api is not null && _api.FsSetSecurityDescriptor != null && _api.FsDeleteSecurityDescriptor != null)
+        WindowsSid? modOwner = null;
+        WindowsSid? modGroup = null;
+        if (uidMapActive && (secInfo & (WinFspAbi.OwnerSecurityInformation | WinFspAbi.GroupSecurityInformation)) != 0)
         {
-            void* newSdPtr = null;
-            uint st;
-            fixed (byte* pCur = curSd)
-            {
-                st = _api.FsSetSecurityDescriptor(pCur, secInfo, modDesc, &newSdPtr);
-            }
-            if (st != WinFspAbi.StatusSuccess)
-                return st;
-            try
-            {
-                if (!WinFspApi.TryCopySelfRelativeSecurityDescriptor(newSdPtr, out mergedSd))
-                    return WinFspAbi.StatusInvalidParameter;
-            }
-            finally
-            {
-                if (newSdPtr != null)
-                    _api.FsDeleteSecurityDescriptor(newSdPtr, _api.FsSetSecurityDescriptorPtr);
-            }
-        }
-        else
-        {
-            uint st = WinFspApi.ModifySecurityDescriptorWin32(curSd, secInfo, modDesc, out mergedSd);
-            if (st != WinFspAbi.StatusSuccess)
-                return st;
+            if (OperatingSystem.IsWindows() && WinFspApi.TryCopySelfRelativeSecurityDescriptor(modDesc, out byte[] modSdBytes))
+                WinFspSecurityDescriptorCodec.TryExtractParties(modSdBytes, out modOwner, out modGroup);
         }
 
-        _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(WinFspAbi.NtAclXattrName, mergedSd)]);
-        lock (oh.XattrLock)
+        if (_opts.EnableAcl)
         {
-            oh.CachedSd = mergedSd;
-            oh.SdLoaded = true;
+            byte[] curSd = GetEffectiveSdForInode(oh, oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
+            byte[] mergedSd;
+
+            if (_api is not null && _api.FsSetSecurityDescriptor != null && _api.FsDeleteSecurityDescriptor != null)
+            {
+                void* newSdPtr = null;
+                uint st;
+                fixed (byte* pCur = curSd)
+                {
+                    st = _api.FsSetSecurityDescriptor(pCur, secInfo, modDesc, &newSdPtr);
+                }
+                if (st != WinFspAbi.StatusSuccess)
+                    return st;
+                try
+                {
+                    if (!WinFspApi.TryCopySelfRelativeSecurityDescriptor(newSdPtr, out mergedSd))
+                        return WinFspAbi.StatusInvalidParameter;
+                }
+                finally
+                {
+                    if (newSdPtr != null)
+                        _api.FsDeleteSecurityDescriptor(newSdPtr, _api.FsSetSecurityDescriptorPtr);
+                }
+            }
+            else
+            {
+                uint st = WinFspApi.ModifySecurityDescriptorWin32(curSd, secInfo, modDesc, out mergedSd);
+                if (st != WinFspAbi.StatusSuccess)
+                    return st;
+            }
+
+            _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, [(WinFspAbi.NtAclXattrName, mergedSd)]);
+            lock (oh.XattrLock)
+            {
+                oh.CachedSd = mergedSd;
+                oh.SdLoaded = true;
+            }
+            if (uidMapActive && (secInfo & (WinFspAbi.OwnerSecurityInformation | WinFspAbi.GroupSecurityInformation)) != 0)
+            {
+                if (modOwner is null && modGroup is null)
+                    WinFspSecurityDescriptorCodec.TryExtractParties(mergedSd, out modOwner, out modGroup);
+                var (newUid, newGid) = _uidMap!.ResolveForSetSecurity(secInfo, modOwner, modGroup);
+                if (newUid.HasValue || newGid.HasValue)
+                    _fs.ChownByIno(oh.SubvolId, oh.Ino, newUid, newGid, oh.IsEmptySubvolStub);
+            }
+            return WinFspAbi.StatusSuccess;
+        }
+
+        // Only -uid/-gid/-uid-map is enabled (without -acl): sync Owner/Group SID updates to INODE_ITEM uid/gid.
+        if (uidMapActive && (secInfo & (WinFspAbi.OwnerSecurityInformation | WinFspAbi.GroupSecurityInformation)) != 0)
+        {
+            var (newUid, newGid) = _uidMap!.ResolveForSetSecurity(secInfo, modOwner, modGroup);
+            if (newUid.HasValue || newGid.HasValue)
+            {
+                _fs.ChownByIno(oh.SubvolId, oh.Ino, newUid, newGid, oh.IsEmptySubvolStub);
+                InvalidateXattrSummary(oh);
+            }
         }
         return WinFspAbi.StatusSuccess;
     }

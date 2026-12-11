@@ -21,6 +21,10 @@ public sealed class WinFspMountOptions
     public bool EnableStreams { get; init; } = true;
     public AdsLayout AdsLayout { get; init; } = AdsLayout.Default;
     public bool EnableAcl { get; init; }
+    public uint? DefaultUid { get; init; }
+    public uint? DefaultGid { get; init; }
+    public string UidMapPath { get; init; } = string.Empty;
+    public WinFspUidMap? UidMap { get; init; }
     public bool DebugLog { get; init; }
     /// <summary>
     /// Optional WinFsp kernel FileInfoTimeout in milliseconds (null = default: 1000ms in sync mode, infinite in writeback mode;
@@ -110,6 +114,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
         public bool IsOrphaned;
         public int RefCount;
         public uint GrantedAccess;
+        public bool HadWriter;
+        public string LastWinPath = string.Empty;
 
         // Cached user.DOSATTRIB, NTFS EaSize, and optional security.NTACL for O(1) hot-path lookups.
         // XattrVersion is bumped on every InvalidateXattrSummary so concurrent lock-free Read/Write/Flush
@@ -173,6 +179,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
     private readonly WinFspApi? _api;
     private BtrfsFileSystem _fs;
     private readonly WinFspMountOptions _opts;
+    private readonly WinFspUidMap? _uidMap;
     private readonly ulong _sectorSize;
     private readonly string _mountRootPrefix;
     private readonly string _mountDriveLetter;
@@ -181,6 +188,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
     private nint _fsPtr;
     private long _nextHandle;
+    private int _aliasFlushBusy;
     private readonly Lock _nodeLock = new();
     private readonly ConcurrentDictionary<nint, OpenHandle> _handles;
     private readonly Dictionary<(ulong SubvolId, ulong Ino, string StreamKey), OpenHandle> _nodesByIno = [];
@@ -193,6 +201,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
     public uint EffectiveFileInfoTimeoutMs => _opts.ResolveFileInfoTimeoutMs(_opts.SyncMode);
     public int DirCaseCacheMaxDirs => _opts.DirCaseCacheMaxDirs;
     public int DirCaseCacheMaxEntries => _opts.DirCaseCacheMaxEntries;
+    public WinFspUidMap? UidMap => _uidMap;
+    public bool VolumeCaseSensitive => _opts.CaseSensitive;
     public WinFspMetrics Metrics { get; } = new();
     internal readonly WinFspDirCaseCache _caseCache;
     private readonly CaseInsensitiveDirLookup _caseLookupDelegate;
@@ -218,12 +228,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
         int caseCacheMaxDirs = WinFspDirCaseCache.DefaultMaxDirs,
         int caseCacheMaxEntries = WinFspDirCaseCache.DefaultMaxTotalEntries,
         uint? fileInfoTimeoutMs = null,
-        AdsLayout adsLayout = AdsLayout.Default)
+        AdsLayout adsLayout = AdsLayout.Default,
+        WinFspUidMap? uidMap = null)
     {
         _fs = fs;
         var (_, rootPrefix, svRo) = fs.ResolveSubvolumeMountPrefix(subvol);
         _mountRootPrefix = rootPrefix;
         _mountDriveLetter = mountDriveLetter ?? string.Empty;
+        _uidMap = uidMap;
         _opts = new WinFspMountOptions
         {
             ReadOnly = dev.ReadOnly || fs.ReadOnly || fs.ReadOnlyForced || svRo,
@@ -232,6 +244,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             EnableStreams = enableStreams,
             AdsLayout = adsLayout,
             EnableAcl = enableAcl,
+            UidMap = uidMap,
             Subvol = subvol ?? string.Empty,
             FileInfoTimeoutMs = fileInfoTimeoutMs,
             DirCaseCacheMaxDirs = caseCacheMaxDirs,
@@ -259,6 +272,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         _api = api;
         _fs = fs;
         _opts = opts;
+        _uidMap = opts.UidMap;
         _sectorSize = sectorSize;
         _mountRootPrefix = mountRootPrefix;
         _mountDriveLetter = opts.MountPoint.Length >= 2 && opts.MountPoint[1] == ':' ? opts.MountPoint[..2] : string.Empty;
@@ -336,6 +350,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
         var (_, mountRootPrefix, subvolRo) = fs.ResolveSubvolumeMountPrefix(opts.Subvol);
         string uncPrefix = string.IsNullOrWhiteSpace(opts.UncPrefix) ? string.Empty : WinFspAbi.NormalizeUncPrefix(opts.UncPrefix);
+        var uidMap = opts.UidMap ?? WinFspUidMap.Load(opts.UidMapPath, opts.DefaultUid, opts.DefaultGid);
 
         var sb = fs.Superblock;
         bool readOnly = opts.ReadOnly || devReadOnly || fs.ReadOnly || fs.ReadOnlyForced || subvolRo;
@@ -346,7 +361,11 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
         WinFspAbi.MapVolumeSectorGeometry(sb.SectorSize, out ushort winFspSectorSize, out ushort sectorsPerAllocUnit);
 
-        uint flags = WinFspAbi.VolFlagCasePreservedNames |
+        // Always set VolFlagCaseSensitiveSearch so WinFsp's kernel ContextByNameTable isolates
+        // case-differing sibling files inside per-directory case-sensitive folders (Alpha.txt vs alpha.txt),
+        // while user-mode WinFspDirCaseCache enforces per-directory case sensitivity vs insensitivity.
+        uint flags = WinFspAbi.VolFlagCaseSensitiveSearch |
+                     WinFspAbi.VolFlagCasePreservedNames |
                      WinFspAbi.VolFlagUnicodeOnDisk |
                      WinFspAbi.VolFlagExtendedAttributes |
                      WinFspAbi.VolFlagReparsePoints |
@@ -359,8 +378,6 @@ public sealed unsafe partial class WinFspHost : IDisposable
                      WinFspAbi.VolFlagPostDispositionWhenNecessaryOnly;
         if (readOnly)
             flags |= WinFspAbi.VolFlagReadOnlyVolume;
-        if (opts.CaseSensitive)
-            flags |= WinFspAbi.VolFlagCaseSensitiveSearch;
         if (opts.EnableStreams)
             flags |= WinFspAbi.VolFlagNamedStreams;
         if (opts.EnableAcl)
@@ -412,6 +429,10 @@ public sealed unsafe partial class WinFspHost : IDisposable
             EnableStreams = opts.EnableStreams,
             AdsLayout = opts.AdsLayout,
             EnableAcl = opts.EnableAcl,
+            DefaultUid = opts.DefaultUid,
+            DefaultGid = opts.DefaultGid,
+            UidMapPath = opts.UidMapPath,
+            UidMap = uidMap,
             DebugLog = opts.DebugLog,
             FileInfoTimeoutMs = effectiveFileInfoTimeout,
             DirCaseCacheMaxDirs = opts.DirCaseCacheMaxDirs,
@@ -663,11 +684,13 @@ public sealed unsafe partial class WinFspHost : IDisposable
     /// Standard WinFsp FileNode acquisition: reuses the exact same FileNode context ID with reference counting
     /// across concurrent opens of the same (SubvolId, Ino).
     /// </summary>
-    internal nint AllocHandle(string path, BtrfsFileInfo fi, string? streamName = null, string? streamXattrKey = null, uint grantedAccess = WinFspAbi.GenericAll)
+    internal nint AllocHandle(string path, BtrfsFileInfo fi, string? streamName = null, string? streamXattrKey = null, uint grantedAccess = WinFspAbi.GenericAll, string? winPath = null)
     {
         bool isStub = fi.Ino == BtrfsConstants.EmptySubvolDirObjectId;
         string sKey = streamXattrKey ?? string.Empty;
         var inoKey = (fi.SubvolId, fi.Ino, sKey);
+        bool isWriter = (grantedAccess & WinFspAbi.AccessWriteMask) != 0;
+        string effWinPath = !string.IsNullOrEmpty(winPath) ? winPath : FromBtrfsPathToWin(path);
         lock (_nodeLock)
         {
             if (!isStub && _nodesByIno.TryGetValue(inoKey, out var existing))
@@ -676,6 +699,10 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 // Fail-closed intersection across concurrent opens sharing one FileNode so a
                 // read-only open on the same inode can NEVER escalate via a co-resident RW open.
                 existing.GrantedAccess &= grantedAccess;
+                if (isWriter)
+                    existing.HadWriter = true;
+                if (streamXattrKey is null)
+                    existing.LastWinPath = effWinPath;
                 existing.Path = path;
                 existing.Name = fi.Name;
                 return existing.Id;
@@ -684,12 +711,68 @@ public sealed unsafe partial class WinFspHost : IDisposable
             nint id = (nint)Interlocked.Increment(ref _nextHandle);
             bool isDir = streamXattrKey is null && fi.IsDir;
             bool isSymlink = streamXattrKey is null && fi.IsSymlink;
-            var node = new OpenHandle(id, path, fi.Name, fi.SubvolId, fi.Ino, isDir, isSymlink, isStub, streamName, streamXattrKey, grantedAccess);
+            var node = new OpenHandle(id, path, fi.Name, fi.SubvolId, fi.Ino, isDir, isSymlink, isStub, streamName, streamXattrKey, grantedAccess)
+            {
+                HadWriter = isWriter,
+                LastWinPath = effWinPath,
+            };
             _handles[id] = node;
             if (!isStub)
                 _nodesByIno[inoKey] = node;
             Metrics.SetOpenHandleCount(_handles.Count);
             return id;
+        }
+    }
+
+    internal bool SyncKernelAliasOnOpen(ulong subvolId, ulong ino, string requestedWinPath, bool isDir)
+    {
+        if (isDir || _opts.ReadOnly || _fsPtr == 0 || string.IsNullOrEmpty(requestedWinPath) || !OperatingSystem.IsWindows())
+            return false;
+
+        string? prevWinPath = null;
+        lock (_nodeLock)
+        {
+            if (_nodesByIno.TryGetValue((subvolId, ino, string.Empty), out var existing) &&
+                existing.HadWriter &&
+                !string.IsNullOrEmpty(existing.LastWinPath) &&
+                !string.Equals(existing.LastWinPath, requestedWinPath, StringComparison.Ordinal))
+            {
+                prevWinPath = existing.LastWinPath;
+            }
+        }
+        if (prevWinPath is null)
+            return false;
+        if (Interlocked.CompareExchange(ref _aliasFlushBusy, 1, 0) != 0)
+            return false;
+        try
+        {
+            string mp = MountPoint.TrimEnd('\\');
+            if (string.IsNullOrEmpty(mp))
+                return false;
+            string fullPath = mp + prevWinPath;
+            const uint GenericWrite = 0x40000000u;
+            const uint ShareAll = 0x00000007u;
+            const uint OpenExisting = 3u;
+            const uint FileAttrNormal = 0x00000080u;
+            fixed (char* pPath = fullPath)
+            {
+                nint fh = CreateFileW(pPath, GenericWrite, ShareAll, null, OpenExisting, FileAttrNormal, 0);
+                if (fh == 0 || fh == -1)
+                    return false;
+                try
+                {
+                    _ = FlushFileBuffers(fh);
+                    return true;
+                }
+                finally
+                {
+                    _ = CloseHandle(fh);
+                }
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _aliasFlushBusy, 0);
         }
     }
 
@@ -913,9 +996,11 @@ public sealed unsafe partial class WinFspHost : IDisposable
         return WinFspAbi.StatusSuccess;
     }
 
-    private byte[] GetEffectiveSdForInode(OpenHandle? oh, ulong subvolId, ulong ino, bool isEmptySubvolStub)
+    private byte[] GetEffectiveSdForInode(OpenHandle? oh, ulong subvolId, ulong ino, bool isEmptySubvolStub, BtrfsFileInfo? knownFi = null)
     {
-        if (!_opts.EnableAcl)
+        bool aclEnabled = _opts.EnableAcl;
+        bool uidMapEnabled = _uidMap is not null;
+        if (!aclEnabled && !uidMapEnabled)
             return _defaultSd;
 
         int observedVer = 0;
@@ -930,10 +1015,10 @@ public sealed unsafe partial class WinFspHost : IDisposable
         }
 
         byte[]? stored = null;
-        if (_fs.TryGetXattrByIno(subvolId, ino, WinFspAbi.NtAclXattrName, out var val, isEmptySubvolStub))
+        if (aclEnabled && _fs.TryGetXattrByIno(subvolId, ino, WinFspAbi.NtAclXattrName, out var val, isEmptySubvolStub))
         {
-            // WFS-05: if security.NTACL exists on disk but is corrupt/invalid, FAIL CLOSED rather than falling back to Everyone Full Control!
-            if (val.Length == 0)
+            // WFS-05: if security.NTACL exists on disk but is corrupt/invalid, FAIL CLOSED rather than falling back to uid-map or Everyone Full Control!
+            if (val.Length < 20)
                 throw new BtrfsException(BtrfsErrorKind.CorruptData, $"winfsp: empty/corrupt {WinFspAbi.NtAclXattrName} on inode {ino}");
             if (OperatingSystem.IsWindows())
             {
@@ -944,6 +1029,25 @@ public sealed unsafe partial class WinFspHost : IDisposable
                 }
             }
             stored = val;
+        }
+
+        if (stored is null && uidMapEnabled && !isEmptySubvolStub && ino != 0)
+        {
+            uint uid;
+            uint gid;
+            if (knownFi.HasValue)
+            {
+                uid = knownFi.Value.Uid;
+                gid = knownFi.Value.Gid;
+            }
+            else
+            {
+                var stFi = _fs.StatByIno(subvolId, ino, string.Empty, isEmptySubvolStub);
+                uid = stFi.Uid;
+                gid = stFi.Gid;
+            }
+            if (_uidMap!.TrySynthesizeSdForInode(uid, gid, out byte[] synthesized))
+                stored = synthesized;
         }
 
         if (oh is not null)
@@ -961,8 +1065,31 @@ public sealed unsafe partial class WinFspHost : IDisposable
         return stored ?? _defaultSd;
     }
 
-    private uint CopySdForInode(OpenHandle? oh, ulong subvolId, ulong ino, bool isEmptySubvolStub, void* sdBuf, nuint* pSdSize) =>
-        CopySdBytes(GetEffectiveSdForInode(oh, subvolId, ino, isEmptySubvolStub), sdBuf, pSdSize);
+    private uint CopySdForInode(OpenHandle? oh, ulong subvolId, ulong ino, bool isEmptySubvolStub, void* sdBuf, nuint* pSdSize, BtrfsFileInfo? knownFi = null) =>
+        CopySdBytes(GetEffectiveSdForInode(oh, subvolId, ino, isEmptySubvolStub, knownFi), sdBuf, pSdSize);
+
+    public bool GetDirCaseSensitiveByPath(string rawPath)
+    {
+        var (_, fi, st) = ResolveCaseInsensitive(WinFspAbi.BtrfsPathToWin(WinFspAbi.WinPathToBtrfs(rawPath)));
+        if (st != WinFspAbi.StatusSuccess)
+            throw new BtrfsException(st == WinFspAbi.StatusNotADirectory ? BtrfsErrorKind.NotDir : BtrfsErrorKind.NotFound, $"winfsp: cannot resolve '{rawPath}' (0x{st:x8})");
+        if (!fi.IsDir)
+            throw new BtrfsException(BtrfsErrorKind.NotDir, $"winfsp: '{rawPath}' is not a directory");
+        return _fs.GetDirCaseSensitiveByIno(fi.SubvolId, fi.Ino, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId);
+    }
+
+    public void SetDirCaseSensitiveByPath(string rawPath, bool enable)
+    {
+        if (_opts.ReadOnly)
+            throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "winfsp: filesystem is read-only");
+        var (_, fi, st) = ResolveCaseInsensitive(WinFspAbi.BtrfsPathToWin(WinFspAbi.WinPathToBtrfs(rawPath)));
+        if (st != WinFspAbi.StatusSuccess)
+            throw new BtrfsException(st == WinFspAbi.StatusNotADirectory ? BtrfsErrorKind.NotDir : BtrfsErrorKind.NotFound, $"winfsp: cannot resolve '{rawPath}' (0x{st:x8})");
+        if (!fi.IsDir)
+            throw new BtrfsException(BtrfsErrorKind.NotDir, $"winfsp: '{rawPath}' is not a directory");
+        _fs.SetDirCaseSensitiveByIno(fi.SubvolId, fi.Ino, enable, fi.Ino == BtrfsConstants.EmptySubvolDirObjectId);
+        _caseCache.InvalidateDir(fi.SubvolId, fi.Ino);
+    }
 
     public AdsLayout EffectiveAdsLayout => _opts.AdsLayout;
 
@@ -1264,7 +1391,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
                     ? new ReadOnlySpan<byte>(extraBuffer, checked((int)extraLength))
                     : ReadOnlySpan<byte>.Empty;
                 byte[]? initialSd = null;
-                if (h._opts.EnableAcl && secDesc != null && WinFspApi.TryCopySelfRelativeSecurityDescriptor(secDesc, out var sdBytes))
+                if ((h._opts.EnableAcl || h._uidMap is not null) && secDesc != null && WinFspApi.TryCopySelfRelativeSecurityDescriptor(secDesc, out var sdBytes))
                     initialSd = sdBytes;
 
                 return h.HandleCreateExCore(
@@ -1341,6 +1468,17 @@ public sealed unsafe partial class WinFspHost : IDisposable
         fileCtx = 0;
         if (_opts.ReadOnly) return WinFspAbi.StatusMediaWriteProtected;
 
+        uint createUid = 0;
+        uint createGid = 0;
+        if (_uidMap is not null)
+        {
+            WindowsSid? ownerSid = null;
+            WindowsSid? groupSid = null;
+            if (initialSd is { Length: >= 20 })
+                WinFspSecurityDescriptorCodec.TryExtractParties(initialSd, out ownerSid, out groupSid);
+            (createUid, createGid) = _uidMap.ResolveForCreate(ownerSid, groupSid);
+        }
+
         // Check for NTFS Alternate Data Stream create (e.g. \dir\a.txt:stream) when streams are enabled.
         if (!WinFspAbi.TrySplitStreamPath(rawWinPath, out string baseWinPath, out string? streamName))
             return WinFspAbi.StatusObjectNameInvalid;
@@ -1348,7 +1486,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         {
             if (!_opts.EnableStreams)
                 return WinFspAbi.StatusObjectNameInvalid;
-            return HandleCreateNamedStream(baseWinPath, createOptions, streamName, out fileCtx, openFileInfo, grantedAccess);
+            return HandleCreateNamedStream(baseWinPath, createOptions, streamName, out fileCtx, openFileInfo, grantedAccess, createUid, createGid);
         }
 
         var (targetPath, status) = ResolveParentCaseInsensitive(baseWinPath);
@@ -1416,12 +1554,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
             isDir,
             initialSymlinkTarget,
             combinedChanges,
-            out var parentMut);
+            out var parentMut,
+            createUid,
+            createGid);
 
         if (!_opts.CaseSensitive)
             _caseCache.OnEntryAdded(parentMut, fi.Name);
 
-        fileCtx = AllocHandle(targetPath, fi, grantedAccess: grantedAccess);
+        fileCtx = AllocHandle(targetPath, fi, grantedAccess: grantedAccess, winPath: baseWinPath);
         if (TryGetHandle(fileCtx, out var oh))
         {
             InvalidateXattrSummary(oh);
@@ -2188,6 +2328,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
                     continue;
                 string suffix = name[5..];
                 if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
+                    suffix.Equals("casesensitive", StringComparison.OrdinalIgnoreCase) ||
                     suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
                     continue;
 
@@ -2357,6 +2498,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             {
                 string suffix = name[5..];
                 if (!suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) &&
+                    !suffix.Equals("casesensitive", StringComparison.OrdinalIgnoreCase) &&
                     !suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
                     liveKeys[suffix] = name;
             }
@@ -2383,6 +2525,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
 
             string eaName = System.Text.Encoding.ASCII.GetString(eaBuf.Slice(off + sizeof(FspFullEaInfoHeader), nameLen));
             if (eaName.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
+                eaName.Equals("casesensitive", StringComparison.OrdinalIgnoreCase) ||
                 eaName.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
                 return WinFspAbi.StatusInvalidEaName;
 
@@ -2520,6 +2663,44 @@ public sealed unsafe partial class WinFspHost : IDisposable
             if (!TryGetHandle(fileCtx, out var maintOh))
                 return WinFspAbi.StatusInvalidParameter;
             return HandleMaintenanceIoctl(maintOh, controlCode, inputBuf, outputBuf, out bytesTransferred);
+        }
+
+        if (controlCode == WinFspAbi.IoctlBtrfsGetCaseSensitive)
+        {
+            if (!TryGetHandle(fileCtx, out var csOh))
+                return WinFspAbi.StatusInvalidParameter;
+            if (!csOh.IsDir || csOh.IsStream)
+                return WinFspAbi.StatusNotADirectory;
+            if (outputBuf.Length < 4)
+                return WinFspAbi.StatusBufferTooSmall;
+            bool dirCs = _fs.GetDirCaseSensitiveByIno(csOh.SubvolId, csOh.Ino, csOh.IsEmptySubvolStub);
+            uint flags = (_opts.CaseSensitive || dirCs) ? WinFspAbi.FileCsFlagCaseSensitiveDir : 0u;
+            BinaryPrimitives.WriteUInt32LittleEndian(outputBuf, flags);
+            bytesTransferred = 4;
+            return WinFspAbi.StatusSuccess;
+        }
+
+        if (controlCode == WinFspAbi.IoctlBtrfsSetCaseSensitive)
+        {
+            if (_opts.ReadOnly)
+                return WinFspAbi.StatusMediaWriteProtected;
+            if (!TryGetHandle(fileCtx, out var csOh))
+                return WinFspAbi.StatusInvalidParameter;
+            if (!csOh.IsDir || csOh.IsStream)
+                return WinFspAbi.StatusNotADirectory;
+            uint access;
+            lock (_nodeLock) access = csOh.GrantedAccess;
+            if ((access & (WinFspAbi.FileWriteAttributes | WinFspAbi.AccessWriteMask)) == 0)
+                return WinFspAbi.StatusAccessDenied;
+            if (inputBuf.Length < 4)
+                return WinFspAbi.StatusInvalidParameter;
+            uint flags = BinaryPrimitives.ReadUInt32LittleEndian(inputBuf);
+            if ((flags & ~WinFspAbi.FileCsFlagCaseSensitiveDir) != 0)
+                return WinFspAbi.StatusInvalidParameter;
+            bool enable = (flags & WinFspAbi.FileCsFlagCaseSensitiveDir) != 0;
+            _fs.SetDirCaseSensitiveByIno(csOh.SubvolId, csOh.Ino, enable, csOh.IsEmptySubvolStub);
+            _caseCache.InvalidateDir(csOh.SubvolId, csOh.Ino);
+            return WinFspAbi.StatusSuccess;
         }
 
         bool isCloneRange = controlCode == WinFspAbi.IoctlBtrfsCloneRange;

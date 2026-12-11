@@ -144,6 +144,18 @@ type CaseInsensitiveDirLookup func(
 	scanDirNames func() ([]string, error),
 ) (matchedName string, found bool, err error)
 
+// PerDirCaseLookup resolves requestedName inside (subvolID, dirIno) while caching the directory's
+// persisted user.casesensitive boolean alongside its DirStamp-validated case map.
+// Returns (matchedName, found, dirIsCaseSensitive, err).
+type PerDirCaseLookup func(
+	subvolID uint64,
+	dirIno uint64,
+	stamp DirStamp,
+	requestedName string,
+	loadCaseSensitive func() (bool, error),
+	scanDirNames func() ([]string, error),
+) (matchedName string, found bool, dirCaseSensitive bool, err error)
+
 const (
 	defaultDirtyByteLimit uint64 = 64 * 1024 * 1024 // 64 MiB dirty data triggers automatic COW commit
 	defaultDirtyMetaLimit int    = 4096             // 4096 dirty metadata ops triggers automatic COW commit
@@ -1578,6 +1590,29 @@ func (fs *FS) dirLowerClear() {
 // ResolveCaseInsensitiveWithCache resolves p with optional external bounded LRU case cache and DirStamp validation.
 // Returns (canonicalBtrfsPath, FileInfo, parentMissing, err).
 func (fs *FS) ResolveCaseInsensitiveWithCache(p string, caseSensitive bool, caseLookup CaseInsensitiveDirLookup) (string, FileInfo, bool, error) {
+	var perDir PerDirCaseLookup
+	if caseLookup != nil {
+		perDir = func(sv, ino uint64, stamp DirStamp, req string, loadCS func() (bool, error), scan func() ([]string, error)) (string, bool, bool, error) {
+			if loadCS != nil {
+				cs, err := loadCS()
+				if err != nil {
+					return "", false, false, err
+				}
+				if cs {
+					return "", false, true, nil
+				}
+			}
+			m, ok, err := caseLookup(sv, ino, stamp, req, scan)
+			return m, ok, false, err
+		}
+	}
+	return fs.ResolvePathWithPerDirCaseCache(p, caseSensitive, perDir)
+}
+
+// ResolvePathWithPerDirCaseCache resolves p enforcing either volume-wide caseSensitive or each
+// directory's persisted user.casesensitive flag (cached by perDirLookup via DirStamp).
+// Returns (canonicalBtrfsPath, FileInfo, parentMissing, err).
+func (fs *FS) ResolvePathWithPerDirCaseCache(p string, caseSensitive bool, perDirLookup PerDirCaseLookup) (string, FileInfo, bool, error) {
 	parts, err := splitPath(p)
 	if err != nil {
 		return "", FileInfo{}, false, err
@@ -1614,25 +1649,33 @@ func (fs *FS) ResolveCaseInsensitiveWithCache(p string, caseSensitive bool, case
 			if caseSensitive {
 				return "", FileInfo{}, i < len(parts)-1, fmt.Errorf("%w: %s", ErrNotFound, p)
 			}
-			if caseLookup != nil {
+			if perDirLookup != nil {
 				stamp := DirStampFromInode(in)
 				scanSv, scanIno := curSubvol, curIno
-				matched, ok, cerr := caseLookup(scanSv, scanIno, stamp, comp, func() ([]string, error) {
-					return fs.readDirNamesByInoLocked(scanSv, scanIno)
-				})
+				matched, ok, dirCS, cerr := perDirLookup(
+					scanSv, scanIno, stamp, comp,
+					func() (bool, error) { return fs.isDirCaseSensitiveByInoLocked(scanSv, scanIno) },
+					func() ([]string, error) { return fs.readDirNamesByInoLocked(scanSv, scanIno) },
+				)
 				if cerr != nil {
 					return "", FileInfo{}, false, cerr
 				}
-				if ok && matched != "" {
+				if !dirCS && ok && matched != "" {
 					di, found, err = fs.lookupInDir(curSubvol, curIno, matched)
 					if err != nil {
 						return "", FileInfo{}, false, err
 					}
 				}
 			} else {
-				di, found, err = fs.lookupInDirCaseInsensitiveLocked(curSubvol, curIno, comp)
-				if err != nil {
-					return "", FileInfo{}, false, err
+				dirCS, cserr := fs.isDirCaseSensitiveByInoLocked(curSubvol, curIno)
+				if cserr != nil {
+					return "", FileInfo{}, false, cserr
+				}
+				if !dirCS {
+					di, found, err = fs.lookupInDirCaseInsensitiveLocked(curSubvol, curIno, comp)
+					if err != nil {
+						return "", FileInfo{}, false, err
+					}
 				}
 			}
 		}
@@ -1694,44 +1737,84 @@ func (fs *FS) LookupChildByInoWithCaseCache(
 	caseSensitive bool,
 	caseLookup CaseInsensitiveDirLookup,
 ) (string, FileInfo, bool, error) {
+	var perDir PerDirCaseLookup
+	if caseLookup != nil {
+		perDir = func(sv, ino uint64, stamp DirStamp, req string, loadCS func() (bool, error), scan func() ([]string, error)) (string, bool, bool, error) {
+			if loadCS != nil {
+				cs, err := loadCS()
+				if err != nil {
+					return "", false, false, err
+				}
+				if cs {
+					return "", false, true, nil
+				}
+			}
+			m, ok, err := caseLookup(sv, ino, stamp, req, scan)
+			return m, ok, false, err
+		}
+	}
+	matched, fi, found, _, err := fs.LookupChildByInoWithPerDirCaseCache(subvolID, dirIno, childName, caseSensitive, perDir)
+	return matched, fi, found, err
+}
+
+// LookupChildByInoWithPerDirCaseCache performs a child lookup inside (subvolID, dirIno) honoring
+// volume-wide caseSensitive or the directory's persisted user.casesensitive flag via perDirLookup.
+// Returns (matchedName, FileInfo, found, dirCaseSensitive, err).
+func (fs *FS) LookupChildByInoWithPerDirCaseCache(
+	subvolID, dirIno uint64,
+	childName string,
+	caseSensitive bool,
+	perDirLookup PerDirCaseLookup,
+) (string, FileInfo, bool, bool, error) {
 	if dirIno == emptySubvolDirObjectID || childName == "" {
-		return "", FileInfo{}, false, nil
+		return "", FileInfo{}, false, caseSensitive, nil
 	}
 	fs.mu.RLock()
 	defer fs.mu.RUnlock()
 
 	di, found, err := fs.lookupInDir(subvolID, dirIno, childName)
 	if err != nil {
-		return "", FileInfo{}, false, err
+		return "", FileInfo{}, false, caseSensitive, err
 	}
+	dirCS := caseSensitive
 	if !found && !caseSensitive {
-		if caseLookup != nil {
+		if perDirLookup != nil {
 			dirInode, ierr := fs.getInode(subvolID, dirIno)
 			if ierr != nil {
-				return "", FileInfo{}, false, nil
+				return "", FileInfo{}, false, false, nil
 			}
 			stamp := DirStampFromInode(dirInode)
-			matched, ok, cerr := caseLookup(subvolID, dirIno, stamp, childName, func() ([]string, error) {
-				return fs.readDirNamesByInoLocked(subvolID, dirIno)
-			})
+			matched, ok, isCS, cerr := perDirLookup(
+				subvolID, dirIno, stamp, childName,
+				func() (bool, error) { return fs.isDirCaseSensitiveByInoLocked(subvolID, dirIno) },
+				func() ([]string, error) { return fs.readDirNamesByInoLocked(subvolID, dirIno) },
+			)
 			if cerr != nil {
-				return "", FileInfo{}, false, cerr
+				return "", FileInfo{}, false, false, cerr
 			}
-			if ok && matched != "" {
+			dirCS = isCS
+			if !isCS && ok && matched != "" {
 				di, found, err = fs.lookupInDir(subvolID, dirIno, matched)
 				if err != nil {
-					return "", FileInfo{}, false, err
+					return "", FileInfo{}, false, false, err
 				}
 			}
 		} else {
-			di, found, err = fs.lookupInDirCaseInsensitiveLocked(subvolID, dirIno, childName)
-			if err != nil {
-				return "", FileInfo{}, false, err
+			isCS, cserr := fs.isDirCaseSensitiveByInoLocked(subvolID, dirIno)
+			if cserr != nil {
+				return "", FileInfo{}, false, false, cserr
+			}
+			dirCS = isCS
+			if !isCS {
+				di, found, err = fs.lookupInDirCaseInsensitiveLocked(subvolID, dirIno, childName)
+				if err != nil {
+					return "", FileInfo{}, false, false, err
+				}
 			}
 		}
 	}
 	if !found {
-		return "", FileInfo{}, false, nil
+		return "", FileInfo{}, false, dirCS, nil
 	}
 
 	targetSubvol := subvolID
@@ -1748,7 +1831,7 @@ func (fs *FS) LookupChildByInoWithCaseCache(
 				targetSubvol = di.Location.ObjectID
 				targetIno = childSV.RootDirID
 			} else {
-				return "", FileInfo{}, false, nil
+				return "", FileInfo{}, false, dirCS, nil
 			}
 		} else {
 			targetIno = emptySubvolDirObjectID
@@ -1760,7 +1843,7 @@ func (fs *FS) LookupChildByInoWithCaseCache(
 
 	in, err := fs.getInode(targetSubvol, targetIno)
 	if err != nil {
-		return "", FileInfo{}, false, err
+		return "", FileInfo{}, false, dirCS, err
 	}
 	return di.Name, fileInfoFromResolved(resolvedInode{
 		subvolID:          targetSubvol,
@@ -1768,7 +1851,7 @@ func (fs *FS) LookupChildByInoWithCaseCache(
 		name:              di.Name,
 		item:              in,
 		isEmptySubvolStub: isStub,
-	}), true, nil
+	}), true, dirCS, nil
 }
 
 func (fs *FS) readDirNamesByInoLocked(subvolID, dirIno uint64) ([]string, error) {

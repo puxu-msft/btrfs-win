@@ -52,6 +52,20 @@ const (
 	IoctlBtrfsDuplicateExtents uint32 = 0x80098344
 	// WinFsp-forwardable path-based Btrfs reflink IOCTL: CTL_CODE(0x8000|'B', 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS).
 	IoctlBtrfsCloneRange uint32 = 0x80422004
+	// WinFsp-forwardable per-directory case sensitivity IOCTLs:
+	// CTL_CODE(0x8000|'B', 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS) and 0x803.
+	IoctlBtrfsGetCaseSensitive uint32 = 0x80422008
+	IoctlBtrfsSetCaseSensitive uint32 = 0x8042200C
+)
+
+// Windows FileCaseSensitiveInformation / SECURITY_INFORMATION constants.
+const (
+	FileCsFlagCaseSensitiveDir uint32 = 0x00000001
+
+	OwnerSecurityInformation uint32 = 0x00000001
+	GroupSecurityInformation uint32 = 0x00000002
+
+	WinFileWriteAttributes uint32 = 0x00000100
 )
 
 // DuplicateExtentsData matches Win32 DUPLICATE_EXTENTS_DATA (32 bytes on x64).

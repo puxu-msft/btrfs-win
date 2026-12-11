@@ -46,6 +46,11 @@ pub const fsctl_duplicate_extents_to_file: u32 = 0x00098344;
 // Custom METHOD_BUFFERED DeviceControl codes (DeviceType bit 0x8000 set so WinFsp FSD forwards them).
 pub const ioctl_btrfs_duplicate_extents: u32 = 0x80098344;
 pub const ioctl_btrfs_clone_range: u32 = 0x80422004;
+pub const ioctl_btrfs_get_case_sensitive: u32 = 0x80422008;
+pub const ioctl_btrfs_set_case_sensitive: u32 = 0x8042200C;
+
+pub const file_cs_flag_case_sensitive_dir: u32 = 0x00000001;
+pub const file_write_attributes: u32 = 0x00000100;
 
 /// WinFsp `FSP_FSCTL_TRANSACT_FULL_CONTEXT` (16 bytes) used when `UmFileContextIsFullContext = 1`.
 /// `user_context` carries the shared inode/FCB identity (for Windows Cache Manager sharing) while

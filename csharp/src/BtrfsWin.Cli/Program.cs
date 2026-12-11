@@ -56,6 +56,7 @@ internal static partial class Program
                 "vhdx" => CmdVhdx(rest),
                 "defender" => CmdDefender(rest),
                 "launcher" => CmdLauncher(rest),
+                "case-sensitive" => CmdCaseSensitive(rest),
                 "mount" => CmdMount(rest),
                 "upgrade" => CmdUpgrade(rest),
                 "ui" or "api" => CmdUi(rest),
@@ -119,7 +120,8 @@ internal static partial class Program
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
         Console.Error.WriteLine("  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests");
-        Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  case-sensitive get|set [-mount Z: | -control-pipe NAME] [-part N] [-subvol ID|PATH] <devices_or_mount> <dir> [on|off]");
+        Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-uid N] [-gid N] [-uid-map PATH] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
         Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
@@ -1187,6 +1189,9 @@ internal static partial class Program
         uint? fileInfoTimeoutMs = null;
         int dirCaseCacheMaxDirs = 0;
         int dirCaseCacheMaxEntries = 0;
+        uint? defaultUid = null;
+        uint? defaultGid = null;
+        string uidMapPath = string.Empty;
         var pos = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
@@ -1204,6 +1209,12 @@ internal static partial class Program
             else if (a is "-no-streams" or "--no-streams") enableStreams = false;
             else if (TryFlagVal(args, ref i, "-ads-layout", "--ads-layout", out string al)) adsLayout = AdsLayoutHelpers.ParseLayout(al);
             else if (a is "-acl" or "--acl") enableAcl = true;
+            else if (TryFlagVal(args, ref i, "-uid", "--uid", out string uStr))
+                defaultUid = uint.Parse(uStr.Trim(), NumberStyles.None, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-gid", "--gid", out string gStr))
+                defaultGid = uint.Parse(gStr.Trim(), NumberStyles.None, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-uid-map", "--uid-map", out string ump))
+                uidMapPath = ump.Trim();
             else if (a is "-debug" or "--debug") debug = true;
             else if (a is "-no-live-upgrade" or "--no-live-upgrade") enableLiveUpgrade = false;
             else if (TryFlagVal(args, ref i, "-compress", "--compress", out string comp)) compression = BtrfsOptions.ParseCompression(comp);
@@ -1293,6 +1304,9 @@ internal static partial class Program
             EnableStreams = enableStreams,
             AdsLayout = AdsLayoutHelpers.Format(adsLayout),
             EnableAcl = enableAcl,
+            DefaultUid = defaultUid,
+            DefaultGid = defaultGid,
+            UidMapPath = uidMapPath,
             DebugLog = debug,
             Compression = compression,
             ControlPipe = controlPipe,
@@ -1321,6 +1335,9 @@ internal static partial class Program
 
     private static int RunMountFromConfig(WinFspLiveUpgradeMountConfig cfg, bool enableLiveUpgrade)
     {
+        // Fail-closed validation of -uid/-gid/-uid-map BEFORE opening devices or starting WinFsp.
+        var preloadedUidMap = WinFspUidMap.Load(cfg.UidMapPath, cfg.DefaultUid, cfg.DefaultGid);
+
         var eventLog = BtrfsEventLog.TryCreate(cfg.EventLog);
         var (resolvedFileInfoTimeout, maxDirs, maxEntries) = cfg.ResolveWinFspTuning();
 
@@ -1352,6 +1369,10 @@ internal static partial class Program
                 EnableStreams = cfg.EnableStreams,
                 AdsLayout = cfg.EffectiveAdsLayout,
                 EnableAcl = cfg.EnableAcl,
+                DefaultUid = cfg.DefaultUid,
+                DefaultGid = cfg.DefaultGid,
+                UidMapPath = cfg.UidMapPath,
+                UidMap = preloadedUidMap,
                 DebugLog = cfg.DebugLog,
                 FileInfoTimeoutMs = resolvedFileInfoTimeout,
                 DirCaseCacheMaxDirs = maxDirs,
@@ -1413,6 +1434,22 @@ internal static partial class Program
         w.WriteBoolean("degraded_rw", fs.DegradedRW);
         w.WriteString("ads_layout", AdsLayoutHelpers.Format(host.EffectiveAdsLayout));
         w.WriteBoolean("live_upgrade_active", host.LiveUpgradeActive);
+        if (host.UidMap is { } um)
+        {
+            w.WriteBoolean("uid_map_enabled", true);
+            w.WriteBoolean("uid_map_file_configured", um.FileConfigured);
+            w.WriteNumber("uid_map_users", um.UserCount);
+            w.WriteNumber("uid_map_groups", um.GroupCount);
+            w.WriteNumber("default_uid", um.DefaultUid);
+            w.WriteNumber("default_gid", um.DefaultGid);
+        }
+        else
+        {
+            w.WriteBoolean("uid_map_enabled", false);
+            w.WriteBoolean("uid_map_file_configured", false);
+            w.WriteNumber("uid_map_users", 0);
+            w.WriteNumber("uid_map_groups", 0);
+        }
     }
 
     private static int RunTakeoverStandby(string takeoverPipe)
@@ -1756,6 +1793,11 @@ internal static partial class Program
                                 curFs = activeFs;
                             if (WinFspMaintenancePipe.TryHandleControlCommand(curFs, cmd, arg, out string mReply))
                                 WinFspLiveUpgrade.WriteFrame(srv, mReply);
+                        }
+                        else if (cmd is "CASE_GET" or "CASE_SET")
+                        {
+                            if (WinFspCaseSensitivePipe.TryHandleControlCommand(host, cmd, arg, out string cReply))
+                                WinFspLiveUpgrade.WriteFrame(srv, cReply);
                         }
                         else if (cmd == "HANDOFF")
                         {
@@ -2193,6 +2235,9 @@ internal static partial class Program
         uint? overrideFileInfoTimeoutMs = null;
         int? overrideDirCaseCacheMaxDirs = null;
         int? overrideDirCaseCacheMaxEntries = null;
+        uint? overrideDefaultUid = null;
+        uint? overrideDefaultGid = null;
+        string? overrideUidMapPath = null;
         bool statusOnly = false;
         bool simulateFail = false;
         int timeoutSec = 15;
@@ -2245,6 +2290,17 @@ internal static partial class Program
                 overrideDirCaseCacheMaxDirs = Math.Max(1, int.Parse(ccd, CultureInfo.InvariantCulture));
             else if (TryFlagVal(args, ref i, "-case-cache-entries", "--case-cache-entries", out string cce))
                 overrideDirCaseCacheMaxEntries = Math.Max(1, int.Parse(cce, CultureInfo.InvariantCulture));
+            else if (TryFlagVal(args, ref i, "-uid", "--uid", out string uStr))
+                overrideDefaultUid = uint.Parse(uStr.Trim(), NumberStyles.None, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-gid", "--gid", out string gStr))
+                overrideDefaultGid = uint.Parse(gStr.Trim(), NumberStyles.None, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-uid-map", "--uid-map", out string ump))
+            {
+                string trimmedMap = ump.Trim();
+                if (trimmedMap.Length > 0)
+                    _ = WinFspUidMap.Load(trimmedMap, overrideDefaultUid, overrideDefaultGid);
+                overrideUidMapPath = trimmedMap;
+            }
             else if (TryFlagVal(args, ref i, "-timeout-sec", "--timeout-sec", out string ts))
                 timeoutSec = Math.Max(3, int.Parse(ts, CultureInfo.InvariantCulture));
             else if (a.StartsWith('-'))
@@ -2323,6 +2379,9 @@ internal static partial class Program
             OverrideFileInfoTimeoutMs = overrideFileInfoTimeoutMs,
             OverrideDirCaseCacheMaxDirs = overrideDirCaseCacheMaxDirs,
             OverrideDirCaseCacheMaxEntries = overrideDirCaseCacheMaxEntries,
+            OverrideDefaultUid = overrideDefaultUid,
+            OverrideDefaultGid = overrideDefaultGid,
+            OverrideUidMapPath = overrideUidMapPath,
         };
 
         uint standbyPid;

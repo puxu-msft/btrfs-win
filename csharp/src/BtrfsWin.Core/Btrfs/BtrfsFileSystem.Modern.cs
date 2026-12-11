@@ -538,6 +538,10 @@ public sealed partial class BtrfsFileSystem
                                 totalEa = packedEa;
                             }
                         }
+                        else if (AsciiEqualsIgnoreCase(suffix, "casesensitive"u8))
+                        {
+                            // Hide user.casesensitive (per-dir case-sensitivity marker) from regular NT EA size calculation.
+                        }
                         else if (suffix.Length >= 4 && AsciiEqualsIgnoreCase(suffix[..4], "ads."u8))
                         {
                             // Hide user.ads.* alternate data streams from regular NT EA size calculation.
@@ -664,7 +668,9 @@ public sealed partial class BtrfsFileSystem
         bool isDir,
         string? symlinkTarget,
         IReadOnlyList<(string Name, byte[]? Value)>? xattrChanges,
-        out DirMutationStamp parentMutation)
+        out DirMutationStamp parentMutation,
+        uint uid = 0,
+        uint gid = 0)
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
@@ -692,7 +698,7 @@ public sealed partial class BtrfsFileSystem
             InodeItem inode;
             if (symlinkBytes is not null)
             {
-                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, BtrfsConstants.ModeSymlink | 0x1FF, BtrfsConstants.FtSymlink, now);
+                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, BtrfsConstants.ModeSymlink | 0x1FF, BtrfsConstants.FtSymlink, now, uid: uid, gid: gid);
                 var fe = new FileExtent
                 {
                     FileOffset = 0,
@@ -710,12 +716,12 @@ public sealed partial class BtrfsFileSystem
             else if (isDir)
             {
                 uint effMode = mode == 0 ? DefaultDirMode : (BtrfsConstants.ModeDir | (mode & 0x0FFF));
-                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effMode, BtrfsConstants.FtDir, now);
+                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effMode, BtrfsConstants.FtDir, now, uid: uid, gid: gid);
             }
             else
             {
                 uint effMode = mode == 0 ? DefaultFileMode : (BtrfsConstants.ModeReg | (mode & 0x0FFF));
-                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effMode, BtrfsConstants.FtRegFile, now);
+                (ino, inode) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effMode, BtrfsConstants.FtRegFile, now, uid: uid, gid: gid);
             }
 
             if (xattrChanges is { Count: > 0 })

@@ -5,6 +5,7 @@ const btrfs = @import("../btrfs/btrfs.zig");
 
 pub const abi = @import("abi.zig");
 pub const dir_case_cache = @import("dir_case_cache.zig");
+pub const uid_map = @import("uid_map.zig");
 pub const live_upgrade = @import("live_upgrade.zig");
 pub const mount_session = @import("mount_session.zig");
 
@@ -22,7 +23,12 @@ const StubHost = struct {
         hide_dot_files: bool = false,
         case_sensitive: bool = false,
         enable_streams: bool = true,
+        ads_layout: btrfs.AdsLayout = .default,
         enable_acl: bool = false,
+        default_uid: ?u32 = null,
+        default_gid: ?u32 = null,
+        uid_map_path: []const u8 = "",
+        uid_map: ?*uid_map.UidMap = null,
         debug_log: bool = false,
         file_info_timeout_ms: ?u32 = null,
         dir_case_cache_max_dirs: usize = dir_case_cache.DirCaseCache.default_max_dirs,
@@ -59,6 +65,7 @@ pub const MountSession = mount_session.MountSession;
 test {
     _ = abi;
     _ = dir_case_cache;
+    _ = uid_map;
     _ = live_upgrade;
     _ = mount_session;
     if (comptime builtin.os.tag == .windows) {

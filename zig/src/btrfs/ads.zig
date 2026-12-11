@@ -63,6 +63,7 @@ pub const ads_default_prefix = "user.ads.";
 pub const xattr_dos_attrib = "user.DOSATTRIB";
 pub const xattr_winbtrfs_ea = "user.EA";
 pub const xattr_winbtrfs_reparse = "user.reparse";
+pub const xattr_winbtrfs_case_sensitive = "user.casesensitive";
 pub const xattr_winbtrfs_casesensitive = "user.casesensitive";
 pub const max_xattr_name_bytes: usize = 255;
 

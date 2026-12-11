@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const blockdev = @import("../blockdev.zig");
 const vhdx = @import("../vhdx.zig");
 const btrfs = @import("../btrfs/btrfs.zig");
+const abi = @import("abi.zig");
 const live_upgrade = @import("live_upgrade.zig");
 const winfsp_host = if (builtin.os.tag == .windows) @import("host_windows.zig") else @import("winfsp.zig").host;
 
@@ -189,7 +190,7 @@ pub const MountSession = struct {
         else
             btrfs.metrics.file_info_timeout_infinite;
 
-        const cfg_json = formatConfigSummaryJson(self.allocator, v.fs, eff_fit, is_live) catch "";
+        const cfg_json = formatConfigSummaryJson(self.allocator, v.fs, eff_fit, is_live, self.host) catch "";
         defer if (cfg_json.len > 0) self.allocator.free(cfg_json);
 
         var ev_buf: std.Io.Writer.Allocating = .init(self.allocator);
@@ -287,6 +288,51 @@ pub const MountSession = struct {
         defer self.engine_lock.unlockShared();
         const fs_opt: ?*btrfs.FS = if (self.active_vol) |*v| v.fs else null;
         return live_upgrade.handleMaintenanceControlCommandAlloc(self.allocator, fs_opt, cmd, arg);
+    }
+
+    pub fn handleCaseSensitiveControlCommandAlloc(self: *MountSession, cmd: []const u8, arg: []const u8) !?[]u8 {
+        if (!std.mem.eql(u8, cmd, "CASE_GET") and !std.mem.eql(u8, cmd, "CASE_SET")) return null;
+        if (comptime builtin.os.tag != .windows) {
+            return try self.allocator.dupe(u8, "ERR\tunsupported platform");
+        }
+        const Req = struct {
+            path: []const u8 = "/",
+            enable: bool = false,
+        };
+        const Resp = struct {
+            path: []const u8,
+            caseSensitive: bool,
+            volumeCaseSensitive: bool,
+        };
+        var parsed = live_upgrade.parseJsonAlloc(Req, self.allocator, arg) catch |err| {
+            return try std.fmt.allocPrint(self.allocator, "ERR\tinvalid request JSON: {s}", .{@errorName(err)});
+        };
+        defer parsed.deinit();
+        const raw_target = std.mem.trim(u8, parsed.value.path, " \t\r\n");
+        const norm_path = try abi.winPathToBtrfs(self.allocator, if (raw_target.len == 0) "/" else raw_target);
+        defer self.allocator.free(norm_path);
+
+        self.engine_lock.lockShared();
+        defer self.engine_lock.unlockShared();
+        if (self.active_vol == null) {
+            return try self.allocator.dupe(u8, "ERR\tmount host is not active");
+        }
+
+        if (std.mem.eql(u8, cmd, "CASE_SET")) {
+            self.host.setDirCaseSensitiveByPath(self.allocator, norm_path, parsed.value.enable) catch |err| {
+                return try std.fmt.allocPrint(self.allocator, "ERR\t{s}", .{@errorName(err)});
+            };
+        }
+        const cs = self.host.getDirCaseSensitiveByPath(self.allocator, norm_path) catch |err| {
+            return try std.fmt.allocPrint(self.allocator, "ERR\t{s}", .{@errorName(err)});
+        };
+        const body = try live_upgrade.serializeJsonAlloc(self.allocator, Resp{
+            .path = norm_path,
+            .caseSensitive = cs,
+            .volumeCaseSensitive = self.host.case_sensitive,
+        });
+        defer self.allocator.free(body);
+        return try std.fmt.allocPrint(self.allocator, "OK\t{s}", .{body});
     }
 
     pub fn executeHandoff(self: *MountSession, req_json: []const u8) live_upgrade.LiveUpgradeHandoffResponse {
@@ -574,6 +620,7 @@ fn formatConfigSummaryJson(
     fs: *btrfs.FS,
     file_info_timeout_ms: u32,
     live_upgrade_active: bool,
+    host_ptr: anytype,
 ) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -602,6 +649,18 @@ fn formatConfigSummaryJson(
     try w.writeAll(",\"ads_layout\":");
     try btrfs.metrics.writeJsonEscaped(w, fs.ads_layout.name());
     try w.print(",\"live_upgrade_active\":{}", .{live_upgrade_active});
+    if (comptime builtin.os.tag == .windows) {
+        if (host_ptr.uid_map) |um| {
+            try w.print(
+                ",\"uid_map_enabled\":true,\"uid_map_file_configured\":{},\"uid_map_users\":{d},\"uid_map_groups\":{d},\"default_uid\":{d},\"default_gid\":{d}",
+                .{ um.file_configured, um.userCount(), um.groupCount(), um.default_uid, um.default_gid },
+            );
+        } else {
+            try w.writeAll(",\"uid_map_enabled\":false,\"uid_map_file_configured\":false,\"uid_map_users\":0,\"uid_map_groups\":0");
+        }
+    } else {
+        try w.writeAll(",\"uid_map_enabled\":false,\"uid_map_file_configured\":false,\"uid_map_users\":0,\"uid_map_groups\":0");
+    }
     return out.toOwnedSlice();
 }
 

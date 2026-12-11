@@ -151,6 +151,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdDefender(allocator, io, stdout, stderr, rest);
         } else if (std.mem.eql(u8, cmd, "launcher")) {
             break :blk cmdLauncher(allocator, io, stdout, stderr, rest);
+        } else if (std.mem.eql(u8, cmd, "case-sensitive")) {
+            break :blk cmdCaseSensitive(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "mount")) {
             break :blk cmdMount(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "upgrade")) {
@@ -216,7 +218,8 @@ fn printUsage(w: *Io.Writer) !void {
         \\  vhdx resize [-vhdx-log] <file.vhdx> <new_size>       Grow (or safely shrink) dynamic VHDX container capacity
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
         \\  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests
-        \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-uid N] [-gid N] [-uid-map PATH] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  case-sensitive get|set [-mount Z: | -control-pipe NAME] [-part N] [-subvol ID|PATH] <devices_or_mount> <dir> [on|off]
         \\  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]
         \\
     );
@@ -2142,6 +2145,12 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             cfg.enableAcl = true;
         } else if (flagValueEq(a, "acl")) |v| {
             cfg.enableAcl = try parseBoolFlagVal(v);
+        } else if (try takeFlagValue(args, &i, "uid")) |v| {
+            cfg.defaultUid = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch return error.InvalidArguments;
+        } else if (try takeFlagValue(args, &i, "gid")) |v| {
+            cfg.defaultGid = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch return error.InvalidArguments;
+        } else if (try takeFlagValue(args, &i, "uid-map")) |v| {
+            cfg.uidMapPath = std.mem.trim(u8, v, " \t");
         } else if (isFlag(a, "debug")) {
             cfg.debugLog = true;
         } else if (isFlag(a, "no-live-upgrade")) {
@@ -2228,6 +2237,13 @@ fn runMountFromConfig(
     const lu = winfsp.live_upgrade;
     var cfg = cfg_in;
 
+    // Fail-closed pre-validation of -uid/-gid/-uid-map BEFORE opening disk images or creating WinFsp host!
+    const preloaded_uid_map = try winfsp.uid_map.UidMap.load(allocator, io, cfg.uidMapPath, cfg.defaultUid, cfg.defaultGid);
+    defer if (preloaded_uid_map) |um| {
+        um.deinit();
+        allocator.destroy(um);
+    };
+
     const event_log: ?*btrfs.metrics.BtrfsEventLog = if (cfg.eventLog.len > 0)
         try btrfs.metrics.BtrfsEventLog.init(allocator, cfg.eventLog)
     else
@@ -2280,6 +2296,10 @@ fn runMountFromConfig(
         .enable_streams = cfg.enableStreams,
         .ads_layout = cfg.effectiveAdsLayout(),
         .enable_acl = cfg.enableAcl,
+        .default_uid = cfg.defaultUid,
+        .default_gid = cfg.defaultGid,
+        .uid_map_path = cfg.uidMapPath,
+        .uid_map = preloaded_uid_map,
         .debug_log = cfg.debugLog,
         .file_info_timeout_ms = tuning.file_info_timeout_ms,
         .dir_case_cache_max_dirs = tuning.dir_case_cache_max_dirs,
@@ -2655,6 +2675,11 @@ fn runMountedHostLoop(
                             defer alloc.free(reply);
                             lu.writeFrameCancelable(srv, reply, ctx.cancel_event, 5000) catch {};
                         }
+                    } else if (std.mem.eql(u8, cmd_str, "CASE_GET") or std.mem.eql(u8, cmd_str, "CASE_SET")) {
+                        if (ctx.session.handleCaseSensitiveControlCommandAlloc(cmd_str, body) catch null) |reply| {
+                            defer alloc.free(reply);
+                            lu.writeFrameCancelable(srv, reply, ctx.cancel_event, 5000) catch {};
+                        }
                     } else if (std.mem.eql(u8, cmd_str, "HANDOFF")) {
                         const resp = ctx.session.executeHandoff(body);
                         const resp_json = lu.serializeJsonAlloc(alloc, resp) catch continue;
@@ -2783,6 +2808,21 @@ fn cmdUpgrade(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []con
             req.overrideDirCaseCacheMaxDirs = @max(@as(usize, 1), std.fmt.parseInt(usize, v, 10) catch return error.InvalidArguments);
         } else if (try takeFlagValue(args, &i, "case-cache-entries")) |v| {
             req.overrideDirCaseCacheMaxEntries = @max(@as(usize, 1), std.fmt.parseInt(usize, v, 10) catch return error.InvalidArguments);
+        } else if (try takeFlagValue(args, &i, "uid")) |v| {
+            req.overrideDefaultUid = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch return error.InvalidArguments;
+        } else if (try takeFlagValue(args, &i, "gid")) |v| {
+            req.overrideDefaultGid = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \t"), 10) catch return error.InvalidArguments;
+        } else if (try takeFlagValue(args, &i, "uid-map")) |v| {
+            const trimmed_map = std.mem.trim(u8, v, " \t");
+            if (trimmed_map.len > 0) {
+                var threaded = std.Io.Threaded.init(allocator, .{});
+                defer threaded.deinit();
+                if (try winfsp.uid_map.UidMap.load(allocator, threaded.io(), trimmed_map, req.overrideDefaultUid, req.overrideDefaultGid)) |check_um| {
+                    check_um.deinit();
+                    allocator.destroy(check_um);
+                }
+            }
+            req.overrideUidMapPath = trimmed_map;
         } else if (try takeFlagValue(args, &i, "timeout-sec")) |v| {
             timeout_sec = @max(@as(u32, 3), std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments);
         } else if (a.len > 0 and a[0] == '-') {
@@ -3133,6 +3173,9 @@ fn printLauncherManifestSummary(out: *Io.Writer, m: *const launcher.NormalizedMa
             .{ mt.name, mt.devices, mp, unc, mt.read_only, mt.degraded, mt.ads_layout.name(), mt.streams, mt.acl, mt.case_sensitive, mt.compress_name, mt.profile_name, mt.post_sb_sync_name, mt.vhdx_log, mt.part },
         );
         if (mt.subvol.len > 0) try out.print(" subvol=\"{s}\"", .{mt.subvol});
+        if (mt.uid) |u| try out.print(" uid={d}", .{u});
+        if (mt.gid) |g| try out.print(" gid={d}", .{g});
+        if (mt.uid_map.len > 0) try out.print(" uidMap=\"{s}\"", .{mt.uid_map});
         if (mt.scan_dir.len > 0) try out.print(" scanDir=\"{s}\"", .{mt.scan_dir});
         if (mt.metrics_file.len > 0) try out.print(" metricsFile=\"{s}\"", .{mt.metrics_file});
         if (mt.event_log.len > 0) try out.print(" eventLog=\"{s}\"", .{mt.event_log});
@@ -3416,4 +3459,176 @@ fn cmdLauncherRun(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: [
     if (debug_log) cfg.debugLog = true;
 
     try runMountFromConfig(allocator, io, out, cfg, enable_live_upgrade);
+}
+
+fn parseCaseSensitiveToggle(raw: []const u8) !bool {
+    const t = std.mem.trim(u8, raw, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(t, "on") or std.ascii.eqlIgnoreCase(t, "enable") or std.ascii.eqlIgnoreCase(t, "enabled") or std.ascii.eqlIgnoreCase(t, "true") or std.mem.eql(u8, t, "1")) {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(t, "off") or std.ascii.eqlIgnoreCase(t, "disable") or std.ascii.eqlIgnoreCase(t, "disabled") or std.ascii.eqlIgnoreCase(t, "false") or std.mem.eql(u8, t, "0")) {
+        return false;
+    }
+    return error.InvalidArguments;
+}
+
+fn looksLikeDriveMount(raw: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 2 and std.ascii.isAlphabetic(s[0]) and s[1] == ':') return true;
+    if (s.len == 3 and std.ascii.isAlphabetic(s[0]) and s[1] == ':' and (s[2] == '\\' or s[2] == '/')) return true;
+    return false;
+}
+
+fn runOnlineCaseSensitive(allocator: std.mem.Allocator, out: *Io.Writer, pipe_name: []const u8, is_set: bool, dir_path: []const u8, enable: bool, timeout_sec: u32) !void {
+    if (comptime builtin.os.tag != .windows) return error.UnsupportedPlatform;
+    const lu = winfsp.live_upgrade;
+    const norm = try winfsp.abi.winPathToBtrfs(allocator, dir_path);
+    defer allocator.free(norm);
+
+    const Req = struct {
+        path: []const u8,
+        enable: bool,
+    };
+    const Resp = struct {
+        path: []const u8 = "/",
+        caseSensitive: bool = false,
+        volumeCaseSensitive: bool = false,
+    };
+    const req_json = try lu.serializeJsonAlloc(allocator, Req{ .path = norm, .enable = enable });
+    defer allocator.free(req_json);
+    const cmd_name = if (is_set) "CASE_SET" else "CASE_GET";
+    const frame = try std.fmt.allocPrint(allocator, "{s}\t{s}", .{ cmd_name, req_json });
+    defer allocator.free(frame);
+
+    const cli = try lu.connectPipeClient(allocator, pipe_name, @max(timeout_sec, 2) * 1000);
+    defer lu.closePipe(cli);
+    try lu.writeFrame(cli, frame);
+    const reply = (try lu.readFrameAlloc(allocator, cli)) orelse return error.IoFailed;
+    defer allocator.free(reply);
+    if (std.mem.startsWith(u8, reply, "ERR\t")) {
+        std.debug.print("case-sensitive: {s}\n", .{reply[4..]});
+        return error.IoFailed;
+    }
+    if (!std.mem.startsWith(u8, reply, "OK\t")) return error.IoFailed;
+
+    var parsed = try lu.parseJsonAlloc(Resp, allocator, reply[3..]);
+    defer parsed.deinit();
+    const state = if (parsed.value.caseSensitive) "enabled" else "disabled";
+    try out.print("path={s} case_sensitive={s} volume_case_sensitive={}\n", .{ parsed.value.path, state, parsed.value.volumeCaseSensitive });
+}
+
+fn cmdCaseSensitive(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 1) return error.InvalidArguments;
+    const action = args[0];
+    const is_get = std.ascii.eqlIgnoreCase(action, "get");
+    const is_set = std.ascii.eqlIgnoreCase(action, "set");
+    if (!is_get and !is_set) return error.InvalidArguments;
+
+    var mount_point: []const u8 = "";
+    var control_pipe: []const u8 = "";
+    var part: u32 = g_cli_part_num;
+    var subvol_spec: []const u8 = "";
+    var scan_dir: []const u8 = "";
+    var timeout_sec: u32 = 10;
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (try takeFlagValue(args, &i, "mount")) |v| {
+            mount_point = v;
+        } else if (try takeFlagValue(args, &i, "control-pipe")) |v| {
+            control_pipe = v;
+        } else if (try takeFlagValue(args, &i, "pipe")) |v| {
+            control_pipe = v;
+        } else if (try takeFlagValue(args, &i, "part")) |v| {
+            part = std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments;
+        } else if (try takeFlagValue(args, &i, "subvol")) |v| {
+            subvol_spec = v;
+        } else if (try takeFlagValue(args, &i, "scan-dir")) |v| {
+            scan_dir = v;
+        } else if (try takeFlagValue(args, &i, "timeout-sec")) |v| {
+            timeout_sec = @max(@as(u32, 2), std.fmt.parseInt(u32, v, 10) catch return error.InvalidArguments);
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+
+    const eff_pipe_in = std.mem.trim(u8, control_pipe, " \t\r\n");
+    var eff_mount = std.mem.trim(u8, mount_point, " \t\r\n");
+    const lu = winfsp.live_upgrade;
+
+    if (eff_pipe_in.len > 0 or eff_mount.len > 0) {
+        var dir_path: []const u8 = "";
+        var enable = false;
+        if (is_get) {
+            if (pos.items.len == 1) {
+                dir_path = pos.items[0];
+            } else if (pos.items.len == 2 and looksLikeDriveMount(pos.items[0])) {
+                if (eff_mount.len == 0) eff_mount = pos.items[0];
+                dir_path = pos.items[1];
+            } else {
+                return error.InvalidArguments;
+            }
+        } else {
+            if (pos.items.len == 2) {
+                dir_path = pos.items[0];
+                enable = try parseCaseSensitiveToggle(pos.items[1]);
+            } else if (pos.items.len == 3 and looksLikeDriveMount(pos.items[0])) {
+                if (eff_mount.len == 0) eff_mount = pos.items[0];
+                dir_path = pos.items[1];
+                enable = try parseCaseSensitiveToggle(pos.items[2]);
+            } else {
+                return error.InvalidArguments;
+            }
+        }
+        var pipe_owned: ?[]u8 = null;
+        defer if (pipe_owned) |po| allocator.free(po);
+        const eff_pipe = if (eff_pipe_in.len > 0) eff_pipe_in else blk: {
+            pipe_owned = try lu.defaultControlPipeName(allocator, eff_mount);
+            break :blk pipe_owned.?;
+        };
+        return runOnlineCaseSensitive(allocator, out, eff_pipe, is_set, dir_path, enable, timeout_sec);
+    }
+
+    if (pos.items.len >= 2 and looksLikeDriveMount(pos.items[0])) {
+        const dir_path = pos.items[1];
+        var enable = false;
+        if (is_set) {
+            if (pos.items.len != 3) return error.InvalidArguments;
+            enable = try parseCaseSensitiveToggle(pos.items[2]);
+        } else if (pos.items.len != 2) {
+            return error.InvalidArguments;
+        }
+        const eff_pipe = try lu.defaultControlPipeName(allocator, pos.items[0]);
+        defer allocator.free(eff_pipe);
+        return runOnlineCaseSensitive(allocator, out, eff_pipe, is_set, dir_path, enable, timeout_sec);
+    }
+
+    // Offline mode
+    if (is_get) {
+        if (pos.items.len != 2) return error.InvalidArguments;
+        var vol = try winfsp.OpenedVolume.openWithVhdx(allocator, io, pos.items[0], scan_dir, true, .{ .read_only = true }, .{}, part);
+        defer vol.close();
+        if (subvol_spec.len > 0) _ = try vol.fs.setMountSubvol(subvol_spec);
+        const norm = try winfsp.abi.winPathToBtrfs(allocator, pos.items[1]);
+        defer allocator.free(norm);
+        const cs = try vol.fs.getDirCaseSensitive(allocator, norm);
+        try out.print("path={s} case_sensitive={s}\n", .{ norm, if (cs) "enabled" else "disabled" });
+        return;
+    }
+
+    if (pos.items.len != 3) return error.InvalidArguments;
+    const enable = try parseCaseSensitiveToggle(pos.items[2]);
+    var vol = try winfsp.OpenedVolume.openWithVhdx(allocator, io, pos.items[0], scan_dir, false, .{ .read_only = false }, .{}, part);
+    defer vol.close();
+    if (subvol_spec.len > 0) _ = try vol.fs.setMountSubvol(subvol_spec);
+    const norm = try winfsp.abi.winPathToBtrfs(allocator, pos.items[1]);
+    defer allocator.free(norm);
+    try vol.fs.setDirCaseSensitive(norm, enable);
+    try vol.fs.flushAndSyncForClose();
+    try out.print("path={s} case_sensitive={s}\n", .{ norm, if (enable) "enabled" else "disabled" });
 }

@@ -171,6 +171,9 @@ internal static partial class Program
                 $"compress={mt.Compress} profile={mt.Profile} postSbSync={mt.PostSbSync} " +
                 $"vhdxLog={mt.VhdxLog.ToString().ToLowerInvariant()} part={mt.Part}";
             if (!string.IsNullOrEmpty(mt.Subvol)) line += $" subvol=\"{mt.Subvol}\"";
+            if (mt.Uid.HasValue) line += $" uid={mt.Uid.Value}";
+            if (mt.Gid.HasValue) line += $" gid={mt.Gid.Value}";
+            if (!string.IsNullOrEmpty(mt.UidMap)) line += $" uidMap=\"{mt.UidMap}\"";
             if (!string.IsNullOrEmpty(mt.ScanDir)) line += $" scanDir=\"{mt.ScanDir}\"";
             if (!string.IsNullOrEmpty(mt.MetricsFile)) line += $" metricsFile=\"{mt.MetricsFile}\"";
             if (!string.IsNullOrEmpty(mt.EventLog)) line += $" eventLog=\"{mt.EventLog}\"";

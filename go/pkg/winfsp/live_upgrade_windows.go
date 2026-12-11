@@ -801,6 +801,12 @@ func AttachForLiveTakeover(
 		FileInfoTimeout:    effTimeout,
 	}
 
+	uidMap, err := LoadUidMap(cfg.UidMapPath, cfg.DefaultUid, cfg.DefaultGid)
+	if err != nil {
+		cleanup()
+		return nil, 0, 0, err
+	}
+
 	h := &Host{
 		api: api,
 		fs:  fs,
@@ -816,12 +822,17 @@ func AttachForLiveTakeover(
 			DisableStreams:         !cfg.EnableStreams,
 			AdsLayout:              cfg.EffectiveAdsLayout(),
 			EnableACL:              cfg.EnableACL,
+			DefaultUid:             cfg.DefaultUid,
+			DefaultGid:             cfg.DefaultGid,
+			UidMapPath:             cfg.UidMapPath,
+			UidMap:                 uidMap,
 			DebugLog:               cfg.DebugLog,
 			FileInfoTimeoutMs:      &effTimeout,
 			DirCaseCacheMaxDirs:    maxDirs,
 			DirCaseCacheMaxEntries: maxEntries,
 			EnableLiveUpgrade:      true,
 		},
+		uidMap:              uidMap,
 		sectorSize:          uint64(sb.SectorSize),
 		volLabel:            volLabel,
 		defaultSD:           sdBytes,

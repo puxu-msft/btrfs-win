@@ -36,10 +36,14 @@ type MountOptions struct {
 	ReadOnly               bool
 	SyncMode               bool    // When true, disables Windows Cache Manager writeback and commits every write synchronously
 	HideDotFiles           bool    // When true, sets FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)
-	CaseSensitive          bool    // When true, enables VolFlagCaseSensitiveSearch for strict case-sensitive lookup
+	CaseSensitive          bool            // When true, forces volume-wide strict case-sensitive lookup
 	DisableStreams         bool            // When true (-no-streams), disables NTFS Alternate Data Streams
 	AdsLayout              btrfs.AdsLayout // ADS xattr layout: "default" (user.ads.<stream>) or "winbtrfs" (user.<stream>)
 	EnableACL              bool            // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
+	DefaultUid             *uint32         // Optional default Linux inode UID (CLI -uid; overrides uid-map default_uid)
+	DefaultGid             *uint32         // Optional default Linux inode GID (CLI -gid; overrides uid-map default_gid)
+	UidMapPath             string          // Optional JSON/TOML SID <-> UID/GID mapping config path (-uid-map)
+	UidMap                 *UidMap         // Optional preloaded UidMap (takes precedence over UidMapPath/DefaultUid/DefaultGid)
 	DebugLog               bool
 	FileInfoTimeoutMs      *uint32 // Optional override (nil = infinite for writeback, 1000ms for sync)
 	DirCaseCacheMaxDirs    int     // Bounded LRU dir cache max directories (0 = default 1024)
@@ -95,6 +99,7 @@ var (
 	advapi32DLL                 = windows.NewLazySystemDLL("advapi32.dll")
 	procGetSecDescLength        = advapi32DLL.NewProc("GetSecurityDescriptorLength")
 	procIsValidSecDesc          = advapi32DLL.NewProc("IsValidSecurityDescriptor")
+	procMakeSelfRelativeSD      = advapi32DLL.NewProc("MakeSelfRelativeSD")
 	kernel32DLL                 = windows.NewLazySystemDLL("kernel32.dll")
 	procGetVolInfoByHandleW     = kernel32DLL.NewProc("GetVolumeInformationByHandleW")
 	ntdllDLL                    = windows.NewLazySystemDLL("ntdll.dll")
@@ -298,6 +303,8 @@ type openHandle struct {
 	orphanIno         bool // true when unlinked/replaced while still open (NLink==0 in Btrfs until last Close)
 	deletePending     bool
 	grantedAccess     uint32 // union of granted access masks across open handles referencing this FileNode
+	hadWriter         bool   // true if any open/create on this FileNode requested write access
+	lastWinPath       string // exact WinFsp case path of most recent open/create (for case-alias cache sync)
 	path              string
 	name              string
 	streamName        string // original case ADS name (empty for main file)
@@ -334,6 +341,7 @@ type Host struct {
 	fs         *btrfs.FS
 	dev        blockdev.Device
 	opts       MountOptions
+	uidMap     *UidMap
 	sectorSize uint64
 	volLabel   string
 	defaultSD  []byte
@@ -356,10 +364,11 @@ type Host struct {
 	customWG            sync.WaitGroup
 	handedOff           atomic.Bool
 
-	mu         sync.RWMutex
-	nextHandle uint64
-	handles    map[uintptr]*openHandle
-	nodesByIno map[nodeKey]*openHandle
+	mu             sync.RWMutex
+	nextHandle     uint64
+	handles        map[uintptr]*openHandle
+	nodesByIno     map[nodeKey]*openHandle
+	aliasFlushBusy atomic.Bool
 
 	stopOnce    sync.Once
 	stopErr     error
@@ -377,6 +386,53 @@ func (h *Host) signalStopped() {
 
 // Metrics returns the zero-allocation WinFsp callback metrics struct.
 func (h *Host) Metrics() *btrfs.WinFspMetrics { return &h.metrics }
+
+// UidMap returns the active SID <-> UID/GID mapping table (or nil when disabled).
+func (h *Host) UidMap() *UidMap { return h.uidMap }
+
+// VolumeCaseSensitive reports whether -case-sensitive forces volume-wide strict case sensitivity.
+func (h *Host) VolumeCaseSensitive() bool { return h.opts.CaseSensitive }
+
+// GetDirCaseSensitiveByPath resolves rawPath (Windows or POSIX) and returns its persisted
+// per-directory case-sensitivity state (or error if not a directory / not found).
+func (h *Host) GetDirCaseSensitiveByPath(rawPath string) (bool, error) {
+	if h == nil || h.fs == nil {
+		return false, fmt.Errorf("winfsp: host not initialized")
+	}
+	_, fi, err := h.resolvePath(rawPath)
+	if err != nil {
+		return false, err
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("%w: %s is not a directory", btrfs.ErrNotDir, rawPath)
+	}
+	return h.fs.GetDirCaseSensitiveByIno(fi.SubvolID, fi.Ino)
+}
+
+// SetDirCaseSensitiveByPath resolves rawPath (Windows or POSIX), atomically sets/clears
+// user.casesensitive="1" with NTFS/WinBtrfs non-empty & collision guards, and invalidates DirCaseCache.
+func (h *Host) SetDirCaseSensitiveByPath(rawPath string, enable bool) error {
+	if h == nil || h.fs == nil {
+		return fmt.Errorf("winfsp: host not initialized")
+	}
+	if h.opts.ReadOnly {
+		return btrfs.ErrReadOnlyFS
+	}
+	_, fi, err := h.resolvePath(rawPath)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", btrfs.ErrNotDir, rawPath)
+	}
+	if err := h.fs.SetDirCaseSensitiveByIno(fi.SubvolID, fi.Ino, enable); err != nil {
+		return err
+	}
+	if h.caseCache != nil {
+		h.caseCache.InvalidateDir(fi.SubvolID, fi.Ino)
+	}
+	return nil
+}
 
 // EffectiveFileInfoTimeoutMs returns the effective WinFsp FileInfoTimeout in ms (or FileInfoTimeoutInfinite).
 func (h *Host) EffectiveFileInfoTimeoutMs() uint32 { return h.effectiveTimeoutMs }
@@ -491,6 +547,14 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		return nil, err
 	}
 
+	uidMap := opts.UidMap
+	if uidMap == nil {
+		uidMap, err = LoadUidMap(opts.UidMapPath, opts.DefaultUid, opts.DefaultGid)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	sb := fs.Superblock()
 	readOnly := opts.ReadOnly || fs.ReadOnly() || (dev != nil && dev.ReadOnly())
 	volLabel := opts.VolumeName
@@ -503,7 +567,12 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 
 	// Use standard WinFsp FileNode model (UmFileContextIsUserContext2=0) + AllowOpenInKernelMode
 	// without FlushAndPurgeOnCleanup so Windows Cache Manager keeps clean pages cached across opens.
-	flags := VolFlagCasePreservedNames |
+	// Always set VolFlagCaseSensitiveSearch so WinFsp's kernel ContextByNameTable keeps sibling
+	// case-differing files (e.g. Alpha.txt vs alpha.txt inside a case-sensitive directory) as
+	// distinct FileNodes/Cache Manager sections, while user-mode DirCaseCache enforces per-directory
+	// case sensitivity vs case insensitivity.
+	flags := VolFlagCaseSensitiveSearch |
+		VolFlagCasePreservedNames |
 		VolFlagUnicodeOnDisk |
 		VolFlagReparsePoints |
 		VolFlagExtendedAttributes |
@@ -513,9 +582,6 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 		VolFlagAllowOpenInKernelMode |
 		VolFlagDeviceControl |
 		VolFlagSupportsPosixUnlinkRename
-	if opts.CaseSensitive {
-		flags |= VolFlagCaseSensitiveSearch
-	}
 	if opts.streamsEnabled() {
 		flags |= VolFlagNamedStreams
 	}
@@ -603,12 +669,17 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 			DisableStreams:         opts.DisableStreams,
 			AdsLayout:              opts.EffectiveAdsLayout(),
 			EnableACL:              opts.EnableACL,
+			DefaultUid:             opts.DefaultUid,
+			DefaultGid:             opts.DefaultGid,
+			UidMapPath:             opts.UidMapPath,
+			UidMap:                 uidMap,
 			DebugLog:               opts.DebugLog,
 			FileInfoTimeoutMs:      &fileInfoTimeout,
 			DirCaseCacheMaxDirs:    maxDirs,
 			DirCaseCacheMaxEntries: maxEntries,
 			EnableLiveUpgrade:      opts.EnableLiveUpgrade,
 		},
+		uidMap:             uidMap,
 		sectorSize:         uint64(sb.SectorSize),
 		volLabel:           volLabel,
 		defaultSD:          sdBytes,
@@ -862,6 +933,10 @@ func lookupHost(fsPtr uintptr) *Host {
 }
 
 func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grantedAccess uint32) uintptr {
+	return h.allocHandleWithWinPath(p, "", fi, streamName, grantedAccess)
+}
+
+func (h *Host) allocHandleWithWinPath(p, winPath string, fi btrfs.FileInfo, streamName string, grantedAccess uint32) uintptr {
 	name := fi.Name
 	if name == "" {
 		if p == "/" {
@@ -870,6 +945,10 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grant
 			name = path.Base(p)
 		}
 	}
+	if winPath == "" {
+		winPath = BtrfsPathToWin(p)
+	}
+	isWriter := (grantedAccess & winAccessWriteMask) != 0
 	k := nodeKey{subvolID: fi.SubvolID, ino: fi.Ino, streamName: strings.ToLower(streamName)}
 
 	h.mu.Lock()
@@ -878,6 +957,12 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grant
 		// Fail-closed intersection across concurrent opens sharing one FileNode so a
 		// read-only open on the same inode can NEVER escalate via a co-resident RW open.
 		existing.grantedAccess &= grantedAccess
+		if isWriter {
+			existing.hadWriter = true
+		}
+		if streamName == "" {
+			existing.lastWinPath = winPath
+		}
 		id := existing.id
 		h.mu.Unlock()
 		existing.setPath(p)
@@ -888,6 +973,8 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grant
 		id:                id,
 		refCount:          1,
 		grantedAccess:     grantedAccess,
+		hadWriter:         isWriter,
+		lastWinPath:       winPath,
 		path:              p,
 		name:              name,
 		streamName:        streamName,
@@ -903,6 +990,49 @@ func (h *Host) allocHandle(p string, fi btrfs.FileInfo, streamName string, grant
 	h.mu.Unlock()
 	h.metrics.SetOpenHandleCount(count)
 	return id
+}
+
+// syncKernelAliasOnOpen flushes pending Windows Cache Manager dirty pages when a regular file is
+// opened via a different-case alias in a case-insensitive directory while its previous kernel
+// FileNode (under prevWinPath) is still resident in WinFsp's case-sensitive ContextByNameTable.
+// Zero overhead on the hot path (same-case opens or read-only files skip immediately).
+func (h *Host) syncKernelAliasOnOpen(subvolID, ino uint64, requestedWinPath string, isDir bool) bool {
+	if isDir || h.opts.ReadOnly || h.fsPtr == 0 || requestedWinPath == "" {
+		return false
+	}
+	k := nodeKey{subvolID: subvolID, ino: ino}
+	h.mu.RLock()
+	existing, ok := h.nodesByIno[k]
+	var prevWin string
+	if ok && !existing.deleted && existing.hadWriter && existing.lastWinPath != "" && existing.lastWinPath != requestedWinPath {
+		prevWin = existing.lastWinPath
+	}
+	h.mu.RUnlock()
+	if prevWin == "" {
+		return false
+	}
+	if !h.aliasFlushBusy.CompareAndSwap(false, true) {
+		return false
+	}
+	defer h.aliasFlushBusy.Store(false)
+
+	mp := strings.TrimRight(h.MountPoint(), `\`)
+	if mp == "" {
+		return false
+	}
+	fullPath := mp + prevWin
+	p16, err := windows.UTF16PtrFromString(fullPath)
+	if err != nil {
+		return false
+	}
+	share := uint32(windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE)
+	fh, err := windows.CreateFile(p16, windows.GENERIC_WRITE, share, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return false
+	}
+	_ = windows.FlushFileBuffers(fh)
+	_ = windows.CloseHandle(fh)
+	return true
 }
 
 func (h *Host) getHandle(id uintptr) (*openHandle, bool) {
@@ -982,7 +1112,8 @@ func mapWinFspErr(err error) uint32 {
 	return MapErrorToNTSTATUS(err)
 }
 
-// resolvePath resolves a Windows path (strict exact match when CaseSensitive, else bounded LRU DirCaseCache).
+// resolvePath resolves a Windows path (strict exact match when CaseSensitive, else per-directory
+// case sensitivity via bounded LRU DirCaseCache).
 func (h *Host) resolvePath(rawPath string) (string, btrfs.FileInfo, error) {
 	p := WinPathToBtrfs(rawPath)
 	var (
@@ -994,9 +1125,9 @@ func (h *Host) resolvePath(rawPath string) (string, btrfs.FileInfo, error) {
 	if h.opts.CaseSensitive {
 		canonical, fi, parentMissing, err = h.fs.ResolveExact(p)
 	} else if h.caseCache != nil {
-		canonical, fi, parentMissing, err = h.fs.ResolveCaseInsensitiveWithCache(p, false, h.caseCache.LookupOrLoad)
+		canonical, fi, parentMissing, err = h.fs.ResolvePathWithPerDirCaseCache(p, false, h.caseCache.LookupOrLoadWithCaseFlag)
 	} else {
-		canonical, fi, parentMissing, err = h.fs.ResolveCaseInsensitive(p)
+		canonical, fi, parentMissing, err = h.fs.ResolvePathWithPerDirCaseCache(p, false, nil)
 	}
 	if err != nil {
 		if parentMissing && errors.Is(err, btrfs.ErrNotFound) {
@@ -1044,11 +1175,50 @@ func readWideString(ptr uintptr) string {
 	return windows.UTF16PtrToString(cPtr[uint16](ptr))
 }
 
+// readSelfRelativeSDPtr extracts a validated self-relative Security Descriptor byte slice from
+// a native Windows PSECURITY_DESCRIPTOR pointer (converting absolute SDs if encountered).
+func readSelfRelativeSDPtr(sdPtr uintptr) ([]byte, bool) {
+	if sdPtr == 0 {
+		return nil, false
+	}
+	if ok, _, _ := procIsValidSecDesc.Call(sdPtr); ok == 0 {
+		return nil, false
+	}
+	sdLen, _, _ := procGetSecDescLength.Call(sdPtr)
+	if sdLen < 20 || sdLen > 65536 {
+		return nil, false
+	}
+	raw := unsafe.Slice(cPtr[byte](sdPtr), sdLen)
+	ctrl := binary.LittleEndian.Uint16(raw[2:4])
+	if ctrl&seSelfRelative != 0 {
+		out := make([]byte, len(raw))
+		copy(out, raw)
+		return out, true
+	}
+	var srLen uint32
+	_, _, _ = procMakeSelfRelativeSD.Call(sdPtr, 0, uintptr(unsafe.Pointer(&srLen)))
+	if srLen < 20 || srLen > 65536 {
+		return nil, false
+	}
+	out := make([]byte, srLen)
+	ok, _, _ := procMakeSelfRelativeSD.Call(sdPtr, uintptr(unsafe.Pointer(&out[0])), uintptr(unsafe.Pointer(&srLen)))
+	if ok == 0 {
+		return nil, false
+	}
+	return out[:srLen], true
+}
+
 // effectiveSDBytes returns the self-relative Security Descriptor for (subvolID, ino).
-// Per WFS-05: when -acl is enabled, distinguishes genuinely absent security.NTACL (returns defaultSD)
+// Per WFS-05: when -acl is enabled, distinguishes genuinely absent security.NTACL
 // from xattr read errors or corrupt/invalid security descriptors (fails closed with StatusAccessDenied,
-// NEVER falling back to Everyone Full Control!).
+// NEVER falling back to uid-map synthesis or Everyone Full Control!).
+// When security.NTACL is absent and -uid-map is enabled, synthesizes a valid self-relative SD
+// carrying the reverse-mapped Owner/Group Windows SIDs for INODE_ITEM.Uid/Gid.
 func (h *Host) effectiveSDBytes(subvolID, ino uint64) ([]byte, uint32) {
+	return h.effectiveSDBytesWithFI(subvolID, ino, nil)
+}
+
+func (h *Host) effectiveSDBytesWithFI(subvolID, ino uint64, cachedFI *btrfs.FileInfo) ([]byte, uint32) {
 	if h.opts.EnableACL && h.fs != nil && ino != 0 {
 		pairs, err := h.fs.ListXattrsWithValuesByIno(subvolID, ino)
 		if err != nil {
@@ -1064,6 +1234,19 @@ func (h *Host) effectiveSDBytes(subvolID, ino uint64) ([]byte, uint32) {
 				}
 				return p.Value, StatusSuccess
 			}
+		}
+	}
+	if h.uidMap.Enabled() && h.fs != nil && ino != 0 {
+		var uid, gid uint32
+		if cachedFI != nil {
+			uid, gid = cachedFI.UID, cachedFI.GID
+		} else if fi, err := h.fs.StatByIno(subvolID, ino, ""); err == nil {
+			uid, gid = fi.UID, fi.GID
+		} else {
+			return h.defaultSD, StatusSuccess
+		}
+		if synSD, ok := h.uidMap.SynthesizeSDForInode(uid, gid, h.defaultSD); ok {
+			return synSD, StatusSuccess
 		}
 	}
 	return h.defaultSD, StatusSuccess
@@ -1091,6 +1274,14 @@ func (h *Host) copySDBytes(sd []byte, sdBufPtr, sdSizePtr uintptr) uint32 {
 
 func (h *Host) copySDForIno(subvolID, ino uint64, sdBufPtr, sdSizePtr uintptr) uint32 {
 	sd, st := h.effectiveSDBytes(subvolID, ino)
+	if st != StatusSuccess {
+		return st
+	}
+	return h.copySDBytes(sd, sdBufPtr, sdSizePtr)
+}
+
+func (h *Host) copySDForFileInfo(fi btrfs.FileInfo, sdBufPtr, sdSizePtr uintptr) uint32 {
+	sd, st := h.effectiveSDBytesWithFI(fi.SubvolID, fi.Ino, &fi)
 	if st != StatusSuccess {
 		return st
 	}
@@ -1273,7 +1464,7 @@ func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDesc
 		}
 		*cPtr[uint32](pFileAttrsPtr) = attrs
 	}
-	return uintptr(h.copySDForIno(fi.SubvolID, fi.Ino, secDescPtr, pSecDescSizePtr))
+	return uintptr(h.copySDForFileInfo(fi, secDescPtr, pSecDescSizePtr))
 }
 
 func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, fileInfoPtr uintptr) uintptr {
@@ -1327,7 +1518,12 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 	if opts&FileNonDirectoryFile != 0 && effectiveIsDir {
 		return uintptr(StatusFileIsADirectory)
 	}
-	handle := h.allocHandle(resolved, fi, "", uint32(grantedAccess))
+	if h.syncKernelAliasOnOpen(fi.SubvolID, fi.Ino, baseWin, effectiveIsDir) {
+		if freshFI, serr := h.fs.StatByIno(fi.SubvolID, fi.Ino, fi.Name); serr == nil {
+			fi = freshFI
+		}
+	}
+	handle := h.allocHandleWithWinPath(resolved, baseWin, fi, "", uint32(grantedAccess))
 	*cPtr[uintptr](pFileContextPtr) = handle
 	h.fillOpenFileInfo(fileInfoPtr, resolved, fi, "", 0)
 	return uintptr(StatusSuccess)
@@ -1337,6 +1533,18 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 	if h.opts.ReadOnly {
 		return uintptr(StatusMediaWriteProtected)
 	}
+	// Compute Linux inode owner (uid, gid) from optional -uid/-gid/-uid-map and Create secDesc.
+	var createUID, createGID uint32
+	if h.uidMap.Enabled() {
+		var ownerSID, groupSID *WindowsSID
+		if secDesc != 0 {
+			if srSD, ok := readSelfRelativeSDPtr(secDesc); ok {
+				ownerSID, groupSID, _ = ExtractSDParties(srSD)
+			}
+		}
+		createUID, createGID = h.uidMap.ResolveForCreate(ownerSID, groupSID)
+	}
+
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
 	layout := h.opts.EffectiveAdsLayout()
@@ -1357,7 +1565,7 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 			if perr != nil {
 				return uintptr(mapWinFspErr(perr))
 			}
-			fi, err = h.fs.CreateFileReturnInfo(targetPath, 0o644)
+			fi, err = h.fs.CreateFileWithOwnerReturnInfo(targetPath, 0o644, createUID, createGID)
 			if err != nil {
 				return uintptr(MapErrorToNTSTATUS(err))
 			}
@@ -1432,7 +1640,7 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 			}
 			return uintptr(StatusIoReparseDataInvalid)
 		}
-		if err = h.fs.Symlink(target, targetPath); err != nil {
+		if err = h.fs.SymlinkWithOwner(target, targetPath, createUID, createGID); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 		fi, err = h.fs.Stat(targetPath)
@@ -1447,13 +1655,13 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 			}
 		}
 	} else if isDir {
-		fi, err = h.fs.MkdirReturnInfo(targetPath, 0o755)
+		fi, err = h.fs.MkdirWithOwnerReturnInfo(targetPath, 0o755, createUID, createGID)
 	} else {
 		var mode uint32 = 0o644
 		if attrs&FileAttributeReadOnly != 0 {
 			mode = 0o444
 		}
-		fi, err = h.fs.CreateFileReturnInfo(targetPath, mode)
+		fi, err = h.fs.CreateFileWithOwnerReturnInfo(targetPath, mode, createUID, createGID)
 	}
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
@@ -1506,7 +1714,7 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 		}
 	}
 
-	handle := h.allocHandle(targetPath, fi, "", uint32(grantedAccess))
+	handle := h.allocHandleWithWinPath(targetPath, baseWin, fi, "", uint32(grantedAccess))
 	*cPtr[uintptr](pFileContextPtr) = handle
 	h.fillOpenFileInfo(fileInfoPtr, targetPath, fi, "", 0)
 	return uintptr(StatusSuccess)
@@ -2248,43 +2456,77 @@ func cbSetSecurity(fsPtr, fileCtx, secInfo, modDesc uintptr) uintptr {
 	if h.opts.ReadOnly {
 		return uintptr(StatusMediaWriteProtected)
 	}
-	if !h.opts.EnableACL {
+	uidMapActive := h.uidMap.Enabled()
+	if !h.opts.EnableACL && !uidMapActive {
 		return uintptr(StatusSuccess)
 	}
 	oh, ok := h.getHandle(fileCtx)
 	if !ok {
 		return uintptr(StatusInvalidParameter)
 	}
-	if h.api == nil || h.api.fsSetSecDesc == nil || h.api.fsDeleteSecDesc == nil {
-		return uintptr(StatusNotSupported)
-	}
-	curSD, sdSt := h.effectiveSDBytes(oh.subvolID, oh.ino)
-	if sdSt != StatusSuccess {
-		return uintptr(sdSt)
-	}
-	if len(curSD) == 0 {
-		return uintptr(StatusInvalidParameter)
-	}
-	var newSDPtr uintptr
-	r1, _, _ := h.api.fsSetSecDesc.Call(
-		uintptr(unsafe.Pointer(&curSD[0])),
-		secInfo,
-		modDesc,
-		uintptr(unsafe.Pointer(&newSDPtr)),
-	)
-	if uint32(r1) != StatusSuccess {
-		return r1
-	}
-	defer h.api.fsDeleteSecDesc.Call(newSDPtr, h.api.fsSetSecDesc.Addr())
 
-	sdLen, _, _ := procGetSecDescLength.Call(newSDPtr)
-	if sdLen < 20 || sdLen > 65536 {
-		return uintptr(StatusInvalidParameter)
+	var modOwner, modGroup *WindowsSID
+	secInfoMask := uint32(secInfo)
+	if uidMapActive && (secInfoMask&(OwnerSecurityInformation|GroupSecurityInformation)) != 0 && modDesc != 0 {
+		if srMod, ok := readSelfRelativeSDPtr(modDesc); ok {
+			modOwner, modGroup, _ = ExtractSDParties(srMod)
+		}
 	}
-	out := make([]byte, sdLen)
-	copy(out, unsafe.Slice(cPtr[byte](newSDPtr), sdLen))
-	if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, NtAclXattrName, out); err != nil {
-		return uintptr(MapErrorToNTSTATUS(err))
+
+	if h.opts.EnableACL {
+		if h.api == nil || h.api.fsSetSecDesc == nil || h.api.fsDeleteSecDesc == nil {
+			return uintptr(StatusNotSupported)
+		}
+		curSD, sdSt := h.effectiveSDBytes(oh.subvolID, oh.ino)
+		if sdSt != StatusSuccess {
+			return uintptr(sdSt)
+		}
+		if len(curSD) == 0 {
+			return uintptr(StatusInvalidParameter)
+		}
+		var newSDPtr uintptr
+		r1, _, _ := h.api.fsSetSecDesc.Call(
+			uintptr(unsafe.Pointer(&curSD[0])),
+			secInfo,
+			modDesc,
+			uintptr(unsafe.Pointer(&newSDPtr)),
+		)
+		if uint32(r1) != StatusSuccess {
+			return r1
+		}
+		defer h.api.fsDeleteSecDesc.Call(newSDPtr, h.api.fsSetSecDesc.Addr())
+
+		sdLen, _, _ := procGetSecDescLength.Call(newSDPtr)
+		if sdLen < 20 || sdLen > 65536 {
+			return uintptr(StatusInvalidParameter)
+		}
+		out := make([]byte, sdLen)
+		copy(out, unsafe.Slice(cPtr[byte](newSDPtr), sdLen))
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, NtAclXattrName, out); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		if uidMapActive && (secInfoMask&(OwnerSecurityInformation|GroupSecurityInformation)) != 0 {
+			if modOwner == nil && modGroup == nil {
+				modOwner, modGroup, _ = ExtractSDParties(out)
+			}
+			newUID, newGID := h.uidMap.ResolveForSetSecurity(secInfoMask, modOwner, modGroup)
+			if newUID != nil || newGID != nil {
+				if err := h.fs.ChownByIno(oh.subvolID, oh.ino, newUID, newGID); err != nil {
+					return uintptr(MapErrorToNTSTATUS(err))
+				}
+			}
+		}
+		return uintptr(StatusSuccess)
+	}
+
+	// Only -uid/-gid/-uid-map is enabled (without -acl): sync Owner/Group SID changes to INODE_ITEM uid/gid.
+	if uidMapActive && (secInfoMask&(OwnerSecurityInformation|GroupSecurityInformation)) != 0 {
+		newUID, newGID := h.uidMap.ResolveForSetSecurity(secInfoMask, modOwner, modGroup)
+		if newUID != nil || newGID != nil {
+			if err := h.fs.ChownByIno(oh.subvolID, oh.ino, newUID, newGID); err != nil {
+				return uintptr(MapErrorToNTSTATUS(err))
+			}
+		}
 	}
 	return uintptr(StatusSuccess)
 }
@@ -2410,11 +2652,11 @@ func cbGetDirInfoByName(fsPtr, parentCtx, fileNamePtr, dirInfoPtr uintptr) uintp
 	if name == "" {
 		return uintptr(StatusObjectNameNotFound)
 	}
-	var lookupCb btrfs.CaseInsensitiveDirLookup
+	var lookupCb btrfs.PerDirCaseLookup
 	if h.caseCache != nil && !h.opts.CaseSensitive {
-		lookupCb = h.caseCache.LookupOrLoad
+		lookupCb = h.caseCache.LookupOrLoadWithCaseFlag
 	}
-	matchedName, fi, found, err := h.fs.LookupChildByInoWithCaseCache(oh.subvolID, oh.ino, name, h.opts.CaseSensitive, lookupCb)
+	matchedName, fi, found, _, err := h.fs.LookupChildByInoWithPerDirCaseCache(oh.subvolID, oh.ino, name, h.opts.CaseSensitive, lookupCb)
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
@@ -2867,6 +3109,56 @@ func cbControl(fsPtr, fileCtx, controlCode, inBufPtr, inBufLen, outBufPtr, outBu
 		}
 		if err := h.fs.CloneRangeByIno(srcSubvol, srcIno, oh.subvolID, oh.ino, uint64(srcOff), uint64(dstOff), uint64(byteCount)); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		return uintptr(StatusSuccess)
+
+	case IoctlBtrfsGetCaseSensitive:
+		if !oh.isDir || oh.streamName != "" {
+			return uintptr(StatusNotADirectory)
+		}
+		if outBufPtr == 0 || uint32(outBufLen) < 4 {
+			return uintptr(StatusBufferTooSmall)
+		}
+		dirCS, err := h.fs.GetDirCaseSensitiveByIno(oh.subvolID, oh.ino)
+		if err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		var flags uint32
+		if h.opts.CaseSensitive || dirCS {
+			flags = FileCsFlagCaseSensitiveDir
+		}
+		binary.LittleEndian.PutUint32(unsafe.Slice(cPtr[byte](outBufPtr), 4), flags)
+		if pBytesTransferredPtr != 0 {
+			*cPtr[uint32](pBytesTransferredPtr) = 4
+		}
+		return uintptr(StatusSuccess)
+
+	case IoctlBtrfsSetCaseSensitive:
+		if h.opts.ReadOnly {
+			return uintptr(StatusMediaWriteProtected)
+		}
+		if !oh.isDir || oh.streamName != "" {
+			return uintptr(StatusNotADirectory)
+		}
+		h.mu.RLock()
+		targetAccess := oh.grantedAccess
+		h.mu.RUnlock()
+		if (targetAccess & (WinFileWriteAttributes | winAccessWriteMask)) == 0 {
+			return uintptr(StatusAccessDenied)
+		}
+		if inBufPtr == 0 || inLen < 4 {
+			return uintptr(StatusInvalidParameter)
+		}
+		flags := binary.LittleEndian.Uint32(unsafe.Slice(cPtr[byte](inBufPtr), 4))
+		if flags&^FileCsFlagCaseSensitiveDir != 0 {
+			return uintptr(StatusInvalidParameter)
+		}
+		enable := (flags & FileCsFlagCaseSensitiveDir) != 0
+		if err := h.fs.SetDirCaseSensitiveByIno(oh.subvolID, oh.ino, enable); err != nil {
+			return uintptr(MapErrorToNTSTATUS(err))
+		}
+		if h.caseCache != nil {
+			h.caseCache.InvalidateDir(oh.subvolID, oh.ino)
 		}
 		return uintptr(StatusSuccess)
 

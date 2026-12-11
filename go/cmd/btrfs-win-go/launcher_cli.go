@@ -49,6 +49,15 @@ func printManifestSummary(m *launcher.NormalizedManifest) {
 		if mt.Subvol != "" {
 			fmt.Printf(" subvol=%q", mt.Subvol)
 		}
+		if mt.Uid != nil {
+			fmt.Printf(" uid=%d", *mt.Uid)
+		}
+		if mt.Gid != nil {
+			fmt.Printf(" gid=%d", *mt.Gid)
+		}
+		if mt.UidMap != "" {
+			fmt.Printf(" uidMap=%q", mt.UidMap)
+		}
 		if mt.ScanDir != "" {
 			fmt.Printf(" scanDir=%q", mt.ScanDir)
 		}

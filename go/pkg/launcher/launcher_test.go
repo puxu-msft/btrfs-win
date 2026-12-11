@@ -233,3 +233,41 @@ func TestRegExportEscapingUTF16LEAndGuardrails(t *testing.T) {
 		t.Fatalf("confirmed admin Unregister failed: existed=%v err=%v", existed, err)
 	}
 }
+
+func TestManifestUidGidUidMapValidationAndPropagation(t *testing.T) {
+	raw := []byte(`{
+		"version": 1,
+		"mounts": [{
+			"name": "mapped",
+			"devices": "E:\\data\\disk.vhdx",
+			"mountPoint": "Z:",
+			"uid": 1000,
+			"gid": 1001,
+			"uidMap": "C:\\ProgramData\\btrfs-win\\uid-map.toml"
+		}]
+	}`)
+	m, err := ParseAndValidateManifest(raw)
+	if err != nil {
+		t.Fatalf("ParseAndValidateManifest: %v", err)
+	}
+	res, err := ResolveProfileSpec(m, "mapped", "")
+	if err != nil {
+		t.Fatalf("ResolveProfileSpec: %v", err)
+	}
+	cfg := res.ToLiveUpgradeMountConfig()
+	if cfg.DefaultUid == nil || *cfg.DefaultUid != 1000 || cfg.DefaultGid == nil || *cfg.DefaultGid != 1001 || cfg.UidMapPath != `C:\ProgramData\btrfs-win\uid-map.toml` {
+		t.Fatalf("unexpected LiveUpgradeMountConfig uid/gid/uidMap: uid=%v gid=%v map=%q", cfg.DefaultUid, cfg.DefaultGid, cfg.UidMapPath)
+	}
+
+	// Reject bad uidMap extension and traversal
+	for _, bad := range []string{
+		`{"version":1,"mounts":[{"name":"a","devices":"a.img","uidMap":"C:\\foo\\map.yaml"}]}`,
+		`{"version":1,"mounts":[{"name":"a","devices":"a.img","uidMap":"..\\map.json"}]}`,
+		`{"version":1,"mounts":[{"name":"a","devices":"a.img","uid":-1}]}`,
+	} {
+		if _, err := ParseAndValidateManifest([]byte(bad)); err == nil {
+			t.Fatalf("expected error for %s", bad)
+		}
+	}
+}
+

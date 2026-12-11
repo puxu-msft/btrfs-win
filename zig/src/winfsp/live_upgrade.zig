@@ -46,6 +46,9 @@ pub const LiveUpgradeMountConfig = struct {
     enableStreams: bool = true,
     adsLayout: []const u8 = "default",
     enableAcl: bool = false,
+    defaultUid: ?u32 = null,
+    defaultGid: ?u32 = null,
+    uidMapPath: []const u8 = "",
     debugLog: bool = false,
     compression: u8 = 0,
     controlPipe: []const u8 = "",
@@ -157,6 +160,9 @@ pub const LiveUpgradeMountConfig = struct {
         if (req.overrideDirCaseCacheMaxDirs) |v| out.dirCaseCacheMaxDirs = v;
         if (req.overrideDirCaseCacheMaxEntries) |v| out.dirCaseCacheMaxEntries = v;
         if (req.overrideEventLog) |v| out.eventLog = v;
+        if (req.overrideDefaultUid) |v| out.defaultUid = v;
+        if (req.overrideDefaultGid) |v| out.defaultGid = v;
+        if (req.overrideUidMapPath) |v| out.uidMapPath = v;
         return out;
     }
 };
@@ -258,6 +264,9 @@ pub const LiveUpgradeHandoffRequest = struct {
     overrideDirCaseCacheMaxDirs: ?usize = null,
     overrideDirCaseCacheMaxEntries: ?usize = null,
     overrideEventLog: ?[]const u8 = null,
+    overrideDefaultUid: ?u32 = null,
+    overrideDefaultGid: ?u32 = null,
+    overrideUidMapPath: ?[]const u8 = null,
 
     pub fn effectiveOverridePostSbSync(self: LiveUpgradeHandoffRequest) ?[]const u8 {
         if (self.overridePostSbSync) |v| {

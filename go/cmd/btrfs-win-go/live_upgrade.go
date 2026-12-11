@@ -45,7 +45,7 @@ func configSummaryFields(fs *btrfs.FS, host *winfsp.Host) map[string]any {
 	} else {
 		fit = host.EffectiveFileInfoTimeoutMs()
 	}
-	return map[string]any{
+	fields := map[string]any{
 		"profile":              btrfs.TuningProfileName(opts.Profile),
 		"post_sb_sync":         btrfs.PostSbSyncModeName(opts.PostSbSync),
 		"compression":          btrfs.CompressionName(opts.Compression),
@@ -60,6 +60,10 @@ func configSummaryFields(fs *btrfs.FS, host *winfsp.Host) map[string]any {
 		"ads_layout":           btrfs.AdsLayoutName(host.EffectiveAdsLayout()),
 		"live_upgrade_active":  host.LiveUpgradeActive(),
 	}
+	for k, v := range host.UidMap().EventLogFields() {
+		fields[k] = v
+	}
+	return fields
 }
 
 func openEngineFromConfig(cfg winfsp.LiveUpgradeMountConfig, evLog *btrfs.EventLog) (*btrfs.DeviceSet, *btrfs.FS, float64, float64, error) {
@@ -113,6 +117,9 @@ func cmdMount(args []string) error {
 	noStreams := fl.Bool("no-streams", false, "disable NTFS Alternate Data Streams")
 	adsLayoutStr := fl.String("ads-layout", "default", "ADS xattr layout: default (user.ads.<stream>) | winbtrfs (user.<stream>)")
 	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
+	uidStr := fl.String("uid", "", "optional default Linux inode UID (uint32; overrides -uid-map default_uid)")
+	gidStr := fl.String("gid", "", "optional default Linux inode GID (uint32; overrides -uid-map default_gid)")
+	uidMapPath := fl.String("uid-map", "", "optional JSON/TOML file for bidirectional Windows SID <-> Linux UID/GID mapping")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	profileStr := fl.String("profile", "", "Layer 2 tuning profile: default|hdd|ssd|low-mem")
 	postSbSyncStr := fl.String("post-sb-sync", "always", "post-superblock sync policy: always|on-flush")
@@ -171,6 +178,27 @@ func cmdMount(args []string) error {
 	if err != nil {
 		return err
 	}
+	var defaultUID, defaultGID *uint32
+	if strings.TrimSpace(*uidStr) != "" {
+		v, perr := strconv.ParseUint(strings.TrimSpace(*uidStr), 10, 32)
+		if perr != nil {
+			return fmt.Errorf("mount: invalid -uid %q (expected uint32)", *uidStr)
+		}
+		u := uint32(v)
+		defaultUID = &u
+	}
+	if strings.TrimSpace(*gidStr) != "" {
+		v, perr := strconv.ParseUint(strings.TrimSpace(*gidStr), 10, 32)
+		if perr != nil {
+			return fmt.Errorf("mount: invalid -gid %q (expected uint32)", *gidStr)
+		}
+		g := uint32(v)
+		defaultGID = &g
+	}
+	// Fail-closed pre-validation of -uid-map before opening devices.
+	if _, merr := winfsp.LoadUidMap(*uidMapPath, defaultUID, defaultGID); merr != nil {
+		return merr
+	}
 	var fileInfoTimeout *uint32
 	if strings.TrimSpace(*fileInfoTimeoutStr) != "" {
 		v, err := winfsp.ParseFileInfoTimeoutMs(*fileInfoTimeoutStr)
@@ -219,6 +247,9 @@ func cmdMount(args []string) error {
 		EnableStreams:          *enableStreams && !*noStreams,
 		AdsLayout:              btrfs.AdsLayoutName(adsLayout),
 		EnableACL:              *enableACL,
+		DefaultUid:             defaultUID,
+		DefaultGid:             defaultGID,
+		UidMapPath:             strings.TrimSpace(*uidMapPath),
 		DebugLog:               *debugLog,
 		Compression:            compAlgo,
 		ControlPipe:            effCtrlPipe,
@@ -246,6 +277,12 @@ func cmdMount(args []string) error {
 }
 
 func runMountFromConfig(cfg winfsp.LiveUpgradeMountConfig, enableLiveUpgrade bool) error {
+	// Fail-closed validation of UID/GID mapping before opening disk images or creating WinFsp host.
+	preloadedUidMap, err := winfsp.LoadUidMap(cfg.UidMapPath, cfg.DefaultUid, cfg.DefaultGid)
+	if err != nil {
+		return err
+	}
+
 	evLog := btrfs.TryCreateEventLog(cfg.EventLog)
 	ds, fs, _, _, err := openEngineFromConfig(cfg, evLog)
 	if err != nil {
@@ -270,6 +307,10 @@ func runMountFromConfig(cfg winfsp.LiveUpgradeMountConfig, enableLiveUpgrade boo
 		DisableStreams:         !cfg.EnableStreams,
 		AdsLayout:              cfg.EffectiveAdsLayout(),
 		EnableACL:              cfg.EnableACL,
+		DefaultUid:             cfg.DefaultUid,
+		DefaultGid:             cfg.DefaultGid,
+		UidMapPath:             cfg.UidMapPath,
+		UidMap:                 preloadedUidMap,
 		DebugLog:               cfg.DebugLog,
 		FileInfoTimeoutMs:      resolvedTimeout,
 		DirCaseCacheMaxDirs:    maxDirs,
@@ -638,6 +679,10 @@ func runMountedHostLoop(
 					if reply, handled := winfsp.HandleMaintenanceControlCommand(sess.ActiveFS(), cmd, arg); handled {
 						_ = winfsp.WriteControlFrame(srv, reply)
 					}
+				case "CASE_GET", "CASE_SET":
+					if reply, handled := winfsp.HandleCaseSensitiveControlCommand(sess.ActiveHost(), cmd, arg); handled {
+						_ = winfsp.WriteControlFrame(srv, reply)
+					}
 				case "HANDOFF":
 					req, uerr := winfsp.UnmarshalHandoffRequest([]byte(arg))
 					if uerr != nil {
@@ -693,6 +738,9 @@ func cmdUpgrade(args []string) error {
 	fileInfoTimeoutStr := fl.String("file-info-timeout-ms", "", "override FileInfoTimeout in ms or 'infinite'")
 	caseCacheDirs := fl.Int("case-cache-dirs", 0, "override DirCaseCache max dirs")
 	caseCacheEntries := fl.Int("case-cache-entries", 0, "override DirCaseCache max entries")
+	uidStr := fl.String("uid", "", "override default Linux inode UID (uint32)")
+	gidStr := fl.String("gid", "", "override default Linux inode GID (uint32)")
+	uidMapPath := fl.String("uid-map", "", "override JSON/TOML SID <-> UID/GID mapping file path")
 	statusOnly := fl.Bool("status", false, "query active mount status without upgrading")
 	simulateFail := fl.Bool("simulate-fail", false, "inject takeover failure to test automatic rollback")
 	timeoutSec := fl.Int("timeout-sec", 15, "handoff timeout in seconds")
@@ -851,6 +899,31 @@ func cmdUpgrade(args []string) error {
 	if explicit["case-cache-entries"] {
 		v := max(1, *caseCacheEntries)
 		req.OverrideDirCaseCacheMaxEntries = &v
+	}
+	if explicit["uid"] {
+		v, perr := strconv.ParseUint(strings.TrimSpace(*uidStr), 10, 32)
+		if perr != nil {
+			return fmt.Errorf("upgrade: invalid -uid %q (expected uint32)", *uidStr)
+		}
+		u := uint32(v)
+		req.OverrideDefaultUid = &u
+	}
+	if explicit["gid"] {
+		v, perr := strconv.ParseUint(strings.TrimSpace(*gidStr), 10, 32)
+		if perr != nil {
+			return fmt.Errorf("upgrade: invalid -gid %q (expected uint32)", *gidStr)
+		}
+		g := uint32(v)
+		req.OverrideDefaultGid = &g
+	}
+	if explicit["uid-map"] {
+		p := strings.TrimSpace(*uidMapPath)
+		if p != "" {
+			if _, merr := winfsp.LoadUidMap(p, req.OverrideDefaultUid, req.OverrideDefaultGid); merr != nil {
+				return merr
+			}
+		}
+		req.OverrideUidMapPath = &p
 	}
 
 	targetExe := strings.TrimSpace(*exePath)

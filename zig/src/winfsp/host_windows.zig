@@ -5,6 +5,7 @@ const btrfs = @import("../btrfs/btrfs.zig");
 const btrfs_metrics = btrfs.metrics;
 const abi = @import("abi.zig");
 const dir_case_cache = @import("dir_case_cache.zig");
+const uid_map_mod = @import("uid_map.zig");
 const live_upgrade = @import("live_upgrade.zig");
 
 const winfsp_dll_name = switch (builtin.cpu.arch) {
@@ -132,6 +133,10 @@ pub const MountOptions = struct {
     enable_streams: bool = true,
     ads_layout: btrfs.AdsLayout = .default,
     enable_acl: bool = false,
+    default_uid: ?u32 = null,
+    default_gid: ?u32 = null,
+    uid_map_path: []const u8 = "",
+    uid_map: ?*uid_map_mod.UidMap = null,
     debug_log: bool = false,
     file_info_timeout_ms: ?u32 = null,
     dir_case_cache_max_dirs: usize = dir_case_cache.DirCaseCache.default_max_dirs,
@@ -530,6 +535,8 @@ const InodeState = struct {
     subvol_id: u64,
     ino: u64,
     open_count: u32 = 0, // protected by Host.handle_lock (counts BOTH main and ADS handles!)
+    had_writer: bool = false, // protected by Host.handle_lock
+    last_win_path: []u8 = &.{}, // protected by Host.handle_lock (exact WinFsp case path of latest main open/create)
     is_orphan: std.atomic.Value(bool) = .init(false),
     is_symlink: std.atomic.Value(bool) = .init(false),
     is_dir_symlink: std.atomic.Value(bool) = .init(false),
@@ -647,6 +654,8 @@ pub const Host = struct {
     enable_streams: bool = true,
     ads_layout: btrfs.AdsLayout = .default,
     enable_acl: bool = false,
+    uid_map: ?*uid_map_mod.UidMap = null,
+    owns_uid_map: bool = false,
     flush_interval_ms: u64,
     sector_size: u64,
     label_lock: blockdev.RwLock = .{},
@@ -666,6 +675,7 @@ pub const Host = struct {
     inodes: std.AutoHashMapUnmanaged(NodeKey, *InodeState) = .empty,
     next_handle_id: std.atomic.Value(u64) = .init(1),
     cleanup_failed_count: std.atomic.Value(u64) = .init(0),
+    alias_flush_busy: std.atomic.Value(bool) = .init(false),
 
     // Layer 1/3 bounded LRU directory case-folding cache & zero-allocation callback metrics.
     metrics: btrfs_metrics.WinFspMetrics = .{},
@@ -735,7 +745,11 @@ pub const Host = struct {
     }
 
     pub fn buildVolumeParamsEx(sb: btrfs.ondisk.Superblock, read_only: bool, sync_mode: bool, vopts: VolumeParamOpts) abi.VolumeParams {
-        var flags: u32 = abi.vol_flag_case_preserved_names |
+        // Always set vol_flag_case_sensitive_search so WinFsp's kernel ContextByNameTable isolates
+        // case-differing sibling files inside per-directory case-sensitive folders (Alpha.txt vs alpha.txt),
+        // while user-mode DirCaseCache enforces per-directory case sensitivity vs insensitivity.
+        var flags: u32 = abi.vol_flag_case_sensitive_search |
+            abi.vol_flag_case_preserved_names |
             abi.vol_flag_unicode_on_disk |
             abi.vol_flag_extended_attributes |
             abi.vol_flag_reparse_points |
@@ -747,7 +761,6 @@ pub const Host = struct {
             abi.vol_flag_device_control |
             abi.vol_flag_um_file_context_is_full_context;
         if (read_only) flags |= abi.vol_flag_read_only_volume;
-        if (vopts.case_sensitive) flags |= abi.vol_flag_case_sensitive_search;
         if (vopts.enable_streams) flags |= abi.vol_flag_named_streams;
         if (vopts.enable_acl) flags |= abi.vol_flag_persistent_acls;
 
@@ -854,6 +867,20 @@ pub const Host = struct {
         const ev = CreateEventW(null, 1, 0, null) orelse return WinFspError.EventCreationFailed;
         errdefer _ = CloseHandle(ev);
 
+        var owned_uid_map: ?*uid_map_mod.UidMap = null;
+        errdefer if (owned_uid_map) |um| {
+            um.deinit();
+            allocator.destroy(um);
+        };
+        const eff_uid_map: ?*uid_map_mod.UidMap = if (opts.uid_map) |existing|
+            existing
+        else blk: {
+            var threaded = std.Io.Threaded.init(allocator, .{});
+            defer threaded.deinit();
+            owned_uid_map = try uid_map_mod.UidMap.load(allocator, threaded.io(), opts.uid_map_path, opts.default_uid, opts.default_gid);
+            break :blk owned_uid_map;
+        };
+
         const host = try allocator.create(Host);
         errdefer allocator.destroy(host);
 
@@ -879,6 +906,8 @@ pub const Host = struct {
             .enable_streams = opts.enable_streams,
             .ads_layout = opts.ads_layout,
             .enable_acl = opts.enable_acl,
+            .uid_map = eff_uid_map,
+            .owns_uid_map = owned_uid_map != null,
             .flush_interval_ms = opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
@@ -1171,6 +1200,7 @@ pub const Host = struct {
             self.handles_by_id.deinit(alloc);
             var iit = self.inodes.valueIterator();
             while (iit.next()) |st_ptr| {
+                if (st_ptr.*.last_win_path.len > 0) alloc.free(st_ptr.*.last_win_path);
                 alloc.destroy(st_ptr.*);
             }
             self.inodes.deinit(alloc);
@@ -1178,6 +1208,13 @@ pub const Host = struct {
         if (self.custom_mount_point_buf) |mpb| {
             alloc.free(mpb);
             self.custom_mount_point_buf = null;
+        }
+        if (self.owns_uid_map) {
+            if (self.uid_map) |um| {
+                um.deinit();
+                alloc.destroy(um);
+                self.uid_map = null;
+            }
         }
         _ = CloseHandle(self.stopped_event);
         alloc.free(self.default_sd);
@@ -1389,9 +1426,70 @@ pub const Host = struct {
         if (should_purge_orphan) {
             self.fs.purgeOrphanInode(purge_sv, purge_ino) catch {};
         }
-        if (free_inode_st) |st| self.allocator.destroy(st);
+        if (free_inode_st) |st| {
+            if (st.last_win_path.len > 0) self.allocator.free(st.last_win_path);
+            self.allocator.destroy(st);
+        }
         node.deinit(self.allocator);
         self.allocator.destroy(node);
+    }
+
+    fn recordWinPathForIno(self: *Host, subvol_id: u64, ino: u64, win_path: []const u8, granted_access: u32) void {
+        if (win_path.len == 0) return;
+        const write_rights: u32 = abi.file_write_data | abi.file_append_data | abi.generic_write | abi.generic_all;
+        const is_writer = (granted_access & write_rights) != 0;
+        const dup = self.allocator.dupe(u8, win_path) catch return;
+        self.handle_lock.lockExclusive();
+        defer self.handle_lock.unlockExclusive();
+        if (self.inodes.get(.{ .subvol_id = subvol_id, .ino = ino })) |st| {
+            if (is_writer) st.had_writer = true;
+            if (st.last_win_path.len > 0) self.allocator.free(st.last_win_path);
+            st.last_win_path = dup;
+        } else {
+            self.allocator.free(dup);
+        }
+    }
+
+    fn syncKernelAliasOnOpen(self: *Host, subvol_id: u64, ino: u64, requested_win_path: []const u8, is_dir: bool) bool {
+        if (is_dir or self.read_only or self.fs_ptr == null or !self.hasActiveDispatcher() or requested_win_path.len == 0) return false;
+        var prev_owned: ?[]u8 = null;
+        {
+            self.handle_lock.lockShared();
+            defer self.handle_lock.unlockShared();
+            if (self.inodes.get(.{ .subvol_id = subvol_id, .ino = ino })) |st| {
+                if (st.had_writer and st.last_win_path.len > 0 and !std.mem.eql(u8, st.last_win_path, requested_win_path)) {
+                    prev_owned = self.allocator.dupe(u8, st.last_win_path) catch null;
+                }
+            }
+        }
+        const prev_win = prev_owned orelse return false;
+        defer self.allocator.free(prev_win);
+
+        if (self.alias_flush_busy.swap(true, .acq_rel)) return false;
+        defer self.alias_flush_busy.store(false, .release);
+
+        const mp_raw = self.effectiveMountPoint(self.allocator) catch return false;
+        defer self.allocator.free(mp_raw);
+        const mp = std.mem.trimEnd(u8, mp_raw, "\\/");
+        if (mp.len == 0) return false;
+        const full_path = std.fmt.allocPrint(self.allocator, "{s}{s}", .{ mp, prev_win }) catch return false;
+        defer self.allocator.free(full_path);
+        const full_w = std.unicode.wtf8ToWtf16LeAllocZ(self.allocator, full_path) catch return false;
+        defer self.allocator.free(full_w);
+
+        const fh = CreateFileW(
+            full_w.ptr,
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null,
+        );
+        if (fh == INVALID_HANDLE_VALUE) return false;
+        defer _ = CloseHandle(fh);
+        _ = FlushFileBuffers(fh);
+        return true;
     }
 
     fn updateNodesOnRename(self: *Host, old_path: []const u8, new_path: []const u8) void {
@@ -1447,18 +1545,52 @@ pub const Host = struct {
     }
 
     fn copySecurityForIno(self: *Host, subvol_id: u64, ino: u64, is_stub: bool, sd_buf: ?[*]u8, p_sd_size: ?*usize) abi.NTSTATUS {
-        if (!self.enable_acl or is_stub) return self.copySD(sd_buf, p_sd_size);
-        // ZIG-WIN-ACL-READ: Strictly distinguish genuine NotFound (no security.NTACL set) from I/O,
-        // parse, OOM, or corrupted self-relative SD errors — NEVER fail open to Everyone Full Access!
-        const acl = self.fs.getXattrByIno(self.allocator, subvol_id, ino, is_stub, abi.nt_acl_xattr_name) catch |err| {
-            if (err == btrfs.FsError.NotFound) return self.copySD(sd_buf, p_sd_size);
-            return abi.mapErrorToNtStatus(err);
-        };
-        defer self.allocator.free(acl);
-        if (!validateSelfRelativeSdBytes(acl)) {
-            return abi.status_invalid_security_descr;
+        if (is_stub) return self.copySD(sd_buf, p_sd_size);
+        if (self.enable_acl) {
+            // ZIG-WIN-ACL-READ: Strictly distinguish genuine NotFound (no security.NTACL set) from I/O,
+            // parse, OOM, or corrupted self-relative SD errors — NEVER fail open to uid-map or Everyone Full Access!
+            const acl_opt: ?[]u8 = self.fs.getXattrByIno(self.allocator, subvol_id, ino, is_stub, abi.nt_acl_xattr_name) catch |err| blk: {
+                if (err == btrfs.FsError.NotFound) break :blk null;
+                return abi.mapErrorToNtStatus(err);
+            };
+            if (acl_opt) |acl| {
+                defer self.allocator.free(acl);
+                if (!validateSelfRelativeSdBytes(acl)) {
+                    return abi.status_invalid_security_descr;
+                }
+                return copySDBytes(acl, sd_buf, p_sd_size);
+            }
         }
-        return copySDBytes(acl, sd_buf, p_sd_size);
+        if (self.uid_map) |um| {
+            if (self.fs.statByIno(subvol_id, ino, is_stub)) |st| {
+                if (um.synthesizeSdCopyForInode(self.allocator, st.uid, st.gid) catch null) |syn_sd| {
+                    defer self.allocator.free(syn_sd);
+                    return copySDBytes(syn_sd, sd_buf, p_sd_size);
+                }
+            } else |_| {}
+        }
+        return self.copySD(sd_buf, p_sd_size);
+    }
+
+    pub fn getDirCaseSensitiveByPath(self: *Host, allocator: std.mem.Allocator, raw_path: []const u8) !bool {
+        const win_p = try abi.btrfsPathToWin(allocator, raw_path);
+        defer allocator.free(win_p);
+        var resolved = try self.resolveCaseInsensitive(allocator, win_p);
+        defer resolved.deinit(allocator);
+        if (!resolved.stat.isDir()) return btrfs.FsError.NotDir;
+        return self.fs.getDirCaseSensitiveByIno(resolved.stat.subvol_id, resolved.stat.ino, resolved.is_empty_subvol_stub);
+    }
+
+    pub fn setDirCaseSensitiveByPath(self: *Host, allocator: std.mem.Allocator, raw_path: []const u8, enable: bool) !void {
+        if (self.read_only) return btrfs.FsError.ReadOnlyFs;
+        const win_p = try abi.btrfsPathToWin(allocator, raw_path);
+        defer allocator.free(win_p);
+        var resolved = try self.resolveCaseInsensitive(allocator, win_p);
+        defer resolved.deinit(allocator);
+        if (!resolved.stat.isDir()) return btrfs.FsError.NotDir;
+        if (resolved.is_empty_subvol_stub) return btrfs.FsError.ReadOnlyFs;
+        try self.fs.setDirCaseSensitiveByIno(resolved.stat.subvol_id, resolved.stat.ino, enable);
+        self.case_cache.invalidateDir(resolved.stat.subvol_id, resolved.stat.ino);
     }
 
     fn dirCaseHookLookup(
@@ -1474,6 +1606,9 @@ pub const Host = struct {
             fs: *btrfs.FS,
             subvol_id: u64,
             dir_ino: u64,
+            fn loadCs(ctx: @This()) bool {
+                return ctx.fs.isDirCaseSensitiveByInoLocked(ctx.subvol_id, ctx.dir_ino);
+            }
             fn scan(ctx: @This(), a: std.mem.Allocator) anyerror![][]u8 {
                 const entries = try ctx.fs.readDirByInoLocked(a, ctx.subvol_id, ctx.dir_ino);
                 defer btrfs.freeDirEntries(a, entries);
@@ -1490,13 +1625,14 @@ pub const Host = struct {
                 return names;
             }
         };
-        return self.case_cache.lookupOrLoad(
+        return self.case_cache.lookupOrLoadWithCaseFlag(
             out_alloc,
             subvol_id,
             dir_ino,
             stamp,
             requested_name,
             ScanCtx{ .fs = fs, .subvol_id = subvol_id, .dir_ino = dir_ino },
+            ScanCtx.loadCs,
             ScanCtx.scan,
         );
     }
@@ -2261,6 +2397,17 @@ pub const Host = struct {
             mp_w = std.unicode.wtf8ToWtf16LeAllocZ(allocator, payload.mountPoint) catch return WinFspError.InvalidPath;
         }
 
+        var owned_uid_map: ?*uid_map_mod.UidMap = null;
+        errdefer if (owned_uid_map) |um| {
+            um.deinit();
+            allocator.destroy(um);
+        };
+        {
+            var threaded = std.Io.Threaded.init(allocator, .{});
+            defer threaded.deinit();
+            owned_uid_map = try uid_map_mod.UidMap.load(allocator, threaded.io(), cfg.uidMapPath, cfg.defaultUid, cfg.defaultGid);
+        }
+
         const host = try allocator.create(Host);
         errdefer allocator.destroy(host);
 
@@ -2281,6 +2428,8 @@ pub const Host = struct {
             .enable_streams = cfg.enableStreams,
             .ads_layout = cfg.effectiveAdsLayout(),
             .enable_acl = cfg.enableAcl,
+            .uid_map = owned_uid_map,
+            .owns_uid_map = owned_uid_map != null,
             .flush_interval_ms = tuning.flush_interval_ms,
             .sector_size = sb.sectorsize,
             .vol_label = vol_label,
@@ -2580,6 +2729,12 @@ fn cbOpen(
         return abi.status_file_is_a_directory;
     }
 
+    if (h.syncKernelAliasOnOpen(resolved.stat.subvol_id, resolved.stat.ino, sp.base_win_path, eff_is_dir)) {
+        if (h.fs.statByIno(resolved.stat.subvol_id, resolved.stat.ino, resolved.is_empty_subvol_stub)) |fresh_st| {
+            resolved.stat = fresh_st;
+        } else |_| {}
+    }
+
     const node = h.acquireFileNode(
         resolved.path,
         resolved.stat.subvol_id,
@@ -2591,6 +2746,7 @@ fn cbOpen(
         "",
         granted_access,
     ) catch return abi.status_internal_error;
+    h.recordWinPathForIno(resolved.stat.subvol_id, resolved.stat.ino, sp.base_win_path, granted_access);
     node.setXattrMeta(resolved.xattr_meta);
     Host.writeFullContext(p_file_ctx, node);
     fillOpenFileInfoFromStat(
@@ -2688,11 +2844,32 @@ fn cbCreateEx(
         }
     }
 
-    // 2. When -acl is enabled and a SecurityDescriptor is provided, strictly validate & serialize it BEFORE creation!
-    var acl_bytes: ?[]u8 = null;
-    defer if (acl_bytes) |ab| h.allocator.free(ab);
-    if (h.enable_acl and sec_desc != null) {
-        acl_bytes = serializeSelfRelativeSD(h.allocator, sec_desc.?) catch return abi.status_invalid_security_descr;
+    // 2. When -acl or -uid-map is enabled and a SecurityDescriptor is provided, validate & serialize it BEFORE creation!
+    var raw_create_sd: ?[]u8 = null;
+    defer if (raw_create_sd) |rsd| h.allocator.free(rsd);
+    if ((h.enable_acl or h.uid_map != null) and sec_desc != null) {
+        if (h.enable_acl) {
+            raw_create_sd = serializeSelfRelativeSD(h.allocator, sec_desc.?) catch return abi.status_invalid_security_descr;
+        } else {
+            raw_create_sd = serializeSelfRelativeSD(h.allocator, sec_desc.?) catch null;
+        }
+    }
+    const acl_bytes: ?[]const u8 = if (h.enable_acl) raw_create_sd else null;
+
+    var create_uid: u32 = 0;
+    var create_gid: u32 = 0;
+    if (h.uid_map) |um| {
+        var parties: uid_map_mod.SdParties = .{};
+        defer parties.deinit(h.allocator);
+        if (raw_create_sd) |rsd| {
+            parties = uid_map_mod.extractSdParties(h.allocator, rsd) catch .{};
+        }
+        const resolved_owner = um.resolveForCreate(
+            if (parties.owner) |*o| o else null,
+            if (parties.group) |*g| g else null,
+        );
+        create_uid = resolved_owner.uid;
+        create_gid = resolved_owner.gid;
     }
 
     const raw = readWideStringAlloc(h.allocator, file_name_w) catch return abi.status_internal_error;
@@ -2709,7 +2886,7 @@ fn cbCreateEx(
             // creates an empty regular base file first.
             const target_p = h.resolveParentCaseInsensitive(h.allocator, sp.base_win_path) catch |perr| return abi.mapErrorToNtStatus(perr);
             defer h.allocator.free(target_p);
-            const created = h.fs.createInodeFull(target_p, 0o644, false, null, &.{}, null) catch |cerr| return abi.mapErrorToNtStatus(cerr);
+            const created = h.fs.createInodeFullWithOwner(target_p, 0o644, false, null, &.{}, null, create_uid, create_gid) catch |cerr| return abi.mapErrorToNtStatus(cerr);
             h.syncCaseCacheAdd(target_p);
             break :blk btrfs.fs.ResolvedCI{
                 .path = h.allocator.dupe(u8, target_p) catch return abi.status_internal_error,
@@ -2779,7 +2956,7 @@ fn cbCreateEx(
     defer prep.deinitIfUncommitted(h.allocator);
 
     if (reparse_symlink_target) |sym_tgt| {
-        const created = h.fs.createSymlinkFull(target_path, sym_tgt, is_dir, dos_update, acl_bytes) catch |err| return abi.mapErrorToNtStatus(err);
+        const created = h.fs.createSymlinkFullWithOwner(target_path, sym_tgt, is_dir, dos_update, acl_bytes, create_uid, create_gid) catch |err| return abi.mapErrorToNtStatus(err);
         const node = h.commitPreparedOpen(
             &prep,
             created.stat.subvol_id,
@@ -2801,11 +2978,11 @@ fn cbCreateEx(
     const created = if (dos_update == null and ea_ops.len == 0 and acl_bytes == null) blk: {
         // Fast path for plain files/dirs (zero extra xattr overhead).
         const st = if (is_dir)
-            h.fs.mkdirReturningStat(target_path, mode) catch |err| return abi.mapErrorToNtStatus(err)
+            h.fs.mkdirReturningStatWithOwner(target_path, mode, create_uid, create_gid) catch |err| return abi.mapErrorToNtStatus(err)
         else
-            h.fs.createFileReturningStat(target_path, mode) catch |err| return abi.mapErrorToNtStatus(err);
+            h.fs.createFileReturningStatWithOwner(target_path, mode, create_uid, create_gid) catch |err| return abi.mapErrorToNtStatus(err);
         break :blk btrfs.CreateFullResult{ .stat = st, .xattr_meta = .{} };
-    } else h.fs.createInodeFull(target_path, mode, is_dir, dos_update, ea_ops, acl_bytes) catch |err| return abi.mapErrorToNtStatus(err);
+    } else h.fs.createInodeFullWithOwner(target_path, mode, is_dir, dos_update, ea_ops, acl_bytes, create_uid, create_gid) catch |err| return abi.mapErrorToNtStatus(err);
 
     const node = h.commitPreparedOpen(
         &prep,
@@ -2818,6 +2995,7 @@ fn cbCreateEx(
         created.xattr_meta,
         granted_access,
     );
+    h.recordWinPathForIno(created.stat.subvol_id, created.stat.ino, sp.base_win_path, granted_access);
     Host.writeFullContext(p_file_ctx, node);
     h.syncCaseCacheAdd(target_path);
     fillOpenFileInfoFromStat(h.allocator, open_file_info, target_path, created.stat, baseNameOf(target_path), h.sector_size, created.xattr_meta, h.hide_dot_files, false);
@@ -3487,41 +3665,92 @@ fn cbSetSecurity(
 ) callconv(.winapi) abi.NTSTATUS {
     const h = lookupHost(fs_ptr) orelse return abi.status_invalid_parameter;
     if (h.read_only) return abi.status_media_write_protected;
-    if (!h.enable_acl) return abi.status_success; // Opt-in -acl only: never write security.NTACL by default!
+    const uid_map_active = (h.uid_map != null);
+    if (!h.enable_acl and !uid_map_active) return abi.status_success;
 
     const node = h.nodeFromCtx(file_ctx) orelse return abi.status_invalid_parameter;
     const mod_sd = mod_sd_opt orelse return abi.status_invalid_security_descr;
     if (IsValidSecurityDescriptor(mod_sd) == 0) return abi.status_invalid_security_descr;
 
-    // ZIG-WIN-ACL-READ: Strictly require WinFsp's SD merge & free helpers (never fall back to
-    // overwriting the entire descriptor with a partial `mod_sd`!).
-    const set_sd_fn = h.api.fsp_set_sd orelse return abi.status_not_supported;
-    const del_sd_fn = h.api.fsp_delete_sd orelse return abi.status_not_supported;
+    const owner_group_mask = uid_map_mod.owner_security_information | uid_map_mod.group_security_information;
+    var mod_parties: uid_map_mod.SdParties = .{};
+    defer mod_parties.deinit(h.allocator);
+    if (uid_map_active and (security_info & owner_group_mask) != 0) {
+        if (serializeSelfRelativeSD(h.allocator, mod_sd)) |mod_bytes| {
+            defer h.allocator.free(mod_bytes);
+            mod_parties = uid_map_mod.extractSdParties(h.allocator, mod_bytes) catch .{};
+        } else |_| {}
+    }
 
-    // Load current SD: distinguish NotFound from read/parse/corruption errors (fail closed!).
-    var cur_owned: ?[]u8 = null;
-    defer if (cur_owned) |co| h.allocator.free(co);
-    const cur_sd: []const u8 = blk: {
-        const acl = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, abi.nt_acl_xattr_name) catch |err| {
-            if (err == btrfs.FsError.NotFound) break :blk h.default_sd;
-            return abi.mapErrorToNtStatus(err);
+    if (h.enable_acl) {
+        // ZIG-WIN-ACL-READ: Strictly require WinFsp's SD merge & free helpers (never fall back to
+        // overwriting the entire descriptor with a partial `mod_sd`!).
+        const set_sd_fn = h.api.fsp_set_sd orelse return abi.status_not_supported;
+        const del_sd_fn = h.api.fsp_delete_sd orelse return abi.status_not_supported;
+
+        // Load current SD: distinguish NotFound from read/parse/corruption errors (fail closed!).
+        var cur_owned: ?[]u8 = null;
+        defer if (cur_owned) |co| h.allocator.free(co);
+        const cur_sd: []const u8 = blk: {
+            const acl = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, abi.nt_acl_xattr_name) catch |err| {
+                if (err == btrfs.FsError.NotFound) {
+                    if (h.uid_map) |um| {
+                        if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |st| {
+                            if (um.synthesizeSdCopyForInode(h.allocator, st.uid, st.gid) catch null) |syn| {
+                                cur_owned = syn;
+                                break :blk syn;
+                            }
+                        } else |_| {}
+                    }
+                    break :blk h.default_sd;
+                }
+                return abi.mapErrorToNtStatus(err);
+            };
+            if (!validateSelfRelativeSdBytes(acl)) {
+                h.allocator.free(acl);
+                return abi.status_invalid_security_descr;
+            }
+            cur_owned = acl;
+            break :blk acl;
         };
-        if (!validateSelfRelativeSdBytes(acl)) {
-            h.allocator.free(acl);
-            return abi.status_invalid_security_descr;
+
+        var new_sd_ptr: ?*anyopaque = null;
+        const st = set_sd_fn(cur_sd.ptr, security_info, mod_sd, &new_sd_ptr);
+        if (st != abi.status_success or new_sd_ptr == null) return if (st != abi.status_success) st else abi.status_invalid_security_descr;
+        defer del_sd_fn(new_sd_ptr, @ptrCast(set_sd_fn));
+
+        const serialized = serializeSelfRelativeSD(h.allocator, new_sd_ptr.?) catch return abi.status_invalid_security_descr;
+        defer h.allocator.free(serialized);
+        h.fs.setXattrByIno(node.subvol_id, node.ino, abi.nt_acl_xattr_name, serialized) catch |err| return abi.mapErrorToNtStatus(err);
+
+        if (h.uid_map) |um| {
+            if ((security_info & owner_group_mask) != 0) {
+                const upd = um.resolveForSetSecurity(
+                    security_info,
+                    if (mod_parties.owner) |*o| o else null,
+                    if (mod_parties.group) |*g| g else null,
+                );
+                if (upd.uid != null or upd.gid != null) {
+                    h.fs.chownByIno(node.subvol_id, node.ino, upd.uid, upd.gid) catch |err| return abi.mapErrorToNtStatus(err);
+                }
+            }
         }
-        cur_owned = acl;
-        break :blk acl;
-    };
+        return abi.status_success;
+    }
 
-    var new_sd_ptr: ?*anyopaque = null;
-    const st = set_sd_fn(cur_sd.ptr, security_info, mod_sd, &new_sd_ptr);
-    if (st != abi.status_success or new_sd_ptr == null) return if (st != abi.status_success) st else abi.status_invalid_security_descr;
-    defer del_sd_fn(new_sd_ptr, @ptrCast(set_sd_fn));
-
-    const serialized = serializeSelfRelativeSD(h.allocator, new_sd_ptr.?) catch return abi.status_invalid_security_descr;
-    defer h.allocator.free(serialized);
-    h.fs.setXattrByIno(node.subvol_id, node.ino, abi.nt_acl_xattr_name, serialized) catch |err| return abi.mapErrorToNtStatus(err);
+    // Only -uid/-gid/-uid-map is active (without -acl): update INODE_ITEM uid/gid.
+    if (h.uid_map) |um| {
+        if ((security_info & owner_group_mask) != 0) {
+            const upd = um.resolveForSetSecurity(
+                security_info,
+                if (mod_parties.owner) |*o| o else null,
+                if (mod_parties.group) |*g| g else null,
+            );
+            if (upd.uid != null or upd.gid != null) {
+                h.fs.chownByIno(node.subvol_id, node.ino, upd.uid, upd.gid) catch |err| return abi.mapErrorToNtStatus(err);
+            }
+        }
+    }
     return abi.status_success;
 }
 
@@ -3914,7 +4143,7 @@ fn cbGetDirInfoByName(
     const parent_path = parent.copyPath(h.allocator) catch return abi.status_internal_error;
     defer h.allocator.free(parent_path);
 
-    var found = h.fs.lookupDirEntryByName(
+    var found = h.fs.lookupDirEntryByNameWithHook(
         h.allocator,
         parent.subvol_id,
         parent.ino,
@@ -3922,6 +4151,9 @@ fn cbGetDirInfoByName(
         parent.is_empty_subvol_stub,
         name,
         h.case_sensitive,
+        !h.case_sensitive,
+        h,
+        Host.dirCaseHookLookup,
     ) catch |err| return abi.mapErrorToNtStatus(err);
     defer found.deinit(h.allocator);
 
@@ -3960,6 +4192,34 @@ fn cbControl(
 
     if (abi.isMaintenanceIoctl(control_code)) {
         return handleMaintenanceIoctl(h, dst_node, control_code, in_buf, in_len, out_buf, out_len, p_bytes_transferred);
+    }
+
+    if (control_code == abi.ioctl_btrfs_get_case_sensitive) {
+        if (!dst_node.is_dir or dst_node.stream_name.len > 0) return abi.status_not_a_directory;
+        const ob = out_buf orelse return abi.status_buffer_too_small;
+        if (out_len < 4) return abi.status_buffer_too_small;
+        const dir_cs = h.fs.getDirCaseSensitiveByIno(dst_node.subvol_id, dst_node.ino, dst_node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
+        const flags: u32 = if (h.case_sensitive or dir_cs) abi.file_cs_flag_case_sensitive_dir else 0;
+        const out_bytes: [*]u8 = @ptrCast(ob);
+        std.mem.writeInt(u32, out_bytes[0..4], flags, .little);
+        p_bytes_transferred.* = 4;
+        return abi.status_success;
+    }
+
+    if (control_code == abi.ioctl_btrfs_set_case_sensitive) {
+        if (h.read_only) return abi.status_media_write_protected;
+        if (!dst_node.is_dir or dst_node.stream_name.len > 0) return abi.status_not_a_directory;
+        const attr_write_rights: u32 = abi.file_write_attributes | abi.file_write_data | abi.file_append_data | abi.generic_write | abi.generic_all;
+        if ((dst_node.granted_access & attr_write_rights) == 0) return abi.status_access_denied;
+        const ib = in_buf orelse return abi.status_invalid_parameter;
+        if (in_len < 4) return abi.status_invalid_parameter;
+        const in_bytes: [*]const u8 = @ptrCast(ib);
+        const flags = std.mem.readInt(u32, in_bytes[0..4], .little);
+        if ((flags & ~abi.file_cs_flag_case_sensitive_dir) != 0) return abi.status_invalid_parameter;
+        const enable = (flags & abi.file_cs_flag_case_sensitive_dir) != 0;
+        h.fs.setDirCaseSensitiveByIno(dst_node.subvol_id, dst_node.ino, enable) catch |err| return abi.mapErrorToNtStatus(err);
+        h.case_cache.invalidateDir(dst_node.subvol_id, dst_node.ino);
+        return abi.status_success;
     }
 
     // ZIG-WIN-FSCTL-ROUTING & ZIG-WIN-CLONE-AUTH:
@@ -4308,6 +4568,7 @@ fn cbGetEa(
             if (!std.mem.startsWith(u8, e.name, "user.") or e.name.len <= 5) continue;
             if (std.ascii.eqlIgnoreCase(e.name, "user.DOSATTRIB")) continue;
             if (e.name.len > abi.ads_xattr_prefix.len and std.ascii.eqlIgnoreCase(e.name[0..abi.ads_xattr_prefix.len], abi.ads_xattr_prefix)) continue;
+            if (std.ascii.eqlIgnoreCase(e.name, btrfs.ads.xattr_winbtrfs_case_sensitive)) continue;
             const ea_name = e.name[5..];
             if (ea_name.len > 255 or e.value.len > 65535) continue;
 
@@ -6037,6 +6298,158 @@ test "WinBtrfs ADS layout (-ads-layout winbtrfs): reserved key protection, user.
         }
     }
     try std.testing.expect(saw_stream_key);
+}
+
+test "WinFsp bidirectional SID<->UID/GID mapping, ACL precedence, and per-directory case sensitivity" {
+    const alloc = std.testing.allocator;
+    const buf = try alloc.alloc(u8, 128 * 1024 * 1024);
+    defer alloc.free(buf);
+    @memset(buf, 0);
+    var mem_dev = blockdev.MemoryDevice.init(buf, 4096, false);
+    const dev = mem_dev.device();
+    const mk_opts: btrfs.MkfsOptions = .{ .label = "zig-uid-cs" };
+    _ = try btrfs.mkfs.format(alloc, &[_]blockdev.Device{dev}, mk_opts);
+
+    var fs = try btrfs.FS.openWithOptions(alloc, dev, .{ .read_only = false });
+    defer fs.close();
+
+    const map_json =
+        \\{
+        \\  "version": 1,
+        \\  "default_uid": 5000,
+        \\  "default_gid": 5001,
+        \\  "users": [{ "sid": "S-1-5-21-1-2-3-1001", "uid": 1000, "gid": 1000 }],
+        \\  "groups": [{ "sid": "S-1-5-21-1-2-3-513", "gid": 1000 }]
+        \\}
+    ;
+    var um = try uid_map_mod.UidMap.parseJsonAndBuild(alloc, map_json, null, null);
+    defer {
+        um.deinit();
+        alloc.destroy(um);
+    }
+
+    var th = try makeTestHost(alloc, fs, dev, false, false);
+    defer th.host.deinit();
+    th.host.enable_acl = true;
+    th.host.uid_map = um;
+
+    // 1. Windows -> Linux on Create with mapped Owner/Group SID
+    var alice_sid = try uid_map_mod.WindowsSid.parse(alloc, "S-1-5-21-1-2-3-1001");
+    defer alice_sid.deinit(alloc);
+    var grp_sid = try uid_map_mod.WindowsSid.parse(alloc, "S-1-5-21-1-2-3-513");
+    defer grp_sid.deinit(alloc);
+    const alice_sd = try uid_map_mod.synthesizeSelfRelativeSd(alloc, alice_sid.binary, grp_sid.binary);
+    defer alloc.free(alice_sd);
+
+    const alice_w = std.unicode.utf8ToUtf16LeStringLiteral("\\alice.txt");
+    var alice_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(
+        abi.status_success,
+        cbCreateEx(&th.fsp_fs, alice_w, 0, abi.generic_all, abi.file_attribute_archive, alice_sd.ptr, 0, null, 0, 0, alice_fc.asOutPtr(), null),
+    );
+    defer cbClose(&th.fsp_fs, alice_fc.asCtx());
+    var st_alice = try fs.stat(alloc, "/alice.txt");
+    defer st_alice.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 1000), st_alice.uid);
+    try std.testing.expectEqual(@as(u32, 1000), st_alice.gid);
+
+    // Fallback default_uid/default_gid when SD absent
+    const fb_w = std.unicode.utf8ToUtf16LeStringLiteral("\\fallback.txt");
+    var fb_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(
+        abi.status_success,
+        cbCreateEx(&th.fsp_fs, fb_w, 0, abi.generic_all, abi.file_attribute_archive, null, 0, null, 0, 0, fb_fc.asOutPtr(), null),
+    );
+    defer cbClose(&th.fsp_fs, fb_fc.asCtx());
+    var st_fb = try fs.stat(alloc, "/fallback.txt");
+    defer st_fb.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 5000), st_fb.uid);
+    try std.testing.expectEqual(@as(u32, 5001), st_fb.gid);
+
+    // 2. Linux -> Windows reverse SD synthesis when security.NTACL absent, plus fail-closed on corrupt NTACL
+    _ = try fs.createFileReturningStatWithOwner("/linux_owned.txt", 0o644, 1000, 1000);
+    const lo_w = std.unicode.utf8ToUtf16LeStringLiteral("\\linux_owned.txt");
+    var sd_out: [512]u8 = undefined;
+    var sd_sz: usize = sd_out.len;
+    try std.testing.expectEqual(abi.status_success, cbGetSecurityByName(&th.fsp_fs, lo_w, null, &sd_out, &sd_sz));
+    var lo_parties = try uid_map_mod.extractSdParties(alloc, sd_out[0..sd_sz]);
+    defer lo_parties.deinit(alloc);
+    try std.testing.expectEqualStrings("S-1-5-21-1-2-3-1001", lo_parties.owner.?.canonical);
+    try std.testing.expectEqualStrings("S-1-5-21-1-2-3-513", lo_parties.group.?.canonical);
+
+    var lo_st = try fs.stat(alloc, "/linux_owned.txt");
+    defer lo_st.deinit(alloc);
+    try fs.setXattrByIno(lo_st.subvol_id, lo_st.ino, abi.nt_acl_xattr_name, "corrupt-ntacl-payload");
+    sd_sz = sd_out.len;
+    try std.testing.expectEqual(abi.status_invalid_security_descr, cbGetSecurityByName(&th.fsp_fs, lo_w, null, &sd_out, &sd_sz));
+
+    // 3. Per-directory case sensitivity via IOCTL, DirCaseCache, and EA/ADS hiding
+    try fs.mkdir("/cs", 0o755);
+    try fs.mkdir("/normal", 0o755);
+    try fs.createFile("/normal/Hello.txt", 0o644);
+
+    // Regular file -> STATUS_NOT_A_DIRECTORY
+    var io_out: [4]u8 = undefined;
+    var io_xfer: u32 = 0;
+    try std.testing.expectEqual(abi.status_not_a_directory, cbControl(&th.fsp_fs, alice_fc.asCtx(), abi.ioctl_btrfs_get_case_sensitive, null, 0, &io_out, 4, &io_xfer));
+
+    // Non-empty dir -> STATUS_DIRECTORY_NOT_EMPTY
+    const norm_w = std.unicode.utf8ToUtf16LeStringLiteral("\\normal");
+    var norm_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, norm_w, abi.file_directory_file, abi.generic_all, norm_fc.asOutPtr(), null));
+    defer cbClose(&th.fsp_fs, norm_fc.asCtx());
+    var enable_flag: [4]u8 = undefined;
+    std.mem.writeInt(u32, &enable_flag, abi.file_cs_flag_case_sensitive_dir, .little);
+    try std.testing.expectEqual(abi.status_directory_not_empty, cbControl(&th.fsp_fs, norm_fc.asCtx(), abi.ioctl_btrfs_set_case_sensitive, &enable_flag, 4, null, 0, &io_xfer));
+
+    // Empty /cs dir -> enable succeeds via IOCTL, persists user.casesensitive="1", hidden from EA & ADS
+    const cs_w = std.unicode.utf8ToUtf16LeStringLiteral("\\cs");
+    var cs_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, cs_w, abi.file_directory_file, abi.generic_all, cs_fc.asOutPtr(), null));
+    defer cbClose(&th.fsp_fs, cs_fc.asCtx());
+    try std.testing.expectEqual(abi.status_success, cbControl(&th.fsp_fs, cs_fc.asCtx(), abi.ioctl_btrfs_set_case_sensitive, &enable_flag, 4, null, 0, &io_xfer));
+    try std.testing.expectEqual(abi.status_success, cbControl(&th.fsp_fs, cs_fc.asCtx(), abi.ioctl_btrfs_get_case_sensitive, null, 0, &io_out, 4, &io_xfer));
+    try std.testing.expectEqual(@as(u32, 4), io_xfer);
+    try std.testing.expectEqual(abi.file_cs_flag_case_sensitive_dir, std.mem.readInt(u32, &io_out, .little));
+
+    const cs_xattr = try fs.getXattr(alloc, "/cs", btrfs.ads.xattr_winbtrfs_case_sensitive);
+    defer alloc.free(cs_xattr);
+    try std.testing.expectEqualStrings("1", cs_xattr);
+    var cs_st = try fs.stat(alloc, "/cs");
+    defer cs_st.deinit(alloc);
+    const cs_xmeta = fs.queryXattrMetaByIno(cs_st.subvol_id, cs_st.ino, false);
+    try std.testing.expectEqual(@as(u32, 0), cs_xmeta.ea_size);
+
+    // Sibling Alpha.txt & alpha.txt coexist in /cs; /normal stays case-insensitive
+    const a_up_w = std.unicode.utf8ToUtf16LeStringLiteral("\\cs\\Alpha.txt");
+    const a_lo_w = std.unicode.utf8ToUtf16LeStringLiteral("\\cs\\alpha.txt");
+    const a_bad_w = std.unicode.utf8ToUtf16LeStringLiteral("\\cs\\ALPHA.TXT");
+    const norm_ci_w = std.unicode.utf8ToUtf16LeStringLiteral("\\NORMAL\\hello.TXT");
+
+    var fc_a: abi.FullContext = .{};
+    var fc_b: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbCreateEx(&th.fsp_fs, a_up_w, 0, abi.generic_all, abi.file_attribute_archive, null, 0, null, 0, 0, fc_a.asOutPtr(), null));
+    cbClose(&th.fsp_fs, fc_a.asCtx());
+    try std.testing.expectEqual(abi.status_success, cbCreateEx(&th.fsp_fs, a_lo_w, 0, abi.generic_all, abi.file_attribute_archive, null, 0, null, 0, 0, fc_b.asOutPtr(), null));
+    cbClose(&th.fsp_fs, fc_b.asCtx());
+
+    var fc_norm_ci: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, norm_ci_w, 0, abi.generic_read, fc_norm_ci.asOutPtr(), null));
+    cbClose(&th.fsp_fs, fc_norm_ci.asCtx());
+
+    var fc_miss: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_object_name_not_found, cbOpen(&th.fsp_fs, a_bad_w, 0, abi.generic_read, fc_miss.asOutPtr(), null));
+
+    // Disabling /cs while Alpha.txt and alpha.txt collide fails closed with STATUS_OBJECT_NAME_COLLISION!
+    var disable_flag: [4]u8 = @splat(0);
+    try std.testing.expectEqual(abi.status_object_name_collision, cbControl(&th.fsp_fs, cs_fc.asCtx(), abi.ioctl_btrfs_set_case_sensitive, &disable_flag, 4, null, 0, &io_xfer));
+
+    // Remove collision -> disabling succeeds -> /cs/ALPHA.TXT now resolves to /cs/Alpha.txt!
+    try fs.remove("/cs/alpha.txt");
+    try std.testing.expectEqual(abi.status_success, cbControl(&th.fsp_fs, cs_fc.asCtx(), abi.ioctl_btrfs_set_case_sensitive, &disable_flag, 4, null, 0, &io_xfer));
+    var fc_after: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, a_bad_w, 0, abi.generic_read, fc_after.asOutPtr(), null));
+    cbClose(&th.fsp_fs, fc_after.asCtx());
 }
 
 
