@@ -33,6 +33,7 @@ type MkfsOptions struct {
 	SimpleQuota        bool
 	MixedBG            bool
 	RaidStripeTree     bool
+	Zoned              bool
 	NoHoles            bool
 	SkinnyMetadata     bool
 }
@@ -111,12 +112,14 @@ func ParseMkfsFeatures(spec string, opts *MkfsOptions) error {
 			opts.MixedBG = enable
 		case "raid-stripe-tree", "rst":
 			opts.RaidStripeTree = enable
+		case "zoned":
+			opts.Zoned = enable
 		case "no-holes":
 			opts.NoHoles = enable
 		case "skinny-metadata":
 			opts.SkinnyMetadata = enable
 		default:
-			return fmt.Errorf("btrfs: unsupported mkfs feature %q (supported: free-space-tree,block-group-tree,squota,mixed-bg,raid-stripe-tree,no-holes,skinny-metadata)", tok)
+			return fmt.Errorf("btrfs: unsupported mkfs feature %q (supported: free-space-tree,block-group-tree,squota,mixed-bg,raid-stripe-tree,zoned,no-holes,skinny-metadata)", tok)
 		}
 	}
 	return nil
@@ -162,6 +165,95 @@ func minDevicesForProfile(profile uint64) int {
 // or Windows raw disks into a valid Btrfs filesystem.
 func PrepareAndFormatPaths(paths []string, sizeBytes uint64, useVHDX, vhdxFixed, force bool, opts MkfsOptions) (MkfsReport, error) {
 	return PrepareAndFormatPathsWithOptions(paths, sizeBytes, useVHDX, vhdxFixed, force, opts, vhdx.OpenOptions{})
+}
+
+// PrepareAndFormatZonedEmuPaths creates and formats one or more strict virtual HM-SMR images
+// (<path> pure raw image + <path>.zoned.json persistent zone metadata) with INCOMPAT_ZONED.
+func PrepareAndFormatZonedEmuPaths(paths []string, sizeBytes uint64, emuOpts blockdev.EmulatedZonedOptions, force bool, opts MkfsOptions) (MkfsReport, error) {
+	if len(paths) == 0 {
+		return MkfsReport{}, fmt.Errorf("btrfs mkfs: at least one device path is required")
+	}
+	if emuOpts.ZoneSize == 0 {
+		emuOpts.ZoneSize = 16 * 1024 * 1024
+	}
+	if err := validateZonedZoneSize(emuOpts.ZoneSize); err != nil {
+		return MkfsReport{}, err
+	}
+	if emuOpts.Model == blockdev.ZonedModelNone {
+		emuOpts.Model = blockdev.ZonedModelHostManaged
+	}
+	if emuOpts.SectorSize <= 0 {
+		emuOpts.SectorSize = int(opts.SectorSize)
+		if emuOpts.SectorSize <= 0 {
+			emuOpts.SectorSize = 4096
+		}
+	}
+	opts.Zoned = true
+	if opts.MixedBG {
+		return MkfsReport{}, fmt.Errorf("%w: zoned mode does not support mixed-bg", ErrUnsupported)
+	}
+
+	targetSizes := make([]uint64, len(paths))
+	for i, rawPath := range paths {
+		p, _ := blockdev.StripZonedEmuPrefix(rawPath)
+		st, statErr := os.Stat(p)
+		exists := statErr == nil
+		if exists && !force {
+			if sizeBytes > 0 {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already exists (pass -force to overwrite)", p)
+			}
+			if probe, err := blockdev.Open(p, true); err == nil {
+				_, sbErr := readBestSuperblock(probe)
+				_ = probe.Close()
+				if sbErr == nil {
+					return MkfsReport{}, fmt.Errorf("btrfs mkfs: %q already contains a Btrfs filesystem (pass -force to overwrite)", p)
+				}
+			}
+		}
+		sz := sizeBytes
+		if sz == 0 {
+			if !exists {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: -size is required to create new virtual HM-SMR image %q", p)
+			}
+			sz = uint64(st.Size())
+		}
+		if sz < emuOpts.ZoneSize || sz%emuOpts.ZoneSize != 0 {
+			sz = alignUp(max(sz, emuOpts.ZoneSize), emuOpts.ZoneSize)
+		}
+		targetSizes[i] = sz
+	}
+
+	devs := make([]blockdev.Device, 0, len(paths))
+	cleanup := func() {
+		for _, d := range devs {
+			if d != nil {
+				_ = d.Close()
+			}
+		}
+	}
+	for i, rawPath := range paths {
+		p, _ := blockdev.StripZonedEmuPrefix(rawPath)
+		d, err := blockdev.CreateEmulatedZoned(p, targetSizes[i], emuOpts)
+		if err != nil {
+			cleanup()
+			return MkfsReport{}, err
+		}
+		devs = append(devs, d)
+	}
+	rep, err := Format(devs, opts)
+	if err != nil {
+		cleanup()
+		return MkfsReport{}, err
+	}
+	for _, d := range devs {
+		if cerr := d.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		return MkfsReport{}, err
+	}
+	return rep, nil
 }
 
 // preflightMkfs validates all MkfsOptions, RAID profile constraints, minimum device sizes,
@@ -674,11 +766,48 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 
 	numDevs := len(devs)
 
+	// Detect Zoned devices: Host-Managed devices automatically require INCOMPAT_ZONED.
+	var (
+		zonedMode bool = opts.Zoned
+		zoneSize  uint64
+		zonedDevs []blockdev.ZonedDevice
+	)
+	for i, d := range devs {
+		zd, ok := blockdev.AsZoned(d)
+		if ok {
+			if zd.ZonedInfo().Model == blockdev.ZonedModelHostManaged {
+				zonedMode = true
+			}
+			zonedDevs = append(zonedDevs, zd)
+		} else if zonedMode {
+			return MkfsReport{}, fmt.Errorf("%w: zoned mkfs requires device[%d] to implement ZonedDevice (use -zoned-emu or a ZBC device)", ErrUnsupported, i)
+		}
+	}
+	if zonedMode {
+		if len(zonedDevs) != numDevs {
+			return MkfsReport{}, fmt.Errorf("%w: zoned mkfs requires all %d devices to be ZonedDevices (got %d)", ErrUnsupported, numDevs, len(zonedDevs))
+		}
+		if opts.MixedBG {
+			return MkfsReport{}, fmt.Errorf("%w: zoned mode does not support mixed-bg", ErrUnsupported)
+		}
+		for _, zd := range zonedDevs {
+			zs := zd.ZonedInfo().ZoneSize
+			if err := validateZonedZoneSize(zs); err != nil {
+				return MkfsReport{}, err
+			}
+			if zoneSize == 0 {
+				zoneSize = zs
+			} else if zs != zoneSize {
+				return MkfsReport{}, fmt.Errorf("%w: unequal zoned device zone sizes (%d vs %d)", ErrUnsupported, zs, zoneSize)
+			}
+		}
+	}
+
 	// Resolve default profiles matching Linux mkfs.btrfs conventions.
 	dataProf := opts.DataProfile
 	metaProf := opts.MetadataProfile
 	if !opts.HasDataProfile {
-		if numDevs == 1 || opts.MixedBG {
+		if numDevs == 1 || opts.MixedBG || (zonedMode && !opts.RaidStripeTree) {
 			dataProf = 0 // SINGLE
 		} else {
 			dataProf = BlockGroupRAID0
@@ -724,6 +853,21 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 	}
 	if opts.RaidStripeTree && (IsRaid56Profile(dataProf) || IsRaid56Profile(metaProf) || IsRaid56Profile(sysProf)) {
 		return MkfsReport{}, fmt.Errorf("%w: btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree", ErrUnsupported)
+	}
+	if zonedMode {
+		for _, chk := range []struct {
+			label string
+			flags uint64
+		}{
+			{"system", BlockGroupSystem | sysProf},
+			{"metadata", BlockGroupMetadata | metaProf},
+			{"data", BlockGroupData | dataProf},
+		} {
+			if !ZonedProfileSupported(chk.flags, opts.RaidStripeTree) {
+				return MkfsReport{}, fmt.Errorf("%w: zoned mkfs does not support %s profile %s (non-SINGLE data requires raid-stripe-tree)",
+					ErrUnsupported, chk.label, BlockGroupFlagsString(chk.flags))
+			}
+		}
 	}
 
 	const oneMiB uint64 = 1024 * 1024
@@ -794,12 +938,160 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		de     DevExtent
 	}
 	nextLogical := oneMiB
+	var zonedFree [][]uint64 // per-device list of eligible free zone start offsets when zonedMode
+	if zonedMode {
+		nextLogical = 2 * zoneSize
+		zonedFree = make([][]uint64, numDevs)
+		for i, zd := range zonedDevs {
+			zinfo := zd.ZonedInfo()
+			allZ, err := zd.ReportZones(0, zinfo.NumZones)
+			if err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: report zones on device[%d]: %w", i, err)
+			}
+			for _, z := range allZ {
+				if z.Length != zoneSize || z.Start%zoneSize != 0 {
+					continue
+				}
+				if IsReservedZonedZone(z.Start, zoneSize) {
+					continue
+				}
+				if z.Condition == blockdev.ZoneCondReadOnly || z.Condition == blockdev.ZoneCondOffline {
+					continue
+				}
+				zonedFree[i] = append(zonedFree[i], z.Start)
+			}
+		}
+	}
 
 	allocInitialChunk := func(kind, profile, desiredStripe uint64) (ChunkItem, error) {
 		var stripes []Stripe
 		var stripeSize uint64
 		var logicalLen uint64
 		var subStripes uint16 = 1
+
+		if zonedMode {
+			stripeSize = zoneSize
+			order := make([]int, numDevs)
+			for i := range order {
+				order[i] = i
+			}
+			sort.Slice(order, func(a, b int) bool {
+				la, lb := len(zonedFree[order[a]]), len(zonedFree[order[b]])
+				if la != lb {
+					return la > lb
+				}
+				return order[a] < order[b]
+			})
+			popZone := func(devIdx int) (uint64, error) {
+				if len(zonedFree[devIdx]) == 0 {
+					return 0, fmt.Errorf("%w: zoned mkfs ran out of allocatable zones on device[%d]", ErrNoSpace, devIdx)
+				}
+				off := zonedFree[devIdx][0]
+				zonedFree[devIdx] = zonedFree[devIdx][1:]
+				return off, nil
+			}
+			switch profile {
+			case 0: // SINGLE
+				idx := order[0]
+				off, err := popZone(idx)
+				if err != nil {
+					return ChunkItem{}, err
+				}
+				logicalLen = zoneSize
+				m := ds.members[uint64(idx+1)]
+				stripes = []Stripe{{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID}}
+			case BlockGroupDUP:
+				idx := order[0]
+				if len(zonedFree[idx]) < 2 {
+					return ChunkItem{}, fmt.Errorf("%w: zoned mkfs needs 2 free zones for %s DUP chunk (have %d)", ErrNoSpace, BlockGroupFlagsString(kind), len(zonedFree[idx]))
+				}
+				off1, _ := popZone(idx)
+				off2, _ := popZone(idx)
+				logicalLen = zoneSize
+				m := ds.members[uint64(idx+1)]
+				stripes = []Stripe{
+					{DevID: m.DevItem.DevID, Offset: off1, DevUUID: m.DevItem.UUID},
+					{DevID: m.DevItem.DevID, Offset: off2, DevUUID: m.DevItem.UUID},
+				}
+			case BlockGroupRAID0:
+				logicalLen = zoneSize * uint64(len(order))
+				for _, idx := range order {
+					off, err := popZone(idx)
+					if err != nil {
+						return ChunkItem{}, err
+					}
+					m := ds.members[uint64(idx+1)]
+					stripes = append(stripes, Stripe{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID})
+				}
+			case BlockGroupRAID1, BlockGroupRAID1C3, BlockGroupRAID1C4:
+				need := 2
+				if profile == BlockGroupRAID1C3 {
+					need = 3
+				} else if profile == BlockGroupRAID1C4 {
+					need = 4
+				}
+				logicalLen = zoneSize
+				for _, idx := range order[:need] {
+					off, err := popZone(idx)
+					if err != nil {
+						return ChunkItem{}, err
+					}
+					m := ds.members[uint64(idx+1)]
+					stripes = append(stripes, Stripe{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID})
+				}
+			case BlockGroupRAID10:
+				cnt := numDevs - (numDevs % 2)
+				subStripes = 2
+				logicalLen = zoneSize * uint64(cnt/2)
+				for _, idx := range order[:cnt] {
+					off, err := popZone(idx)
+					if err != nil {
+						return ChunkItem{}, err
+					}
+					m := ds.members[uint64(idx+1)]
+					stripes = append(stripes, Stripe{DevID: m.DevItem.DevID, Offset: off, DevUUID: m.DevItem.UUID})
+				}
+			default:
+				return ChunkItem{}, fmt.Errorf("%w: zoned mkfs unsupported profile %s", ErrUnsupportedProfile, BlockGroupFlagsString(profile))
+			}
+
+			c := ChunkItem{
+				Logical:    nextLogical,
+				Length:     logicalLen,
+				Owner:      ExtentTreeObjectID,
+				StripeLen:  65536,
+				Type:       kind | profile,
+				IOAlign:    65536,
+				IOWidth:    65536,
+				SectorSize: opts.SectorSize,
+				NumStripes: uint16(len(stripes)),
+				SubStripes: subStripes,
+				Stripes:    stripes,
+			}
+			nextLogical = alignUp(nextLogical+logicalLen, zoneSize)
+			cm.Add(c)
+			allChunks = append(allChunks, c)
+			for _, s := range stripes {
+				m := ds.members[s.DevID]
+				m.DevItem.BytesUsed += stripeSize
+				allDevExtents = append(allDevExtents, struct {
+					devID  uint64
+					offset uint64
+					de     DevExtent
+				}{
+					devID:  s.DevID,
+					offset: s.Offset,
+					de: DevExtent{
+						ChunkTree:     ChunkTreeObjectID,
+						ChunkObjectID: FirstChunkTreeObjectID,
+						ChunkOffset:   c.Logical,
+						Length:        stripeSize,
+						ChunkTreeUUID: chunkTreeUUID,
+					},
+				})
+			}
+			return c, nil
+		}
 
 		// Order device indices by largest remaining space descending, then index ascending.
 		order := make([]int, numDevs)
@@ -1388,34 +1680,91 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		rawNodes[i] = raw
 	}
 
-	// Wipe any stale superblock copies only after every preflight check, chunk layout, and node marshal succeeded.
+	// Wipe any stale superblock copies (or reset all SWR zones in Zoned mode) only after every
+	// preflight check, chunk layout, and node marshal succeeded.
 	zeroSB := make([]byte, SuperblockSize)
-	for _, d := range devs {
-		for _, sbOff := range SuperblockOffsets {
-			if sbOff+SuperblockSize <= d.Size() {
-				if _, err := d.WriteAt(zeroSB, sbOff); err != nil {
-					return MkfsReport{}, fmt.Errorf("btrfs mkfs: wipe superblock at 0x%x: %w", sbOff, err)
+	if zonedMode {
+		for i, zd := range zonedDevs {
+			zinfo := zd.ZonedInfo()
+			allZ, err := zd.ReportZones(0, zinfo.NumZones)
+			if err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: report zones before reset on device[%d]: %w", i, err)
+			}
+			for _, z := range allZ {
+				if z.Type.IsSequential() {
+					if z.Condition != blockdev.ZoneCondEmpty && z.Condition != blockdev.ZoneCondReadOnly && z.Condition != blockdev.ZoneCondOffline {
+						if err := zd.ResetZone(z.Start); err != nil {
+							return MkfsReport{}, fmt.Errorf("btrfs mkfs: reset zone 0x%x on device[%d]: %w", z.Start, i, err)
+						}
+					}
+				} else if z.Start == 0 {
+					// Zero conventional zone 0 superblock locations.
+					_, _ = devs[i].WriteAt(zeroSB, 0)
+					if SuperblockOffset0+SuperblockSize <= int64(z.Capacity) {
+						_, _ = devs[i].WriteAt(zeroSB, SuperblockOffset0)
+					}
 				}
 			}
 		}
-	}
+		// Write all initial tree blocks strictly sorted by ascending logical bytenr so SWR write pointers advance sequentially.
+		type indexedNode struct {
+			sp  *allocTreeSpec
+			raw []byte
+		}
+		ordered := make([]indexedNode, len(allTreeNodes))
+		for i, sp := range allTreeNodes {
+			ordered[i] = indexedNode{sp: sp, raw: rawNodes[i]}
+		}
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].sp.bytenr < ordered[j].sp.bytenr })
+		for _, item := range ordered {
+			segs, err := cm.MapSegments(item.sp.bytenr, uint64(len(item.raw)))
+			if err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: map tree %d at 0x%x: %w", item.sp.owner, item.sp.bytenr, err)
+			}
+			var pos uint64
+			for _, seg := range segs {
+				chunk := item.raw[pos : pos+seg.Length]
+				for _, tgt := range seg.Targets {
+					dev, err := ds.Get(tgt.DevID)
+					if err != nil {
+						return MkfsReport{}, err
+					}
+					zd, _ := blockdev.AsZoned(dev)
+					if err := writeZonedPhysical(dev, zd, tgt.DevID, uint64(tgt.Offset), chunk, nil, nil); err != nil {
+						return MkfsReport{}, fmt.Errorf("btrfs mkfs: write zoned tree %d at 0x%x: %w", item.sp.owner, item.sp.bytenr, err)
+					}
+				}
+				pos += seg.Length
+			}
+		}
+	} else {
+		for _, d := range devs {
+			for _, sbOff := range SuperblockOffsets {
+				if sbOff+SuperblockSize <= d.Size() {
+					if _, err := d.WriteAt(zeroSB, sbOff); err != nil {
+						return MkfsReport{}, fmt.Errorf("btrfs mkfs: wipe superblock at 0x%x: %w", sbOff, err)
+					}
+				}
+			}
+		}
 
-	// Write all initial tree blocks to every physical replica.
-	// RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
-	// in unused portions of initial 64 KiB stripes can never violate P/Q parity.
-	var raid56InitItems []Raid56WriteItem
-	for i, sp := range allTreeNodes {
-		if ch, cerr := cm.FindChunk(sp.bytenr, uint64(len(rawNodes[i]))); cerr == nil && IsRaid56Profile(ch.Type) {
-			raid56InitItems = append(raid56InitItems, Raid56WriteItem{Logical: sp.bytenr, Data: rawNodes[i]})
-			continue
+		// Write all initial tree blocks to every physical replica.
+		// RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
+		// in unused portions of initial 64 KiB stripes can never violate P/Q parity.
+		var raid56InitItems []Raid56WriteItem
+		for i, sp := range allTreeNodes {
+			if ch, cerr := cm.FindChunk(sp.bytenr, uint64(len(rawNodes[i]))); cerr == nil && IsRaid56Profile(ch.Type) {
+				raid56InitItems = append(raid56InitItems, Raid56WriteItem{Logical: sp.bytenr, Data: rawNodes[i]})
+				continue
+			}
+			if err := cm.WriteLogical(ds, sp.bytenr, rawNodes[i]); err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: write tree %d at 0x%x: %w", sp.owner, sp.bytenr, err)
+			}
 		}
-		if err := cm.WriteLogical(ds, sp.bytenr, rawNodes[i]); err != nil {
-			return MkfsReport{}, fmt.Errorf("btrfs mkfs: write tree %d at 0x%x: %w", sp.owner, sp.bytenr, err)
-		}
-	}
-	if len(raid56InitItems) > 0 {
-		if err := WriteRaid56Batch(ds, cm, raid56InitItems, Raid56WriteOpts{FullZeroInit: true}); err != nil {
-			return MkfsReport{}, fmt.Errorf("btrfs mkfs: write RAID56 initial tree blocks: %w", err)
+		if len(raid56InitItems) > 0 {
+			if err := WriteRaid56Batch(ds, cm, raid56InitItems, Raid56WriteOpts{FullZeroInit: true}); err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: write RAID56 initial tree blocks: %w", err)
+			}
 		}
 	}
 	if err := ds.SyncAll(); err != nil {
@@ -1440,6 +1789,9 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 	}
 	if opts.RaidStripeTree {
 		incompat |= IncompatRAIDStripeTree
+	}
+	if zonedMode {
+		incompat |= IncompatZoned
 	}
 	if dataProf == BlockGroupRAID1C3 || dataProf == BlockGroupRAID1C4 ||
 		metaProf == BlockGroupRAID1C3 || metaProf == BlockGroupRAID1C4 ||
@@ -1509,6 +1861,13 @@ func Format(devs []blockdev.Device, opts MkfsOptions) (MkfsReport, error) {
 		m := ds.members[id]
 		devSB := baseSB
 		devSB.DevItem = m.DevItem
+		if zonedMode {
+			zd, _ := blockdev.AsZoned(m.Dev)
+			if err := writeZonedSuperblock(m.Dev, zd, devSB, nil, nil); err != nil {
+				return MkfsReport{}, fmt.Errorf("btrfs mkfs: write zoned superblock devid=%d: %w", id, err)
+			}
+			continue
+		}
 		for _, sbOff := range SuperblockOffsets {
 			if sbOff+SuperblockSize > m.Dev.Size() {
 				continue

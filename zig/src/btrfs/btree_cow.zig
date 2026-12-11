@@ -569,6 +569,9 @@ pub const CowTree = struct {
 
     pub fn put(self: *CowTree, key: ondisk.DiskKey, data: []const u8) !void {
         if (c.item_size + data.len > self.maxLeafPayload()) return btree.TreeError.NodeOverflow;
+        if (self.tx.fs.is_zoned and (self.owner == c.dev_tree_objectid or self.owner == c.chunk_tree_objectid)) {
+            try self.tx.ensureZonedTreeHeadroom(self.owner);
+        }
 
         const res = try self.putRec(self.root, self.level, 0, key, data);
         if (res.right_count > 0) {
@@ -714,6 +717,9 @@ pub const CowTree = struct {
     }
 
     pub fn delete(self: *CowTree, key: ondisk.DiskKey) !bool {
+        if (self.tx.fs.is_zoned and (self.owner == c.dev_tree_objectid or self.owner == c.chunk_tree_objectid)) {
+            try self.tx.ensureZonedTreeHeadroom(self.owner);
+        }
         const res = try self.deleteRec(self.root, .{ .level = self.level }, 0, key);
         if (!res.deleted) return false;
 

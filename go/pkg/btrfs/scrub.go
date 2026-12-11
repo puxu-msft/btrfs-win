@@ -109,6 +109,8 @@ func (fs *FS) ScrubWithControl(repair bool, cancel <-chan struct{}, onProgress f
 
 	var rep ScrubReport
 	healedDevs := make(map[uint64]struct{})
+	zonedMetaReloc := make(map[uint64]int) // bgStart -> bad replica count to heal via COW relocation
+	zonedDataReloc := make(map[uint64]int) // bgStart -> bad sector replica count to heal via COW relocation
 	visitedTrees := make(map[uint64]bool)
 	raid56TreeBlocks := make(map[uint64]TreeExpectation)
 
@@ -237,6 +239,14 @@ func (fs *FS) ScrubWithControl(repair bool, cancel <-chan struct{}, onProgress f
 					if repair {
 						for _, bt := range badTargets {
 							if dev, err := fs.devices.Get(bt.DevID); err == nil && !dev.ReadOnly() {
+								if fs.zoned && isPhysicalOffsetSequential(dev, uint64(bt.Offset)) {
+									if ch, cerr := fs.chunks.FindChunk(logical, nodeSize); cerr == nil && (ch.Type&BlockGroupSystem) == 0 {
+										zonedMetaReloc[ch.Logical]++
+									} else {
+										rep.TreeUnrepairable++
+									}
+									continue
+								}
 								if _, werr := dev.WriteAt(goodRaw, bt.Offset); werr == nil {
 									rep.TreeErrorsRepaired++
 									healedDevs[bt.DevID] = struct{}{}
@@ -488,6 +498,14 @@ func (fs *FS) ScrubWithControl(repair bool, cancel <-chan struct{}, onProgress f
 						if repair {
 							for _, bt := range badTargets {
 								if dev, err := fs.devices.Get(bt.DevID); err == nil && !dev.ReadOnly() {
+									if fs.zoned && isPhysicalOffsetSequential(dev, uint64(bt.Offset)) {
+										if ch, cerr := fs.chunks.FindChunk(ext.bytenr, ext.length); cerr == nil {
+											zonedDataReloc[ch.Logical]++
+										} else {
+											rep.DataUnrepairable++
+										}
+										continue
+									}
 									if _, werr := dev.WriteAt(goodSector, bt.Offset); werr == nil {
 										rep.DataErrorsRepaired++
 										healedDevs[bt.DevID] = struct{}{}
@@ -525,6 +543,45 @@ func (fs *FS) ScrubWithControl(repair bool, cancel <-chan struct{}, onProgress f
 		); err != nil {
 			_ = syncHealed()
 			return rep, err
+		}
+	}
+
+	if repair && fs.zoned && (len(zonedMetaReloc) > 0 || len(zonedDataReloc) > 0) {
+		alloc, aerr := fs.ensureAllocatorLocked()
+		if aerr != nil {
+			return rep, aerr
+		}
+		for bgStart, cnt := range zonedDataReloc {
+			bg := alloc.findBG(bgStart)
+			if bg == nil {
+				rep.DataUnrepairable += cnt
+				continue
+			}
+			targetProf := bg.item.Flags & BlockGroupProfileMask
+			if _, _, rerr := fs.relocateDataBGLocked(bg.item, targetProf); rerr == nil {
+				rep.DataErrorsRepaired += cnt
+			} else {
+				rep.DataUnrepairable += cnt
+			}
+		}
+		for bgStart, cnt := range zonedMetaReloc {
+			bg := alloc.findBG(bgStart)
+			if bg == nil {
+				rep.TreeUnrepairable += cnt
+				continue
+			}
+			targetProf := bg.item.Flags & BlockGroupProfileMask
+			if _, rerr := fs.relocateMetaBGLocked(bg.item, targetProf); rerr == nil {
+				rep.TreeErrorsRepaired += cnt
+			} else {
+				rep.TreeUnrepairable += cnt
+			}
+		}
+		if fs.nodeCache != nil {
+			fs.nodeCache.Clear()
+		}
+		if fs.compCache != nil {
+			fs.compCache.Clear()
 		}
 	}
 

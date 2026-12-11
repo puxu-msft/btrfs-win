@@ -897,6 +897,9 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 				return autoCommitDecision{}, fmt.Errorf("%w: file %s is protected by fs-verity", ErrReadOnlyFS, p)
 			}
 			if opts.NoCOW {
+				if fs.zoned {
+					return autoCommitDecision{}, fmt.Errorf("%w: NOCOW is not allowed on zoned Btrfs filesystems", ErrUnsupported)
+				}
 				t.beginOp()
 				baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
 				baseInode.TransID = t.gen
@@ -930,6 +933,10 @@ func (fs *FS) WriteFileWithOptionsInSubvol(subvolID uint64, p string, data []byt
 				return autoCommitDecision{}, err
 			}
 			if opts.NoCOW {
+				if fs.zoned {
+					t.rollbackOp()
+					return autoCommitDecision{}, fmt.Errorf("%w: NOCOW is not allowed on zoned Btrfs filesystems", ErrUnsupported)
+				}
 				baseInode.Flags |= InodeNoDataCow | InodeNoDataSum
 				if err := fsTree.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(baseInode)); err != nil {
 					t.rollbackOp()
@@ -2493,6 +2500,9 @@ func (t *tx) createInodeInDirWithOwner(ct *cowTree, parentIno uint64, name strin
 	var inheritedFlags uint64
 	if parentInode, perr := t.getInodeTx(ct, parentIno); perr == nil {
 		inheritedFlags = parentInode.Flags & (InodeNoDataCow | InodeNoDataSum | InodeNoCompress)
+		if t.fs.zoned {
+			inheritedFlags &^= InodeNoDataCow
+		}
 	}
 	// In Btrfs, both regular files and directories start with nlink = 1.
 	newInode := InodeItem{
@@ -3187,10 +3197,11 @@ func (t *tx) writeInodeDataTxWithPrep(subvolID uint64, ct *cowTree, ino uint64, 
 	sectorSize := uint64(t.fs.sb.SectorSize)
 
 	// Respect INODE_NOCOMPRESS and INODE_NODATACOW (neither uses compression).
+	// On Zoned Btrfs, NOCOW in-place overwrite is strictly forbidden.
 	if inode.Flags&(InodeNoCompress|InodeNoDataCow) != 0 {
 		compressAlgo = CompressNone
 	}
-	noCOW := (inode.Flags & InodeNoDataCow) != 0
+	noCOW := !t.fs.zoned && (inode.Flags&InodeNoDataCow) != 0
 
 	maxExistingEnd, hasAnyExtent, err := t.getMaxExtentEndTx(ct, ino)
 	if err != nil {

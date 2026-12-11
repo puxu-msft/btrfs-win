@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+
+	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
 
 // CheckOptions configures an offline deep filesystem check and optional safe in-place repair.
@@ -132,6 +134,54 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	// =========================================================================
 	authSB := *fs.sb
 	for _, m := range fs.devices.Members() {
+		if fs.zoned {
+			zd, ok := blockdev.AsZoned(m.Dev)
+			if !ok {
+				rep.addIssue("superblock", fmt.Sprintf("devid=%d is not a ZonedDevice on zoned filesystem", m.DevItem.DevID), false)
+				continue
+			}
+			for mirror := 0; mirror < len(SuperblockOffsets); mirror++ {
+				parsed, exists, rerr := readZonedSuperblockMirror(m.Dev, zd, mirror)
+				if !exists {
+					continue
+				}
+				rep.SuperblocksChecked++
+				var mirrorErr string
+				if rerr != nil {
+					mirrorErr = fmt.Sprintf("devid=%d zoned superblock mirror %d invalid: %v", m.DevItem.DevID, mirror, rerr)
+				} else {
+					var diffs []string
+					if parsed.FSID != authSB.FSID {
+						diffs = append(diffs, fmt.Sprintf("fsid mismatch (%s != %s)", FormatUUID(parsed.FSID), FormatUUID(authSB.FSID)))
+					}
+					if parsed.Generation != authSB.Generation {
+						diffs = append(diffs, fmt.Sprintf("generation %d != %d", parsed.Generation, authSB.Generation))
+					}
+					if parsed.Root != authSB.Root {
+						diffs = append(diffs, fmt.Sprintf("root 0x%x != 0x%x", parsed.Root, authSB.Root))
+					}
+					if parsed.ChunkRoot != authSB.ChunkRoot {
+						diffs = append(diffs, fmt.Sprintf("chunk_root 0x%x != 0x%x", parsed.ChunkRoot, authSB.ChunkRoot))
+					}
+					if parsed.TotalBytes != authSB.TotalBytes {
+						diffs = append(diffs, fmt.Sprintf("total_bytes %d != %d", parsed.TotalBytes, authSB.TotalBytes))
+					}
+					if parsed.BytesUsed != authSB.BytesUsed {
+						diffs = append(diffs, fmt.Sprintf("bytes_used %d != %d", parsed.BytesUsed, authSB.BytesUsed))
+					}
+					if parsed.DevItem.DevID != m.DevItem.DevID {
+						diffs = append(diffs, fmt.Sprintf("devid %d != %d", parsed.DevItem.DevID, m.DevItem.DevID))
+					}
+					if len(diffs) > 0 {
+						mirrorErr = fmt.Sprintf("devid=%d zoned superblock mirror %d out of sync: %v", m.DevItem.DevID, mirror, diffs)
+					}
+				}
+				if mirrorErr != "" {
+					rep.addIssue("superblock", mirrorErr, false)
+				}
+			}
+			continue
+		}
 		devSize := m.Dev.Size()
 		if m.DevItem.TotalBytes > 0 && int64(m.DevItem.TotalBytes) < devSize {
 			devSize = int64(m.DevItem.TotalBytes)
@@ -758,6 +808,62 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 				repaired = true
 			}
 			rep.addIssue("extent", fmt.Sprintf("BLOCK_GROUP 0x%x used=%d != actual extent sum=%d", bg.Start, bg.Used, wantUsed), repaired)
+		}
+		// Zoned invariant check: every SWR block group's highest allocated offset must not exceed physical write pointer.
+		if fs.zoned {
+			if ci, ok := chunkItems[bg.Start]; ok {
+				if ci.Length%fs.zoneSize != 0 {
+					rep.addIssue("chunk", fmt.Sprintf("zoned chunk 0x%x length 0x%x not aligned to zone_size 0x%x", ci.Logical, ci.Length, fs.zoneSize), false)
+				}
+				if !ZonedProfileSupported(ci.Type, fs.hasRaidStripe) {
+					rep.addIssue("chunk", fmt.Sprintf("zoned chunk 0x%x uses unsupported profile %s", ci.Logical, BlockGroupFlagsString(ci.Type)), false)
+				}
+				if ci.Type&BlockGroupDUP != 0 && len(ci.Stripes) >= 2 && ci.Stripes[0].DevID == ci.Stripes[1].DevID && ci.Stripes[0].Offset == ci.Stripes[1].Offset {
+					rep.addIssue("chunk", fmt.Sprintf("zoned DUP chunk 0x%x shares same physical zone 0x%x", ci.Logical, ci.Stripes[0].Offset), false)
+				}
+				var maxAllocRel uint64
+				if len(ivs) > 0 {
+					maxAllocRel = ivs[len(ivs)-1].end - bg.Start
+				}
+				for si, st := range ci.Stripes {
+					if st.Offset%fs.zoneSize != 0 {
+						rep.addIssue("chunk", fmt.Sprintf("zoned chunk 0x%x stripe[%d] offset 0x%x not aligned to zone_size 0x%x", ci.Logical, si, st.Offset, fs.zoneSize), false)
+						continue
+					}
+					dev, derr := fs.devices.Get(st.DevID)
+					if derr != nil {
+						continue
+					}
+					zd, zok := blockdev.AsZoned(dev)
+					if !zok {
+						rep.addIssue("chunk", fmt.Sprintf("zoned chunk 0x%x stripe[%d] devid=%d is not a ZonedDevice", ci.Logical, si, st.DevID), false)
+						continue
+					}
+					zones, zerr := zd.ReportZones(st.Offset, 1)
+					if zerr != nil || len(zones) == 0 {
+						rep.addIssue("chunk", fmt.Sprintf("zoned chunk 0x%x stripe[%d] failed to report zone 0x%x: %v", ci.Logical, si, st.Offset, zerr), false)
+						continue
+					}
+					z := zones[0]
+					if z.Condition == blockdev.ZoneCondOffline || z.Condition == blockdev.ZoneCondReadOnly {
+						rep.addIssue("extent", fmt.Sprintf("zoned BG 0x%x stripe[%d] zone 0x%x condition is %s", bg.Start, si, st.Offset, z.Condition), false)
+					}
+					if z.Type.IsSequential() && (ci.Type&(BlockGroupRAID0|BlockGroupRAID10)) == 0 {
+						var wpRel uint64
+						if z.Condition == blockdev.ZoneCondFull {
+							wpRel = z.Capacity
+						} else if z.WritePointer > z.Start {
+							wpRel = z.WritePointer - z.Start
+						}
+						if maxAllocRel > wpRel {
+							rep.addIssue("extent", fmt.Sprintf("zoned BG 0x%x stripe[%d] highest allocated offset 0x%x exceeds physical wp 0x%x", bg.Start, si, maxAllocRel, wpRel), false)
+						}
+						if maxAllocRel > z.Capacity {
+							rep.addIssue("extent", fmt.Sprintf("zoned BG 0x%x stripe[%d] highest allocated offset 0x%x exceeds zone capacity 0x%x", bg.Start, si, maxAllocRel, z.Capacity), false)
+						}
+					}
+				}
+			}
 		}
 	}
 	if fs.sb.BytesUsed != totalActualUsed {

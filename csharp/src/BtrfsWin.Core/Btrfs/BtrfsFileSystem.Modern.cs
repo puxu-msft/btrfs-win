@@ -1264,6 +1264,8 @@ public sealed partial class BtrfsFileSystem
     {
         if (ReadOnly)
             throw new BtrfsException(BtrfsErrorKind.ReadOnlyFs, "btrfs: filesystem is read-only");
+        if (IsZoned && (setFlags & BtrfsConstants.InodeNoDataCow) != 0)
+            throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: NOCOW (chattr +C / INODE_NODATACOW) is not allowed on zoned Btrfs filesystems");
         Flush();
 
         RunTx(tx =>

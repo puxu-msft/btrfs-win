@@ -61,23 +61,116 @@ public sealed partial class BtrfsFileSystem
         if (repair)
         {
             ThrowIfStickyWriteError();
+            Dictionary<ulong, int>? zonedDataReloc = null;
+            Dictionary<ulong, int>? zonedMetaReloc = null;
+            ScrubReport rep;
             lock (_commitLock)
             {
                 ThrowIfStickyWriteError();
                 CommitStagedAndDirtyAlreadyLocked(syncToDisk: true);
-                return ScrubCore(_committedSnap, repair: true, ct, onProgress);
+                rep = ScrubCore(_committedSnap, repair: true, ct, onProgress, out zonedDataReloc, out zonedMetaReloc);
             }
+            if (IsZoned && (zonedDataReloc is { Count: > 0 } || zonedMetaReloc is { Count: > 0 }))
+            {
+                ApplyZonedScrubRelocations(rep, zonedDataReloc, zonedMetaReloc);
+            }
+            return rep;
         }
 
         if (!ReadOnly)
             Flush();
         using var lease = AcquireSnapshotLease();
-        return ScrubCore(lease.Snapshot, repair: false, ct, onProgress);
+        return ScrubCore(lease.Snapshot, repair: false, ct, onProgress, out _, out _);
     }
 
     private readonly record struct Raid56TreeExpect(byte Level, ulong Gen, DiskKey? FirstKey);
 
-    private ScrubReport ScrubCore(FsSnapshot snap, bool repair, CancellationToken ct, Action<ScrubProgress>? onProgress)
+    private void ApplyZonedScrubRelocations(
+        ScrubReport report,
+        Dictionary<ulong, int>? zonedDataReloc,
+        Dictionary<ulong, int>? zonedMetaReloc)
+    {
+        if (zonedDataReloc is not null)
+        {
+            foreach (var (bgStart, cnt) in zonedDataReloc)
+            {
+                try
+                {
+                    var bg = BlockGroups().FirstOrDefault(b => b.Start == bgStart);
+                    if (bg is null) { report.UnrepairableCount += cnt; continue; }
+                    RelocateSingleDataBlockGroup(bg.Start, bg.Length, bg.Flags & BtrfsConstants.BlockGroupProfileMask);
+                    report.RepairedCount += cnt;
+                }
+                catch
+                {
+                    report.UnrepairableCount += cnt;
+                }
+            }
+        }
+        if (zonedMetaReloc is not null)
+        {
+            foreach (var (bgStart, cnt) in zonedMetaReloc)
+            {
+                try
+                {
+                    var bg = BlockGroups().FirstOrDefault(b => b.Start == bgStart);
+                    if (bg is null) { report.UnrepairableCount += cnt; continue; }
+                    ulong targetProf = bg.Flags & BtrfsConstants.BlockGroupProfileMask;
+                    bool hasOtherMeta = BlockGroups().Any(b =>
+                        b.Start != bgStart &&
+                        (b.Flags & BtrfsConstants.BlockGroupMetadata) != 0 &&
+                        (b.Flags & BtrfsConstants.BlockGroupProfileMask) == targetProf);
+                    if (!hasOtherMeta)
+                    {
+                        RunTx(tx => tx.AllocateNewChunk(BtrfsConstants.BlockGroupMetadata, targetProf), forceSync: true);
+                    }
+                    var excluded = new HashSet<ulong> { bgStart };
+                    RunTx(tx =>
+                    {
+                        tx.SkipQuotaEnforcement = true;
+                        tx.ExcludedBgs = excluded;
+                        tx.PreferredMetadataProfile = targetProf;
+                        tx.RelocateTreeExcludedBgs = excluded;
+                        var snap0 = tx.BaseSnap;
+                        foreach (ulong svId in snap0.Subvols.Keys.OrderBy(k => k))
+                            tx.Tree(svId, allowReadOnlySubvol: true).ForceRelocateNodesInExcludedBgs(excluded);
+                        foreach (ulong extraId in snap0.ExtraRoots.Keys.OrderBy(k => k))
+                            tx.Tree(extraId).ForceRelocateNodesInExcludedBgs(excluded);
+                        tx.Tree(BtrfsConstants.CsumTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        tx.Tree(BtrfsConstants.DevTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        if (snap0.HasUuidTree) tx.Tree(BtrfsConstants.UuidTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        if (snap0.HasQuotaTree) tx.Tree(BtrfsConstants.QuotaTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        if (snap0.HasRaidStripeTree) tx.Tree(BtrfsConstants.RaidStripeTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        if (snap0.HasFreeSpace) tx.Tree(BtrfsConstants.FreeSpaceTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        if (snap0.HasBlockGroup) tx.Tree(BtrfsConstants.BlockGroupTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        tx.Tree(BtrfsConstants.ExtentTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                        tx.Tree(BtrfsConstants.RootTreeObjectId).ForceRelocateNodesInExcludedBgs(excluded);
+                    }, forceSync: true);
+                    RunTx(tx =>
+                    {
+                        var st = tx.Alloc.FindBg(bgStart);
+                        if (st is not null && st.Item.Used == 0 && st.Allocated.Count == 0 && st.Pinned.Count == 0 && st.PinnedByGen.Count == 0)
+                            tx.RemoveEmptyChunk(bgStart);
+                    }, forceSync: true);
+                    report.RepairedCount += cnt;
+                }
+                catch
+                {
+                    report.UnrepairableCount += cnt;
+                }
+            }
+        }
+        NodeCache.Clear();
+        _compressedExtentCache.Clear();
+    }
+
+    private ScrubReport ScrubCore(
+        FsSnapshot snap,
+        bool repair,
+        CancellationToken ct,
+        Action<ScrubProgress>? onProgress,
+        out Dictionary<ulong, int>? zonedDataReloc,
+        out Dictionary<ulong, int>? zonedMetaReloc)
     {
         var report = new ScrubReport();
         var visitedTrees = new HashSet<ulong>();
@@ -85,6 +178,9 @@ public sealed partial class BtrfsFileSystem
         var raid56TreeBlocks = new Dictionary<ulong, Raid56TreeExpect>();
         ulong totalChunks = (ulong)Math.Max(1, snap.ChunksMap.Chunks.Length);
         ulong bytesScrubbed = 0;
+        zonedDataReloc = IsZoned && repair ? new Dictionary<ulong, int>() : null;
+        zonedMetaReloc = IsZoned && repair ? new Dictionary<ulong, int>() : null;
+        var localZonedMeta = zonedMetaReloc;
 
         void Emit(ulong left) => onProgress?.Invoke(new ScrubProgress(totalChunks, left, bytesScrubbed, report));
         Emit(totalChunks);
@@ -107,7 +203,7 @@ public sealed partial class BtrfsFileSystem
             {
                 if (rootBytenr == 0)
                     return;
-                ScrubTreeRecursive(snap, rootBytenr, expectedLevel, expectedGen, null, visitedTrees, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, Emit, totalChunks);
+                ScrubTreeRecursive(snap, rootBytenr, expectedLevel, expectedGen, null, visitedTrees, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, Emit, totalChunks, localZonedMeta);
             }
 
             // 1. Scrub all metadata trees across EVERY physical replica with generation/level/firstKey verification.
@@ -261,7 +357,14 @@ public sealed partial class BtrfsFileSystem
                                             if ((badMask & (1 << r)) == 0) continue;
                                             try
                                             {
-                                                Devices.GetDevice(reps[r].DevId).WriteAt(goodSec, reps[r].PhysOffset + secOff);
+                                                var devR = Devices.GetDevice(reps[r].DevId);
+                                                if (IsZoned && BtrfsZoned.IsPhysicalOffsetSequential(devR, (ulong)(reps[r].PhysOffset + secOff)))
+                                                {
+                                                    var ch = snap.ChunksMap.FindChunk(extStart, extLen);
+                                                    zonedDataReloc![ch.Logical] = zonedDataReloc.GetValueOrDefault(ch.Logical) + 1;
+                                                    continue;
+                                                }
+                                                devR.WriteAt(goodSec, reps[r].PhysOffset + secOff);
                                                 dirtyDevIds.Add(reps[r].DevId);
                                                 report.RepairedCount++;
                                             }
@@ -804,7 +907,8 @@ public sealed partial class BtrfsFileSystem
         CancellationToken ct,
         ref ulong bytesScrubbed,
         Action<ulong> emit,
-        ulong totalChunks)
+        ulong totalChunks,
+        Dictionary<ulong, int>? zonedMetaReloc)
     {
         if (ct.IsCancellationRequested)
             throw new BtrfsException(BtrfsErrorKind.Cancelled, "btrfs: online scrub cancelled");
@@ -845,7 +949,7 @@ public sealed partial class BtrfsFileSystem
             {
                 byte childLvl = (byte)(r56Node.Header.Level - 1);
                 foreach (var kp in r56Node.KeyPtrs)
-                    ScrubTreeRecursive(snap, kp.BlockPtr, childLvl, kp.Generation, kp.Key, visited, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, emit, totalChunks);
+                    ScrubTreeRecursive(snap, kp.BlockPtr, childLvl, kp.Generation, kp.Key, visited, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, emit, totalChunks, zonedMetaReloc);
             }
             return;
         }
@@ -904,7 +1008,16 @@ public sealed partial class BtrfsFileSystem
                         if ((badMask & (1 << r)) == 0) continue;
                         try
                         {
-                            Devices.GetDevice(reps[r].DevId).WriteAt(goodBuf, reps[r].PhysOffset);
+                            var devR = Devices.GetDevice(reps[r].DevId);
+                            if (IsZoned && BtrfsZoned.IsPhysicalOffsetSequential(devR, (ulong)reps[r].PhysOffset))
+                            {
+                                if ((chunk.Type & BtrfsConstants.BlockGroupSystem) == 0 && zonedMetaReloc is not null)
+                                    zonedMetaReloc[chunk.Logical] = zonedMetaReloc.GetValueOrDefault(chunk.Logical) + 1;
+                                else
+                                    report.UnrepairableCount++;
+                                continue;
+                            }
+                            devR.WriteAt(goodBuf, reps[r].PhysOffset);
                             dirtyDevIds.Add(reps[r].DevId);
                             report.RepairedCount++;
                         }
@@ -943,7 +1056,7 @@ public sealed partial class BtrfsFileSystem
         {
             byte childLvl = (byte)(goodNode.Header.Level - 1);
             foreach (var kp in goodNode.KeyPtrs)
-                ScrubTreeRecursive(snap, kp.BlockPtr, childLvl, kp.Generation, kp.Key, visited, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, emit, totalChunks);
+                ScrubTreeRecursive(snap, kp.BlockPtr, childLvl, kp.Generation, kp.Key, visited, raid56TreeBlocks, repair, report, dirtyDevIds, ct, ref bytesScrubbed, emit, totalChunks, zonedMetaReloc);
         }
     }
 
@@ -968,6 +1081,70 @@ public sealed partial class BtrfsFileSystem
         {
             ThrowIfStickyWriteError();
             CommitStagedAndDirtyAlreadyLocked(syncToDisk: true, WritebackTrigger.ExplicitFlush);
+
+            if (IsZoned)
+            {
+                int reclaimed = ReclaimEmptyZonedBlockGroupsAlreadyCommitLocked();
+                report.RangesDiscarded += reclaimed;
+                report.BytesDiscarded += (ulong)reclaimed * ZoneSize;
+
+                lock (_metaLock)
+                {
+                    var zsnap = _committedSnap;
+                    var usedZones = new Dictionary<ulong, HashSet<ulong>>(Devices.Count);
+                    foreach (var m in Devices.Members) usedZones[m.DevId] = [];
+                    ScanRangeSnap(
+                        zsnap,
+                        zsnap.DevRoot.Bytenr,
+                        new DiskKey(0, BtrfsConstants.DevExtentKey, 0),
+                        new DiskKey(ulong.MaxValue, BtrfsConstants.DevExtentKey, ulong.MaxValue),
+                        item =>
+                        {
+                            if (item.Key.Type != BtrfsConstants.DevExtentKey) return true;
+                            var de = DevExtent.Parse(item.Span);
+                            if (usedZones.TryGetValue(item.Key.ObjectId, out var set))
+                            {
+                                for (ulong off = item.Key.Offset; off < item.Key.Offset + de.Length; off += ZoneSize)
+                                    set.Add((off / ZoneSize) * ZoneSize);
+                            }
+                            return true;
+                        });
+
+                    foreach (var m in Devices.Members)
+                    {
+                        var zd = ZonedFormatting.AsZoned(m.Device);
+                        if (zd is null) continue;
+                        var set = usedZones[m.DevId];
+                        foreach (var z in zd.ReportZones(0, zd.ZonedInfo.NumZones))
+                        {
+                            if (BtrfsZoned.IsReservedZone(z.Start, ZoneSize) || set.Contains(z.Start))
+                                continue;
+                            if (z.IsSequential)
+                            {
+                                if (z.Condition is not ZoneCondition.Empty and not ZoneCondition.ReadOnly and not ZoneCondition.Offline)
+                                {
+                                    zd.ResetZone(z.Start);
+                                    report.RangesDiscarded++;
+                                    report.BytesDiscarded += z.Length;
+                                    Interlocked.Increment(ref Metrics.ZonedResets);
+                                    Options.EventLog?.LogZonedZoneReset(m.DevId, z.Start, z.Start / ZoneSize, "discard");
+                                }
+                            }
+                            else if (z.Type == ZoneType.Conventional)
+                            {
+                                if (m.Device.Discard((long)z.Start, (long)z.Length))
+                                {
+                                    report.RangesDiscarded++;
+                                    report.BytesDiscarded += z.Length;
+                                }
+                            }
+                        }
+                    }
+                    BtrfsZoned.RefreshActiveZones(this);
+                    Devices.SyncAll();
+                    return report;
+                }
+            }
 
             lock (_metaLock)
             {
@@ -1215,6 +1392,16 @@ public sealed partial class BtrfsFileSystem
              (opts.MetadataConvertProfile.HasValue && Raid56.IsRaid56Profile(opts.MetadataConvertProfile.Value))))
         {
             throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs balance: RAID5/6 cannot be combined with RAID_STRIPE_TREE");
+        }
+        if (IsZoned)
+        {
+            bool hasRst = curSnapForBal.HasRaidStripeTree;
+            if (opts.DataConvertProfile.HasValue && !BtrfsZoned.ProfileSupported(BtrfsConstants.BlockGroupData | opts.DataConvertProfile.Value, hasRst))
+                throw new BtrfsException(BtrfsErrorKind.Unsupported,
+                    $"btrfs zoned: balance does not support data profile {BtrfsOptions.ProfileName(opts.DataConvertProfile.Value)} (non-SINGLE requires RAID_STRIPE_TREE)");
+            if (opts.MetadataConvertProfile.HasValue && !BtrfsZoned.ProfileSupported(BtrfsConstants.BlockGroupMetadata | opts.MetadataConvertProfile.Value, hasRst))
+                throw new BtrfsException(BtrfsErrorKind.Unsupported,
+                    $"btrfs zoned: balance does not support metadata profile {BtrfsOptions.ProfileName(opts.MetadataConvertProfile.Value)}");
         }
 
         Flush();

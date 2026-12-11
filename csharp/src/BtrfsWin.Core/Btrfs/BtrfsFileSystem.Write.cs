@@ -829,6 +829,67 @@ public sealed partial class BtrfsFileSystem
                 Volatile.Write(ref _flushingAllocatedBytes, 0);
             }
         }
+        if (committed && syncToDisk && IsZoned)
+            ReclaimEmptyZonedBlockGroupsAlreadyCommitLocked();
+    }
+
+    internal int ReclaimEmptyZonedBlockGroupsAlreadyCommitLocked()
+    {
+        if (!IsZoned || ReadOnly || Volatile.Read(ref _commitIndeterminate) != 0)
+            return 0;
+        if (Volatile.Read(ref _needsDiskSync) != 0)
+            return 0;
+
+        List<ulong>? emptyStarts = null;
+        lock (_metaLock)
+        {
+            if (_stagedTx is not null || _persistentAllocator is null)
+                return 0;
+            int sysCnt = 0, metaCnt = 0;
+            foreach (var bg in _persistentAllocator.Groups)
+            {
+                if ((bg.Item.Flags & BtrfsConstants.BlockGroupSystem) != 0) sysCnt++;
+                if ((bg.Item.Flags & BtrfsConstants.BlockGroupMetadata) != 0) metaCnt++;
+            }
+            foreach (var bg in _persistentAllocator.Groups)
+            {
+                if (!bg.IsSequential || bg.Item.Used != 0 || bg.AllocOffset == 0)
+                    continue;
+                if (bg.Allocated.Count != 0 || bg.Pinned.Count != 0 || bg.PinnedByGen.Count != 0)
+                    continue;
+                if ((bg.Item.Flags & BtrfsConstants.BlockGroupSystem) != 0)
+                {
+                    if (sysCnt <= 1) continue;
+                    sysCnt--;
+                }
+                if ((bg.Item.Flags & BtrfsConstants.BlockGroupMetadata) != 0)
+                {
+                    if (metaCnt <= 1) continue;
+                    metaCnt--;
+                }
+                emptyStarts ??= [];
+                emptyStarts.Add(bg.Item.Start);
+            }
+        }
+        if (emptyStarts is null || emptyStarts.Count == 0)
+            return 0;
+
+        int reclaimed = 0;
+        foreach (ulong start in emptyStarts)
+        {
+            bool removed = false;
+            RunTxAlreadyLocked(rtx =>
+            {
+                var checkBg = rtx.Alloc.FindBg(start);
+                if (checkBg is null || checkBg.Item.Used != 0 || checkBg.Allocated.Count != 0 ||
+                    checkBg.Pinned.Count != 0 || checkBg.PinnedByGen.Count != 0)
+                    return;
+                rtx.RemoveEmptyChunk(start);
+                removed = true;
+            }, syncToDisk: true);
+            if (removed) reclaimed++;
+        }
+        return reclaimed;
     }
 
     private void RunTxAlreadyLocked(Action<BtrfsTransaction> body, bool syncToDisk)
@@ -1029,6 +1090,8 @@ public sealed partial class BtrfsFileSystem
                 TruncateInodeTx(tx, parent.SubvolId, fsTree, ino, 0, now);
                 if (noCow)
                 {
+                    if (IsZoned)
+                        throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: NOCOW is not allowed on zoned Btrfs filesystems");
                     var curInode = GetInodeTx(fsTree, ino);
                     curInode.Flags |= BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum;
                     fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), curInode.Marshal());
@@ -1036,6 +1099,8 @@ public sealed partial class BtrfsFileSystem
             }
             else
             {
+                if (noCow && IsZoned)
+                    throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: NOCOW is not allowed on zoned Btrfs filesystems");
                 ulong extraFlags = noCow ? (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum) : 0;
                 (ino, _) = CreateInodeInDirTx(tx, fsTree, parent.Ino, name, effectiveMode, BtrfsConstants.FtRegFile, now, extraFlags);
             }
@@ -2190,7 +2255,7 @@ public sealed partial class BtrfsFileSystem
         ulong winLen = winEnd - winStart;
         ulong maxExt = Math.Max(tx.BaseSnap.Sb.SectorSize, Options.MaxDataExtentBytes);
         byte compAlgo = EffectiveCompressionFor(inode);
-        bool isNoCow = (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
+        bool isNoCow = !IsZoned && (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
                        (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
         bool contiguousAligned = AreContiguousAlignedSegments(segments, groupStart, groupEnd, winStart, winEnd, tx.BaseSnap.Sb.SectorSize);
 
@@ -3137,6 +3202,8 @@ public sealed partial class BtrfsFileSystem
         const ulong inheritableMask = BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum | BtrfsConstants.InodeNoCompress;
         var parentInode = GetInodeTx(ct, parentIno);
         ulong inheritedFlags = (parentInode.Flags & inheritableMask) | extraFlags;
+        if (tx.Fs.IsZoned)
+            inheritedFlags &= ~BtrfsConstants.InodeNoDataCow;
 
         ulong ino = AllocInodeNumberTx(ct);
         var newInode = new InodeItem
@@ -3728,8 +3795,8 @@ public sealed partial class BtrfsFileSystem
         ulong maxInline = MaxInlineSizeFor(tx.BaseSnap);
         ulong sectorSize = tx.BaseSnap.Sb.SectorSize;
         byte compAlgo = EffectiveCompressionFor(inode, compressionOverride);
-        bool hasNoDataCow = (inode.Flags & BtrfsConstants.InodeNoDataCow) != 0;
-        bool isNoCow = (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
+        bool hasNoDataCow = !IsZoned && (inode.Flags & BtrfsConstants.InodeNoDataCow) != 0;
+        bool isNoCow = !IsZoned && (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
                        (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
 
         ulong maxExistingExtentEnd = GetMaxExtentEndTx(ct, ino, out bool hasAnyExtent);

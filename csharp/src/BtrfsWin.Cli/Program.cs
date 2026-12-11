@@ -117,7 +117,7 @@ internal static partial class Program
         Console.Error.WriteLine("  receive <devices> <target_dir> <infile|->");
         Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
         Console.Error.WriteLine("  verity enable <devices> <path> | verity measure <devices> <path>");
-        Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
+        Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-zoned-emu] [-zone-size 16M] [-conv-zones 0] [-max-open-zones 16] [-max-active-zones 0] [-force] <devices>");
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
         Console.Error.WriteLine("  rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>  [HIGH RISK] Clear superblock log_root offline");
@@ -154,12 +154,14 @@ internal static partial class Program
         bool showBackends = false;
         bool showPartitions = false;
         bool degraded = false;
+        bool showZones = false;
         var pos = new List<string>();
         foreach (string a in args)
         {
             if (a is "-backends" or "--backends") showBackends = true;
             else if (a is "-partitions" or "--partitions") showPartitions = true;
             else if (a is "-degraded" or "--degraded") degraded = true;
+            else if (a is "-zones" or "--zones") showZones = true;
             else if (a.StartsWith('-')) throw new ArgumentException($"unknown inspect flag: {a}");
             else pos.Add(a);
         }
@@ -170,9 +172,35 @@ internal static partial class Program
             Console.WriteLine($"CodecBackend:    {Compression.ActiveBackendName} ({Compression.ActiveBackendDetails})");
             Console.WriteLine($"ActiveISA:       {CpuCapabilities.FormatIsaSummary()}");
             Console.WriteLine($"HardwareCPUID:   {CpuCapabilities.FormatHardwareIsaSummary()}");
-            if (pos.Count == 0 && !showPartitions)
+            if (pos.Count == 0 && !showPartitions && !showZones)
                 return 0;
             Console.WriteLine();
+        }
+
+        if (showZones)
+        {
+            if (pos.Count != 1) throw new ArgumentException("usage: inspect -zones <zoned-device-or-image>");
+            using var zd = BlockDeviceFactory.OpenZoned(pos[0], readOnly: true);
+            var zi = zd.ZonedInfo;
+            var zones = zd.ReportZones(0, zi.NumZones);
+            Console.WriteLine($"Model:           {ZonedFormatting.ModelToString(zi.Model)}");
+            Console.WriteLine($"Emulated:        {(zi.Emulated ? "true" : "false")}");
+            Console.WriteLine($"DiskSize:        {zd.Size}");
+            Console.WriteLine($"SectorSize:      {zd.SectorSize}");
+            Console.WriteLine($"ZoneSize:        {zi.ZoneSize}");
+            Console.WriteLine($"NumZones:        {zi.NumZones}");
+            Console.WriteLine($"MaxOpenZones:    {zi.MaxOpenZones}");
+            Console.WriteLine($"MaxActiveZones:  {zi.MaxActiveZones}");
+            Console.WriteLine($"\nZones ({zones.Length}):");
+            Console.WriteLine($"  {"Zone",-5} {"Start",-14} {"Length",-12} {"Capacity",-12} {"Type",-12} {"Condition",-10} {"WritePointer",-14} {"Used%",6}");
+            for (int i = 0; i < zones.Length; i++)
+            {
+                var z = zones[i];
+                double pct = z.Capacity > 0 ? (z.UsedBytes * 100.0) / z.Capacity : 0.0;
+                Console.WriteLine(
+                    $"  {i,-5} 0x{z.Start:x12} {z.Length,-12} {z.Capacity,-12} {ZonedFormatting.TypeToString(z.Type),-12} {ZonedFormatting.ConditionToString(z.Condition),-10} 0x{z.WritePointer:x12} {pct,5:F1}%");
+            }
+            return 0;
         }
 
         if (showPartitions)
@@ -206,6 +234,7 @@ internal static partial class Program
         Console.WriteLine($"BytesUsed:       {sb.BytesUsed}");
         Console.WriteLine($"CompatROFlags:   0x{sb.CompatRoFlags:x}");
         Console.WriteLine($"IncompatFlags:   0x{sb.IncompatFlags:x}");
+        Console.WriteLine(fs.IsZoned ? $"Zoned:           yes (zone_size={fs.ZoneSize})" : "Zoned:           no");
         if ((sb.IncompatFlags & BtrfsConstants.IncompatRaidStripeTree) != 0)
             Console.WriteLine("RaidStripeTree:  enabled");
         if (sb.LogRoot != 0)
@@ -2503,6 +2532,11 @@ internal static partial class Program
         bool useVhdx = false;
         bool vhdxFixed = false;
         bool vhdxLog = false;
+        bool zonedEmu = false;
+        ulong zoneSize = 16UL * 1024 * 1024;
+        uint convZones = 0;
+        uint maxOpenZones = 16;
+        uint maxActiveZones = 0;
         bool force = false;
         var pos = new List<string>();
 
@@ -2532,6 +2566,15 @@ internal static partial class Program
             }
             else if (TryFlagVal(args, ref i, "-size", "--size", out string sz))
                 sizeBytes = BtrfsMkfs.ParseByteSize(sz);
+            else if (a is "-zoned-emu" or "--zoned-emu") zonedEmu = true;
+            else if (TryFlagVal(args, ref i, "-zone-size", "--zone-size", out string zs))
+                zoneSize = BtrfsMkfs.ParseByteSize(zs);
+            else if (TryFlagVal(args, ref i, "-conv-zones", "--conv-zones", out string cz))
+                convZones = uint.Parse(cz, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-max-open-zones", "--max-open-zones", out string moz))
+                maxOpenZones = uint.Parse(moz, CultureInfo.InvariantCulture);
+            else if (TryFlagVal(args, ref i, "-max-active-zones", "--max-active-zones", out string maz))
+                maxActiveZones = uint.Parse(maz, CultureInfo.InvariantCulture);
             else if (a is "-vhdx" or "--vhdx") useVhdx = true;
             else if (a is "-vhdx-fixed" or "--vhdx-fixed") vhdxFixed = true;
             else if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
@@ -2548,11 +2591,29 @@ internal static partial class Program
         }
 
         if (pos.Count != 1)
-            throw new ArgumentException("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
+            throw new ArgumentException("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-zoned-emu] [-zone-size 16M] [-conv-zones 0] [-max-open-zones 16] [-max-active-zones 0] [-force] <devices>");
 
         string[] paths = BlockDeviceFactory.SplitDeviceSpec(pos[0]);
-        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = vhdxLog };
-        var rep = BtrfsMkfs.PrepareAndFormatPaths(paths, sizeBytes, useVhdx, vhdxFixed, force, opts, vhdxOpts);
+        MkfsReport rep;
+        if (zonedEmu)
+        {
+            if (useVhdx || vhdxFixed)
+                throw new ArgumentException("mkfs: -zoned-emu cannot be combined with -vhdx/-vhdx-fixed");
+            rep = BtrfsMkfs.PrepareAndFormatZonedEmuPaths(paths, sizeBytes, new EmulatedZonedOptions
+            {
+                Model = ZonedModel.HostManaged,
+                ZoneSize = zoneSize,
+                SectorSize = (int)opts.SectorSize,
+                ConvZones = convZones,
+                MaxOpenZones = maxOpenZones,
+                MaxActiveZones = maxActiveZones,
+            }, force, opts);
+        }
+        else
+        {
+            var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = vhdxLog };
+            rep = BtrfsMkfs.PrepareAndFormatPaths(paths, sizeBytes, useVhdx, vhdxFixed, force, opts, vhdxOpts);
+        }
         Console.WriteLine(
             $"mkfs: fsid={BtrfsFormatting.FormatUuid(rep.Fsid)} label=\"{rep.Label}\" devices={rep.NumDevices} " +
             $"total={rep.TotalBytes} used={rep.BytesUsed} csum={Checksums.CsumTypeName(rep.CsumType)} " +

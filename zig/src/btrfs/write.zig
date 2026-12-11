@@ -151,6 +151,9 @@ pub fn runTxLocked(fs: *FS, do_sync: bool, ctx: anytype, comptime fn_body: fn (*
 
     try fn_body(t, ctx);
     try t.commit(do_sync);
+    if (do_sync and fs.is_zoned) {
+        _ = fs.reclaimEmptyZonedBgsLocked() catch {};
+    }
 }
 
 pub fn runTx(fs: *FS, ctx: anytype, comptime fn_body: fn (*Tx, @TypeOf(ctx)) anyerror!void) !void {
@@ -561,6 +564,9 @@ pub fn flushWithTrigger(fs: *FS, do_sync: bool, trigger: metrics.WritebackTrigge
     };
 
     finalizeFlushingFilesOnSuccess(fs, swapped_dirty);
+    if (do_sync and fs.is_zoned) {
+        _ = fs.reclaimEmptyZonedBgsLocked() catch {};
+    }
 }
 
 pub fn flushLocked(fs: *FS, do_sync: bool) !void {
@@ -912,6 +918,9 @@ fn flushLockedWithTriggerEx(fs: *FS, do_sync: bool, trigger: metrics.WritebackTr
     };
 
     finalizeFlushingFilesOnSuccess(fs, swapped_dirty);
+    if (do_sync and fs.is_zoned) {
+        _ = fs.reclaimEmptyZonedBgsLocked() catch {};
+    }
 }
 
 fn flushFlushingMapInnerLocked(
@@ -1097,6 +1106,7 @@ pub fn writeFileWithOptions(fs: *FS, p: []const u8, data: []const u8, mode_in: u
             }
 
             if (ctx.opts.nocow) {
+                if (t.fs.is_zoned) return fs_mod.FsError.Unsupported;
                 var in = try getInodeTx(fs_tree, ino);
                 if (!existed or in.size == 0) {
                     in.flags |= c.inode_nodatacow | c.inode_nodatasum;
@@ -3517,6 +3527,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
     fs.lock.lockExclusive();
     defer fs.lock.unlockExclusive();
     if (fs.read_only) return fs_mod.FsError.ReadOnlyFs;
+    if (fs.is_zoned and (set_mask & c.inode_nodatacow) != 0) return fs_mod.FsError.Unsupported;
     if (fs.dirty_count_atomic.load(.acquire) > 0) try flushLocked(fs, false);
     const do_sync = !fs.writeback_enabled;
 
@@ -4292,7 +4303,8 @@ pub fn createInodeInDir(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8,
 pub fn createInodeInDirWithOwner(t: *Tx, ct: *CowTree, parent_ino: u64, name: []const u8, mode: u32, ftype: u8, now: ondisk.Timespec, uid: u32, gid: u32) !CreatedInode {
     const ino = try allocInodeNumberTx(ct);
     const parent_in = try getInodeTx(ct, parent_ino);
-    const inherited_flags = parent_in.flags & (c.inode_nodatacow | c.inode_nodatasum | c.inode_nocompress);
+    var inherited_flags = parent_in.flags & (c.inode_nodatacow | c.inode_nodatasum | c.inode_nocompress);
+    if (t.fs.is_zoned) inherited_flags &= ~c.inode_nodatacow;
     const new_inode: ondisk.InodeItem = .{
         .generation = t.gen,
         .transid = t.gen,
@@ -5515,7 +5527,7 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
     const new_size = @max(old_size, off + data.len);
     const max_inline = t.fs.maxInlineSize();
     const sector_size: u64 = t.fs.sb.sectorsize;
-    const is_nocow = (inode.flags & c.inode_nodatacow) != 0;
+    const is_nocow = !t.fs.is_zoned and (inode.flags & c.inode_nodatacow) != 0;
     const is_nodatasum = (inode.flags & c.inode_nodatasum) != 0;
 
     // Effective compression algorithm (respects INODE_NOCOMPRESS and INODE_NODATACOW).

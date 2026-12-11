@@ -210,7 +210,7 @@ const (
 		IncompatMixedGroups | IncompatCompressLZO | IncompatCompressZstd |
 		IncompatBigMetadata | IncompatExtendedIref | IncompatRAID56 | IncompatSkinnyMetadata |
 		IncompatNoHoles | IncompatMetadataUUID | IncompatRAID1C34 |
-		IncompatRAIDStripeTree | IncompatSimpleQuota
+		IncompatZoned | IncompatRAIDStripeTree | IncompatSimpleQuota
 )
 
 // Header / superblock flags.

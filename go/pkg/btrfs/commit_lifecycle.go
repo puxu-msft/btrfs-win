@@ -356,6 +356,9 @@ func (fs *FS) commitStagedAndDirtyUnderCommitMu(trigger WritebackTrigger, syncTo
 
 	fs.mu.Lock()
 	b.finalizeCommittedLocked()
+	if fs.zoned && b.state == commitBatchDurable {
+		_, _ = fs.reclaimEmptyZonedBGsLocked()
+	}
 	fs.mu.Unlock()
 
 	b.completeAfterFinalize()
@@ -404,6 +407,9 @@ func (fs *FS) commitUnderCommitAndMuLocked(trigger WritebackTrigger) error {
 	}
 
 	b.finalizeCommittedLocked()
+	if fs.zoned && b.state == commitBatchDurable {
+		_, _ = fs.reclaimEmptyZonedBGsLocked()
+	}
 	b.completeAfterFinalize()
 	return nil
 }

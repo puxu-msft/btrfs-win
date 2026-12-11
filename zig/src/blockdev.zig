@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const vhdx = @import("vhdx.zig");
 const partition = @import("partition.zig");
+pub const zoned_dev = @import("zoned_dev.zig");
 
 pub const default_sector_size: usize = 512;
 
@@ -14,6 +15,11 @@ pub const Error = error{
     PartitionNotFound,
     MultipleBtrfsPartitions,
     InvalidPartitionTable,
+    ZoneUnalignedWrite,
+    ZoneBoundaryViolation,
+    ZoneReadOnlyOrOffline,
+    ZoneResourceLimit,
+    NotZoned,
     OutOfMemory,
 };
 
@@ -166,6 +172,7 @@ pub const Device = struct {
         readOnly: *const fn (ctx: *anyopaque) bool,
         sync: *const fn (ctx: *anyopaque) Error!void,
         close: *const fn (ctx: *anyopaque) void,
+        zoned: ?*const zoned_dev.ZonedVTable = null,
     };
 
     pub fn readAt(self: Device, buf: []u8, off: u64) Error!usize {
@@ -198,6 +205,51 @@ pub const Device = struct {
 
     pub fn close(self: Device) void {
         self.vtable.close(self.ptr);
+    }
+
+    pub fn isZoned(self: Device) bool {
+        if (self.vtable.zoned) |zv| {
+            return zv.zonedInfo(self.ptr).model != .none;
+        }
+        return false;
+    }
+
+    pub fn zonedInfo(self: Device) ?zoned_dev.ZonedInfo {
+        if (self.vtable.zoned) |zv| {
+            const zi = zv.zonedInfo(self.ptr);
+            if (zi.model != .none) return zi;
+        }
+        return null;
+    }
+
+    pub fn reportZones(self: Device, allocator: std.mem.Allocator, start_byte: u64, max_zones: u32) Error![]zoned_dev.ZoneInfo {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.reportZones(self.ptr, allocator, start_byte, max_zones);
+    }
+
+    pub fn resetZone(self: Device, zone_start: u64) Error!void {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.resetZone(self.ptr, zone_start);
+    }
+
+    pub fn openZone(self: Device, zone_start: u64) Error!void {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.openZone(self.ptr, zone_start);
+    }
+
+    pub fn closeZone(self: Device, zone_start: u64) Error!void {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.closeZone(self.ptr, zone_start);
+    }
+
+    pub fn finishZone(self: Device, zone_start: u64) Error!void {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.finishZone(self.ptr, zone_start);
+    }
+
+    pub fn zoneAppend(self: Device, zone_start: u64, data: []const u8) Error!u64 {
+        const zv = self.vtable.zoned orelse return Error.NotZoned;
+        return zv.zoneAppend(self.ptr, zone_start, data);
     }
 };
 
@@ -422,11 +474,13 @@ fn seekAndWriteExact(handle: HANDLE, data: []const u8, off: u64) Error!void {
     }
 }
 
-/// Owned handle wrapping a FileDevice, WindowsRawDevice, or unprivileged VhdxDevice.
+/// Owned handle wrapping a FileDevice, WindowsRawDevice, VhdxDevice, EmulatedZonedDevice, or WindowsZbcDevice.
 pub const OpenedDevice = union(enum) {
     file: FileDevice,
     raw: WindowsRawDevice,
     vhdx: vhdx.VhdxDevice,
+    zoned_emu: *zoned_dev.EmulatedZonedDevice,
+    zoned_zbc: *zoned_dev.WindowsZbcDevice,
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8, read_only: bool) Error!OpenedDevice {
         return openWithVhdxOptions(allocator, path, read_only, .{});
@@ -438,13 +492,36 @@ pub const OpenedDevice = union(enum) {
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) Error!OpenedDevice {
+        if (zoned_dev.stripEmuPrefix(path)) |clean_path| {
+            return .{ .zoned_emu = try zoned_dev.EmulatedZonedDevice.openFile(allocator, clean_path, read_only) };
+        }
+        if (zoned_dev.scsi.isScsiAddressPath(path)) {
+            return .{ .zoned_zbc = try zoned_dev.WindowsZbcDevice.open(allocator, path, read_only) };
+        }
         if (isRawDevicePath(path)) {
             return .{ .raw = try WindowsRawDevice.open(allocator, path, read_only) };
         }
         if (vhdx.isVhdxPath(path) or vhdx.hasVhdxSignature(allocator, path)) {
             return .{ .vhdx = try vhdx.VhdxDevice.openWithOptions(allocator, path, read_only, vhdx_opts) };
         }
+        if (zoned_dev.hasSidecar(allocator, path)) {
+            return .{ .zoned_emu = try zoned_dev.EmulatedZonedDevice.openFile(allocator, path, read_only) };
+        }
         return .{ .file = try FileDevice.open(allocator, path, read_only) };
+    }
+
+    /// Opens a virtual HM-SMR image or probes a Windows SCSI ZBC / raw device as a zoned block device.
+    pub fn openZoned(allocator: std.mem.Allocator, path: []const u8, read_only: bool) Error!OpenedDevice {
+        if (zoned_dev.stripEmuPrefix(path)) |clean_path| {
+            return .{ .zoned_emu = try zoned_dev.EmulatedZonedDevice.openFile(allocator, clean_path, read_only) };
+        }
+        if (zoned_dev.scsi.isScsiAddressPath(path) or isRawDevicePath(path)) {
+            return .{ .zoned_zbc = try zoned_dev.WindowsZbcDevice.open(allocator, path, read_only) };
+        }
+        if (zoned_dev.hasSidecar(allocator, path)) {
+            return .{ .zoned_emu = try zoned_dev.EmulatedZonedDevice.openFile(allocator, path, read_only) };
+        }
+        return Error.NotZoned;
     }
 
     pub fn device(self: *OpenedDevice) Device {
@@ -452,6 +529,8 @@ pub const OpenedDevice = union(enum) {
             .file => |*f| f.device(),
             .raw => |*r| r.device(),
             .vhdx => |*v| v.device(),
+            .zoned_emu => |z| z.device(),
+            .zoned_zbc => |z| z.device(),
         };
     }
 
@@ -460,6 +539,8 @@ pub const OpenedDevice = union(enum) {
             .file => |*f| f.close(),
             .raw => |*r| r.close(),
             .vhdx => |*v| v.close(),
+            .zoned_emu => |z| z.destroy(),
+            .zoned_zbc => |z| z.destroy(),
         }
     }
 };
@@ -575,6 +656,10 @@ pub const OpenedDeviceSet = struct {
 
         for (holders, 0..) |*h, i| {
             const raw_dev = h.device();
+            if (part_num == 0 and raw_dev.isZoned()) {
+                devs[i] = raw_dev;
+                continue;
+            }
             const sel = partition.selectPartition(allocator, raw_dev, part_num) catch |err| switch (err) {
                 partition.PartitionError.PartitionNotFound => return Error.PartitionNotFound,
                 partition.PartitionError.MultipleBtrfsPartitions => return Error.MultipleBtrfsPartitions,

@@ -103,6 +103,37 @@ public sealed partial class BtrfsFileSystem
         byte[] sbBuf = new byte[BtrfsConstants.SuperblockSize];
         foreach (var member in Devices.Members)
         {
+            if (IsZoned)
+            {
+                var zd = ZonedFormatting.AsZoned(member.Device);
+                if (zd is null)
+                {
+                    report.AddFinding(1, "superblock", $"devid={member.DevId} is not an IZonedBlockDevice on zoned volume", repaired: false);
+                    continue;
+                }
+                for (int mirror = 0; mirror < BtrfsConstants.SuperblockOffsets.Length; mirror++)
+                {
+                    var copy = BtrfsZoned.TryReadSuperblockMirror(member.Device, zd, mirror, out bool exists, out var err);
+                    if (!exists) continue;
+                    report.SuperblocksChecked++;
+                    string? mismatch = null;
+                    if (copy is null)
+                        mismatch = err?.Message ?? "missing zoned superblock";
+                    else if (!copy.Fsid.AsSpan().SequenceEqual(sb.Fsid))
+                        mismatch = $"FSID mismatch ({BtrfsFormatting.FormatUuid(copy.Fsid)} != {BtrfsFormatting.FormatUuid(sb.Fsid)})";
+                    else if (copy.Generation != sb.Generation)
+                        mismatch = $"generation mismatch ({copy.Generation} != {sb.Generation})";
+                    else if (copy.Root != sb.Root || copy.ChunkRoot != sb.ChunkRoot)
+                        mismatch = $"root/chunk_root mismatch";
+                    else if (copy.TotalBytes != sb.TotalBytes || copy.BytesUsed != sb.BytesUsed)
+                        mismatch = $"bytes mismatch";
+                    else if (copy.DevItem.DevId != member.DevId)
+                        mismatch = $"devid mismatch ({copy.DevItem.DevId} != {member.DevId})";
+                    if (mismatch is not null)
+                        report.AddFinding(1, "superblock", $"devid={member.DevId} zoned superblock mirror {mirror}: {mismatch}", repaired: false);
+                }
+                continue;
+            }
             long devLimit = member.Device.Size;
             if (snap.DevItems.TryGetValue(member.DevId, out var di) && di.TotalBytes > 0 && (long)di.TotalBytes < devLimit)
                 devLimit = (long)di.TotalBytes;
@@ -488,6 +519,53 @@ public sealed partial class BtrfsFileSystem
                     "block_group",
                     $"BLOCK_GROUP_ITEM 0x{bg.Start:x} used mismatch (recorded={bg.Used}, actual={actualUsed})",
                     repaired: repair);
+            }
+            if (IsZoned)
+            {
+                var ci = snap.ChunksMap.FindChunk(bg.Start, bg.Length);
+                if (ci.Length % ZoneSize != 0)
+                    report.AddFinding(4, "zoned", $"zoned chunk 0x{ci.Logical:x} length 0x{ci.Length:x} unaligned to zone_size 0x{ZoneSize:x}", repaired: false);
+                if (!BtrfsZoned.ProfileSupported(ci.Type, snap.HasRaidStripeTree))
+                    report.AddFinding(4, "zoned", $"zoned chunk 0x{ci.Logical:x} unsupported profile {BtrfsFormatting.BlockGroupFlagsString(ci.Type)}", repaired: false);
+                if ((ci.Type & BtrfsConstants.BlockGroupDup) != 0 && ci.Stripes.Length >= 2 &&
+                    ci.Stripes[0].DevId == ci.Stripes[1].DevId && ci.Stripes[0].Offset == ci.Stripes[1].Offset)
+                {
+                    report.AddFinding(4, "zoned", $"zoned DUP chunk 0x{ci.Logical:x} shares physical zone 0x{ci.Stripes[0].Offset:x}", repaired: false);
+                }
+                var extList = bgActualExtents[bg.Start];
+                ulong maxAllocRel = extList.Count > 0 ? extList[^1].End - bg.Start : 0;
+                for (int si = 0; si < ci.Stripes.Length; si++)
+                {
+                    var st = ci.Stripes[si];
+                    if (st.Offset % ZoneSize != 0)
+                    {
+                        report.AddFinding(4, "zoned", $"zoned chunk 0x{ci.Logical:x} stripe[{si}] offset 0x{st.Offset:x} unaligned", repaired: false);
+                        continue;
+                    }
+                    var zd = ZonedFormatting.AsZoned(Devices.GetDevice(st.DevId));
+                    if (zd is null)
+                    {
+                        report.AddFinding(4, "zoned", $"zoned chunk 0x{ci.Logical:x} devid={st.DevId} is not a zoned device", repaired: false);
+                        continue;
+                    }
+                    var zones = zd.ReportZones(st.Offset, 1);
+                    if (zones.Length == 0)
+                    {
+                        report.AddFinding(4, "zoned", $"zoned chunk 0x{ci.Logical:x} stripe[{si}] zone 0x{st.Offset:x} missing", repaired: false);
+                        continue;
+                    }
+                    var z = zones[0];
+                    if (z.Condition is ZoneCondition.Offline or ZoneCondition.ReadOnly)
+                        report.AddFinding(4, "zoned", $"zoned BG 0x{bg.Start:x} stripe[{si}] zone 0x{st.Offset:x} is {z.Condition}", repaired: false);
+                    if (z.IsSequential && (ci.Type & (BtrfsConstants.BlockGroupRaid0 | BtrfsConstants.BlockGroupRaid10)) == 0)
+                    {
+                        ulong wpRel = z.Condition == ZoneCondition.Full ? z.Capacity : (z.WritePointer > z.Start ? z.WritePointer - z.Start : 0);
+                        if (maxAllocRel > wpRel)
+                            report.AddFinding(4, "zoned", $"zoned BG 0x{bg.Start:x} stripe[{si}] highest allocated offset 0x{maxAllocRel:x} > physical wp 0x{wpRel:x}", repaired: false);
+                        if (maxAllocRel > z.Capacity)
+                            report.AddFinding(4, "zoned", $"zoned BG 0x{bg.Start:x} stripe[{si}] highest allocated offset 0x{maxAllocRel:x} > zone capacity 0x{z.Capacity:x}", repaired: false);
+                    }
+                }
             }
         }
         if (sb.BytesUsed != actualTotalBytesUsed)

@@ -352,6 +352,11 @@ pub const ChunkMap = struct {
                 if ((failed_mask & bit) == 0) continue;
                 const dev = pool.get(copy.devid) orelse continue;
                 if (dev.readOnly()) continue;
+                if (dev.isZoned()) {
+                    var fba_buf: [256]u8 = undefined;
+                    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+                    if (@import("zoned.zig").isPhysicalOffsetSequential(fba.allocator(), dev, copy.offset)) continue;
+                }
                 if (dev.writeAt(seg_buf, copy.offset)) |_| {
                     dev.sync() catch {};
                     if (pool.healed_counter) |hc| {

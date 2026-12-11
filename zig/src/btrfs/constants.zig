@@ -199,6 +199,7 @@ pub const incompat_flags_supported: u64 =
     incompat_no_holes |
     incompat_metadata_uuid |
     incompat_raid1c34 |
+    incompat_zoned |
     incompat_raid_stripe_tree |
     incompat_simple_quota;
 

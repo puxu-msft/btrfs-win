@@ -22,6 +22,7 @@ public sealed class MkfsOptions
     public bool SimpleQuota { get; set; }
     public bool MixedBg { get; set; }
     public bool RaidStripeTree { get; set; }
+    public bool Zoned { get; set; }
     public bool NoHoles { get; set; } = true;
     public bool SkinnyMetadata { get; set; } = true;
 
@@ -99,6 +100,9 @@ public static class BtrfsMkfs
                 case "rst":
                     opts.RaidStripeTree = enable;
                     break;
+                case "zoned":
+                    opts.Zoned = enable;
+                    break;
                 case "no-holes":
                     opts.NoHoles = enable;
                     break;
@@ -107,7 +111,7 @@ public static class BtrfsMkfs
                     break;
                 default:
                     throw new ArgumentException(
-                        $"btrfs: unsupported mkfs feature '{tok}' (supported: free-space-tree,block-group-tree,squota,mixed-bg,raid-stripe-tree,no-holes,skinny-metadata)");
+                        $"btrfs: unsupported mkfs feature '{tok}' (supported: free-space-tree,block-group-tree,squota,mixed-bg,raid-stripe-tree,zoned,no-holes,skinny-metadata)");
             }
         }
     }
@@ -168,6 +172,74 @@ public static class BtrfsMkfs
         ulong lo = BinaryPrimitives.ReadUInt64LittleEndian(uuid.AsSpan(0, 8));
         ulong hi = BinaryPrimitives.ReadUInt64LittleEndian(uuid.AsSpan(8, 8));
         return new DiskKey(lo, BtrfsConstants.UuidKeySubvol, hi);
+    }
+
+    public static MkfsReport PrepareAndFormatZonedEmuPaths(
+        IReadOnlyList<string> paths,
+        ulong sizeBytes,
+        EmulatedZonedOptions emuOpts,
+        bool force,
+        MkfsOptions opts)
+    {
+        if (paths.Count == 0)
+            throw new ArgumentException("btrfs mkfs: at least one device path is required", nameof(paths));
+        if (emuOpts.ZoneSize == 0)
+            emuOpts.ZoneSize = 16UL * 1024 * 1024;
+        BtrfsZoned.ValidateZoneSize(emuOpts.ZoneSize);
+        if (emuOpts.Model == ZonedModel.None)
+            emuOpts.Model = ZonedModel.HostManaged;
+        if (emuOpts.SectorSize <= 0)
+            emuOpts.SectorSize = (int)(opts.SectorSize == 0 ? 4096u : opts.SectorSize);
+
+        opts.Zoned = true;
+        if (opts.MixedBg)
+            throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs mkfs: zoned mode does not support mixed-bg");
+
+        var targetSizes = new ulong[paths.Count];
+        for (int i = 0; i < paths.Count; i++)
+        {
+            EmulatedZonedBlockDevice.TryStripPrefix(paths[i], out string p);
+            bool exists = File.Exists(p);
+            if (exists && !force)
+            {
+                if (sizeBytes > 0)
+                    throw new IOException($"btrfs mkfs: '{p}' already exists (pass -force to overwrite)");
+                try
+                {
+                    using var probe = BlockDeviceFactory.Open(p, readOnly: true);
+                    _ = BtrfsFileSystem.ReadBestSuperblock(probe);
+                    throw new IOException($"btrfs mkfs: '{p}' already contains a Btrfs filesystem (pass -force to overwrite)");
+                }
+                catch (IOException) { throw; }
+                catch { }
+            }
+            ulong sz = sizeBytes;
+            if (sz == 0)
+            {
+                if (!exists)
+                    throw new ArgumentException($"btrfs mkfs: -size is required to create new virtual HM-SMR image '{p}'");
+                sz = (ulong)new FileInfo(p).Length;
+            }
+            if (sz < emuOpts.ZoneSize || sz % emuOpts.ZoneSize != 0)
+                sz = SpaceAllocator.AlignUp(Math.Max(sz, emuOpts.ZoneSize), emuOpts.ZoneSize);
+            targetSizes[i] = sz;
+        }
+
+        var devs = new List<IBlockDevice>(paths.Count);
+        try
+        {
+            for (int i = 0; i < paths.Count; i++)
+            {
+                EmulatedZonedBlockDevice.TryStripPrefix(paths[i], out string p);
+                devs.Add(EmulatedZonedBlockDevice.Create(p, targetSizes[i], emuOpts));
+            }
+            return Format(devs, opts);
+        }
+        finally
+        {
+            foreach (var d in devs)
+                d.Dispose();
+        }
     }
 
     /// <summary>
@@ -687,6 +759,47 @@ public static class BtrfsMkfs
         if (opts.RaidStripeTree && (Raid56.IsRaid56Profile(dataProf) || Raid56.IsRaid56Profile(metaProf) || Raid56.IsRaid56Profile(sysProf)))
             throw new ArgumentException("btrfs mkfs: RAID5/6 cannot be combined with raid-stripe-tree");
 
+        bool zonedMode = opts.Zoned;
+        ulong zoneSize = 0;
+        var zonedDevs = new List<IZonedBlockDevice>(numDevs);
+        for (int i = 0; i < numDevs; i++)
+        {
+            var zd = ZonedFormatting.AsZoned(devs[i]);
+            if (zd is not null)
+            {
+                if (zd.ZonedInfo.Model == ZonedModel.HostManaged)
+                    zonedMode = true;
+                zonedDevs.Add(zd);
+            }
+            else if (zonedMode)
+            {
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned mode requires device[{i}] to implement IZonedBlockDevice");
+            }
+        }
+
+        if (zonedMode)
+        {
+            if (zonedDevs.Count != numDevs)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned mode requires all {numDevs} devices to be zoned");
+            if (opts.MixedBg)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs mkfs: zoned mode does not support mixed-bg");
+            foreach (var zd in zonedDevs)
+            {
+                BtrfsZoned.ValidateZoneSize(zd.ZonedInfo.ZoneSize);
+                if (zoneSize == 0) zoneSize = zd.ZonedInfo.ZoneSize;
+                else if (zd.ZonedInfo.ZoneSize != zoneSize)
+                    throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: unequal zoned device zone sizes ({zd.ZonedInfo.ZoneSize} vs {zoneSize})");
+            }
+            if (!opts.HasDataProfile && !opts.RaidStripeTree)
+                dataProf = 0UL;
+            if (!BtrfsZoned.ProfileSupported(BtrfsConstants.BlockGroupSystem | sysProf, opts.RaidStripeTree))
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned mode does not support system profile {BtrfsOptions.ProfileName(sysProf)}");
+            if (!BtrfsZoned.ProfileSupported(BtrfsConstants.BlockGroupMetadata | metaProf, opts.RaidStripeTree))
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned mode does not support metadata profile {BtrfsOptions.ProfileName(metaProf)}");
+            if (!BtrfsZoned.ProfileSupported(BtrfsConstants.BlockGroupData | dataProf, opts.RaidStripeTree))
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned mode does not support data profile {BtrfsOptions.ProfileName(dataProf)} (non-SINGLE requires raid-stripe-tree)");
+        }
+
         var devTotals = new ulong[numDevs];
         ulong totalBytes = 0;
         for (int i = 0; i < numDevs; i++)
@@ -699,16 +812,20 @@ public static class BtrfsMkfs
         }
 
         // Validate full initial chunk layout BEFORE wiping any existing superblocks on disk!
-        ValidatePreflight(devTotals, opts);
+        if (!zonedMode)
+            ValidatePreflight(devTotals, opts);
 
-        // Wipe any stale superblock copies on every device now that full layout is verified.
+        // Wipe any stale superblock copies on non-zoned devices; for zoned devices reset SWR zones after chunk layout.
         byte[] zeroSb = new byte[BtrfsConstants.SuperblockSize];
-        foreach (var d in devs)
+        if (!zonedMode)
         {
-            foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+            foreach (var d in devs)
             {
-                if (sbOff + BtrfsConstants.SuperblockSize <= d.Size)
-                    d.WriteAt(zeroSb, sbOff);
+                foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
+                {
+                    if (sbOff + BtrfsConstants.SuperblockSize <= d.Size)
+                        d.WriteAt(zeroSb, sbOff);
+                }
             }
         }
 
@@ -737,10 +854,118 @@ public static class BtrfsMkfs
         var cm = new ChunkMap(0);
         var allChunks = new List<ChunkItem>(3);
         var allDevExtents = new List<(ulong DevId, ulong Offset, DevExtent DevExt)>();
-        ulong nextLogical = OneMiB;
+        ulong nextLogical = zonedMode ? 2UL * zoneSize : OneMiB;
+
+        List<ulong>[]? zonedFree = null;
+        if (zonedMode)
+        {
+            zonedFree = new List<ulong>[numDevs];
+            for (int i = 0; i < numDevs; i++)
+            {
+                zonedFree[i] = [];
+                var allZ = zonedDevs[i].ReportZones(0, zonedDevs[i].ZonedInfo.NumZones);
+                foreach (var z in allZ)
+                {
+                    if (z.Length != zoneSize || z.Start % zoneSize != 0) continue;
+                    if (BtrfsZoned.IsReservedZone(z.Start, zoneSize)) continue;
+                    if (z.Condition is ZoneCondition.ReadOnly or ZoneCondition.Offline) continue;
+                    zonedFree[i].Add(z.Start);
+                }
+            }
+        }
 
         ChunkItem AllocInitialChunk(ulong kind, ulong profile, ulong desiredStripe)
         {
+            if (zonedMode)
+            {
+                int[] zOrder = new int[numDevs];
+                for (int i = 0; i < numDevs; i++) zOrder[i] = i;
+                Array.Sort(zOrder, (a, b) =>
+                {
+                    int cmp = zonedFree![b].Count.CompareTo(zonedFree[a].Count);
+                    return cmp != 0 ? cmp : a.CompareTo(b);
+                });
+
+                ulong PopZone(int devIdx)
+                {
+                    if (zonedFree![devIdx].Count == 0)
+                        throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs mkfs: zoned ran out of allocatable zones on device[{devIdx}]");
+                    ulong off = zonedFree[devIdx][0];
+                    zonedFree[devIdx].RemoveAt(0);
+                    return off;
+                }
+
+                var zStripes = new List<Stripe>();
+                ulong zLogicalLen;
+                ushort zSubStripes = 1;
+                switch (profile)
+                {
+                    case 0:
+                        zLogicalLen = zoneSize;
+                        zStripes.Add(new Stripe { DevId = devItems[zOrder[0]].DevId, Offset = PopZone(zOrder[0]), DevUuid = (byte[])devItems[zOrder[0]].Uuid.Clone() });
+                        break;
+                    case BtrfsConstants.BlockGroupDup:
+                        if (zonedFree![zOrder[0]].Count < 2)
+                            throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs mkfs: zoned DUP requires 2 free zones");
+                        zLogicalLen = zoneSize;
+                        zStripes.Add(new Stripe { DevId = devItems[zOrder[0]].DevId, Offset = PopZone(zOrder[0]), DevUuid = (byte[])devItems[zOrder[0]].Uuid.Clone() });
+                        zStripes.Add(new Stripe { DevId = devItems[zOrder[0]].DevId, Offset = PopZone(zOrder[0]), DevUuid = (byte[])devItems[zOrder[0]].Uuid.Clone() });
+                        break;
+                    case BtrfsConstants.BlockGroupRaid0:
+                        zLogicalLen = zoneSize * (ulong)zOrder.Length;
+                        foreach (int idx in zOrder)
+                            zStripes.Add(new Stripe { DevId = devItems[idx].DevId, Offset = PopZone(idx), DevUuid = (byte[])devItems[idx].Uuid.Clone() });
+                        break;
+                    case BtrfsConstants.BlockGroupRaid1:
+                    case BtrfsConstants.BlockGroupRaid1C3:
+                    case BtrfsConstants.BlockGroupRaid1C4:
+                        int need = profile == BtrfsConstants.BlockGroupRaid1C3 ? 3 : profile == BtrfsConstants.BlockGroupRaid1C4 ? 4 : 2;
+                        zLogicalLen = zoneSize;
+                        for (int i = 0; i < need; i++)
+                            zStripes.Add(new Stripe { DevId = devItems[zOrder[i]].DevId, Offset = PopZone(zOrder[i]), DevUuid = (byte[])devItems[zOrder[i]].Uuid.Clone() });
+                        break;
+                    case BtrfsConstants.BlockGroupRaid10:
+                        int cnt = numDevs - (numDevs % 2);
+                        zSubStripes = 2;
+                        zLogicalLen = zoneSize * (ulong)(cnt / 2);
+                        for (int i = 0; i < cnt; i++)
+                            zStripes.Add(new Stripe { DevId = devItems[zOrder[i]].DevId, Offset = PopZone(zOrder[i]), DevUuid = (byte[])devItems[zOrder[i]].Uuid.Clone() });
+                        break;
+                    default:
+                        throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs mkfs: zoned unsupported profile {BtrfsOptions.ProfileName(profile)}");
+                }
+
+                var zChunk = new ChunkItem
+                {
+                    Logical = nextLogical,
+                    Length = zLogicalLen,
+                    Owner = BtrfsConstants.ExtentTreeObjectId,
+                    StripeLen = 65536,
+                    Type = kind | profile,
+                    IoAlign = 65536,
+                    IoWidth = 65536,
+                    SectorSize = sectorSize,
+                    NumStripes = (ushort)zStripes.Count,
+                    SubStripes = zSubStripes,
+                    Stripes = zStripes.ToArray(),
+                };
+                nextLogical = SpaceAllocator.AlignUp(nextLogical + zLogicalLen, zoneSize);
+                cm.Add(zChunk);
+                allChunks.Add(zChunk);
+                foreach (var s in zStripes)
+                {
+                    devItems[(int)(s.DevId - 1)].BytesUsed += zoneSize;
+                    allDevExtents.Add((s.DevId, s.Offset, new DevExtent
+                    {
+                        ChunkTree = BtrfsConstants.ChunkTreeObjectId,
+                        ChunkObjectId = BtrfsConstants.FirstChunkTreeObjectId,
+                        ChunkOffset = zChunk.Logical,
+                        Length = zoneSize,
+                        ChunkTreeUuid = (byte[])chunkTreeUuid.Clone(),
+                    }));
+                }
+                return zChunk;
+            }
             int[] order = new int[numDevs];
             for (int i = 0; i < numDevs; i++) order[i] = i;
             Array.Sort(order, (a, b) =>
@@ -1246,6 +1471,29 @@ public static class BtrfsMkfs
         // 11. Serialize and write all initial tree blocks to every physical replica on every device.
         // RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
         // in unused portions of initial 64 KiB stripes never breaks P/Q parity.
+        if (zonedMode)
+        {
+            for (int i = 0; i < numDevs; i++)
+            {
+                var zd = zonedDevs[i];
+                foreach (var z in zd.ReportZones(0, zd.ZonedInfo.NumZones))
+                {
+                    if (z.IsSequential)
+                    {
+                        if (z.Condition is not ZoneCondition.Empty and not ZoneCondition.ReadOnly and not ZoneCondition.Offline)
+                            zd.ResetZone(z.Start);
+                    }
+                    else if (z.Start == 0)
+                    {
+                        devs[i].WriteAt(zeroSb, 0);
+                        if ((ulong)BtrfsConstants.SuperblockOffset0 + BtrfsConstants.SuperblockSize <= z.Capacity)
+                            devs[i].WriteAt(zeroSb, BtrfsConstants.SuperblockOffset0);
+                    }
+                }
+            }
+            allTreeNodes.Sort((a, b) => a.Bytenr.CompareTo(b.Bytenr));
+        }
+
         Span<PhysicalLocation> reps = stackalloc PhysicalLocation[4];
         List<Raid56WriteItem>? r56InitItems = null;
         foreach (var sp in allTreeNodes)
@@ -1265,7 +1513,18 @@ public static class BtrfsMkfs
                 int repCount = ChunkMap.MapStripeSegment(c, sp.Bytenr + pos, (ulong)raw.Length - pos, reps, out ulong segLen);
                 ReadOnlySpan<byte> slice = raw.AsSpan((int)pos, (int)segLen);
                 for (int r = 0; r < repCount; r++)
-                    devs[(int)(reps[r].DevId - 1)].WriteAt(slice, reps[r].PhysOffset);
+                {
+                    var d = devs[(int)(reps[r].DevId - 1)];
+                    if (zonedMode)
+                    {
+                        var zd = zonedDevs[(int)(reps[r].DevId - 1)];
+                        BtrfsZoned.WritePhysical(d, zd, reps[r].DevId, (ulong)reps[r].PhysOffset, slice, null, null);
+                    }
+                    else
+                    {
+                        d.WriteAt(slice, reps[r].PhysOffset);
+                    }
+                }
                 pos += segLen;
             }
         }
@@ -1285,6 +1544,7 @@ public static class BtrfsMkfs
         if (opts.MixedBg) incompat |= BtrfsConstants.IncompatMixedGroups;
         if (opts.SimpleQuota) incompat |= BtrfsConstants.IncompatSimpleQuota;
         if (opts.RaidStripeTree) incompat |= BtrfsConstants.IncompatRaidStripeTree;
+        if (zonedMode) incompat |= BtrfsConstants.IncompatZoned;
         if (dataProf is BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid1C4 ||
             metaProf is BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid1C4 ||
             sysProf is BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid1C4)
@@ -1349,6 +1609,11 @@ public static class BtrfsMkfs
         {
             var devSb = baseSb.Clone();
             devSb.DevItem = devItems[i].Clone();
+            if (zonedMode)
+            {
+                BtrfsZoned.WriteSuperblock(devs[i], zonedDevs[i], devSb, null, null);
+                continue;
+            }
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
                 if (sbOff + BtrfsConstants.SuperblockSize > devs[i].Size)

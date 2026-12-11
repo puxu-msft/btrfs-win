@@ -347,3 +347,30 @@ func (l *EventLog) LogDeviceLifecycleOp(eventName string, fields map[string]any)
 	}
 	l.WriteEvent(eventName, fields)
 }
+
+// LogZonedZoneReset records a Zoned Btrfs physical zone write-pointer reset.
+func (l *EventLog) LogZonedZoneReset(devID, zoneStart, zoneIndex uint64, reason string) {
+	if l == nil {
+		return
+	}
+	l.WriteEvent("zoned_zone_reset", map[string]any{
+		"devid":      devID,
+		"zone_start": zoneStart,
+		"zone_index": zoneIndex,
+		"reason":     reason,
+	})
+}
+
+// LogZonedWpError records a Zoned Btrfs write-pointer or zone-resource violation.
+func (l *EventLog) LogZonedWpError(devID, offset, expectedWP, length uint64, err error) {
+	if l == nil || err == nil {
+		return
+	}
+	l.WriteEvent("zoned_wp_error", map[string]any{
+		"devid":       devID,
+		"offset":      offset,
+		"expected_wp": expectedWP,
+		"length":      length,
+		"message":     err.Error(),
+	})
+}

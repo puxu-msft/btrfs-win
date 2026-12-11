@@ -151,12 +151,26 @@ public sealed partial class BtrfsFileSystem : IDisposable
     internal readonly DeviceSet Devices;
     internal bool ReadOnly { get; private set; }
     public bool IsReadOnly => ReadOnly;
+    public bool IsZoned { get; private set; }
+    public ulong ZoneSize { get; private set; }
+    internal ulong HighWaterLogical { get; set; }
+    internal void ClearAllCachesForChunkRemoval()
+    {
+        NodeCache.Clear();
+        _compressedExtentCache.Clear();
+    }
     public bool ReadOnlyForced { get; private set; }
     public string ReadOnlyReason { get; private set; } = string.Empty;
     public bool Degraded { get; private set; }
     public bool DegradedRW { get; private set; }
     private ulong[] _missingDevIds = [];
     public IReadOnlyList<ulong> MissingDevIds => _missingDevIds;
+
+    internal bool CurrentSnapshotSafeHasRst()
+    {
+        var s = Volatile.Read(ref _snapshot);
+        return s is not null && s.HasRaidStripeTree;
+    }
     public BtrfsOptions Options { get; }
     public BtrfsMetrics Metrics { get; } = new();
     public OnlineMaintenanceManager Maintenance { get; }
@@ -574,6 +588,42 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 BtrfsErrorKind.Unsupported,
                 $"btrfs: RAID5/6 cannot be combined with RAID_STRIPE_TREE (incompat_flags=0x{sb.IncompatFlags:x})");
 
+        bool incompatZoned = (sb.IncompatFlags & BtrfsConstants.IncompatZoned) != 0;
+        int zonedDevCount = 0;
+        ulong zoneSize = 0;
+        foreach (var member in devices.Members)
+        {
+            var zd = ZonedFormatting.AsZoned(member.Device);
+            if (zd is null)
+            {
+                if (incompatZoned)
+                    throw new BtrfsException(
+                        BtrfsErrorKind.Unsupported,
+                        $"btrfs zoned: volume has INCOMPAT_ZONED but devid={member.DevId} is not an IZonedBlockDevice (attach <path>.zoned.json sidecar or open via virtual HM-SMR / Windows SCSI ZBC device)");
+                continue;
+            }
+            var zinfo = zd.ZonedInfo;
+            if (zinfo.Model == ZonedModel.HostManaged && !incompatZoned)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs zoned: host-managed device devid={member.DevId} requires INCOMPAT_ZONED");
+            if (incompatZoned)
+            {
+                BtrfsZoned.ValidateZoneSize(zinfo.ZoneSize);
+                if (zoneSize == 0) zoneSize = zinfo.ZoneSize;
+                else if (zinfo.ZoneSize != zoneSize)
+                    throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs zoned: unequal zone sizes ({zinfo.ZoneSize} vs {zoneSize})");
+                zonedDevCount++;
+            }
+        }
+        if (incompatZoned)
+        {
+            if (zonedDevCount != devices.Count)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: cannot mix zoned and regular devices");
+            if ((sb.IncompatFlags & BtrfsConstants.IncompatMixedGroups) != 0)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: mixed-bg is not supported in zoned mode");
+            if ((sb.IncompatFlags & BtrfsConstants.IncompatRaid56) != 0)
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, "btrfs zoned: RAID5/6 is not supported in zoned mode");
+        }
+
         ulong unknownCompatRo = sb.CompatRoFlags & ~BtrfsConstants.SupportedCompatRoFlags;
         bool hasDirtyLog = sb.LogRoot != 0;
         bool forceRo = unknownCompatRo != 0 || hasDirtyLog;
@@ -581,7 +631,11 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
         // Safety default: degraded mode defaults to read-only unless DegradedRW is explicitly requested.
         bool degradedDefaultRo = allowDegraded && !opts.DegradedRW;
-        var fs = new BtrfsFileSystem(devices, opts, forceRo, roReason, defaultReadOnly: degradedDefaultRo);
+        var fs = new BtrfsFileSystem(devices, opts, forceRo, roReason, defaultReadOnly: degradedDefaultRo)
+        {
+            IsZoned = incompatZoned,
+            ZoneSize = zoneSize,
+        };
         try
         {
             fs.Degraded = allowDegraded;
@@ -693,6 +747,26 @@ public sealed partial class BtrfsFileSystem : IDisposable
             fs._syncedSbGen = fullSnap.Sb.Generation;
             Volatile.Write(ref fs._snapshot, fullSnap);
 
+            if (fs.IsZoned)
+            {
+                foreach (var c in fullSnap.ChunksMap.Chunks)
+                {
+                    if (!BtrfsZoned.ProfileSupported(c.Type, fullSnap.HasRaidStripeTree))
+                        throw new BtrfsException(BtrfsErrorKind.Unsupported,
+                            $"btrfs zoned: chunk 0x{c.Logical:x} uses unsupported profile {BtrfsFormatting.BlockGroupFlagsString(c.Type)}");
+                    if (c.Length % fs.ZoneSize != 0)
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData,
+                            $"btrfs zoned: chunk 0x{c.Logical:x} length 0x{c.Length:x} not aligned to zone_size 0x{fs.ZoneSize:x}");
+                    foreach (var s in c.Stripes)
+                    {
+                        if (s.Offset % fs.ZoneSize != 0)
+                            throw new BtrfsException(BtrfsErrorKind.CorruptData,
+                                $"btrfs zoned: chunk 0x{c.Logical:x} stripe devid={s.DevId} offset 0x{s.Offset:x} not aligned to zone_size 0x{fs.ZoneSize:x}");
+                    }
+                }
+                BtrfsZoned.RefreshActiveZones(fs);
+            }
+
             if (forceRo && !string.IsNullOrEmpty(roReason))
                 opts.EventLog?.LogForcedReadOnly(roReason);
 
@@ -714,7 +788,7 @@ public sealed partial class BtrfsFileSystem : IDisposable
             if (!fs.ReadOnly)
             {
                 devices.SyncAll();
-                if (HealStaleSuperblockMirrorsOnWritableOpen(devices, fullSnap))
+                if (!fs.IsZoned && HealStaleSuperblockMirrorsOnWritableOpen(devices, fullSnap))
                     devices.SyncAll();
             }
 
@@ -763,6 +837,13 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 if (di.TotalBytes > 0 && (long)di.TotalBytes < devLimit)
                     devLimit = (long)di.TotalBytes;
             }
+            if (IsZoned)
+            {
+                var zd = ZonedFormatting.AsZoned(member.Device)
+                    ?? throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs zoned: devid={member.DevId} is not a zoned device");
+                BtrfsZoned.WriteSuperblock(member.Device, zd, devSb, Metrics, Options.EventLog);
+                return;
+            }
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
                 if (sbOff + BtrfsConstants.SuperblockSize > devLimit)
@@ -788,6 +869,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 continue;
             WriteOne(member);
         }
+        if (IsZoned)
+            BtrfsZoned.RefreshActiveZones(this);
     }
 
     private static bool HealStaleSuperblockMirrorsOnWritableOpen(DeviceSet devices, FsSnapshot snap)
@@ -961,6 +1044,19 @@ public sealed partial class BtrfsFileSystem : IDisposable
 
     internal static Superblock ReadBestSuperblock(IBlockDevice dev)
     {
+        var zd = ZonedFormatting.AsZoned(dev);
+        if (zd is not null)
+        {
+            try
+            {
+                return BtrfsZoned.ReadBestSuperblock(dev, zd);
+            }
+            catch
+            {
+                if (zd.ZonedInfo.Model == ZonedModel.HostManaged)
+                    throw;
+            }
+        }
         Superblock? best = null;
         Exception? lastErr = null;
         var buf = new byte[BtrfsConstants.SuperblockSize];
@@ -1217,6 +1313,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
                                         try
                                         {
                                             var badDev = Devices.GetDevice(reps[b].DevId);
+                                            if (BtrfsZoned.IsPhysicalOffsetSequential(badDev, (ulong)reps[b].PhysOffset))
+                                                continue;
                                             badDev.WriteAt(buf, reps[b].PhysOffset);
                                             badDev.Sync();
                                             Interlocked.Increment(ref _selfHealedBlocks);
@@ -3465,6 +3563,8 @@ public sealed partial class BtrfsFileSystem : IDisposable
                                         try
                                         {
                                             var badDev = Devices.GetDevice(reps[b].DevId);
+                                            if (BtrfsZoned.IsPhysicalOffsetSequential(badDev, (ulong)(reps[b].PhysOffset + off)))
+                                                continue;
                                             badDev.WriteAt(secDst, reps[b].PhysOffset + off);
                                             badDev.Sync();
                                             Interlocked.Increment(ref _selfHealedBlocks);

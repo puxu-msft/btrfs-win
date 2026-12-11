@@ -28,6 +28,11 @@ func OpenRawBlockDevice(path string, readOnly bool) (blockdev.Device, error) {
 	return blockdev.Open(path, readOnly)
 }
 
+// OpenZonedBlockDevice opens a virtual HM-SMR image or probes a Windows ZBC device for `inspect -zones`.
+func OpenZonedBlockDevice(path string, readOnly bool) (blockdev.ZonedDevice, error) {
+	return blockdev.OpenZoned(path, readOnly)
+}
+
 func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOptions, partIndex int) (blockdev.Device, error) {
 	var base blockdev.Device
 	var err error
@@ -38,6 +43,14 @@ func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOpti
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	// Zoned block devices (virtual HM-SMR / Windows ZBC) are whole-device Btrfs volumes;
+	// preserve the ZonedDevice interface and skip MBR/GPT partition probing when partIndex == 0.
+	if partIndex == 0 {
+		if _, isZoned := blockdev.AsZoned(base); isZoned {
+			return base, nil
+		}
 	}
 
 	if partIndex > 0 {

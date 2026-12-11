@@ -31,6 +31,7 @@ pub const mkfs = @import("mkfs.zig");
 pub const check = @import("check.zig");
 pub const ads = @import("ads.zig");
 pub const rescue = @import("rescue.zig");
+pub const zoned = @import("zoned.zig");
 
 pub const AdsLayout = ads.AdsLayout;
 pub const AdsConflictPolicy = ads.AdsConflictPolicy;
@@ -120,4 +121,5 @@ test {
     _ = lifecycle;
     _ = @import("inline_rescue_test.zig");
     _ = @import("raid56_fs_test.zig");
+    _ = @import("zoned_test.zig");
 }

@@ -29,6 +29,9 @@ type bgState struct {
 	hintCursor         uint64           // next-fit search cursor for O(1) amortized sequential allocation
 	dirty              bool             // whether used or free-space-tree needs updating
 	noAlloc            bool             // temporarily excluded from new allocations (e.g. during balance evacuation)
+	isSequential       bool             // zoned: true when backed by SeqWriteRequired zone(s)
+	allocOffset        uint64           // zoned: monotonic allocation pointer relative to item.Start
+	zoneCapacity       uint64           // zoned: usable capacity (<= item.Length)
 }
 
 // spaceAllocator tracks block groups, allocated spans, and pinned-freed spans within a transaction.
@@ -95,6 +98,14 @@ func newSpaceAllocator(fs *FS) (*spaceAllocator, error) {
 		}
 		nodesRead = extNodes
 		source = "extent_tree"
+	}
+
+	if fs.zoned {
+		for _, bg := range a.groups {
+			if err := fs.initZonedBGState(bg); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	elapsed := time.Since(t0)
@@ -415,7 +426,15 @@ func (a *spaceAllocator) findBG(addr uint64) *bgState {
 }
 
 func (a *spaceAllocator) addBG(item BlockGroupItem) *bgState {
-	bg := &bgState{item: item, hintCursor: item.Start, dirty: true}
+	bg := &bgState{
+		item:         item,
+		hintCursor:   item.Start,
+		dirty:        true,
+		zoneCapacity: item.Length,
+	}
+	if a.fs != nil && a.fs.zoned {
+		_ = a.fs.initZonedBGState(bg)
+	}
 	idx := sort.Search(len(a.groups), func(i int) bool {
 		return a.groups[i].item.Start >= item.Start
 	})
@@ -465,6 +484,22 @@ func (a *spaceAllocator) overlapsSuperblock(logical, length uint64) bool {
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func (a *spaceAllocator) hasZonedHeadroom(requiredType uint64, minBytes uint64) bool {
+	for _, bg := range a.groups {
+		if bg.noAlloc || (bg.item.Flags&requiredType) == 0 {
+			continue
+		}
+		capLen := bg.zoneCapacity
+		if capLen == 0 {
+			capLen = bg.item.Length
+		}
+		if bg.allocOffset <= capLen && capLen-bg.allocOffset >= minBytes {
+			return true
 		}
 	}
 	return false
@@ -544,6 +579,23 @@ func (a *spaceAllocator) allocRangeWithProfile(requiredType uint64, filterProfil
 		}
 		if filterProfile && (bg.item.Flags&BlockGroupProfileMask) != targetProfile {
 			continue
+		}
+		if a.fs != nil && a.fs.zoned {
+			capLen := bg.zoneCapacity
+			if capLen == 0 {
+				capLen = bg.item.Length
+			}
+			bgStart := bg.item.Start
+			cursor := alignUp(bgStart+bg.allocOffset, align)
+			if cursor < bgStart || cursor+length > bgStart+capLen {
+				continue
+			}
+			bg.allocated = insertInterval(bg.allocated, interval{start: cursor, end: cursor + length})
+			bg.item.Used += length
+			bg.allocOffset = (cursor + length) - bgStart
+			bg.hintCursor = cursor + length
+			bg.dirty = true
+			return cursor, nil
 		}
 		if bg.item.Length-bg.item.Used < length {
 			continue

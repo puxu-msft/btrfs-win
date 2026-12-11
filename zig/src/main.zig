@@ -186,6 +186,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\Commands:
         \\  inspect [-degraded] [-part N] [-scan-dir DIR] <devices>  Show superblock, devices, chunks, block groups, and subvolumes
         \\  inspect -partitions <disk-or-image>                 Scan MBR/GPT partition table and probe Btrfs partitions
+        \\  inspect -zones <zoned-device-or-image>              Report HM-SMR / ZBC zone table, write pointers, and active quotas
         \\  inspect -backends [<devices>]                       Show build backends and runtime CPU features
         \\  ls [-degraded] [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
         \\  cat [-degraded] [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
@@ -214,7 +215,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  receive <devices> <target_dir> <infile|->            Receive Linux btrfs-stream v1/v2
         \\  quota show|enable [-simple]|limit <devices> ...      Manage simple quota (squota) and qgroup limits
         \\  verity enable|measure <devices> <path>               Enable or measure fs-verity SHA-256 Merkle tree
-        \\  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data PROF] [-metadata PROF] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>
+        \\  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data PROF] [-metadata PROF] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-zoned-emu] [-zone-size 16M] [-conv-zones 0] [-max-open-zones 16] [-max-active-zones 0] [-force] <devices>
         \\  vhdx diff [-force] <parent.vhdx> <child.avhdx>       Create differencing VHDX child referencing parent
         \\  vhdx compact [-no-vhdx-log] <file.vhdx>              Reclaim holes and shrink physical VHDX size (journaled by default)
         \\  vhdx resize [-vhdx-log] <file.vhdx> <new_size>       Grow (or safely shrink) dynamic VHDX container capacity
@@ -356,6 +357,38 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
         });
         return;
     }
+    if (args.len != 0 and isFlag(args[0], "zones")) {
+        if (args.len != 2) return error.InvalidArguments;
+        var holder = try blockdev.OpenedDevice.openZoned(allocator, args[1], true);
+        defer holder.close();
+        const dev = holder.device();
+        const zi = dev.zonedInfo() orelse return blockdev.Error.NotZoned;
+        const zones = try dev.reportZones(allocator, 0, zi.num_zones);
+        defer allocator.free(zones);
+
+        try out.print("Model:           {s}\n", .{zi.model.name()});
+        try out.print("Emulated:        {}\n", .{zi.emulated});
+        try out.print("DiskSize:        {d}\n", .{dev.size()});
+        try out.print("SectorSize:      {d}\n", .{dev.sectorSize()});
+        try out.print("ZoneSize:        {d}\n", .{zi.zone_size});
+        try out.print("NumZones:        {d}\n", .{zi.num_zones});
+        try out.print("MaxOpenZones:    {d}\n", .{zi.max_open_zones});
+        try out.print("MaxActiveZones:  {d}\n", .{zi.max_active_zones});
+        try out.print("\nZones ({d}):\n", .{zones.len});
+        try out.print("  {s:<5} {s:<14} {s:<12} {s:<12} {s:<12} {s:<10} {s:<14} {s:>6}\n", .{
+            "Zone", "Start", "Length", "Capacity", "Type", "Condition", "WritePointer", "Used%",
+        });
+        for (zones, 0..) |z, zi_idx| {
+            const pct: f64 = if (z.capacity > 0)
+                (@as(f64, @floatFromInt(z.usedBytes())) * 100.0) / @as(f64, @floatFromInt(z.capacity))
+            else
+                0.0;
+            try out.print("  {d:<5} 0x{x:0>12} {d:<12} {d:<12} {s:<12} {s:<10} 0x{x:0>12} {d:>5.1}%\n", .{
+                zi_idx, z.start, z.length, z.capacity, z.zone_type.name(), z.condition.name(), z.write_pointer, pct,
+            });
+        }
+        return;
+    }
     if (args.len != 0 and isFlag(args[0], "partitions")) {
         if (args.len != 2) return error.InvalidArguments;
         var holder = try blockdev.OpenedDevice.open(allocator, args[1], true);
@@ -439,6 +472,11 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
     try out.print("BytesUsed:       {d}\n", .{sb.bytes_used});
     try out.print("CompatROFlags:   0x{x}\n", .{sb.compat_ro_flags});
     try out.print("IncompatFlags:   0x{x}\n", .{sb.incompat_flags});
+    if (fs.is_zoned) {
+        try out.print("Zoned:           yes (zone_size={d})\n", .{fs.zone_size});
+    } else {
+        try out.print("Zoned:           no\n", .{});
+    }
     if (fs.isReadOnlyForced()) {
         try out.print("ReadOnlyForced:  true ({s})\n", .{fs.readOnlyReason()});
     } else {
@@ -1618,6 +1656,11 @@ fn cmdMkfs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const 
     var use_vhdx = false;
     var vhdx_fixed = false;
     var vhdx_log = false;
+    var zoned_emu = false;
+    var zone_size: u64 = 16 * 1024 * 1024;
+    var conv_zones: u32 = 0;
+    var max_open_zones: u32 = 16;
+    var max_active_zones: u32 = 0;
     var force = false;
 
     var pos: std.ArrayList([]const u8) = .empty;
@@ -1686,6 +1729,34 @@ fn cmdMkfs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const 
             vhdx_log = true;
         } else if (flagValueEq(a, "vhdx-log")) |v| {
             vhdx_log = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "zoned-emu")) {
+            zoned_emu = true;
+        } else if (flagValueEq(a, "zoned-emu")) |v| {
+            zoned_emu = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "zone-size")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            zone_size = try btrfs.mkfs.parseByteSize(args[i]);
+        } else if (flagValueEq(a, "zone-size")) |v| {
+            zone_size = try btrfs.mkfs.parseByteSize(v);
+        } else if (isFlag(a, "conv-zones")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            conv_zones = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "conv-zones")) |v| {
+            conv_zones = try std.fmt.parseInt(u32, v, 10);
+        } else if (isFlag(a, "max-open-zones")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            max_open_zones = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "max-open-zones")) |v| {
+            max_open_zones = try std.fmt.parseInt(u32, v, 10);
+        } else if (isFlag(a, "max-active-zones")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            max_active_zones = try std.fmt.parseInt(u32, args[i], 10);
+        } else if (flagValueEq(a, "max-active-zones")) |v| {
+            max_active_zones = try std.fmt.parseInt(u32, v, 10);
         } else if (isFlag(a, "force")) {
             force = true;
         } else if (flagValueEq(a, "force")) |v| {
@@ -1701,7 +1772,17 @@ fn cmdMkfs(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const 
     const paths = try blockdev.splitDevicePaths(allocator, pos.items[0]);
     defer allocator.free(paths);
 
-    const rep = try btrfs.mkfs.prepareAndFormatPathsWithOptions(allocator, paths, size_bytes, use_vhdx, vhdx_fixed, vhdx_log, force, opts);
+    const rep = if (zoned_emu) blk: {
+        if (use_vhdx or vhdx_fixed) return error.InvalidArguments;
+        break :blk try btrfs.mkfs.prepareAndFormatZonedEmuPaths(allocator, paths, size_bytes, .{
+            .model = .host_managed,
+            .zone_size = zone_size,
+            .sector_size = opts.sector_size,
+            .conv_zones = conv_zones,
+            .max_open_zones = max_open_zones,
+            .max_active_zones = max_active_zones,
+        }, force, opts);
+    } else try btrfs.mkfs.prepareAndFormatPathsWithOptions(allocator, paths, size_bytes, use_vhdx, vhdx_fixed, vhdx_log, force, opts);
     var uuid_buf: [36]u8 = undefined;
     var data_buf: [64]u8 = undefined;
     var meta_buf: [64]u8 = undefined;

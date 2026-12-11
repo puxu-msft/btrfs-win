@@ -133,6 +133,12 @@ public sealed class BtrfsMetrics
     public long Raid56ScrubParityErrors;
     public long Raid56ScrubParityRepaired;
 
+    // Zoned Btrfs / HM-SMR observability
+    public long ZonedResets;
+    public long ZonedSbLogWrites;
+    public long ZonedActiveZones;
+    public long ZonedWpErrors;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long ToMicroseconds(long ticks) => (long)(ticks * TicksToUs);
 
@@ -333,6 +339,16 @@ public sealed class BtrfsMetrics
             w.WriteNumber("busy_rejected_total", Volatile.Read(ref m.MaintBusyRejectedTotal));
             w.WriteNumber("ioctl_calls", Volatile.Read(ref m.MaintIoctlCalls));
             w.WriteNumber("ioctl_denied", Volatile.Read(ref m.MaintIoctlDenied));
+            w.WriteEndObject();
+
+            // Zoned Btrfs / HM-SMR layer
+            w.WriteStartObject("zoned");
+            w.WriteBoolean("enabled", fs.IsZoned);
+            w.WriteNumber("zone_size", fs.ZoneSize);
+            w.WriteNumber("zoned_resets", Volatile.Read(ref m.ZonedResets));
+            w.WriteNumber("zoned_sb_log_writes", Volatile.Read(ref m.ZonedSbLogWrites));
+            w.WriteNumber("zoned_active_zones", Volatile.Read(ref m.ZonedActiveZones));
+            w.WriteNumber("zoned_wp_errors", Volatile.Read(ref m.ZonedWpErrors));
             w.WriteEndObject();
 
             // Writeback layer

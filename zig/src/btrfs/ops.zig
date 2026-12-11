@@ -291,6 +291,11 @@ pub fn scrubWithControl(
     const good_buf = try alloc.alloc(u8, node_size);
     defer alloc.free(good_buf);
 
+    var zoned_meta_reloc: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    defer zoned_meta_reloc.deinit(alloc);
+    var zoned_data_reloc: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    defer zoned_data_reloc.deinit(alloc);
+
     for (meta_blocks.items) |target| {
         if (isCancelled(cancel)) return fs_mod.FsError.MaintenanceCancelled;
         const logical = target.logical;
@@ -344,7 +349,18 @@ pub fn scrubWithControl(
                     if (repair) {
                         if (pool.get(copy.devid)) |dev| {
                             if (!dev.readOnly()) {
-                                if (dev.writeAt(good_buf, copy.offset)) |_| {
+                                if (fs.is_zoned and @import("zoned.zig").isPhysicalOffsetSequential(alloc, dev, copy.offset)) {
+                                    if (fs.chunks.findChunk(logical, node_size)) |ch| {
+                                        if ((ch.chunk_type & c.block_group_system) == 0) {
+                                            const gop = try zoned_meta_reloc.getOrPutValue(alloc, ch.logical, 0);
+                                            gop.value_ptr.* += 1;
+                                        } else {
+                                            report.unrepairable_errors += 1;
+                                        }
+                                    } else |_| {
+                                        report.unrepairable_errors += 1;
+                                    }
+                                } else if (dev.writeAt(good_buf, copy.offset)) |_| {
                                     report.repaired_mirrors += 1;
                                 } else |_| {
                                     report.unrepairable_errors += 1;
@@ -495,7 +511,14 @@ pub fn scrubWithControl(
                         if (repair) {
                             if (pool.get(copy.devid)) |dev| {
                                 if (!dev.readOnly()) {
-                                    if (dev.writeAt(seg_good, copy.offset)) |_| {
+                                    if (fs.is_zoned and @import("zoned.zig").isPhysicalOffsetSequential(alloc, dev, copy.offset)) {
+                                        if (fs.chunks.findChunk(ext.bytenr, ext.length)) |ch| {
+                                            const gop = try zoned_data_reloc.getOrPutValue(alloc, ch.logical, 0);
+                                            gop.value_ptr.* += 1;
+                                        } else |_| {
+                                            report.unrepairable_errors += 1;
+                                        }
+                                    } else if (dev.writeAt(seg_good, copy.offset)) |_| {
                                         report.repaired_mirrors += 1;
                                     } else |_| {
                                         report.unrepairable_errors += 1;
@@ -553,6 +576,41 @@ pub fn scrubWithControl(
     }
     if (report.parity_repaired > 0) {
         _ = fs.metrics.raid56_scrub_parity_repaired.fetchAdd(report.parity_repaired, .monotonic);
+    }
+
+    if (repair and fs.is_zoned and (zoned_data_reloc.count() > 0 or zoned_meta_reloc.count() > 0)) {
+        var dit = zoned_data_reloc.iterator();
+        while (dit.next()) |e| {
+            const bg_start = e.key_ptr.*;
+            const cnt = e.value_ptr.*;
+            if (fs.chunks.findChunk(bg_start, 1)) |ch| {
+                const prof = ch.chunk_type & c.block_group_profile_mask;
+                if (relocateDataBgLocked(fs, ch.logical, ch.length, prof, false)) |_| {
+                    report.repaired_mirrors += cnt;
+                } else |_| {
+                    report.unrepairable_errors += cnt;
+                }
+            } else |_| {
+                report.unrepairable_errors += cnt;
+            }
+        }
+        var mit = zoned_meta_reloc.iterator();
+        while (mit.next()) |e| {
+            const bg_start = e.key_ptr.*;
+            const cnt = e.value_ptr.*;
+            if (fs.chunks.findChunk(bg_start, 1)) |ch| {
+                const prof = ch.chunk_type & c.block_group_profile_mask;
+                if (relocateMetaBgLocked(fs, ch.logical, ch.length, prof)) {
+                    report.repaired_mirrors += cnt;
+                } else |_| {
+                    report.unrepairable_errors += cnt;
+                }
+            } else |_| {
+                report.unrepairable_errors += cnt;
+            }
+        }
+        fs.node_cache.clear();
+        fs.comp_cache.clear();
     }
 
     if (repair and (report.repaired_mirrors > 0 or report.parity_repaired > 0)) {
@@ -1113,6 +1171,20 @@ pub fn balanceWithControl(
         defer fs.lock.unlockExclusive();
         if (fs.isReadOnlyAtomic()) return fs_mod.FsError.ReadOnlyFs;
 
+        if (fs.is_zoned) {
+            const zoned_ops = @import("zoned.zig");
+            if (opts.data_profile) |dp| {
+                if (!zoned_ops.profileSupported(c.block_group_data | (dp & c.block_group_profile_mask), fs.has_raid_stripe)) {
+                    return fs_mod.FsError.Unsupported;
+                }
+            }
+            if (opts.meta_profile) |mp| {
+                if (!zoned_ops.profileSupported(c.block_group_metadata | (mp & c.block_group_profile_mask), fs.has_raid_stripe)) {
+                    return fs_mod.FsError.Unsupported;
+                }
+            }
+        }
+
         // Fail closed: RAID5/6 cannot be combined with RAID_STRIPE_TREE.
         if (fs.has_raid_stripe or (fs.sb.incompat_flags & c.incompat_raid_stripe_tree) != 0) {
             if (opts.data_profile) |dp| {
@@ -1520,6 +1592,58 @@ pub fn discardWithControl(
     try write.flushLocked(fs, true);
 
     const alloc = fs.allocator;
+    if (fs.is_zoned) {
+        const zoned_ops = @import("zoned.zig");
+        var zrep: DiscardReport = .{};
+        const reclaimed = try fs.reclaimEmptyZonedBgsLocked();
+        zrep.extents_discarded += reclaimed;
+        zrep.bytes_discarded += @as(u64, reclaimed) * fs.zone_size;
+
+        for (fs.devices.items) |slot| {
+            const zi = slot.dev.zonedInfo() orelse continue;
+            var used_set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer used_set.deinit(alloc);
+            for (fs.chunks.chunks.items) |ch| {
+                const prof = ch.chunk_type & c.block_group_profile_mask;
+                const stripe_bytes: u64 = switch (prof) {
+                    c.block_group_raid0 => if (ch.stripes.len > 0) ch.length / ch.stripes.len else ch.length,
+                    c.block_group_raid10 => if (ch.stripes.len >= 2) ch.length / (ch.stripes.len / 2) else ch.length,
+                    else => ch.length,
+                };
+                for (ch.stripes) |st| {
+                    if (st.devid != slot.devid) continue;
+                    var off = (st.offset / fs.zone_size) * fs.zone_size;
+                    const end = st.offset + @max(stripe_bytes, fs.zone_size);
+                    while (off < end) : (off += fs.zone_size) {
+                        try used_set.put(alloc, off, {});
+                    }
+                }
+            }
+            const all_z = try slot.dev.reportZones(alloc, 0, zi.num_zones);
+            defer alloc.free(all_z);
+            for (all_z) |z| {
+                if (zoned_ops.isReservedZone(z.start, fs.zone_size) or used_set.contains(z.start)) continue;
+                if (z.zone_type.isSequential()) {
+                    if (z.condition != .empty and z.condition != .read_only and z.condition != .offline) {
+                        try slot.dev.resetZone(z.start);
+                        zrep.extents_discarded += 1;
+                        zrep.bytes_discarded += z.length;
+                        _ = fs.metrics.zoned_resets.fetchAdd(1, .monotonic);
+                        if (fs.event_log) |ev| ev.logZonedZoneReset(slot.devid, z.start, z.start / fs.zone_size, "discard");
+                    }
+                } else if (z.zone_type == .conventional) {
+                    if (slot.dev.discard(z.start, z.length)) |_| {
+                        zrep.extents_discarded += 1;
+                        zrep.bytes_discarded += z.length;
+                    } else |_| {}
+                }
+            }
+        }
+        zoned_ops.refreshActiveZones(fs);
+        try fs.syncAllDevices();
+        return zrep;
+    }
+
     const space = try fs.ensureSpaceAllocatorLocked();
     const one_mib: u64 = 1024 * 1024;
     const sb_guard: u64 = 64 * 1024;

@@ -401,6 +401,8 @@ internal sealed class CowTree
     {
         if (BtrfsConstants.ItemSize + data.Length > MaxLeafPayload)
             throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: item {key} size {data.Length} exceeds max leaf payload {MaxLeafPayload}");
+        if (Owner is BtrfsConstants.DevTreeObjectId or BtrfsConstants.ChunkTreeObjectId)
+            Tx.EnsureTreeChunkHeadroom(Owner);
 
         var (rootNode, rightSib) = PutRec(Root, key, data);
         if (rightSib is not null)
@@ -498,6 +500,8 @@ internal sealed class CowTree
         // Fast read-only existence check so DeleteRec always COWs parents top-down before children!
         if (!TryGet(key, out _))
             return false;
+        if (Owner is BtrfsConstants.DevTreeObjectId or BtrfsConstants.ChunkTreeObjectId)
+            Tx.EnsureTreeChunkHeadroom(Owner);
 
         var (rootNode, deleted) = DeleteRec(Root, key);
         if (!deleted)
@@ -624,6 +628,8 @@ internal sealed class CowTree
     /// </summary>
     public int ForceRelocateNodesInExcludedBgs(HashSet<ulong> excludedBgStarts)
     {
+        if (Owner is BtrfsConstants.DevTreeObjectId or BtrfsConstants.ChunkTreeObjectId)
+            Tx.EnsureTreeChunkHeadroom(Owner);
         int relocated = 0;
         var newRoot = RelocateNodeRec(Root, excludedBgStarts, ref relocated);
         if (relocated > 0)

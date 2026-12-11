@@ -283,8 +283,30 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
     var global_best: ?ondisk.Superblock = null;
     var raw_sb_buf: [c.superblock_size]u8 = undefined;
 
+    const zoned_ops = @import("zoned.zig");
     for (devs, 0..) |d, di| {
         dev_sbs[di] = .{ .dev_idx = di };
+        if (d.isZoned()) {
+            for (0..c.superblock_offsets.len) |oi| {
+                const res = zoned_ops.readSuperblockMirror(allocator, d, oi) catch continue;
+                if (!res.exists) continue;
+                if (res.sb) |sb| {
+                    const valid_geom = (sb.sectorsize == 4096 or sb.sectorsize == 16384 or sb.sectorsize == 65536) and
+                        (sb.nodesize >= sb.sectorsize and sb.nodesize <= 65536 and (sb.nodesize & (sb.nodesize - 1)) == 0) and
+                        sb.total_bytes > 0 and sb.num_devices >= 1;
+                    if (!valid_geom) continue;
+                    dev_sbs[di].copies[oi] = sb;
+                    dev_sbs[di].valid_mask |= @as(u8, 1) << @intCast(oi);
+                    if (dev_sbs[di].best_sb == null or sb.generation > dev_sbs[di].best_sb.?.generation) {
+                        dev_sbs[di].best_sb = sb;
+                    }
+                    if (global_best == null or sb.generation > global_best.?.generation) {
+                        global_best = sb;
+                    }
+                }
+            }
+            continue;
+        }
         for (c.superblock_offsets, 0..) |sb_off, oi| {
             if (sb_off + c.superblock_size > d.size()) continue;
             const ok_read = if (d.readAt(&raw_sb_buf, sb_off)) |_| true else |_| false;
@@ -340,6 +362,25 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         const dev_limit: u64 = if (d_item.total_bytes > 0) @min(d.size(), d_item.total_bytes) else d.size();
         const dev_issue_start = report.issues.items.len;
         var dev_sb_repaired = false;
+        if (d.zonedInfo()) |zi| {
+            for (0..c.superblock_offsets.len) |oi| {
+                if (!zoned_ops.sbLogExists(zi, oi)) continue;
+                const copy_opt = dev_sbs[di].copies[oi];
+                const needs_fix = if (copy_opt) |cp|
+                    (!superblocksGlobalEqual(cp, best_sb) or !devItemsEqual(cp.dev_item, d_item))
+                else
+                    true;
+                if (!needs_fix) continue;
+                if (copy_opt == null) {
+                    try report.record(allocator, 1, false, "device devid={d} zoned superblock mirror {d} is corrupt or missing", .{ d_item.devid, oi });
+                } else {
+                    try report.record(allocator, 1, false, "device devid={d} zoned superblock mirror {d} out of sync (gen={d}, expected={d})", .{
+                        d_item.devid, oi, copy_opt.?.generation, best_sb.generation,
+                    });
+                }
+            }
+            continue;
+        }
         for (c.superblock_offsets, 0..) |sb_off, oi| {
             if (sb_off + c.superblock_size > dev_limit) continue;
             const copy_opt = dev_sbs[di].copies[oi];
@@ -2008,6 +2049,59 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 "BLOCK_GROUP_ITEM 0x{x} used={d} mismatches actual extents={d}",
                 .{ bg.start, bg.used, bg_used },
             );
+        }
+
+        // Zoned Btrfs invariants: chunk/stripe zone_size alignment, DUP distinct zones, and max allocated offset <= physical WP.
+        if (fs.is_zoned) {
+            if (fs.chunks.findChunk(bg.start, bg.length)) |ci| {
+                if (ci.length % fs.zone_size != 0) {
+                    try report.record(allocator, 4, false, "zoned chunk 0x{x} length 0x{x} not aligned to zone_size 0x{x}", .{ ci.logical, ci.length, fs.zone_size });
+                }
+                if (!zoned_ops.profileSupported(ci.chunk_type, fs.has_raid_stripe)) {
+                    try report.record(allocator, 4, false, "zoned chunk 0x{x} uses unsupported profile 0x{x}", .{ ci.logical, ci.chunk_type });
+                }
+                if ((ci.chunk_type & c.block_group_dup) != 0 and ci.stripes.len >= 2 and
+                    ci.stripes[0].devid == ci.stripes[1].devid and ci.stripes[0].offset == ci.stripes[1].offset)
+                {
+                    try report.record(allocator, 4, false, "zoned DUP chunk 0x{x} shares same physical zone 0x{x}", .{ ci.logical, ci.stripes[0].offset });
+                }
+                var max_alloc_rel: u64 = 0;
+                for (ext_list.items) |ex| {
+                    if (ex.bytenr >= bg.start and ex.bytenr < bg.start + bg.length) {
+                        const rel = (ex.bytenr + ex.length) - bg.start;
+                        if (rel > max_alloc_rel) max_alloc_rel = rel;
+                    }
+                }
+                for (ci.stripes, 0..) |st, si| {
+                    if (st.offset % fs.zone_size != 0) {
+                        try report.record(allocator, 4, false, "zoned chunk 0x{x} stripe[{d}] offset 0x{x} unaligned", .{ ci.logical, si, st.offset });
+                        continue;
+                    }
+                    const slot = fs.getDeviceSlot(st.devid) orelse continue;
+                    const zrep = slot.dev.reportZones(allocator, st.offset, 1) catch {
+                        try report.record(allocator, 4, false, "zoned chunk 0x{x} stripe[{d}] reportZones failed", .{ ci.logical, si });
+                        continue;
+                    };
+                    defer allocator.free(zrep);
+                    if (zrep.len == 0) {
+                        try report.record(allocator, 4, false, "zoned chunk 0x{x} stripe[{d}] zone 0x{x} missing", .{ ci.logical, si, st.offset });
+                        continue;
+                    }
+                    const z = zrep[0];
+                    if (z.condition == .offline or z.condition == .read_only) {
+                        try report.record(allocator, 4, false, "zoned BG 0x{x} stripe[{d}] zone 0x{x} condition is {s}", .{ bg.start, si, st.offset, z.condition.name() });
+                    }
+                    if (z.zone_type.isSequential() and (ci.chunk_type & (c.block_group_raid0 | c.block_group_raid10)) == 0) {
+                        const wp_rel: u64 = if (z.condition == .full) z.capacity else if (z.write_pointer > z.start) z.write_pointer - z.start else 0;
+                        if (max_alloc_rel > wp_rel) {
+                            try report.record(allocator, 4, false, "zoned BG 0x{x} stripe[{d}] highest allocated offset 0x{x} exceeds physical wp 0x{x}", .{ bg.start, si, max_alloc_rel, wp_rel });
+                        }
+                        if (max_alloc_rel > z.capacity) {
+                            try report.record(allocator, 4, false, "zoned BG 0x{x} stripe[{d}] highest allocated offset 0x{x} exceeds zone capacity 0x{x}", .{ bg.start, si, max_alloc_rel, z.capacity });
+                        }
+                    }
+                }
+            } else |_| {}
         }
     }
     if (fs.sb.bytes_used != total_actual_used) {

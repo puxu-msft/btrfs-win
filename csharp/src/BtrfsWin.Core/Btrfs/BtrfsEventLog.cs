@@ -258,6 +258,29 @@ public sealed class BtrfsEventLog
     public void LogDeviceLifecycleOp(string eventName, Action<Utf8JsonWriter> writeFields) =>
         WriteEvent(eventName, writeFields);
 
+    public void LogZonedZoneReset(ulong devId, ulong zoneStart, ulong zoneIndex, string reason)
+    {
+        WriteEvent("zoned_zone_reset", w =>
+        {
+            w.WriteNumber("devid", devId);
+            w.WriteNumber("zone_start", zoneStart);
+            w.WriteNumber("zone_index", zoneIndex);
+            w.WriteString("reason", reason);
+        });
+    }
+
+    public void LogZonedWpError(ulong devId, ulong offset, ulong expectedWp, ulong length, string message)
+    {
+        WriteEvent("zoned_wp_error", w =>
+        {
+            w.WriteNumber("devid", devId);
+            w.WriteNumber("offset", offset);
+            w.WriteNumber("expected_wp", expectedWp);
+            w.WriteNumber("length", length);
+            w.WriteString("message", message);
+        });
+    }
+
     private bool TryAcquireThrottleSlot(ref long lastTicksField, ref long suppressedField, out long suppressed)
     {
         if (_throttleTicks <= 0)

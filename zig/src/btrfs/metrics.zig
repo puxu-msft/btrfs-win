@@ -556,6 +556,12 @@ pub const BtrfsMetrics = struct {
     raid56_scrub_parity_errors: std.atomic.Value(u64) = .init(0),
     raid56_scrub_parity_repaired: std.atomic.Value(u64) = .init(0),
 
+    // Zoned Btrfs / HM-SMR observability
+    zoned_resets: std.atomic.Value(u64) = .init(0),
+    zoned_sb_log_writes: std.atomic.Value(u64) = .init(0),
+    zoned_active_zones: std.atomic.Value(u64) = .init(0),
+    zoned_wp_errors: std.atomic.Value(u64) = .init(0),
+
     pub fn init() BtrfsMetrics {
         return .{ .start_ns = monotonicNs() };
     }
@@ -1013,6 +1019,24 @@ pub const BtrfsEventLog = struct {
     pub fn logDeviceLifecycleOp(self: *BtrfsEventLog, event_name: []const u8, raw_fields: []const u8) void {
         self.writeEventRawFields(event_name, raw_fields);
     }
+
+    pub fn logZonedZoneReset(self: *BtrfsEventLog, devid: u64, zone_start: u64, zone_index: u64, reason: []const u8) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.print("\"devid\":{d},\"zone_start\":{d},\"zone_index\":{d},\"reason\":", .{ devid, zone_start, zone_index }) catch return;
+        writeJsonEscaped(w, reason) catch return;
+        self.writeEventRawFields("zoned_zone_reset", buf.written());
+    }
+
+    pub fn logZonedWpError(self: *BtrfsEventLog, devid: u64, offset: u64, expected_wp: u64, length: u64, message: []const u8) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.print("\"devid\":{d},\"offset\":{d},\"expected_wp\":{d},\"length\":{d},\"message\":", .{ devid, offset, expected_wp, length }) catch return;
+        writeJsonEscaped(w, message) catch return;
+        self.writeEventRawFields("zoned_wp_error", buf.written());
+    }
 };
 
 fn dupeZeroAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![:0]u8 {
@@ -1276,6 +1300,8 @@ pub const SnapshotInput = struct {
     vhdx_open_ns_override: u64 = 0,
     vhdx: ?VhdxAggregateMetrics = null,
     winfsp: ?*const WinFspMetrics = null,
+    zoned_enabled: bool = false,
+    zone_size: u64 = 0,
 };
 
 fn writeHistogramJson(w: anytype, indent: []const u8, name: []const u8, h: LatencyHistogramSnapshot) !void {
@@ -1629,6 +1655,26 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             m.raid56_read_rebuilds.load(.monotonic),
             m.raid56_scrub_parity_errors.load(.monotonic),
             m.raid56_scrub_parity_repaired.load(.monotonic),
+        },
+    );
+
+    // zoned
+    try w.print(
+        "  \"zoned\": {{\n" ++
+            "    \"enabled\": {},\n" ++
+            "    \"zone_size\": {d},\n" ++
+            "    \"zoned_resets\": {d},\n" ++
+            "    \"zoned_sb_log_writes\": {d},\n" ++
+            "    \"zoned_active_zones\": {d},\n" ++
+            "    \"zoned_wp_errors\": {d}\n" ++
+            "  }},\n",
+        .{
+            in.zoned_enabled,
+            in.zone_size,
+            m.zoned_resets.load(.monotonic),
+            m.zoned_sb_log_writes.load(.monotonic),
+            m.zoned_active_zones.load(.monotonic),
+            m.zoned_wp_errors.load(.monotonic),
         },
     );
 

@@ -1,7 +1,10 @@
 package btrfs
 
 import (
+	"fmt"
 	"math"
+
+	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
 
 // DiscardReport summarizes the physical ranges and bytes discarded/trimmed across all devices.
@@ -93,6 +96,72 @@ func (fs *FS) DiscardWithControl(cancel <-chan struct{}, onProgress func(Discard
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return DiscardReport{}, err
+	}
+
+	if fs.zoned {
+		// 1. Reclaim any empty unpinned SWR block groups (deletes chunk + calls ResetZone).
+		reclaimed, rerr := fs.reclaimEmptyZonedBGsLocked()
+		if rerr != nil {
+			return DiscardReport{}, rerr
+		}
+		var rep DiscardReport
+		rep.RangesDiscarded += reclaimed
+		rep.BytesDiscarded += uint64(reclaimed) * fs.zoneSize
+
+		// 2. Reset any unmapped non-empty SWR zones outside reserved SB zones, and discard Conventional unmapped zones.
+		for _, m := range fs.devices.Members() {
+			rep.DevicesProcessed++
+			zd, ok := blockdev.AsZoned(m.Dev)
+			if !ok {
+				continue
+			}
+			usedStarts := make(map[uint64]bool)
+			minKey := DiskKey{ObjectID: m.DevItem.DevID, Type: DevExtentKey, Offset: 0}
+			maxKey := DiskKey{ObjectID: m.DevItem.DevID, Type: DevExtentKey, Offset: math.MaxUint64}
+			if err := fs.ScanRange(fs.devRoot.Bytenr, minKey, maxKey, func(item LeafItem) error {
+				de, err := ParseDevExtent(item.Data)
+				if err != nil {
+					return err
+				}
+				for off := item.Key.Offset; off < item.Key.Offset+de.Length; off += fs.zoneSize {
+					usedStarts[(off/fs.zoneSize)*fs.zoneSize] = true
+				}
+				return nil
+			}); err != nil {
+				return rep, err
+			}
+			allZ, err := zd.ReportZones(0, zd.ZonedInfo().NumZones)
+			if err != nil {
+				return rep, err
+			}
+			for _, z := range allZ {
+				if IsReservedZonedZone(z.Start, fs.zoneSize) || usedStarts[z.Start] {
+					continue
+				}
+				if z.Type.IsSequential() {
+					if z.Condition != blockdev.ZoneCondEmpty && z.Condition != blockdev.ZoneCondReadOnly && z.Condition != blockdev.ZoneCondOffline {
+						if err := zd.ResetZone(z.Start); err != nil {
+							return rep, fmt.Errorf("btrfs zoned discard: reset unmapped zone 0x%x on devid=%d: %w", z.Start, m.DevItem.DevID, err)
+						}
+						rep.RangesDiscarded++
+						rep.BytesDiscarded += z.Length
+						if fs.metrics != nil {
+							fs.metrics.ZonedResets.Add(1)
+						}
+						if fs.opts.EventLog != nil {
+							fs.opts.EventLog.LogZonedZoneReset(m.DevItem.DevID, z.Start, z.Start/fs.zoneSize, "discard")
+						}
+					}
+				} else if z.Type == blockdev.ZoneTypeConventional {
+					if err := m.Dev.Discard(int64(z.Start), int64(z.Length)); err == nil {
+						rep.RangesDiscarded++
+						rep.BytesDiscarded += z.Length
+					}
+				}
+			}
+		}
+		fs.refreshZonedActiveCount()
+		return rep, nil
 	}
 
 	const oneMiB uint64 = 1024 * 1024

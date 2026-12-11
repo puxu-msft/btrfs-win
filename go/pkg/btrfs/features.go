@@ -601,6 +601,9 @@ func (fs *FS) SetInodeFlags(p string, addFlags, clearFlags uint64) error {
 		if fs.readOnly {
 			return autoCommitDecision{}, ErrReadOnlyFS
 		}
+		if fs.zoned && (addFlags&InodeNoDataCow) != 0 {
+			return autoCommitDecision{}, fmt.Errorf("%w: NOCOW (chattr +C / INODE_NODATACOW) is not allowed on zoned Btrfs filesystems", ErrUnsupported)
+		}
 		t, err := fs.ensureActiveTxLocked()
 		if err != nil {
 			return autoCommitDecision{}, err

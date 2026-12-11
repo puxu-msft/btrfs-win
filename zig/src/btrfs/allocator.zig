@@ -42,6 +42,9 @@ pub const BgState = struct {
     alloc_hint: u64 = 0,
     dirty: bool = false,
     ro_relocating: bool = false,
+    is_sequential: bool = false,
+    alloc_offset: u64 = 0,
+    zone_capacity: u64 = 0,
 
     pub inline fn hasAnyPins(self: *const BgState) bool {
         return self.pinned.items.len > 0 or self.pinned_awaiting_sync.items.len > 0;
@@ -389,6 +392,7 @@ pub const AllocUndoEntry = struct {
     length: u64,
     old_used: u64,
     old_alloc_hint: u64,
+    old_alloc_offset: u64,
     old_dirty: bool,
 };
 
@@ -453,6 +457,13 @@ pub const SpaceAllocator = struct {
         } else {
             try initFromExtentTree(self, fs, &nodes_read);
             source = .extent_tree;
+        }
+
+        if (fs.is_zoned) {
+            const zoned_ops = @import("zoned.zig");
+            for (self.groups.items) |bg| {
+                try zoned_ops.initBgState(fs, bg);
+            }
         }
 
         const elapsed_ns = metrics.elapsedNs(t0);
@@ -822,6 +833,7 @@ pub const SpaceAllocator = struct {
             };
             e.bg.item.used = e.old_used;
             e.bg.alloc_hint = e.old_alloc_hint;
+            e.bg.alloc_offset = e.old_alloc_offset;
             e.bg.dirty = e.old_dirty;
         }
         self.op_alloc_undo.clearRetainingCapacity();
@@ -1004,7 +1016,10 @@ pub const SpaceAllocator = struct {
         if (self.op_undo_active) self.op_undo_overflowed = true;
         const bg = try self.allocator.create(BgState);
         errdefer self.allocator.destroy(bg);
-        bg.* = .{ .item = item, .alloc_hint = item.start, .dirty = true };
+        bg.* = .{ .item = item, .alloc_hint = item.start, .zone_capacity = item.length, .dirty = true };
+        if (self.fs.is_zoned) {
+            @import("zoned.zig").initBgState(self.fs, bg) catch {};
+        }
 
         var lo: usize = 0;
         var hi: usize = self.groups.items.len;
@@ -1101,6 +1116,23 @@ pub const SpaceAllocator = struct {
         return self.allocRangeWithProfile(required_type, null, length, align_in);
     }
 
+    pub fn hasHeadroom(self: *const SpaceAllocator, required_type: u64, required_profile: ?u64, min_bytes: u64) bool {
+        for (self.groups.items) |bg| {
+            if (bg.ro_relocating) continue;
+            if ((bg.item.flags & required_type) == 0) continue;
+            if (required_profile) |rp| {
+                if ((bg.item.flags & c.block_group_profile_mask) != rp) continue;
+            }
+            if (self.fs.is_zoned) {
+                const cap_len = if (bg.zone_capacity > 0) bg.zone_capacity else bg.item.length;
+                if (bg.alloc_offset <= cap_len and cap_len - bg.alloc_offset >= min_bytes) return true;
+            } else if (bg.item.length >= bg.item.used and bg.item.length - bg.item.used >= min_bytes) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     pub fn allocRangeWithProfile(self: *SpaceAllocator, required_type: u64, required_profile: ?u64, length: u64, align_in: u64) !u64 {
         const alignment = if (align_in == 0) @as(u64, self.fs.sb.sectorsize) else align_in;
         for (self.groups.items) |bg| {
@@ -1108,6 +1140,35 @@ pub const SpaceAllocator = struct {
             if ((bg.item.flags & required_type) == 0) continue;
             if (required_profile) |rp| {
                 if ((bg.item.flags & c.block_group_profile_mask) != rp) continue;
+            }
+            if (self.fs.is_zoned) {
+                const cap_len = if (bg.zone_capacity > 0) bg.zone_capacity else bg.item.length;
+                const z_start = bg.item.start;
+                const cursor = alignUp(z_start + bg.alloc_offset, alignment);
+                if (cursor < z_start or cursor + length > z_start + cap_len) continue;
+                const old_used = bg.item.used;
+                const old_hint = bg.alloc_hint;
+                const old_aoff = bg.alloc_offset;
+                const old_dirty = bg.dirty;
+                try insertInterval(self.allocator, &bg.allocated, .{ .start = cursor, .end = cursor + length });
+                bg.item.used += length;
+                bg.alloc_offset = (cursor + length) - z_start;
+                bg.alloc_hint = cursor + length;
+                bg.dirty = true;
+                if (self.op_undo_active and !self.op_undo_overflowed) {
+                    self.op_alloc_undo.append(self.allocator, .{
+                        .bg = bg,
+                        .start = cursor,
+                        .length = length,
+                        .old_used = old_used,
+                        .old_alloc_hint = old_hint,
+                        .old_alloc_offset = old_aoff,
+                        .old_dirty = old_dirty,
+                    }) catch {
+                        self.op_undo_overflowed = true;
+                    };
+                }
+                return cursor;
             }
             if (bg.item.length - bg.item.used < length) continue;
 
@@ -1150,6 +1211,7 @@ pub const SpaceAllocator = struct {
                         .length = length,
                         .old_used = old_used,
                         .old_alloc_hint = old_hint,
+                        .old_alloc_offset = bg.alloc_offset,
                         .old_dirty = old_dirty,
                     }) catch {
                         self.op_undo_overflowed = true;

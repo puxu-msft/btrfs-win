@@ -534,20 +534,38 @@ pub const Tx = struct {
         };
     }
 
-    pub fn writeDataLogicalWithMetrics(self: *Tx, logical: u64, data: []const u8) !void {
-        const pool = self.fs.devicePool();
-        const t0 = metrics.monotonicNs();
-        const is_r56 = blk: {
-            self.fs.chunks.lock.lockShared();
-            defer self.fs.chunks.lock.unlockShared();
-            const ch = try self.fs.chunks.findChunk(logical, data.len);
-            break :blk raid56.isRaid56Profile(ch.chunk_type);
-        };
-        if (is_r56) {
-            const items = [_]raid56.WriteItem{.{ .logical = logical, .data = data }};
-            try raid56.writeBatch(self.fs.allocator, pool, &self.fs.chunks, &items, .{ .metrics = &self.fs.metrics });
+    pub fn ensureZonedTreeHeadroom(self: *Tx, owner: u64) anyerror!void {
+        if (!self.fs.is_zoned) return;
+        const need: u64 = 8 * @as(u64, self.fs.sb.nodesize);
+        if (owner == c.chunk_tree_objectid) {
+            if (!self.space.hasHeadroom(c.block_group_system, null, need)) {
+                try self.allocateNewChunkWithProfile(c.block_group_system, null);
+            }
         } else {
-            try self.fs.chunks.writeLogical(pool, logical, data);
+            if (!self.space.hasHeadroom(c.block_group_metadata, self.force_meta_profile, need)) {
+                try self.allocateNewChunkWithProfile(c.block_group_metadata, self.force_meta_profile);
+            }
+        }
+    }
+
+    pub fn writeDataLogicalWithMetrics(self: *Tx, logical: u64, data: []const u8) !void {
+        const t0 = metrics.monotonicNs();
+        if (self.fs.is_zoned) {
+            try @import("zoned.zig").writeLogicalZonedAware(self.fs, logical, data);
+        } else {
+            const pool = self.fs.devicePool();
+            const is_r56 = blk: {
+                self.fs.chunks.lock.lockShared();
+                defer self.fs.chunks.lock.unlockShared();
+                const ch = try self.fs.chunks.findChunk(logical, data.len);
+                break :blk raid56.isRaid56Profile(ch.chunk_type);
+            };
+            if (is_r56) {
+                const items = [_]raid56.WriteItem{.{ .logical = logical, .data = data }};
+                try raid56.writeBatch(self.fs.allocator, pool, &self.fs.chunks, &items, .{ .metrics = &self.fs.metrics });
+            } else {
+                try self.fs.chunks.writeLogical(pool, logical, data);
+            }
         }
         const dt = metrics.elapsedNs(t0);
         _ = self.fs.metrics.data_write_ns.fetchAdd(dt, .monotonic);
@@ -962,6 +980,9 @@ pub const Tx = struct {
     /// Dynamically allocates a fresh DATA or METADATA chunk across single or multiple member devices
     /// supporting SINGLE, DUP, RAID0, RAID1, RAID10, RAID1C3, and RAID1C4.
     pub fn allocateNewChunkWithProfile(self: *Tx, kind: u64, profile_override: ?u64) anyerror!void {
+        if (self.fs.is_zoned) {
+            return self.allocateNewZonedChunkWithProfile(kind, profile_override);
+        }
         const dev_tree = try self.tree(c.dev_tree_objectid);
         const chunk_tree = try self.tree(c.chunk_tree_objectid);
 
@@ -1315,6 +1336,267 @@ pub const Tx = struct {
         }
     }
 
+    fn allocateNewZonedChunkWithProfile(self: *Tx, kind: u64, profile_override: ?u64) anyerror!void {
+        const zoned_ops = @import("zoned.zig");
+        const zd_mod = @import("../zoned_dev.zig");
+
+        // Pre-ensure METADATA/SYSTEM headroom BEFORE touching DEV_TREE/CHUNK_TREE to prevent CowNode re-entrancy!
+        const headroom: u64 = 8 * @as(u64, self.fs.sb.nodesize);
+        if ((kind & c.block_group_metadata) == 0 and !self.space.hasHeadroom(c.block_group_metadata, self.force_meta_profile, headroom)) {
+            try self.allocateNewZonedChunkWithProfile(c.block_group_metadata, self.force_meta_profile);
+        }
+        if (kind != c.block_group_system and !self.space.hasHeadroom(c.block_group_system, null, headroom)) {
+            try self.allocateNewZonedChunkWithProfile(c.block_group_system, null);
+        }
+
+        var profile: u64 = 0;
+        if (profile_override) |po| {
+            profile = po & c.block_group_profile_mask;
+        } else {
+            var idx = self.fs.chunks.chunks.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const ch = self.fs.chunks.chunks.items[idx];
+                if ((ch.chunk_type & kind) != 0) {
+                    profile = ch.chunk_type & c.block_group_profile_mask;
+                    break;
+                }
+            }
+        }
+        const chunk_type = kind | profile;
+        if (!zoned_ops.profileSupported(chunk_type, self.fs.has_raid_stripe)) return fs_mod.FsError.Unsupported;
+
+        const dev_tree = try self.tree(c.dev_tree_objectid);
+        const chunk_tree = try self.tree(c.chunk_tree_objectid);
+        const zone_size = self.fs.zone_size;
+
+        const ZonedDevCand = struct {
+            slot_idx: usize,
+            devid: u64,
+            uuid: [16]u8,
+            free_zones: std.ArrayList(zd_mod.ZoneInfo) = .empty,
+        };
+        const cands = try self.allocator.alloc(ZonedDevCand, self.fs.devices.items.len);
+        defer {
+            for (cands) |*cd| cd.free_zones.deinit(self.allocator);
+            self.allocator.free(cands);
+        }
+
+        for (self.fs.devices.items, 0..) |slot, i| {
+            cands[i] = .{
+                .slot_idx = i,
+                .devid = slot.devid,
+                .uuid = slot.dev_item.uuid,
+            };
+            var used_set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer used_set.deinit(self.allocator);
+
+            const ScanCtx = struct {
+                alloc: std.mem.Allocator,
+                set: *std.AutoHashMapUnmanaged(u64, void),
+                zs: u64,
+                fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                    if (item.key.key_type != c.dev_extent_key) return;
+                    const de = try extent_ondisk.DevExtent.parse(item.data);
+                    var off = item.key.offset;
+                    while (off < item.key.offset + de.length) : (off += ctx.zs) {
+                        try ctx.set.put(ctx.alloc, (off / ctx.zs) * ctx.zs, {});
+                    }
+                }
+            };
+            var sctx: ScanCtx = .{ .alloc = self.allocator, .set = &used_set, .zs = zone_size };
+            try dev_tree.scanRange(
+                .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = 0 },
+                .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = std.math.maxInt(u64) },
+                &sctx,
+                ScanCtx.onItem,
+            );
+            for (self.fs.pending_freed_dev_extents.items) |pde| {
+                if (pde.devid == slot.devid) {
+                    var off = pde.start;
+                    while (off < pde.end) : (off += zone_size) try used_set.put(self.allocator, (off / zone_size) * zone_size, {});
+                }
+            }
+            for (self.freed_dev_extents.items) |fde| {
+                if (fde.devid == slot.devid) {
+                    var off = fde.start;
+                    while (off < fde.end) : (off += zone_size) try used_set.put(self.allocator, (off / zone_size) * zone_size, {});
+                }
+            }
+
+            const zi = slot.dev.zonedInfo() orelse return fs_mod.FsError.Unsupported;
+            const all_zones = try slot.dev.reportZones(self.allocator, 0, zi.num_zones);
+            defer self.allocator.free(all_zones);
+            for (all_zones) |z| {
+                if (z.length != zone_size or z.start % zone_size != 0) continue;
+                if (zoned_ops.isReservedZone(z.start, zone_size) or used_set.contains(z.start)) continue;
+                if (z.condition == .read_only or z.condition == .offline) continue;
+                if (z.zone_type.isSequential() and (z.condition != .empty or z.write_pointer != z.start)) continue;
+                try cands[i].free_zones.append(self.allocator, z);
+            }
+        }
+
+        std.mem.sort(ZonedDevCand, cands, {}, struct {
+            fn lt(_: void, a: ZonedDevCand, b: ZonedDevCand) bool {
+                if (a.free_zones.items.len != b.free_zones.items.len) return a.free_zones.items.len > b.free_zones.items.len;
+                return a.devid < b.devid;
+            }
+        }.lt);
+
+        var stripes_list: std.ArrayList(ondisk.Stripe) = .empty;
+        defer stripes_list.deinit(self.allocator);
+        const stripe_size = zone_size;
+        var logical_len: u64 = zone_size;
+        var sub_stripes: u16 = 1;
+
+        switch (profile) {
+            0 => {
+                if (cands.len < 1 or cands[0].free_zones.items.len < 1) return fs_mod.FsError.NoSpace;
+                logical_len = zone_size;
+                try stripes_list.append(self.allocator, .{
+                    .devid = cands[0].devid,
+                    .offset = cands[0].free_zones.items[0].start,
+                    .dev_uuid = cands[0].uuid,
+                });
+            },
+            c.block_group_dup => {
+                var chosen: ?*const ZonedDevCand = null;
+                for (cands) |*cd| {
+                    if (cd.free_zones.items.len >= 2) {
+                        chosen = cd;
+                        break;
+                    }
+                }
+                const ch_dev = chosen orelse return fs_mod.FsError.NoSpace;
+                logical_len = zone_size;
+                try stripes_list.append(self.allocator, .{ .devid = ch_dev.devid, .offset = ch_dev.free_zones.items[0].start, .dev_uuid = ch_dev.uuid });
+                try stripes_list.append(self.allocator, .{ .devid = ch_dev.devid, .offset = ch_dev.free_zones.items[1].start, .dev_uuid = ch_dev.uuid });
+            },
+            c.block_group_raid0 => {
+                var usable_cnt: usize = 0;
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1) usable_cnt += 1;
+                }
+                if (usable_cnt < 2) return fs_mod.FsError.NoSpace;
+                logical_len = zone_size * @as(u64, usable_cnt);
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1) {
+                        try stripes_list.append(self.allocator, .{ .devid = cd.devid, .offset = cd.free_zones.items[0].start, .dev_uuid = cd.uuid });
+                    }
+                }
+            },
+            c.block_group_raid1, c.block_group_raid1c3, c.block_group_raid1c4 => {
+                const need: usize = if (profile == c.block_group_raid1c3) 3 else if (profile == c.block_group_raid1c4) 4 else 2;
+                var usable_cnt: usize = 0;
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1) usable_cnt += 1;
+                }
+                if (usable_cnt < need) return fs_mod.FsError.NoSpace;
+                logical_len = zone_size;
+                var taken: usize = 0;
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1 and taken < need) {
+                        try stripes_list.append(self.allocator, .{ .devid = cd.devid, .offset = cd.free_zones.items[0].start, .dev_uuid = cd.uuid });
+                        taken += 1;
+                    }
+                }
+                if (profile == c.block_group_raid1c3 or profile == c.block_group_raid1c4) {
+                    self.incompat_flags_or |= c.incompat_raid1c34;
+                }
+            },
+            c.block_group_raid10 => {
+                var usable_cnt: usize = 0;
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1) usable_cnt += 1;
+                }
+                if (usable_cnt < 4) return fs_mod.FsError.NoSpace;
+                const cnt = usable_cnt - (usable_cnt % 2);
+                sub_stripes = 2;
+                logical_len = zone_size * @as(u64, cnt / 2);
+                var taken: usize = 0;
+                for (cands) |cd| {
+                    if (cd.free_zones.items.len >= 1 and taken < cnt) {
+                        try stripes_list.append(self.allocator, .{ .devid = cd.devid, .offset = cd.free_zones.items[0].start, .dev_uuid = cd.uuid });
+                        taken += 1;
+                    }
+                }
+            },
+            else => return fs_mod.FsError.Unsupported,
+        }
+
+        var new_logical: u64 = @max(2 * zone_size, self.fs.high_water_logical);
+        for (self.fs.chunks.chunks.items) |existing| {
+            const end = existing.logical + existing.length;
+            if (end > new_logical) new_logical = alloc_mod.alignUp(end, zone_size);
+        }
+        new_logical = alloc_mod.alignUp(new_logical, zone_size);
+        self.fs.high_water_logical = new_logical + logical_len;
+
+        const stripes_owned = try self.fs.allocator.dupe(ondisk.Stripe, stripes_list.items);
+        var stripes_transferred = false;
+        errdefer if (!stripes_transferred) self.fs.allocator.free(stripes_owned);
+        const new_chunk: ondisk.ChunkItem = .{
+            .logical = new_logical,
+            .length = logical_len,
+            .owner = c.extent_tree_objectid,
+            .stripe_len = 65536,
+            .chunk_type = chunk_type,
+            .io_align = 65536,
+            .io_width = 65536,
+            .sector_size = self.fs.sb.sectorsize,
+            .num_stripes = @intCast(stripes_owned.len),
+            .sub_stripes = sub_stripes,
+            .stripes = stripes_owned,
+        };
+
+        try self.fs.chunks.addOwned(new_chunk);
+        stripes_transferred = true;
+        self.chunk_tree_dirty = true;
+        _ = try self.space.addBg(.{
+            .start = new_logical,
+            .length = logical_len,
+            .used = 0,
+            .chunk_objectid = c.first_chunk_tree_objectid,
+            .flags = chunk_type,
+        });
+
+        const chunk_bytes = try extent_ondisk.marshalChunkItem(self.allocator, new_chunk);
+        try chunk_tree.put(.{
+            .objectid = c.first_chunk_tree_objectid,
+            .key_type = c.chunk_item_key,
+            .offset = new_logical,
+        }, chunk_bytes);
+
+        for (new_chunk.stripes) |s| {
+            if (self.fs.getDeviceSlot(s.devid)) |slot| {
+                slot.dev_item.bytes_used += stripe_size;
+                var dev_buf: [c.dev_item_size]u8 = undefined;
+                slot.dev_item.write(&dev_buf);
+                try chunk_tree.put(.{
+                    .objectid = c.dev_items_objectid,
+                    .key_type = c.dev_item_key,
+                    .offset = slot.devid,
+                }, &dev_buf);
+            }
+            const de: extent_ondisk.DevExtent = .{
+                .chunk_tree = c.chunk_tree_objectid,
+                .chunk_objectid = c.first_chunk_tree_objectid,
+                .chunk_offset = new_logical,
+                .length = stripe_size,
+                .chunk_tree_uuid = self.fs.chunk_tree_uuid,
+            };
+            const de_buf = de.toBytes();
+            try dev_tree.put(.{
+                .objectid = s.devid,
+                .key_type = c.dev_extent_key,
+                .offset = s.offset,
+            }, &de_buf);
+        }
+        if (self.fs.devices.items.len > 0) {
+            self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
+        }
+    }
+
     /// Removes a completely empty Block Group + Chunk + DevExtents + FreeSpaceTree entries (used by balance).
     /// Strictly refuses to remove any block group that still has live allocations OR pinned extents!
     pub fn removeEmptyBlockGroupTx(self: *Tx, bg_start: u64, bg_len: u64) !void {
@@ -1334,6 +1616,12 @@ pub const Tx = struct {
             c.block_group_raid6 => ch.length / (stripes_copy.len - 2),
             else => ch.length,
         };
+
+        // Remove from SpaceAllocator FIRST so COWing EXTENT/BGT/FST/DEV/CHUNK trees below never allocates back into this BG!
+        if (bg_start + bg_len > self.fs.high_water_logical) {
+            self.fs.high_water_logical = bg_start + bg_len;
+        }
+        _ = self.space.removeBg(bg_start);
 
         const has_bgt = (self.fs.sb.compat_ro_flags & c.compat_ro_block_group_tree) != 0 and self.fs.has_block_group;
         const bg_tree = try self.tree(if (has_bgt) c.block_group_tree_objectid else c.extent_tree_objectid);
@@ -1415,7 +1703,6 @@ pub const Tx = struct {
             self.fs.sb.dev_item = self.fs.devices.items[0].dev_item;
         }
 
-        _ = self.space.removeBg(bg_start);
         _ = self.fs.chunks.removeChunk(bg_start);
         self.chunk_tree_dirty = true;
     }
@@ -1733,7 +2020,7 @@ pub const Tx = struct {
                 tx.fs.clearStagedStateLocked(false);
             }
 
-            if (!sb_synced_now and tx.freed_dev_extents.items.len > 0) {
+            if (tx.freed_dev_extents.items.len > 0 and (!sb_synced_now or tx.fs.is_zoned)) {
                 for (tx.freed_dev_extents.items) |fde| {
                     tx.fs.pending_freed_dev_extents.appendAssumeCapacity(fde);
                 }
@@ -1780,7 +2067,6 @@ pub const Tx = struct {
 
         fn persistToDisk(self: *PreparedCommit, run_data_io: bool, timings: *PersistTimings) !void {
             const tx = self.tx;
-            const dev_pool = tx.fs.devicePool();
             if (run_data_io) {
                 try tx.flushPendingDataIO();
             }
@@ -1820,7 +2106,7 @@ pub const Tx = struct {
                     }
 
                     if (run_cnt == 1) {
-                        try tx.fs.chunks.writeLogical(dev_pool, run_start, self.staged.items[i_node].blk.rawBuf());
+                        try @import("zoned.zig").writeLogicalZonedAware(tx.fs, run_start, self.staged.items[i_node].blk.rawBuf());
                     } else {
                         const run_bytes = run_cnt * self.node_size;
                         if (coal_buf == null or coal_buf.?.len < run_bytes) {
@@ -1831,11 +2117,12 @@ pub const Tx = struct {
                         for (0..run_cnt) |k| {
                             @memcpy(dst[k * self.node_size .. (k + 1) * self.node_size], self.staged.items[i_node + k].blk.rawBuf());
                         }
-                        try tx.fs.chunks.writeLogical(dev_pool, run_start, dst);
+                        try @import("zoned.zig").writeLogicalZonedAware(tx.fs, run_start, dst);
                     }
                     i_node += run_cnt;
                 }
                 if (r56_tree_items.items.len > 0) {
+                    const dev_pool = tx.fs.devicePool();
                     try raid56.writeBatch(tx.fs.allocator, dev_pool, &tx.fs.chunks, r56_tree_items.items, .{ .metrics = &tx.fs.metrics });
                 }
             }
@@ -1858,6 +2145,11 @@ pub const Tx = struct {
                 fn call(tx_ptr: *Tx, base_sb: ondisk.Superblock, snap: DevSbSnap, buf: *[c.superblock_size]u8) !void {
                     var dev_sb = base_sb;
                     dev_sb.dev_item = snap.dev_item;
+                    if (tx_ptr.fs.is_zoned) {
+                        tx_ptr.commit_state = .uncertain;
+                        try @import("zoned.zig").writeSuperblock(tx_ptr.fs.allocator, snap.dev, dev_sb, &tx_ptr.fs.metrics, tx_ptr.fs.event_log);
+                        return;
+                    }
                     const dev_limit: u64 = if (snap.dev_item.total_bytes > 0)
                         @min(snap.dev.size(), snap.dev_item.total_bytes)
                     else
@@ -1886,6 +2178,9 @@ pub const Tx = struct {
                     if (snap.dev_item.devid == prio_id) continue;
                 }
                 try writeSnapSuperblocks(tx, self.new_sb, snap, &raw_sb);
+            }
+            if (tx.fs.is_zoned) {
+                @import("zoned.zig").refreshActiveZones(tx.fs);
             }
             timings.sb_write_ns = metrics.elapsedNs(sw_t0);
             _ = tx.fs.metrics.sb_write_ns.fetchAdd(timings.sb_write_ns, .monotonic);

@@ -118,7 +118,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: btrfs-win-go <command> [args...]")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-partitions] [-degraded] [-part N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-partitions] [-zones] [-degraded] [-part N] [-scan-dir DIR] [devices]")
 	fmt.Fprintln(os.Stderr, "  ls [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> [path]")
 	fmt.Fprintln(os.Stderr, "  cat [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> <path>")
 	fmt.Fprintln(os.Stderr, "  verify [-degraded] [-part N] [-scan-dir DIR] <devices>         Verify all tree blocks, checksums, and compressed extents")
@@ -153,7 +153,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  receive <devices> <target_dir_path> <infile|->")
 	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
 	fmt.Fprintln(os.Stderr, "  verity enable <devices> <path> | verity measure <devices> <path>")
-	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
+	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-zoned-emu] [-zone-size 16M] [-conv-zones 0] [-max-open-zones 16] [-max-active-zones 0] [-force] <devices>")
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>  [HIGH RISK] Clear superblock log_root offline")
@@ -224,6 +224,7 @@ func cmdInspect(args []string) error {
 	part := fl.Int("part", 0, "1-based partition index (0 = raw or auto-detect single Btrfs partition)")
 	degraded := fl.Bool("degraded", false, "allow inspecting a degraded multi-device volume with missing members")
 	showPartitions := fl.Bool("partitions", false, "scan and print MBR/GPT partition table and Btrfs markers")
+	showZones := fl.Bool("zones", false, "report ZBC / virtual HM-SMR zone table (supports emulated images, \\\\.\\ScsiN:p:t:l, and \\\\.\\PhysicalDriveN)")
 	showBackends := fl.Bool("backends", false, "print build codec/hash backends and detected CPU SIMD instructions")
 	if err := fl.Parse(args); err != nil {
 		return err
@@ -249,7 +250,39 @@ func cmdInspect(args []string) error {
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: inspect [-backends] [-partitions] [-part N] [-scan-dir DIR] [devices]")
+		return fmt.Errorf("usage: inspect [-backends] [-partitions] [-zones] [-part N] [-scan-dir DIR] [devices]")
+	}
+	if *showZones {
+		zd, err := btrfs.OpenZonedBlockDevice(rest[0], true)
+		if err != nil {
+			return err
+		}
+		defer zd.Close()
+		zi := zd.ZonedInfo()
+		zones, err := zd.ReportZones(0, zi.NumZones)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("Model:           %s\n", zi.Model)
+		fmt.Printf("Emulated:        %v\n", zi.Emulated)
+		fmt.Printf("DiskSize:        %d\n", zd.Size())
+		fmt.Printf("SectorSize:      %d\n", zd.SectorSize())
+		fmt.Printf("ZoneSize:        %d\n", zi.ZoneSize)
+		fmt.Printf("NumZones:        %d\n", zi.NumZones)
+		fmt.Printf("MaxOpenZones:    %d\n", zi.MaxOpenZones)
+		fmt.Printf("MaxActiveZones:  %d\n", zi.MaxActiveZones)
+		fmt.Printf("\nZones (%d):\n", len(zones))
+		fmt.Printf("  %-5s %-14s %-12s %-12s %-12s %-10s %-14s %6s\n",
+			"Zone", "Start", "Length", "Capacity", "Type", "Condition", "WritePointer", "Used%")
+		for i, z := range zones {
+			pct := 0.0
+			if z.Capacity > 0 {
+				pct = float64(z.UsedBytes()) * 100.0 / float64(z.Capacity)
+			}
+			fmt.Printf("  %-5d 0x%012x %-12d %-12d %-12s %-10s 0x%012x %5.1f%%\n",
+				i, z.Start, z.Length, z.Capacity, z.Type, z.Condition, z.WritePointer, pct)
+		}
+		return nil
 	}
 	if *showPartitions {
 		dev, err := btrfs.OpenRawBlockDevice(rest[0], true)
@@ -300,6 +333,11 @@ func cmdInspect(args []string) error {
 	fmt.Printf("BytesUsed:       %d\n", sb.BytesUsed)
 	fmt.Printf("CompatROFlags:   0x%x\n", sb.CompatROFlags)
 	fmt.Printf("IncompatFlags:   0x%x\n", sb.IncompatFlags)
+	if fs.IsZoned() {
+		fmt.Printf("Zoned:           yes (zone_size=%d)\n", fs.ZoneSize())
+	} else {
+		fmt.Printf("Zoned:           no\n")
+	}
 	fmt.Printf("DefaultSubvol:   %d\n", fs.DefaultSubvolID())
 	if fs.ReadOnlyForced() {
 		fmt.Printf("ReadOnlyForced:  true (%s)\n", fs.ReadOnlyReason())
@@ -1388,13 +1426,18 @@ func cmdMkfs(args []string) error {
 	useVHDX := fl.Bool("vhdx", false, "create and format Windows-native dynamic VHDX container(s)")
 	vhdxFixed := fl.Bool("vhdx-fixed", false, "create and format Windows-native fixed-size VHDX container(s)")
 	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (slower writes; default off)")
+	zonedEmu := fl.Bool("zoned-emu", false, "create and format strict virtual HM-SMR zoned image(s) (<path> + <path>.zoned.json)")
+	zoneSizeStr := fl.String("zone-size", "16M", "zone size for -zoned-emu (power of 2 in 4M..8G)")
+	convZones := fl.Uint("conv-zones", 0, "number of leading conventional zones for -zoned-emu (0 = full SWR, 2 = Conv SB + SWR data/meta)")
+	maxOpenZones := fl.Uint("max-open-zones", 16, "max simultaneously open SWR zones for -zoned-emu (0 = unlimited)")
+	maxActiveZones := fl.Uint("max-active-zones", 0, "max simultaneously active SWR zones for -zoned-emu (0 = unlimited)")
 	force := fl.Bool("force", false, "overwrite existing filesystem or image/VHDX file")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
+		return fmt.Errorf("usage: mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-zoned-emu] [-zone-size 16M] [-conv-zones 0] [-max-open-zones 16] [-max-active-zones 0] [-force] <devices>")
 	}
 
 	paths := btrfs.SplitDevicePaths(rest[0])
@@ -1441,9 +1484,28 @@ func cmdMkfs(args []string) error {
 		}
 	}
 
-	rep, err := btrfs.PrepareAndFormatPathsWithOptions(paths, sizeBytes, *useVHDX, *vhdxFixed, *force, opts, vhdx.OpenOptions{
-		EnableWriteLog: *vhdxLog,
-	})
+	var rep btrfs.MkfsReport
+	if *zonedEmu {
+		if *useVHDX || *vhdxFixed {
+			return fmt.Errorf("mkfs: -zoned-emu cannot be combined with -vhdx/-vhdx-fixed")
+		}
+		zoneSz, zerr := btrfs.ParseByteSize(*zoneSizeStr)
+		if zerr != nil {
+			return fmt.Errorf("mkfs: invalid -zone-size %q: %w", *zoneSizeStr, zerr)
+		}
+		rep, err = btrfs.PrepareAndFormatZonedEmuPaths(paths, sizeBytes, blockdev.EmulatedZonedOptions{
+			Model:          blockdev.ZonedModelHostManaged,
+			ZoneSize:       zoneSz,
+			SectorSize:     int(opts.SectorSize),
+			ConvZones:      uint32(*convZones),
+			MaxOpenZones:   uint32(*maxOpenZones),
+			MaxActiveZones: uint32(*maxActiveZones),
+		}, *force, opts)
+	} else {
+		rep, err = btrfs.PrepareAndFormatPathsWithOptions(paths, sizeBytes, *useVHDX, *vhdxFixed, *force, opts, vhdx.OpenOptions{
+			EnableWriteLog: *vhdxLog,
+		})
+	}
 	if err != nil {
 		return err
 	}

@@ -141,6 +141,7 @@ pub const MkfsOptions = struct {
     simple_quota: bool = false,
     mixed_bg: bool = false,
     raid_stripe_tree: bool = false,
+    zoned: bool = false,
     no_holes: bool = true,
     skinny_metadata: bool = true,
 };
@@ -210,6 +211,8 @@ pub fn parseMkfsFeatures(spec: []const u8, opts: *MkfsOptions) MkfsError!void {
             opts.mixed_bg = enable;
         } else if (std.ascii.eqlIgnoreCase(tok, "raid-stripe-tree") or std.ascii.eqlIgnoreCase(tok, "rst")) {
             opts.raid_stripe_tree = enable;
+        } else if (std.ascii.eqlIgnoreCase(tok, "zoned")) {
+            opts.zoned = enable;
         } else if (std.ascii.eqlIgnoreCase(tok, "no-holes")) {
             opts.no_holes = enable;
         } else if (std.ascii.eqlIgnoreCase(tok, "skinny-metadata")) {
@@ -256,6 +259,73 @@ pub fn parseByteSize(s: []const u8) MkfsError!u64 {
 
 fn minDevicesForProfile(profile: u64) usize {
     return chunk.ChunkMap.minDevicesForProfile(profile);
+}
+
+pub fn prepareAndFormatZonedEmuPaths(
+    allocator: std.mem.Allocator,
+    paths: []const []const u8,
+    size_bytes: u64,
+    emu_opts_in: blockdev.zoned_dev.EmulatedZonedOptions,
+    force: bool,
+    opts_in: MkfsOptions,
+) !MkfsReport {
+    if (paths.len == 0) return MkfsError.InvalidArguments;
+    const zoned_ops = @import("zoned.zig");
+    var emu_opts = emu_opts_in;
+    if (emu_opts.zone_size == 0) emu_opts.zone_size = 16 * 1024 * 1024;
+    try zoned_ops.validateZoneSize(emu_opts.zone_size);
+    if (emu_opts.model == .none) emu_opts.model = .host_managed;
+    if (emu_opts.sector_size == 0) emu_opts.sector_size = if (opts_in.sector_size > 0) opts_in.sector_size else 4096;
+
+    var opts = opts_in;
+    opts.zoned = true;
+    if (opts.mixed_bg) return MkfsError.InvalidFeature;
+
+    const target_sizes = try allocator.alloc(u64, paths.len);
+    defer allocator.free(target_sizes);
+
+    for (paths, 0..) |raw_p, i| {
+        const p = blockdev.zoned_dev.stripEmuPrefix(raw_p) orelse raw_p;
+        const exists = blockdev.zoned_dev.fileExists(allocator, p);
+        if (exists and !force) {
+            if (size_bytes > 0) return MkfsError.AlreadyFormatted;
+            if (blockdev.OpenedDevice.open(allocator, p, true)) |*probe| {
+                var pr = probe.*;
+                defer pr.close();
+                if (zoned_ops.readBestSuperblock(allocator, pr.device())) |_| {
+                    return MkfsError.AlreadyFormatted;
+                } else |_| {}
+            } else |_| {}
+        }
+        var sz = size_bytes;
+        if (sz == 0) {
+            if (!exists) return MkfsError.MissingSize;
+            var pr = try blockdev.OpenedDevice.open(allocator, p, true);
+            sz = pr.device().size();
+            pr.close();
+        }
+        if (sz < emu_opts.zone_size or sz % emu_opts.zone_size != 0) {
+            sz = alloc_mod.alignUp(@max(sz, emu_opts.zone_size), emu_opts.zone_size);
+        }
+        target_sizes[i] = sz;
+    }
+
+    const emu_devs = try allocator.alloc(*blockdev.zoned_dev.EmulatedZonedDevice, paths.len);
+    defer allocator.free(emu_devs);
+    const devs = try allocator.alloc(blockdev.Device, paths.len);
+    defer allocator.free(devs);
+
+    var created: usize = 0;
+    defer {
+        for (0..created) |i| emu_devs[i].destroy();
+    }
+    for (paths, 0..) |raw_p, i| {
+        const p = blockdev.zoned_dev.stripEmuPrefix(raw_p) orelse raw_p;
+        emu_devs[i] = try blockdev.zoned_dev.EmulatedZonedDevice.createFile(allocator, p, target_sizes[i], emu_opts);
+        devs[i] = emu_devs[i].device();
+        created += 1;
+    }
+    return format(allocator, devs, opts);
 }
 
 fn hasValidSuperblock(dev: blockdev.Device) bool {
@@ -715,6 +785,34 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         return MkfsError.InvalidFeature;
     }
 
+    const zoned_ops = @import("zoned.zig");
+    var zoned_mode = opts.zoned;
+    var zone_size: u64 = 0;
+    var zoned_cnt: usize = 0;
+    for (devs) |d| {
+        if (d.zonedInfo()) |zi| {
+            if (zi.model == .host_managed) zoned_mode = true;
+            zoned_cnt += 1;
+        }
+    }
+    if (zoned_mode) {
+        if (zoned_cnt != num_devs) return MkfsError.InvalidFeature;
+        if (opts.mixed_bg) return MkfsError.InvalidFeature;
+        for (devs) |d| {
+            const zi = d.zonedInfo() orelse return MkfsError.InvalidFeature;
+            zoned_ops.validateZoneSize(zi.zone_size) catch return MkfsError.InvalidFeature;
+            if (zone_size == 0) {
+                zone_size = zi.zone_size;
+            } else if (zi.zone_size != zone_size) {
+                return MkfsError.InvalidFeature;
+            }
+        }
+        if (opts.data_profile == null and !opts.raid_stripe_tree) data_prof = 0;
+        if (!zoned_ops.profileSupported(c.block_group_system | sys_prof, opts.raid_stripe_tree)) return MkfsError.InvalidProfile;
+        if (!zoned_ops.profileSupported(c.block_group_metadata | meta_prof, opts.raid_stripe_tree)) return MkfsError.InvalidProfile;
+        if (!zoned_ops.profileSupported(c.block_group_data | data_prof, opts.raid_stripe_tree)) return MkfsError.InvalidProfile;
+    }
+
     const one_mib: u64 = 1024 * 1024;
     const min_dev_bytes: u64 = 16 * one_mib;
 
@@ -731,12 +829,14 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         total_bytes += sz;
     }
 
-    // Wipe any stale superblock copies on every device before formatting.
+    // Wipe any stale superblock copies on non-zoned devices; for zoned devices reset SWR zones before writing.
     const zero_sb: [c.superblock_size]u8 = @splat(0);
-    for (devs) |d| {
-        for (c.superblock_offsets) |sb_off| {
-            if (sb_off + c.superblock_size <= d.size()) {
-                _ = try d.writeAt(&zero_sb, sb_off);
+    if (!zoned_mode) {
+        for (devs) |d| {
+            for (c.superblock_offsets) |sb_off| {
+                if (sb_off + c.superblock_size <= d.size()) {
+                    _ = try d.writeAt(&zero_sb, sb_off);
+                }
             }
         }
     }
@@ -749,6 +849,7 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         dev: blockdev.Device,
         dev_item: ondisk.DevItem,
         cursor: u64,
+        free_zones: std.ArrayList(u64) = .empty,
     };
     const slots = try arena.alloc(DevSlot, num_devs);
     for (devs, 0..) |d, i| {
@@ -768,6 +869,16 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
             },
             .cursor = one_mib, // reserve [0, 1 MiB) on every device
         };
+        if (zoned_mode) {
+            const zi = d.zonedInfo().?;
+            const all_z = try d.reportZones(arena, 0, zi.num_zones);
+            for (all_z) |z| {
+                if (z.length != zone_size or z.start % zone_size != 0) continue;
+                if (zoned_ops.isReservedZone(z.start, zone_size)) continue;
+                if (z.condition == .read_only or z.condition == .offline) continue;
+                try slots[i].free_zones.append(arena, z.start);
+            }
+        }
     }
 
     const PoolCtx = struct {
@@ -790,7 +901,7 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     var all_chunks: std.ArrayList(ondisk.ChunkItem) = .empty;
     const DevExtRec = struct { devid: u64, offset: u64, de: extent_ondisk.DevExtent };
     var all_dev_extents: std.ArrayList(DevExtRec) = .empty;
-    var next_logical: u64 = one_mib;
+    var next_logical: u64 = if (zoned_mode) 2 * zone_size else one_mib;
 
     const ChunkAlloc = struct {
         arena: std.mem.Allocator,
@@ -802,11 +913,109 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         next_logical: *u64,
         sector_size: u32,
         chunk_tree_uuid: [16]u8,
+        zoned_mode: bool,
+        zone_size: u64,
 
         fn allocInitial(self: *@This(), kind: u64, profile: u64, desired_stripe: u64) !ondisk.ChunkItem {
             const n = self.slots.len;
             const order = try self.arena.alloc(usize, n);
             for (0..n) |i| order[i] = i;
+
+            if (self.zoned_mode) {
+                const ZSort = struct {
+                    slots: []DevSlot,
+                    fn lt(ctx: @This(), a: usize, b: usize) bool {
+                        if (ctx.slots[a].free_zones.items.len != ctx.slots[b].free_zones.items.len) {
+                            return ctx.slots[a].free_zones.items.len > ctx.slots[b].free_zones.items.len;
+                        }
+                        return a < b;
+                    }
+                };
+                std.mem.sort(usize, order, ZSort{ .slots = self.slots }, ZSort.lt);
+
+                const popZone = struct {
+                    fn f(sl: *DevSlot) MkfsError!u64 {
+                        if (sl.free_zones.items.len == 0) return MkfsError.NoSpace;
+                        return sl.free_zones.orderedRemove(0);
+                    }
+                }.f;
+
+                var z_stripes: std.ArrayList(ondisk.Stripe) = .empty;
+                var z_logical_len: u64 = self.zone_size;
+                var z_sub: u16 = 1;
+                switch (profile) {
+                    0 => {
+                        const off = try popZone(&self.slots[order[0]]);
+                        z_logical_len = self.zone_size;
+                        try z_stripes.append(self.arena, .{ .devid = self.slots[order[0]].dev_item.devid, .offset = off, .dev_uuid = self.slots[order[0]].dev_item.uuid });
+                    },
+                    c.block_group_dup => {
+                        if (self.slots[order[0]].free_zones.items.len < 2) return MkfsError.NoSpace;
+                        const o1 = try popZone(&self.slots[order[0]]);
+                        const o2 = try popZone(&self.slots[order[0]]);
+                        z_logical_len = self.zone_size;
+                        try z_stripes.append(self.arena, .{ .devid = self.slots[order[0]].dev_item.devid, .offset = o1, .dev_uuid = self.slots[order[0]].dev_item.uuid });
+                        try z_stripes.append(self.arena, .{ .devid = self.slots[order[0]].dev_item.devid, .offset = o2, .dev_uuid = self.slots[order[0]].dev_item.uuid });
+                    },
+                    c.block_group_raid0 => {
+                        z_logical_len = self.zone_size * @as(u64, order.len);
+                        for (order) |idx| {
+                            const off = try popZone(&self.slots[idx]);
+                            try z_stripes.append(self.arena, .{ .devid = self.slots[idx].dev_item.devid, .offset = off, .dev_uuid = self.slots[idx].dev_item.uuid });
+                        }
+                    },
+                    c.block_group_raid1, c.block_group_raid1c3, c.block_group_raid1c4 => {
+                        const need: usize = if (profile == c.block_group_raid1c3) 3 else if (profile == c.block_group_raid1c4) 4 else 2;
+                        z_logical_len = self.zone_size;
+                        for (order[0..need]) |idx| {
+                            const off = try popZone(&self.slots[idx]);
+                            try z_stripes.append(self.arena, .{ .devid = self.slots[idx].dev_item.devid, .offset = off, .dev_uuid = self.slots[idx].dev_item.uuid });
+                        }
+                    },
+                    c.block_group_raid10 => {
+                        const cnt = n - (n % 2);
+                        z_sub = 2;
+                        z_logical_len = self.zone_size * @as(u64, cnt / 2);
+                        for (order[0..cnt]) |idx| {
+                            const off = try popZone(&self.slots[idx]);
+                            try z_stripes.append(self.arena, .{ .devid = self.slots[idx].dev_item.devid, .offset = off, .dev_uuid = self.slots[idx].dev_item.uuid });
+                        }
+                    },
+                    else => return MkfsError.InvalidProfile,
+                }
+
+                const zc: ondisk.ChunkItem = .{
+                    .logical = self.next_logical.*,
+                    .length = z_logical_len,
+                    .owner = c.extent_tree_objectid,
+                    .stripe_len = 65536,
+                    .chunk_type = kind | profile,
+                    .io_align = 65536,
+                    .io_width = 65536,
+                    .sector_size = self.sector_size,
+                    .num_stripes = @intCast(z_stripes.items.len),
+                    .sub_stripes = z_sub,
+                    .stripes = z_stripes.items,
+                };
+                self.next_logical.* = alloc_mod.alignUp(self.next_logical.* + z_logical_len, self.zone_size);
+                try self.cm.addClone(zc);
+                try self.all_chunks.append(self.arena, zc);
+                for (z_stripes.items) |st| {
+                    self.slots[@intCast(st.devid - 1)].dev_item.bytes_used += self.zone_size;
+                    try self.all_dev_extents.append(self.arena, .{
+                        .devid = st.devid,
+                        .offset = st.offset,
+                        .de = .{
+                            .chunk_tree = c.chunk_tree_objectid,
+                            .chunk_objectid = c.first_chunk_tree_objectid,
+                            .chunk_offset = zc.logical,
+                            .length = self.zone_size,
+                            .chunk_tree_uuid = self.chunk_tree_uuid,
+                        },
+                    });
+                }
+                return zc;
+            }
 
             const SortCtx = struct {
                 slots: []DevSlot,
@@ -999,6 +1208,8 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
         .next_logical = &next_logical,
         .sector_size = opts.sector_size,
         .chunk_tree_uuid = chunk_tree_uuid,
+        .zoned_mode = zoned_mode,
+        .zone_size = zone_size,
     };
 
     var min_cap = dev_totals[0];
@@ -1431,35 +1642,75 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     }
 
     // 11. Serialize and write every initial tree block to all physical replicas, then barrier sync.
-    // RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
-    // in unused portions of initial 64 KiB stripes never breaks P/Q parity.
-    var r56_blks: std.ArrayList(*btree.BlockNode) = .empty;
-    defer {
-        for (r56_blks.items) |b| b.release();
-        r56_blks.deinit(allocator);
-    }
-    var r56_items: std.ArrayList(raid56.WriteItem) = .empty;
-    defer r56_items.deinit(allocator);
-
-    for (all_tree_nodes.items) |sp| {
-        const blk = try btree.marshalToBlockNode(allocator, sp.node, @intCast(opts.node_size), opts.csum_type);
-        const is_r56 = blk_r56: {
-            cm.lock.lockShared();
-            defer cm.lock.unlockShared();
-            const ch = try cm.findChunk(sp.bytenr, blk.rawBuf().len);
-            break :blk_r56 raid56.isRaid56Profile(ch.chunk_type);
-        };
-        if (is_r56) {
-            errdefer blk.release();
-            try r56_blks.append(allocator, blk);
-            try r56_items.append(allocator, .{ .logical = sp.bytenr, .data = blk.rawBuf() });
-        } else {
-            defer blk.release();
-            try cm.writeLogical(pool, sp.bytenr, blk.rawBuf());
+    if (zoned_mode) {
+        for (devs) |d| {
+            const zi = d.zonedInfo().?;
+            const all_z = try d.reportZones(arena, 0, zi.num_zones);
+            for (all_z) |z| {
+                if (z.zone_type.isSequential()) {
+                    if (z.condition != .empty and z.condition != .read_only and z.condition != .offline) {
+                        try d.resetZone(z.start);
+                    }
+                } else if (z.start == 0) {
+                    _ = d.writeAt(&zero_sb, 0) catch {};
+                    if (c.superblock_offset_0 + c.superblock_size <= z.capacity) {
+                        _ = d.writeAt(&zero_sb, c.superblock_offset_0) catch {};
+                    }
+                }
+            }
         }
-    }
-    if (r56_items.items.len > 0) {
-        try raid56.writeBatch(allocator, pool, &cm, r56_items.items, .{ .full_zero_init = true });
+        std.mem.sort(*AllocTreeSpec, all_tree_nodes.items, {}, struct {
+            fn lt(_: void, a: *AllocTreeSpec, b: *AllocTreeSpec) bool {
+                return a.bytenr < b.bytenr;
+            }
+        }.lt);
+        for (all_tree_nodes.items) |sp| {
+            const blk = try btree.marshalToBlockNode(allocator, sp.node, @intCast(opts.node_size), opts.csum_type);
+            defer blk.release();
+            var off: usize = 0;
+            const raw = blk.rawBuf();
+            while (off < raw.len) {
+                const seg = try cm.mapSegment(sp.bytenr + off, raw.len - off);
+                const slen: usize = @intCast(seg.length);
+                const slice = raw[off .. off + slen];
+                for (seg.slice()) |copy| {
+                    const dev = pool.get(copy.devid) orelse return MkfsError.IoFailed;
+                    try zoned_ops.writePhysical(arena, dev, copy.devid, copy.offset, slice, null, null);
+                }
+                off += slen;
+            }
+        }
+    } else {
+        // RAID5/6 tree blocks are written in Full-Stripe zero-initialized batches so stale disk garbage
+        // in unused portions of initial 64 KiB stripes never breaks P/Q parity.
+        var r56_blks: std.ArrayList(*btree.BlockNode) = .empty;
+        defer {
+            for (r56_blks.items) |b| b.release();
+            r56_blks.deinit(allocator);
+        }
+        var r56_items: std.ArrayList(raid56.WriteItem) = .empty;
+        defer r56_items.deinit(allocator);
+
+        for (all_tree_nodes.items) |sp| {
+            const blk = try btree.marshalToBlockNode(allocator, sp.node, @intCast(opts.node_size), opts.csum_type);
+            const is_r56 = blk_r56: {
+                cm.lock.lockShared();
+                defer cm.lock.unlockShared();
+                const ch = try cm.findChunk(sp.bytenr, blk.rawBuf().len);
+                break :blk_r56 raid56.isRaid56Profile(ch.chunk_type);
+            };
+            if (is_r56) {
+                errdefer blk.release();
+                try r56_blks.append(allocator, blk);
+                try r56_items.append(allocator, .{ .logical = sp.bytenr, .data = blk.rawBuf() });
+            } else {
+                defer blk.release();
+                try cm.writeLogical(pool, sp.bytenr, blk.rawBuf());
+            }
+        }
+        if (r56_items.items.len > 0) {
+            try raid56.writeBatch(allocator, pool, &cm, r56_items.items, .{ .full_zero_init = true });
+        }
     }
     for (devs) |d| try d.sync();
 
@@ -1472,6 +1723,7 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     if (opts.mixed_bg) incompat |= c.incompat_mixed_groups;
     if (opts.simple_quota) incompat |= c.incompat_simple_quota;
     if (opts.raid_stripe_tree) incompat |= c.incompat_raid_stripe_tree;
+    if (zoned_mode) incompat |= c.incompat_zoned;
     if (data_prof == c.block_group_raid1c3 or data_prof == c.block_group_raid1c4 or
         meta_prof == c.block_group_raid1c3 or meta_prof == c.block_group_raid1c4 or
         sys_prof == c.block_group_raid1c3 or sys_prof == c.block_group_raid1c4)
@@ -1534,6 +1786,10 @@ pub fn format(allocator: std.mem.Allocator, devs: []const blockdev.Device, opts_
     for (slots) |slot| {
         var dev_sb = base_sb;
         dev_sb.dev_item = slot.dev_item;
+        if (zoned_mode) {
+            try zoned_ops.writeSuperblock(arena, slot.dev, dev_sb, null, null);
+            continue;
+        }
         for (c.superblock_offsets) |sb_off| {
             if (sb_off + c.superblock_size > slot.dev.size()) continue;
             try dev_sb.marshal(sb_off, &raw_sb);

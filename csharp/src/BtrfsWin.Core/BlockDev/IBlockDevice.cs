@@ -23,9 +23,19 @@ public static class BlockDeviceFactory
     public static IBlockDevice Open(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null, int part = 0)
     {
         IBlockDevice raw;
-        if (IsRawDevicePath(path))
+        if (EmulatedZonedBlockDevice.TryStripPrefix(path, out string cleanZonedPath))
         {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            raw = EmulatedZonedBlockDevice.Open(cleanZonedPath, readOnly);
+        }
+        else if (ScsiZbcCodec.IsScsiAddressPath(path))
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows SCSI ZBC passthrough is only supported on Windows.");
+            raw = WindowsZbcBlockDevice.Open(path, readOnly);
+        }
+        else if (IsRawDevicePath(path))
+        {
+            if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("Raw device paths are only supported on Windows.");
             raw = WindowsRawBlockDevice.Open(path, readOnly);
         }
@@ -33,10 +43,17 @@ public static class BlockDeviceFactory
         {
             raw = VhdxBlockDevice.Open(path, readOnly, vhdxOptions);
         }
+        else if (EmulatedZonedBlockDevice.HasSidecar(path))
+        {
+            raw = EmulatedZonedBlockDevice.Open(path, readOnly);
+        }
         else
         {
             raw = FileBlockDevice.Open(path, readOnly);
         }
+
+        if (part == 0 && raw is IZonedBlockDevice)
+            return raw;
 
         try
         {
@@ -50,18 +67,47 @@ public static class BlockDeviceFactory
     }
 
     /// <summary>
+    /// Opens a virtual HM-SMR image or probes a Windows SCSI ZBC / raw device as an <see cref="IZonedBlockDevice"/>.
+    /// </summary>
+    public static IZonedBlockDevice OpenZoned(string path, bool readOnly)
+    {
+        if (EmulatedZonedBlockDevice.TryStripPrefix(path, out string cleanPath))
+            return EmulatedZonedBlockDevice.Open(cleanPath, readOnly);
+        if (ScsiZbcCodec.IsScsiAddressPath(path) || IsRawDevicePath(path))
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows SCSI ZBC passthrough is only supported on Windows.");
+            return WindowsZbcBlockDevice.Open(path, readOnly);
+        }
+        if (EmulatedZonedBlockDevice.HasSidecar(path))
+            return EmulatedZonedBlockDevice.Open(path, readOnly);
+        throw new ZonedDeviceException(ZonedErrorKind.NotZoned,
+            $"blockdev zoned: '{path}' has no {EmulatedZonedBlockDevice.SidecarSuffix} sidecar and is not a Windows SCSI/raw device");
+    }
+
+    /// <summary>
     /// Opens the raw underlying disk/image/VHDX without automatic partition slicing (used for partition table probing).
     /// </summary>
     public static IBlockDevice OpenRawUnpartitioned(string path, bool readOnly, VhdxOpenOptions? vhdxOptions = null)
     {
+        if (EmulatedZonedBlockDevice.TryStripPrefix(path, out string cleanZonedPath))
+            return EmulatedZonedBlockDevice.Open(cleanZonedPath, readOnly);
+        if (ScsiZbcCodec.IsScsiAddressPath(path))
+        {
+            if (!OperatingSystem.IsWindows())
+                throw new PlatformNotSupportedException("Windows SCSI ZBC passthrough is only supported on Windows.");
+            return WindowsZbcBlockDevice.Open(path, readOnly);
+        }
         if (IsRawDevicePath(path))
         {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+            if (!OperatingSystem.IsWindows())
                 throw new PlatformNotSupportedException("Raw device paths are only supported on Windows.");
             return WindowsRawBlockDevice.Open(path, readOnly);
         }
         if (VhdxBlockDevice.IsVhdxPath(path) || VhdxBlockDevice.HasVhdxSignature(path))
             return VhdxBlockDevice.Open(path, readOnly, vhdxOptions);
+        if (EmulatedZonedBlockDevice.HasSidecar(path))
+            return EmulatedZonedBlockDevice.Open(path, readOnly);
         return FileBlockDevice.Open(path, readOnly);
     }
 

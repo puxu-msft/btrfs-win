@@ -707,6 +707,9 @@ func healTargets(ds *DeviceSet, badTargets []PhysTarget, goodData []byte) {
 		if err != nil || dev.ReadOnly() {
 			continue
 		}
+		if isPhysicalOffsetSequential(dev, uint64(tgt.Offset)) {
+			continue
+		}
 		if _, err := dev.WriteAt(goodData, tgt.Offset); err == nil {
 			synced[tgt.DevID] = struct{}{}
 		}

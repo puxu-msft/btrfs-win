@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
 
 type delayedRefKind uint8
@@ -162,6 +164,7 @@ type txOpUndo struct {
 	uuidTreeDirty     bool
 	quotaDeltas       map[uint64]int64
 	devBytesUsed      map[uint64]uint64
+	bgAllocOffsets    map[uint64]uint64
 	addedBGs          []uint64
 	droppedDirtyFiles map[inodeKey]*dirtyFile
 	prevTotalDirty    uint64
@@ -205,6 +208,12 @@ func (t *tx) beginOp() {
 	}
 	for _, m := range t.fs.devices.Members() {
 		u.devBytesUsed[m.DevItem.DevID] = m.DevItem.BytesUsed
+	}
+	if t.fs.zoned && t.alloc != nil {
+		u.bgAllocOffsets = make(map[uint64]uint64, len(t.alloc.groups))
+		for _, bg := range t.alloc.groups {
+			u.bgAllocOffsets[bg.item.Start] = bg.allocOffset
+		}
 	}
 	t.fs.wbMu.Lock()
 	u.prevTotalDirty = t.fs.totalDirtyBytes
@@ -254,6 +263,14 @@ func (t *tx) rollbackOp() {
 		delete(t.dirtyNodes, b)
 		if t.alloc != nil {
 			_ = t.alloc.freeRange(b, nodeSize, false)
+		}
+	}
+	if t.fs.zoned && t.alloc != nil && len(u.bgAllocOffsets) > 0 {
+		for _, bg := range t.alloc.groups {
+			if prevOff, ok := u.bgAllocOffsets[bg.item.Start]; ok {
+				bg.allocOffset = prevOff
+				bg.hintCursor = bg.item.Start + prevOff
+			}
 		}
 	}
 	// Restore before-images of any existing dirtyNodes modified in place during this op.
@@ -880,6 +897,9 @@ func (t *tx) allocateNewChunk(kind uint64) error {
 // allocateNewChunkWithProfile allocates a new chunk of type (kind|profile) across the multi-device pool,
 // choosing devices with the largest available unallocated space and updating CHUNK_TREE, DEV_TREE, and DeviceSet.
 func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error) {
+	if t.fs.zoned {
+		return t.zonedAllocateNewChunkWithProfile(kind, profile)
+	}
 	devTree, err := t.tree(DevTreeObjectID)
 	if err != nil {
 		return ChunkItem{}, err
@@ -1301,6 +1321,273 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 	return newChunk, nil
 }
 
+// zonedAllocateNewChunkWithProfile allocates a 1:1 zone-aligned chunk on Zoned Btrfs devices.
+// Every stripe occupies one exact Empty (or Conventional) non-reserved zone of length zoneSize;
+// DUP allocates two distinct physical zones on the same device.
+func (t *tx) zonedAllocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error) {
+	// Prevent CowNode re-entrancy on DEV_TREE/CHUNK_TREE when METADATA/SYSTEM is near full.
+	headroom := 8 * uint64(t.fs.sb.NodeSize)
+	if (kind&BlockGroupMetadata) == 0 && !t.alloc.hasZonedHeadroom(BlockGroupMetadata, headroom) {
+		if err := t.allocateNewChunk(BlockGroupMetadata); err != nil {
+			return ChunkItem{}, err
+		}
+	}
+	if kind != BlockGroupSystem && !t.alloc.hasZonedHeadroom(BlockGroupSystem, headroom) {
+		if err := t.allocateNewChunk(BlockGroupSystem); err != nil {
+			return ChunkItem{}, err
+		}
+	}
+
+	chunkType := kind | profile
+	if !ZonedProfileSupported(chunkType, t.fs.hasRaidStripe) {
+		return ChunkItem{}, fmt.Errorf("%w: zoned mode does not support chunk profile %s (data non-SINGLE requires RAID_STRIPE_TREE)",
+			ErrUnsupported, BlockGroupFlagsString(chunkType))
+	}
+	devTree, err := t.tree(DevTreeObjectID)
+	if err != nil {
+		return ChunkItem{}, err
+	}
+	chunkTree, err := t.tree(ChunkTreeObjectID)
+	if err != nil {
+		return ChunkItem{}, err
+	}
+
+	zoneSize := t.fs.zoneSize
+	type zonedDevCand struct {
+		member    *DeviceMember
+		freeZones []blockdev.ZoneInfo
+	}
+
+	members := t.fs.devices.Members()
+	candidates := make([]*zonedDevCand, 0, len(members))
+	for _, m := range members {
+		zd, ok := blockdev.AsZoned(m.Dev)
+		if !ok {
+			return ChunkItem{}, fmt.Errorf("btrfs zoned: member devid=%d is not a ZonedDevice", m.DevItem.DevID)
+		}
+		usedStarts := make(map[uint64]bool)
+		minKey := DiskKey{ObjectID: m.DevItem.DevID, Type: DevExtentKey, Offset: 0}
+		maxKey := DiskKey{ObjectID: m.DevItem.DevID, Type: DevExtentKey, Offset: math.MaxUint64}
+		if err := devTree.ScanRange(minKey, maxKey, func(item LeafItem) error {
+			de, err := ParseDevExtent(item.Data)
+			if err != nil {
+				return err
+			}
+			for off := item.Key.Offset; off < item.Key.Offset+de.Length; off += zoneSize {
+				usedStarts[(off/zoneSize)*zoneSize] = true
+			}
+			return nil
+		}); err != nil {
+			return ChunkItem{}, err
+		}
+
+		zinfo := zd.ZonedInfo()
+		allZones, err := zd.ReportZones(0, zinfo.NumZones)
+		if err != nil {
+			return ChunkItem{}, fmt.Errorf("btrfs zoned: report zones on devid=%d: %w", m.DevItem.DevID, err)
+		}
+		var free []blockdev.ZoneInfo
+		for _, z := range allZones {
+			if z.Length != zoneSize || z.Start%zoneSize != 0 {
+				continue
+			}
+			if IsReservedZonedZone(z.Start, zoneSize) || usedStarts[z.Start] {
+				continue
+			}
+			if z.Condition == blockdev.ZoneCondReadOnly || z.Condition == blockdev.ZoneCondOffline {
+				continue
+			}
+			if z.Type.IsSequential() {
+				if z.Condition != blockdev.ZoneCondEmpty || z.WritePointer != z.Start {
+					continue
+				}
+			}
+			free = append(free, z)
+		}
+		candidates = append(candidates, &zonedDevCand{member: m, freeZones: free})
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if len(candidates[i].freeZones) != len(candidates[j].freeZones) {
+			return len(candidates[i].freeZones) > len(candidates[j].freeZones)
+		}
+		return candidates[i].member.DevItem.DevID < candidates[j].member.DevItem.DevID
+	})
+
+	var stripes []Stripe
+	stripeSize := zoneSize
+	var logicalLen uint64
+	var subStripes uint16 = 1
+
+	switch profile {
+	case 0: // SINGLE
+		if len(candidates) < 1 || len(candidates[0].freeZones) < 1 {
+			return ChunkItem{}, fmt.Errorf("%w: no empty zone available for zoned SINGLE chunk", ErrNoSpace)
+		}
+		c := candidates[0]
+		logicalLen = zoneSize
+		stripes = []Stripe{{
+			DevID:   c.member.DevItem.DevID,
+			Offset:  c.freeZones[0].Start,
+			DevUUID: c.member.DevItem.UUID,
+		}}
+
+	case BlockGroupDUP:
+		var chosen *zonedDevCand
+		for _, c := range candidates {
+			if len(c.freeZones) >= 2 {
+				chosen = c
+				break
+			}
+		}
+		if chosen == nil {
+			return ChunkItem{}, fmt.Errorf("%w: need 2 empty zones on one device for zoned DUP chunk", ErrNoSpace)
+		}
+		logicalLen = zoneSize
+		stripes = []Stripe{
+			{DevID: chosen.member.DevItem.DevID, Offset: chosen.freeZones[0].Start, DevUUID: chosen.member.DevItem.UUID},
+			{DevID: chosen.member.DevItem.DevID, Offset: chosen.freeZones[1].Start, DevUUID: chosen.member.DevItem.UUID},
+		}
+
+	case BlockGroupRAID0:
+		var usable []*zonedDevCand
+		for _, c := range candidates {
+			if len(c.freeZones) >= 1 {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < 2 {
+			return ChunkItem{}, fmt.Errorf("%w: zoned RAID0 requires at least 2 devices with empty zones", ErrNoSpace)
+		}
+		logicalLen = zoneSize * uint64(len(usable))
+		for _, c := range usable {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.freeZones[0].Start, DevUUID: c.member.DevItem.UUID})
+		}
+
+	case BlockGroupRAID1, BlockGroupRAID1C3, BlockGroupRAID1C4:
+		need := 2
+		if profile == BlockGroupRAID1C3 {
+			need = 3
+		} else if profile == BlockGroupRAID1C4 {
+			need = 4
+		}
+		var usable []*zonedDevCand
+		for _, c := range candidates {
+			if len(c.freeZones) >= 1 {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < need {
+			return ChunkItem{}, fmt.Errorf("%w: zoned %s requires %d devices with empty zones (have %d)",
+				ErrNoSpace, BlockGroupFlagsString(profile), need, len(usable))
+		}
+		logicalLen = zoneSize
+		for _, c := range usable[:need] {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.freeZones[0].Start, DevUUID: c.member.DevItem.UUID})
+		}
+		if profile == BlockGroupRAID1C3 || profile == BlockGroupRAID1C4 {
+			t.usedRAID1C34 = true
+		}
+
+	case BlockGroupRAID10:
+		var usable []*zonedDevCand
+		for _, c := range candidates {
+			if len(c.freeZones) >= 1 {
+				usable = append(usable, c)
+			}
+		}
+		if len(usable) < 4 {
+			return ChunkItem{}, fmt.Errorf("%w: zoned RAID10 requires at least 4 devices with empty zones", ErrNoSpace)
+		}
+		if len(usable)%2 != 0 {
+			usable = usable[:len(usable)-1]
+		}
+		subStripes = 2
+		logicalLen = zoneSize * uint64(len(usable)/2)
+		for _, c := range usable {
+			stripes = append(stripes, Stripe{DevID: c.member.DevItem.DevID, Offset: c.freeZones[0].Start, DevUUID: c.member.DevItem.UUID})
+		}
+
+	default:
+		return ChunkItem{}, fmt.Errorf("%w: unsupported zoned profile %s", ErrUnsupportedProfile, BlockGroupFlagsString(profile))
+	}
+
+	// Next logical address strictly aligned to zoneSize (never below 2*zoneSize or prior high-water mark).
+	newLogical := max(2*zoneSize, t.fs.highWaterLogical)
+	for _, c := range t.fs.chunks.Chunks() {
+		if end := c.Logical + c.Length; end > newLogical {
+			newLogical = alignUp(end, zoneSize)
+		}
+	}
+	newLogical = alignUp(newLogical, zoneSize)
+	t.fs.highWaterLogical = newLogical + logicalLen
+
+	newChunk := ChunkItem{
+		Logical:    newLogical,
+		Length:     logicalLen,
+		Owner:      ExtentTreeObjectID,
+		StripeLen:  65536,
+		Type:       chunkType,
+		IOAlign:    65536,
+		IOWidth:    65536,
+		SectorSize: t.fs.sb.SectorSize,
+		NumStripes: uint16(len(stripes)),
+		SubStripes: subStripes,
+		Stripes:    stripes,
+	}
+
+	t.fs.chunks.Add(newChunk)
+	t.newChunks = append(t.newChunks, newChunk)
+	t.chunkTreeDirty = true
+	if kind == BlockGroupSystem {
+		t.sysChunkDirty = true
+	}
+	t.alloc.addBG(BlockGroupItem{
+		Start:         newLogical,
+		Length:        logicalLen,
+		Used:          0,
+		ChunkObjectID: FirstChunkTreeObjectID,
+		Flags:         chunkType,
+	})
+
+	chunkKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: newLogical}
+	if err := chunkTree.Put(chunkKey, MarshalChunkItem(newChunk)); err != nil {
+		return ChunkItem{}, err
+	}
+	touchedDevs := make(map[uint64]uint64, len(stripes))
+	for _, s := range stripes {
+		touchedDevs[s.DevID] += stripeSize
+	}
+	for devID, added := range touchedDevs {
+		m, ok := t.fs.devices.Member(devID)
+		if !ok {
+			return ChunkItem{}, fmt.Errorf("btrfs zoned: missing member devid=%d", devID)
+		}
+		m.DevItem.BytesUsed += added
+		devBuf := make([]byte, DevItemSize)
+		PutDevItem(devBuf, m.DevItem)
+		if err := chunkTree.Put(DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}, devBuf); err != nil {
+			return ChunkItem{}, err
+		}
+		if devID == t.fs.sb.DevItem.DevID {
+			t.fs.sb.DevItem.BytesUsed = m.DevItem.BytesUsed
+		}
+	}
+	for _, s := range stripes {
+		de := DevExtent{
+			ChunkTree:     ChunkTreeObjectID,
+			ChunkObjectID: FirstChunkTreeObjectID,
+			ChunkOffset:   newLogical,
+			Length:        stripeSize,
+			ChunkTreeUUID: t.fs.chunkTreeUUID,
+		}
+		if err := devTree.Put(DiskKey{ObjectID: s.DevID, Type: DevExtentKey, Offset: s.Offset}, MarshalDevExtent(de)); err != nil {
+			return ChunkItem{}, err
+		}
+	}
+	return newChunk, nil
+}
+
 var coalesce1MPool = sync.Pool{
 	New: func() any {
 		b := make([]byte, 1024*1024)
@@ -1317,7 +1604,7 @@ var coalesce8MPool = sync.Pool{
 
 func (t *tx) writeDataLogicalWithMetrics(logical uint64, data []byte) error {
 	t0 := time.Now()
-	err := t.fs.chunks.WriteLogical(t.fs.devices, logical, data)
+	err := t.fs.writeLogicalZonedAware(logical, data)
 	if t.fs.metrics != nil {
 		t.fs.metrics.DataWriteNs.Add(time.Since(t0).Nanoseconds())
 		t.fs.metrics.DataWriteCalls.Add(1)
@@ -2178,7 +2465,7 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 				runCount++
 			}
 			if runCount == 1 {
-				if err := t.fs.chunks.WriteLogical(t.fs.devices, runStart, plan.rawNodes[iNode]); err != nil {
+				if err := t.fs.writeLogicalZonedAware(runStart, plan.rawNodes[iNode]); err != nil {
 					return fmt.Errorf("btrfs: write tree block 0x%x: %w", runStart, err)
 				}
 			} else {
@@ -2188,7 +2475,7 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 				for k := 0; k < runCount; k++ {
 					copy(buf[k*nodeSize:(k+1)*nodeSize], plan.rawNodes[iNode+k])
 				}
-				err := t.fs.chunks.WriteLogical(t.fs.devices, runStart, buf)
+				err := t.fs.writeLogicalZonedAware(runStart, buf)
 				coalesce1MPool.Put(bufPtr)
 				if err != nil {
 					return fmt.Errorf("btrfs: write coalesced tree blocks 0x%x (%d blocks): %w", runStart, runCount, err)
@@ -2229,6 +2516,16 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 	writeMemberSuperblocks := func(ms memberDevSnapshot) error {
 		devSB := plan.newSB
 		devSB.DevItem = ms.devItem
+		if t.fs.zoned {
+			zd, ok := blockdev.AsZoned(ms.member.Dev)
+			if !ok {
+				return fmt.Errorf("btrfs zoned: member devid=%d is not a ZonedDevice", ms.devItem.DevID)
+			}
+			if err := writeZonedSuperblock(ms.member.Dev, zd, devSB, t.fs.metrics, t.fs.opts.EventLog); err != nil {
+				return fmt.Errorf("btrfs zoned: write superblock devid=%d: %w", ms.devItem.DevID, err)
+			}
+			return nil
+		}
 		devLimit := ms.member.Dev.Size()
 		if ms.devItem.TotalBytes > 0 && int64(ms.devItem.TotalBytes) < devLimit {
 			devLimit = int64(ms.devItem.TotalBytes)
@@ -2271,6 +2568,9 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 	plan.sbWriteNs = time.Since(sbWriteT0).Nanoseconds()
 	if t.fs.metrics != nil {
 		t.fs.metrics.SbWriteNs.Add(plan.sbWriteNs)
+	}
+	if t.fs.zoned {
+		t.fs.refreshZonedActiveCount()
 	}
 
 	// 5. Optional post-superblock barrier sync (always executed on Flush/Unmount/Handoff/SyncMode/post-sb-sync=always;

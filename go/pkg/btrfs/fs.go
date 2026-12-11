@@ -177,13 +177,16 @@ type FS struct {
 	readOnlyForced bool
 	readOnlyReason string
 
-	sb            *Superblock
-	chunks        *ChunkMap
-	chunkTreeUUID [16]byte
-	allDevItems   map[uint64]DevItem // all DEV_ITEMs from CHUNK_TREE (including missing members in degraded mode)
-	degraded      bool
-	degradedRW    bool
-	missingDevIDs []uint64
+	sb               *Superblock
+	chunks           *ChunkMap
+	chunkTreeUUID    [16]byte
+	allDevItems      map[uint64]DevItem // all DEV_ITEMs from CHUNK_TREE (including missing members in degraded mode)
+	degraded         bool
+	degradedRW       bool
+	missingDevIDs    []uint64
+	zoned            bool
+	zoneSize         uint64
+	highWaterLogical uint64
 
 	// Cached system tree roots from ROOT_TREE
 	extentRoot     RootItem
@@ -358,6 +361,49 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		return nil, fmt.Errorf("%w: RAID5/6 cannot be combined with RAID_STRIPE_TREE (incompat_flags=0x%x)", ErrUnsupported, sb.IncompatFlags)
 	}
 
+	// Validate Zoned Btrfs invariants (Linux 6.x btrfs_check_zoned_mode).
+	incompatZoned := (sb.IncompatFlags & IncompatZoned) != 0
+	var (
+		zonedDevices int
+		zoneSize     uint64
+	)
+	for _, m := range ds.Members() {
+		zd, ok := blockdev.AsZoned(m.Dev)
+		if !ok {
+			if incompatZoned {
+				return nil, fmt.Errorf("%w: volume has INCOMPAT_ZONED but member devid=%d is not a ZonedDevice (attach <path>.zoned.json sidecar or open via virtual HM-SMR / Windows SCSI ZBC device)",
+					ErrUnsupported, m.DevItem.DevID)
+			}
+			continue
+		}
+		zinfo := zd.ZonedInfo()
+		if zinfo.Model == blockdev.ZonedModelHostManaged && !incompatZoned {
+			return nil, fmt.Errorf("%w: host-managed zoned device devid=%d requires INCOMPAT_ZONED", ErrUnsupported, m.DevItem.DevID)
+		}
+		if incompatZoned {
+			if err := validateZonedZoneSize(zinfo.ZoneSize); err != nil {
+				return nil, err
+			}
+			if zoneSize == 0 {
+				zoneSize = zinfo.ZoneSize
+			} else if zinfo.ZoneSize != zoneSize {
+				return nil, fmt.Errorf("%w: unequal zoned device zone sizes (%d vs %d)", ErrUnsupported, zinfo.ZoneSize, zoneSize)
+			}
+			zonedDevices++
+		}
+	}
+	if incompatZoned {
+		if zonedDevices != ds.Count() {
+			return nil, fmt.Errorf("%w: cannot mix zoned and non-zoned devices", ErrUnsupported)
+		}
+		if sb.IncompatFlags&IncompatMixedGroups != 0 {
+			return nil, fmt.Errorf("%w: zoned mode does not support mixed-bg (INCOMPAT_MIXED_GROUPS)", ErrUnsupported)
+		}
+		if sb.IncompatFlags&IncompatRAID56 != 0 {
+			return nil, fmt.Errorf("%w: zoned mode does not support RAID5/6", ErrUnsupported)
+		}
+	}
+
 	def := DefaultFSOptions()
 	if opts.DirtyFlushThresholdBytes <= 0 {
 		opts.DirtyFlushThresholdBytes = def.DirtyFlushThresholdBytes
@@ -420,6 +466,8 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		allDevItems:      make(map[uint64]DevItem),
 		degraded:         allowDegraded,
 		degradedRW:       effectiveDegradedRW,
+		zoned:            incompatZoned,
+		zoneSize:         zoneSize,
 		subvols:          make(map[uint64]RootItem),
 		defaultCompress:  opts.Compression,
 		discardOnCommit:  !effectiveRO && opts.DiscardOnFree,
@@ -482,6 +530,25 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 
 	if err := fs.loadQuotaTreeLocked(); err != nil {
 		return nil, err
+	}
+
+	if fs.zoned {
+		for _, c := range fs.chunks.Chunks() {
+			if !ZonedProfileSupported(c.Type, fs.hasRaidStripe) {
+				return nil, fmt.Errorf("%w: zoned chunk 0x%x uses unsupported profile %s (data non-SINGLE requires RAID_STRIPE_TREE)",
+					ErrUnsupported, c.Logical, BlockGroupFlagsString(c.Type))
+			}
+			if c.Length%fs.zoneSize != 0 {
+				return nil, fmt.Errorf("btrfs zoned: chunk 0x%x length 0x%x is not aligned to zone_size 0x%x", c.Logical, c.Length, fs.zoneSize)
+			}
+			for _, s := range c.Stripes {
+				if s.Offset%fs.zoneSize != 0 {
+					return nil, fmt.Errorf("btrfs zoned: chunk 0x%x stripe devid=%d offset 0x%x is not aligned to zone_size 0x%x",
+						c.Logical, s.DevID, s.Offset, fs.zoneSize)
+				}
+			}
+		}
+		fs.refreshZonedActiveCount()
 	}
 
 	if fs.sb.LogRoot != 0 {
@@ -560,6 +627,10 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 // on writable member devices to fs.sb.Generation without modifying mirrors already valid at
 // fs.sb.Generation (preserving the authoritative mirror untouched until replicas catch up).
 func (fs *FS) healStaleSuperblockMirrorsOnWritableOpenLocked() (bool, error) {
+	if fs.zoned {
+		// Zoned superblocks live in append-only circular log zones; never overwrite legacy fixed offsets.
+		return false, nil
+	}
 	healedAny := false
 	buf := make([]byte, SuperblockSize)
 	for _, m := range fs.devices.Members() {
@@ -608,6 +679,12 @@ func (fs *FS) Options() FSOptions {
 
 // Metrics returns the zero-allocation atomic metrics struct for this filesystem.
 func (fs *FS) Metrics() *Metrics { return fs.metrics }
+
+// IsZoned reports whether this filesystem operates in Linux 6.x INCOMPAT_ZONED mode.
+func (fs *FS) IsZoned() bool { return fs.zoned }
+
+// ZoneSize returns the uniform device zone size in bytes (0 for non-zoned filesystems).
+func (fs *FS) ZoneSize() uint64 { return fs.zoneSize }
 
 // DeviceSet returns the underlying DeviceSet.
 func (fs *FS) DeviceSet() *DeviceSet { return fs.devices }
@@ -1019,6 +1096,15 @@ func (fs *FS) liveCsumRootLocked() uint64 {
 }
 
 func readBestSuperblock(dev blockdev.Device) (*Superblock, error) {
+	if zd, ok := blockdev.AsZoned(dev); ok {
+		sb, err := readZonedSuperblock(dev, zd)
+		if err == nil {
+			return sb, nil
+		}
+		if zd.ZonedInfo().Model == blockdev.ZonedModelHostManaged {
+			return nil, err
+		}
+	}
 	var best *Superblock
 	var lastErr error
 	buf := make([]byte, SuperblockSize)
@@ -2698,7 +2784,7 @@ func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []by
 			segOK = true
 			if heal && len(badTargets) > 0 {
 				for _, bt := range badTargets {
-					if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() {
+					if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() && !isPhysicalOffsetSequential(bdev, uint64(bt.Offset)) {
 						if _, werr := bdev.WriteAt(dst, bt.Offset); werr == nil {
 							healedDevs[bt.DevID] = struct{}{}
 						}
@@ -2756,7 +2842,7 @@ func (fs *FS) readSegmentsVerified(segs []MappedSegment, buf, expectedCsums []by
 				copy(dst[off:off+sLen], good)
 				if heal && len(badSecTargets) > 0 {
 					for _, bt := range badSecTargets {
-						if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() {
+						if bdev, err := fs.devices.Get(bt.DevID); err == nil && !bdev.ReadOnly() && !isPhysicalOffsetSequential(bdev, uint64(bt.Offset)) {
 							if _, werr := bdev.WriteAt(good, bt.Offset); werr == nil {
 								healedDevs[bt.DevID] = struct{}{}
 							}

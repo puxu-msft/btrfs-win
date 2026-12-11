@@ -29,12 +29,37 @@ var ErrReadOnly = errors.New("blockdev: device is read-only")
 // ErrOutOfBounds is returned when an I/O request exceeds device boundaries.
 var ErrOutOfBounds = errors.New("blockdev: I/O offset out of bounds")
 
-// Open opens either a Windows raw device path (\\.\... or \\?\...) or a regular image file.
+// Open opens a virtual HM-SMR device (zoned-emu: prefix or <path>.zoned.json sidecar),
+// a Windows SCSI ZBC device (\\.\ScsiN:path:target:lun), a Windows raw disk/volume (\\.\... or \\?\...),
+// or a regular image file.
 func Open(path string, readOnly bool) (Device, error) {
+	if clean, ok := StripZonedEmuPrefix(path); ok {
+		return OpenEmulatedZoned(clean, readOnly)
+	}
+	if IsScsiAddressPath(path) {
+		return OpenWindowsZbc(path, readOnly)
+	}
 	if isRawDevicePath(path) {
 		return OpenRaw(path, readOnly)
 	}
+	if HasZonedSidecar(path) {
+		return OpenEmulatedZoned(path, readOnly)
+	}
 	return OpenFile(path, readOnly)
+}
+
+// OpenZoned opens a virtual HM-SMR image or probes a Windows raw disk / SCSI LUN via ZBC passthrough.
+func OpenZoned(path string, readOnly bool) (ZonedDevice, error) {
+	if clean, ok := StripZonedEmuPrefix(path); ok {
+		return OpenEmulatedZoned(clean, readOnly)
+	}
+	if IsScsiAddressPath(path) || isRawDevicePath(path) {
+		return OpenWindowsZbc(path, readOnly)
+	}
+	if HasZonedSidecar(path) {
+		return OpenEmulatedZoned(path, readOnly)
+	}
+	return nil, fmt.Errorf("%w: %q has no %s sidecar and is not a Windows SCSI/raw device", ErrNotZoned, path, ZonedSidecarSuffix)
 }
 
 func isRawDevicePath(path string) bool {

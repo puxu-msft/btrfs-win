@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+
+	"github.com/puxu/btrfs-win/go/pkg/blockdev"
 )
 
 // BalanceOptions controls which block groups are relocated and their target RAID profiles.
@@ -58,6 +60,17 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 	doMeta := opts.HasMetaConvert
 	if opts.HasExplicitMeta {
 		doMeta = opts.BalanceMeta
+	}
+
+	if fs.zoned {
+		if opts.HasDataConvert && !ZonedProfileSupported(BlockGroupData|opts.DataProfile, fs.hasRaidStripe) {
+			return BalanceReport{}, fmt.Errorf("%w: zoned balance does not support data profile %s (non-SINGLE requires RAID_STRIPE_TREE)",
+				ErrUnsupported, BlockGroupFlagsString(opts.DataProfile))
+		}
+		if opts.HasMetaConvert && !ZonedProfileSupported(BlockGroupMetadata|opts.MetaProfile, fs.hasRaidStripe) {
+			return BalanceReport{}, fmt.Errorf("%w: zoned balance does not support metadata profile %s",
+				ErrUnsupported, BlockGroupFlagsString(opts.MetaProfile))
+		}
 	}
 
 	// Step 0: Drain writeback and snapshot pre-existing target block groups under commitMu -> mu.
@@ -1239,7 +1252,7 @@ func (fs *FS) removeEmptyBlockGroupWithConstraintsLocked(bgStart uint64, rc *rel
 		}
 	}
 
-	// 5. Remove from live ChunkMap and commit.
+	// 5. Remove from live ChunkMap and commit durably BEFORE resetting any freed physical SWR zones.
 	fs.chunks.Remove(chunk.Logical)
 	t.chunkTreeDirty = true
 	if chunk.Type&BlockGroupSystem != 0 {
@@ -1250,6 +1263,47 @@ func (fs *FS) removeEmptyBlockGroupWithConstraintsLocked(bgStart uint64, rc *rel
 		return err
 	}
 	fs.activeTx = nil
+
+	// 6. On Zoned Btrfs, evict stale caches for the deleted logical span and reset write pointers on every
+	// freed physical SWR zone AFTER the superblock removing this chunk is durably committed (100% crash-safe!).
+	if fs.zoned {
+		if fs.nodeCache != nil {
+			fs.nodeCache.Clear()
+		}
+		if fs.compCache != nil {
+			fs.compCache.Clear()
+		}
+		if end := chunk.Logical + chunk.Length; end > fs.highWaterLogical {
+			fs.highWaterLogical = end
+		}
+		for _, s := range chunk.Stripes {
+			dev, derr := fs.devices.Get(s.DevID)
+			if derr != nil || dev.ReadOnly() {
+				continue
+			}
+			zd, ok := blockdev.AsZoned(dev)
+			if !ok {
+				continue
+			}
+			zones, rerr := zd.ReportZones(s.Offset, 1)
+			if rerr != nil || len(zones) == 0 || !zones[0].Type.IsSequential() {
+				continue
+			}
+			if zones[0].Condition == blockdev.ZoneCondEmpty && zones[0].WritePointer == zones[0].Start {
+				continue
+			}
+			if zerr := zd.ResetZone(s.Offset); zerr != nil {
+				return fmt.Errorf("btrfs zoned: reset freed zone 0x%x on devid=%d: %w", s.Offset, s.DevID, zerr)
+			}
+			if fs.metrics != nil {
+				fs.metrics.ZonedResets.Add(1)
+			}
+			if fs.opts.EventLog != nil {
+				fs.opts.EventLog.LogZonedZoneReset(s.DevID, s.Offset, s.Offset/fs.zoneSize, "bg_reclaim")
+			}
+		}
+		fs.refreshZonedActiveCount()
+	}
 	return nil
 }
 

@@ -142,6 +142,12 @@ type Metrics struct {
 	Raid56ReadRebuilds        atomic.Int64
 	Raid56ScrubParityErrors   atomic.Int64
 	Raid56ScrubParityRepaired atomic.Int64
+
+	// Zoned Btrfs / HM-SMR observability (zero hot-path overhead on non-zoned volumes)
+	ZonedResets      atomic.Int64
+	ZonedSbLogWrites atomic.Int64
+	ZonedActiveZones atomic.Int64
+	ZonedWpErrors    atomic.Int64
 }
 
 func newMetrics() *Metrics {
@@ -492,6 +498,15 @@ func SerializeMetricsSnapshotJSON(
 		"read_rebuilds":         m.Raid56ReadRebuilds.Load(),
 		"scrub_parity_errors":   m.Raid56ScrubParityErrors.Load(),
 		"scrub_parity_repaired": m.Raid56ScrubParityRepaired.Load(),
+	}
+
+	root["zoned"] = map[string]any{
+		"enabled":              fs.IsZoned(),
+		"zone_size":            fs.ZoneSize(),
+		"zoned_resets":         m.ZonedResets.Load(),
+		"zoned_sb_log_writes":  m.ZonedSbLogWrites.Load(),
+		"zoned_active_zones":   m.ZonedActiveZones.Load(),
+		"zoned_wp_errors":      m.ZonedWpErrors.Load(),
 	}
 
 	ds := devices

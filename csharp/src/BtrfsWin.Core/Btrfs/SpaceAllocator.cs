@@ -16,11 +16,15 @@ internal sealed class BlockGroupState
     public List<PinnedExtent> PinnedByGen { get; set; } = [];
     public ulong HintCursor { get; set; }
     public bool Dirty { get; set; }
+    public bool IsSequential { get; set; }
+    public ulong AllocOffset { get; set; }
+    public ulong ZoneCapacity { get; set; }
 
     public BlockGroupState(BlockGroupItem item)
     {
         Item = item;
         HintCursor = item.Start;
+        ZoneCapacity = item.Length;
     }
 
     public BlockGroupStateSnapshot CreateSnapshot() => new(
@@ -33,7 +37,10 @@ internal sealed class BlockGroupState
         [.. Pinned],
         [.. PinnedByGen],
         HintCursor,
-        Dirty);
+        Dirty,
+        IsSequential,
+        AllocOffset,
+        ZoneCapacity);
 }
 
 internal readonly record struct BlockGroupStateSnapshot(
@@ -46,7 +53,10 @@ internal readonly record struct BlockGroupStateSnapshot(
     List<ByteInterval> Pinned,
     List<PinnedExtent> PinnedByGen,
     ulong HintCursor,
-    bool Dirty);
+    bool Dirty,
+    bool IsSequential,
+    ulong AllocOffset,
+    ulong ZoneCapacity);
 
 internal sealed class SpaceAllocatorSnapshot
 {
@@ -63,13 +73,14 @@ internal sealed class SpaceAllocator
     private readonly BtrfsFileSystem _fs;
     public List<BlockGroupState> Groups { get; }
 
-    private readonly struct AllocUndoEntry(BlockGroupState bg, ulong start, ulong length, ulong oldUsed, ulong oldHintCursor, bool oldDirty)
+    private readonly struct AllocUndoEntry(BlockGroupState bg, ulong start, ulong length, ulong oldUsed, ulong oldHintCursor, ulong oldAllocOffset, bool oldDirty)
     {
         public readonly BlockGroupState Bg = bg;
         public readonly ulong Start = start;
         public readonly ulong Length = length;
         public readonly ulong OldUsed = oldUsed;
         public readonly ulong OldHintCursor = oldHintCursor;
+        public readonly ulong OldAllocOffset = oldAllocOffset;
         public readonly bool OldDirty = oldDirty;
     }
 
@@ -116,6 +127,7 @@ internal sealed class SpaceAllocator
             RemoveIntervalInPlace(e.Bg.Allocated, new ByteInterval(e.Start, e.Start + e.Length));
             e.Bg.Item.Used = e.OldUsed;
             e.Bg.HintCursor = e.OldHintCursor;
+            e.Bg.AllocOffset = e.OldAllocOffset;
             e.Bg.Dirty = e.OldDirty;
         }
         _opAllocUndo.Clear();
@@ -172,6 +184,12 @@ internal sealed class SpaceAllocator
         {
             InitFromExtentTree(fs, snap, alloc, out nodesRead);
             source = "extent_tree";
+        }
+
+        if (fs.IsZoned)
+        {
+            foreach (var bg in alloc.Groups)
+                BtrfsZoned.InitBlockGroupState(fs, snap.ChunksMap, bg);
         }
 
         long elapsedTicks = Stopwatch.GetTimestamp() - t0;
@@ -538,6 +556,9 @@ internal sealed class SpaceAllocator
                 PinnedByGen = [.. g.PinnedByGen],
                 HintCursor = g.HintCursor,
                 Dirty = g.Dirty,
+                IsSequential = g.IsSequential,
+                AllocOffset = g.AllocOffset,
+                ZoneCapacity = g.ZoneCapacity,
             };
             Groups.Add(bg);
         }
@@ -776,10 +797,12 @@ internal sealed class SpaceAllocator
         return addr >= bg.Item.Start && addr < bg.Item.Start + bg.Item.Length ? bg : null;
     }
 
-    public BlockGroupState AddBg(BlockGroupItem item)
+    public BlockGroupState AddBg(BlockGroupItem item, ChunkMap? chunks = null)
     {
         CaptureFallbackSnapshotIfTracking();
         var bg = new BlockGroupState(item) { Dirty = true };
+        if (_fs.IsZoned && chunks is not null)
+            BtrfsZoned.InitBlockGroupState(_fs, chunks, bg);
         int lo = 0, hi = Groups.Count;
         while (lo < hi)
         {
@@ -816,6 +839,27 @@ internal sealed class SpaceAllocator
     private static bool OverlapsSuperblock(ChunkMap chunks, ulong logical, ulong length) =>
         chunks.OverlapsSuperblock(logical, length);
 
+    public bool HasSpaceFor(ulong requiredType, ulong minBytes, HashSet<ulong>? excludedBgs = null, ulong? requiredProfile = null)
+    {
+        foreach (var bg in Groups)
+        {
+            if ((bg.Item.Flags & requiredType) == 0) continue;
+            if (excludedBgs is not null && excludedBgs.Contains(bg.Item.Start)) continue;
+            if (requiredProfile.HasValue && (bg.Item.Flags & BtrfsConstants.BlockGroupProfileMask) != requiredProfile.Value) continue;
+            if (_fs.IsZoned)
+            {
+                ulong capLen = bg.ZoneCapacity > 0 ? bg.ZoneCapacity : bg.Item.Length;
+                if (bg.AllocOffset <= capLen && capLen - bg.AllocOffset >= minBytes)
+                    return true;
+            }
+            else if (bg.Item.Length >= bg.Item.Used && bg.Item.Length - bg.Item.Used >= minBytes)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public ulong AllocRange(
         ChunkMap chunks,
         ulong requiredType,
@@ -834,6 +878,22 @@ internal sealed class SpaceAllocator
                 continue;
             if (requiredProfile.HasValue && (bg.Item.Flags & BtrfsConstants.BlockGroupProfileMask) != requiredProfile.Value)
                 continue;
+            if (_fs.IsZoned)
+            {
+                ulong capLen = bg.ZoneCapacity > 0 ? bg.ZoneCapacity : bg.Item.Length;
+                ulong zBgStart = bg.Item.Start;
+                ulong cursor = AlignUp(zBgStart + bg.AllocOffset, align);
+                if (cursor < zBgStart || cursor + length > zBgStart + capLen)
+                    continue;
+                if (_opUndoActive && _opFallbackSnap is null)
+                    _opAllocUndo.Add(new AllocUndoEntry(bg, cursor, length, bg.Item.Used, bg.HintCursor, bg.AllocOffset, bg.Dirty));
+                InsertIntervalInPlace(bg.Allocated, new ByteInterval(cursor, cursor + length));
+                bg.Item.Used += length;
+                bg.AllocOffset = (cursor + length) - zBgStart;
+                bg.HintCursor = cursor + length;
+                bg.Dirty = true;
+                return cursor;
+            }
             if (bg.Item.Length - bg.Item.Used < length)
                 continue;
 
@@ -846,7 +906,7 @@ internal sealed class SpaceAllocator
                 (hint > bgStart && TryFindFreeGap(bg, chunks, bgStart, Math.Min(bgEnd, hint + length), length, align, out found)))
             {
                 if (_opUndoActive && _opFallbackSnap is null)
-                    _opAllocUndo.Add(new AllocUndoEntry(bg, found, length, bg.Item.Used, bg.HintCursor, bg.Dirty));
+                    _opAllocUndo.Add(new AllocUndoEntry(bg, found, length, bg.Item.Used, bg.HintCursor, bg.AllocOffset, bg.Dirty));
                 InsertIntervalInPlace(bg.Allocated, new ByteInterval(found, found + length));
                 bg.Item.Used += length;
                 bg.HintCursor = found + length;

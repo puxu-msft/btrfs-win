@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using BtrfsWin.Core.BlockDev;
 
 namespace BtrfsWin.Core.Btrfs;
 
@@ -797,6 +798,21 @@ internal sealed class BtrfsTransaction
         return ct;
     }
 
+    public void EnsureTreeChunkHeadroom(ulong owner)
+    {
+        ulong need = 8UL * BaseSnap.Sb.NodeSize;
+        if (owner == BtrfsConstants.ChunkTreeObjectId)
+        {
+            if (!Alloc.HasSpaceFor(BtrfsConstants.BlockGroupSystem, need, ExcludedBgs, PreferredSystemProfile))
+                AllocateNewChunk(BtrfsConstants.BlockGroupSystem, PreferredSystemProfile);
+        }
+        else
+        {
+            if (!Alloc.HasSpaceFor(BtrfsConstants.BlockGroupMetadata, need, ExcludedBgs, PreferredMetadataProfile))
+                AllocateNewChunk(BtrfsConstants.BlockGroupMetadata, PreferredMetadataProfile);
+        }
+    }
+
     public ulong AllocTreeBlock(ulong owner)
     {
         ulong nodeSize = BaseSnap.Sb.NodeSize;
@@ -835,7 +851,10 @@ internal sealed class BtrfsTransaction
     internal void WriteDataLogicalWithMetrics(ulong logical, ReadOnlySpan<byte> data, ChunkMap? chunks = null)
     {
         long t0 = Stopwatch.GetTimestamp();
-        (chunks ?? ActiveChunks).WriteLogical(Fs.Devices, logical, data, Fs.Metrics);
+        if (Fs.IsZoned)
+            BtrfsZoned.WriteLogical(Fs, chunks ?? ActiveChunks, logical, data);
+        else
+            (chunks ?? ActiveChunks).WriteLogical(Fs.Devices, logical, data, Fs.Metrics);
         long dt = Stopwatch.GetTimestamp() - t0;
         Interlocked.Add(ref Fs.Metrics.DataWriteTicks, dt);
         Interlocked.Increment(ref Fs.Metrics.DataWriteCalls);
@@ -1362,8 +1381,12 @@ internal sealed class BtrfsTransaction
         return refs;
     }
 
+    internal readonly List<(ulong DevId, ulong Offset)> RemovedZonedStripes = [];
+
     public ChunkItem AllocateNewChunk(ulong kind, ulong? requestedProfile = null)
     {
+        if (Fs.IsZoned)
+            return AllocateNewZonedChunk(kind, requestedProfile);
         CaptureChunkAndDevUndoIfNeeded();
         var devTree = Tree(BtrfsConstants.DevTreeObjectId);
         var chunkTree = Tree(BtrfsConstants.ChunkTreeObjectId);
@@ -1759,14 +1782,19 @@ internal sealed class BtrfsTransaction
             throw new BtrfsException(BtrfsErrorKind.Internal, $"btrfs: cannot remove block group 0x{logical:x} with live or pinned extents (used={bg.Item.Used}, pinned={bg.Pinned.Count})");
 
         var chunk = ActiveChunks.FindChunk(logical, bg.Item.Length);
+        var bgStart = bg.Item.Start;
+        var bgLen = bg.Item.Length;
         bool hasBgt = (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoBlockGroupTree) != 0 && BaseSnap.HasBlockGroup;
         bool hasFst = (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTree) != 0 &&
                       (BaseSnap.Sb.CompatRoFlags & BtrfsConstants.CompatRoFreeSpaceTreeValid) != 0 &&
                       BaseSnap.HasFreeSpace;
 
+        // Remove from Alloc FIRST so COWing EXTENT/BGT/FST/DEV/CHUNK trees below never allocates back into this chunk!
+        Alloc.RemoveBg(bgStart);
+
         // 1. Delete BLOCK_GROUP_ITEM.
         var bgTree = Tree(hasBgt ? BtrfsConstants.BlockGroupTreeObjectId : BtrfsConstants.ExtentTreeObjectId);
-        bgTree.Delete(new DiskKey(bg.Item.Start, BtrfsConstants.BlockGroupItemKey, bg.Item.Length));
+        bgTree.Delete(new DiskKey(bgStart, BtrfsConstants.BlockGroupItemKey, bgLen));
 
         // 2. Delete FREE_SPACE_TREE items for this BG.
         if (hasFst)
@@ -1774,8 +1802,8 @@ internal sealed class BtrfsTransaction
             var fst = Tree(BtrfsConstants.FreeSpaceTreeObjectId);
             var toDel = new List<DiskKey>();
             fst.ScanRange(
-                new DiskKey(bg.Item.Start, 0, 0),
-                new DiskKey(bg.Item.Start + bg.Item.Length - 1, byte.MaxValue, ulong.MaxValue),
+                new DiskKey(bgStart, 0, 0),
+                new DiskKey(bgStart + bgLen - 1, byte.MaxValue, ulong.MaxValue),
                 item =>
                 {
                     if (item.Key.Type is BtrfsConstants.FreeSpaceInfoKey or BtrfsConstants.FreeSpaceExtentKey or BtrfsConstants.FreeSpaceBitmapKey)
@@ -1800,13 +1828,244 @@ internal sealed class BtrfsTransaction
             chunkTree.Put(new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, s.DevId), devBuf);
         }
 
-        // 4. Delete CHUNK_ITEM and remove from ActiveChunks + Alloc.
+        // 4. Delete CHUNK_ITEM and remove from ActiveChunks.
         chunkTree.Delete(new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, chunk.Logical));
         if (ReferenceEquals(ActiveChunks, BaseSnap.ChunksMap))
             ActiveChunks = BaseSnap.ChunksMap.Clone();
         ActiveChunks.Remove(chunk.Logical);
-        Alloc.RemoveBg(bg.Item.Start);
         ChunkTreeDirty = true;
+        if (Fs.IsZoned)
+        {
+            foreach (var s in chunk.Stripes)
+                RemovedZonedStripes.Add((s.DevId, s.Offset));
+        }
+    }
+
+    private ChunkItem AllocateNewZonedChunk(ulong kind, ulong? requestedProfile)
+    {
+        // Prevent CowNode re-entrancy when updating DEV_TREE/CHUNK_TREE for a new chunk:
+        // ensure METADATA (and SYSTEM when allocating DATA/METADATA) has headroom BEFORE opening/mutating devTree/chunkTree!
+        ulong headroom = 8UL * BaseSnap.Sb.NodeSize;
+        if ((kind & BtrfsConstants.BlockGroupMetadata) == 0 &&
+            !Alloc.HasSpaceFor(BtrfsConstants.BlockGroupMetadata, headroom, ExcludedBgs, PreferredMetadataProfile))
+        {
+            AllocateNewZonedChunk(BtrfsConstants.BlockGroupMetadata, PreferredMetadataProfile);
+        }
+        if (kind != BtrfsConstants.BlockGroupSystem &&
+            !Alloc.HasSpaceFor(BtrfsConstants.BlockGroupSystem, headroom, ExcludedBgs, PreferredSystemProfile))
+        {
+            AllocateNewZonedChunk(BtrfsConstants.BlockGroupSystem, PreferredSystemProfile);
+        }
+
+        CaptureChunkAndDevUndoIfNeeded();
+        ulong profile = requestedProfile.HasValue
+            ? (requestedProfile.Value & BtrfsConstants.BlockGroupProfileMask)
+            : InferProfileForKind(kind);
+
+        ulong chunkType = kind | profile;
+        if (!BtrfsZoned.ProfileSupported(chunkType, BaseSnap.HasRaidStripeTree))
+            throw new BtrfsException(BtrfsErrorKind.Unsupported,
+                $"btrfs zoned: unsupported chunk profile {BtrfsFormatting.BlockGroupFlagsString(chunkType)} (non-SINGLE data requires RAID_STRIPE_TREE)");
+        if (profile is BtrfsConstants.BlockGroupRaid1C3 or BtrfsConstants.BlockGroupRaid1C4)
+            ExtraIncompatFlags |= BtrfsConstants.IncompatRaid1C34;
+
+        var devTree = Tree(BtrfsConstants.DevTreeObjectId);
+        var chunkTree = Tree(BtrfsConstants.ChunkTreeObjectId);
+        ulong zoneSize = Fs.ZoneSize;
+
+        var usedZonesByDev = new Dictionary<ulong, HashSet<ulong>>(_devItems.Count);
+        foreach (ulong devId in _devItems.Keys)
+            usedZonesByDev[devId] = [];
+
+        devTree.ScanRange(
+            new DiskKey(0, BtrfsConstants.DevExtentKey, 0),
+            new DiskKey(ulong.MaxValue, BtrfsConstants.DevExtentKey, ulong.MaxValue),
+            item =>
+            {
+                if (item.Key.Type != BtrfsConstants.DevExtentKey) return true;
+                var de = DevExtent.Parse(item.Span);
+                if (!usedZonesByDev.TryGetValue(item.Key.ObjectId, out var set))
+                {
+                    set = [];
+                    usedZonesByDev[item.Key.ObjectId] = set;
+                }
+                for (ulong off = item.Key.Offset; off < item.Key.Offset + de.Length; off += zoneSize)
+                    set.Add((off / zoneSize) * zoneSize);
+                return true;
+            });
+
+        var candidates = new List<(ulong DevId, List<ZoneInfo> FreeZones)>(_devItems.Count);
+        foreach (var member in Fs.Devices.Members)
+        {
+            var zd = ZonedFormatting.AsZoned(member.Device)
+                ?? throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs zoned: devid={member.DevId} is not an IZonedBlockDevice");
+            var usedSet = usedZonesByDev[member.DevId];
+            var allZones = zd.ReportZones(0, zd.ZonedInfo.NumZones);
+            var free = new List<ZoneInfo>();
+            foreach (var z in allZones)
+            {
+                if (z.Length != zoneSize || z.Start % zoneSize != 0) continue;
+                if (BtrfsZoned.IsReservedZone(z.Start, zoneSize) || usedSet.Contains(z.Start)) continue;
+                if (z.Condition is ZoneCondition.ReadOnly or ZoneCondition.Offline) continue;
+                if (z.IsSequential && (z.Condition != ZoneCondition.Empty || z.WritePointer != z.Start)) continue;
+                free.Add(z);
+            }
+            candidates.Add((member.DevId, free));
+        }
+
+        candidates.Sort((a, b) =>
+        {
+            int cmp = b.FreeZones.Count.CompareTo(a.FreeZones.Count);
+            return cmp != 0 ? cmp : a.DevId.CompareTo(b.DevId);
+        });
+
+        var stripes = new List<Stripe>();
+        ulong stripeSize = zoneSize;
+        ulong logicalLen;
+        ushort subStripes = 1;
+
+        switch (profile)
+        {
+            case 0: // SINGLE
+                if (candidates.Count < 1 || candidates[0].FreeZones.Count < 1)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs zoned: no empty zone available for SINGLE chunk");
+                logicalLen = zoneSize;
+                stripes.Add(new Stripe
+                {
+                    DevId = candidates[0].DevId,
+                    Offset = candidates[0].FreeZones[0].Start,
+                    DevUuid = (byte[])_devItems[candidates[0].DevId].Uuid.Clone(),
+                });
+                break;
+
+            case BtrfsConstants.BlockGroupDup:
+            {
+                int chosenIdx = -1;
+                for (int i = 0; i < candidates.Count; i++)
+                {
+                    if (candidates[i].FreeZones.Count >= 2)
+                    {
+                        chosenIdx = i;
+                        break;
+                    }
+                }
+                if (chosenIdx < 0)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs zoned: need 2 empty zones on one device for DUP chunk");
+                var c = candidates[chosenIdx];
+                logicalLen = zoneSize;
+                stripes.Add(new Stripe { DevId = c.DevId, Offset = c.FreeZones[0].Start, DevUuid = (byte[])_devItems[c.DevId].Uuid.Clone() });
+                stripes.Add(new Stripe { DevId = c.DevId, Offset = c.FreeZones[1].Start, DevUuid = (byte[])_devItems[c.DevId].Uuid.Clone() });
+                break;
+            }
+
+            case BtrfsConstants.BlockGroupRaid0:
+            {
+                var usable = candidates.Where(c => c.FreeZones.Count >= 1).ToList();
+                if (usable.Count < 2)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs zoned: RAID0 requires at least 2 devices with empty zones");
+                logicalLen = zoneSize * (ulong)usable.Count;
+                foreach (var c in usable)
+                    stripes.Add(new Stripe { DevId = c.DevId, Offset = c.FreeZones[0].Start, DevUuid = (byte[])_devItems[c.DevId].Uuid.Clone() });
+                break;
+            }
+
+            case BtrfsConstants.BlockGroupRaid1:
+            case BtrfsConstants.BlockGroupRaid1C3:
+            case BtrfsConstants.BlockGroupRaid1C4:
+            {
+                int need = profile == BtrfsConstants.BlockGroupRaid1C3 ? 3 : profile == BtrfsConstants.BlockGroupRaid1C4 ? 4 : 2;
+                var usable = candidates.Where(c => c.FreeZones.Count >= 1).ToList();
+                if (usable.Count < need)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, $"btrfs zoned: {BtrfsOptions.ProfileName(profile)} requires {need} devices with empty zones");
+                logicalLen = zoneSize;
+                for (int i = 0; i < need; i++)
+                {
+                    var c = usable[i];
+                    stripes.Add(new Stripe { DevId = c.DevId, Offset = c.FreeZones[0].Start, DevUuid = (byte[])_devItems[c.DevId].Uuid.Clone() });
+                }
+                break;
+            }
+
+            case BtrfsConstants.BlockGroupRaid10:
+            {
+                var usable = candidates.Where(c => c.FreeZones.Count >= 1).ToList();
+                if (usable.Count < 4)
+                    throw new BtrfsException(BtrfsErrorKind.NoSpace, "btrfs zoned: RAID10 requires at least 4 devices with empty zones");
+                int cnt = usable.Count - (usable.Count % 2);
+                subStripes = 2;
+                logicalLen = zoneSize * (ulong)(cnt / 2);
+                for (int i = 0; i < cnt; i++)
+                {
+                    var c = usable[i];
+                    stripes.Add(new Stripe { DevId = c.DevId, Offset = c.FreeZones[0].Start, DevUuid = (byte[])_devItems[c.DevId].Uuid.Clone() });
+                }
+                break;
+            }
+
+            default:
+                throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs zoned: unsupported profile {BtrfsOptions.ProfileName(profile)}");
+        }
+
+        ulong newLogical = Math.Max(2 * zoneSize, Fs.HighWaterLogical);
+        foreach (var existing in ActiveChunks.Chunks)
+        {
+            ulong end = existing.Logical + existing.Length;
+            if (end > newLogical)
+                newLogical = SpaceAllocator.AlignUp(end, zoneSize);
+        }
+        newLogical = SpaceAllocator.AlignUp(newLogical, zoneSize);
+        Fs.HighWaterLogical = newLogical + logicalLen;
+
+        var newChunk = new ChunkItem
+        {
+            Logical = newLogical,
+            Length = logicalLen,
+            Owner = BtrfsConstants.ExtentTreeObjectId,
+            StripeLen = 65536,
+            Type = chunkType,
+            IoAlign = 65536,
+            IoWidth = 65536,
+            SectorSize = BaseSnap.Sb.SectorSize,
+            NumStripes = (ushort)stripes.Count,
+            SubStripes = subStripes,
+            Stripes = stripes.ToArray(),
+        };
+
+        if (ReferenceEquals(ActiveChunks, BaseSnap.ChunksMap))
+            ActiveChunks = BaseSnap.ChunksMap.Clone();
+        ActiveChunks.Add(newChunk);
+        ChunkTreeDirty = true;
+
+        Alloc.AddBg(new BlockGroupItem
+        {
+            Start = newLogical,
+            Length = logicalLen,
+            Used = 0,
+            ChunkObjectId = BtrfsConstants.FirstChunkTreeObjectId,
+            Flags = chunkType,
+        }, ActiveChunks);
+
+        chunkTree.Put(new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, newLogical), newChunk.Marshal());
+        foreach (var s in newChunk.Stripes)
+        {
+            var di = _devItems[s.DevId];
+            di.BytesUsed += stripeSize;
+            var devBuf = new byte[BtrfsConstants.DevItemSize];
+            di.WriteTo(devBuf);
+            chunkTree.Put(new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, s.DevId), devBuf);
+
+            var de = new DevExtent
+            {
+                ChunkTree = BtrfsConstants.ChunkTreeObjectId,
+                ChunkObjectId = BtrfsConstants.FirstChunkTreeObjectId,
+                ChunkOffset = newLogical,
+                Length = stripeSize,
+                ChunkTreeUuid = (byte[])BaseSnap.ChunkTreeUuid.Clone(),
+            };
+            devTree.Put(new DiskKey(s.DevId, BtrfsConstants.DevExtentKey, s.Offset), de.Marshal());
+        }
+
+        return newChunk;
     }
 
     /// <summary>
@@ -1826,6 +2085,7 @@ internal sealed class BtrfsTransaction
         public required Superblock NewSb { get; init; }
         public required Dictionary<ulong, DevItem> DevItemsSnapshot { get; init; }
         public required FsSnapshot NextSnap { get; init; }
+        public List<(ulong DevId, ulong Offset)>? RemovedZonedStripes { get; init; }
         private int _buffersReturned;
 
         /// <summary>
@@ -2307,6 +2567,7 @@ internal sealed class BtrfsTransaction
             NewSb = newSb,
             DevItemsSnapshot = devItemsSnapshot,
             NextSnap = nextSnap,
+            RemovedZonedStripes = RemovedZonedStripes.Count > 0 ? [.. RemovedZonedStripes] : null,
         };
     }
 
@@ -2383,7 +2644,7 @@ internal sealed class BtrfsTransaction
 
                 if (runCount == 1)
                 {
-                    ActiveChunks.WriteLogical(Fs.Devices, runStart, rawNodes[iNode]);
+                    BtrfsZoned.WriteLogical(Fs, ActiveChunks, runStart, rawNodes[iNode]);
                 }
                 else
                 {
@@ -2393,7 +2654,7 @@ internal sealed class BtrfsTransaction
                     {
                         for (int k = 0; k < runCount; k++)
                             Buffer.BlockCopy(rawNodes[iNode + k], 0, coalesced, k * nodeSizeInt, nodeSizeInt);
-                        ActiveChunks.WriteLogical(Fs.Devices, runStart, coalesced.AsSpan(0, runBytes));
+                        BtrfsZoned.WriteLogical(Fs, ActiveChunks, runStart, coalesced.AsSpan(0, runBytes));
                     }
                     finally
                     {
@@ -2445,6 +2706,11 @@ internal sealed class BtrfsTransaction
             Fs.Devices.SyncAll();
             postSbDt = Stopwatch.GetTimestamp() - postSbT0;
             Interlocked.Add(ref Fs.Metrics.PostSbSyncTicks, postSbDt);
+            if (Fs.IsZoned && plan.RemovedZonedStripes is { Count: > 0 })
+            {
+                Fs.ClearAllCachesForChunkRemoval();
+                BtrfsZoned.ResetFreedStripes(Fs, plan.RemovedZonedStripes, "bg_reclaim");
+            }
         }
         else
         {
@@ -2731,7 +2997,7 @@ internal sealed class BtrfsTransaction
                         : BtrfsConstants.TreeBlockRefKey;
 
                     if (!TryFindExtentItem(extTree, r.Bytenr, nodeSize, out var ei, out var key))
-                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: tree block 0x{r.Bytenr:x} not found in EXTENT_TREE during free");
+                        throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: tree block 0x{r.Bytenr:x} (owner={r.Owner} origGen={r.OrigGen} txGen={Gen} lvl={r.Level}) not found in EXTENT_TREE during free");
 
                     bool removedRef = false;
                     for (int i = 0; i < ei.InlineRefs.Count; i++)

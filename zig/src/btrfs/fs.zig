@@ -498,6 +498,9 @@ pub const FS = struct {
     qgroup_limits: std.AutoHashMapUnmanaged(u64, quota_ops.QgroupLimit) = .empty,
     default_compress: u8 = c.compress_none,
     discard_enabled: bool = false,
+    is_zoned: bool = false,
+    zone_size: u64 = 0,
+    high_water_logical: u64 = 0,
     recovered_dirty_log: bool = false,
     healed_blocks: std.atomic.Value(u64) = .init(0),
 
@@ -604,7 +607,7 @@ pub const FS = struct {
 
         for (devs) |d| {
             if (d.readOnly()) any_ro = true;
-            const d_sb = try readBestSuperblock(d);
+            const d_sb = try readBestSuperblockWithAlloc(allocator, d);
             if (best_sb) |bsb| {
                 if (!std.mem.eql(u8, &bsb.fsid, &d_sb.fsid)) return FsError.MismatchedFsid;
                 for (slots.items) |existing| {
@@ -632,7 +635,7 @@ pub const FS = struct {
             }
         }.lt);
 
-        // Reject any unknown/unsupported IncompatFlags (including Zoned, ExtentTreeV2, and future bits).
+        // Reject any unknown/unsupported IncompatFlags.
         if ((sb.incompat_flags & ~c.incompat_flags_supported) != 0) return FsError.Unsupported;
         // Fail closed: RAID5/6 cannot be combined with RAID_STRIPE_TREE (verified against Linux 6.18).
         if ((sb.incompat_flags & c.incompat_raid_stripe_tree) != 0 and (sb.incompat_flags & c.incompat_raid56) != 0) {
@@ -641,6 +644,33 @@ pub const FS = struct {
         if (sb.sectorsize != 4096 and sb.sectorsize != 16384 and sb.sectorsize != 65536) return FsError.Unsupported;
         if (sb.nodesize < sb.sectorsize or sb.nodesize > 65536 or (sb.nodesize & (sb.nodesize - 1)) != 0) {
             return FsError.CorruptFilesystem;
+        }
+
+        // Validate Linux 6.x Zoned Btrfs invariants.
+        const zoned_ops = @import("zoned.zig");
+        const incompat_zoned = (sb.incompat_flags & c.incompat_zoned) != 0;
+        var zoned_devs: usize = 0;
+        var detected_zone_size: u64 = 0;
+        for (slots.items) |slot| {
+            if (slot.dev.zonedInfo()) |zi| {
+                if (zi.model == .host_managed and !incompat_zoned) return FsError.Unsupported;
+                if (incompat_zoned) {
+                    try zoned_ops.validateZoneSize(zi.zone_size);
+                    if (detected_zone_size == 0) {
+                        detected_zone_size = zi.zone_size;
+                    } else if (zi.zone_size != detected_zone_size) {
+                        return FsError.Unsupported;
+                    }
+                    zoned_devs += 1;
+                }
+            } else if (incompat_zoned) {
+                return FsError.Unsupported;
+            }
+        }
+        if (incompat_zoned) {
+            if (zoned_devs != slots.items.len) return FsError.Unsupported;
+            if ((sb.incompat_flags & c.incompat_mixed_groups) != 0) return FsError.Unsupported;
+            if ((sb.incompat_flags & c.incompat_raid56) != 0) return FsError.Unsupported;
         }
 
         const unknown_compat_ro = sb.compat_ro_flags & ~c.compat_ro_flags_known;
@@ -687,6 +717,8 @@ pub const FS = struct {
             .comp_cache = comp_cache,
             .default_compress = opts.compress,
             .discard_enabled = opts.discard and !effective_ro,
+            .is_zoned = incompat_zoned,
+            .zone_size = detected_zone_size,
             .writeback_enabled = opts.writeback and !effective_ro,
             .async_writeback_enabled = opts.writeback and opts.async_writeback and !effective_ro,
             .profile = opts.profile,
@@ -740,6 +772,19 @@ pub const FS = struct {
         const rt_t0 = metrics_mod.monotonicNs();
         try self.loadRootTreeLocked();
         self.metrics.root_tree_load_ns.store(metrics_mod.elapsedNs(rt_t0), .monotonic);
+
+        if (self.is_zoned) {
+            for (self.chunks.chunks.items) |ch| {
+                if (!zoned_ops.profileSupported(ch.chunk_type, self.has_raid_stripe)) return FsError.Unsupported;
+                if (ch.length % self.zone_size != 0) return FsError.CorruptFilesystem;
+                for (ch.stripes) |st| {
+                    if (st.offset % self.zone_size != 0) return FsError.CorruptFilesystem;
+                }
+                const end = ch.logical + ch.length;
+                if (end > self.high_water_logical) self.high_water_logical = end;
+            }
+            zoned_ops.refreshActiveZones(self);
+        }
 
         self.last_written_sb_gen.store(self.sb.generation, .release);
         self.last_synced_sb_gen.store(self.sb.generation, .release);
@@ -1002,13 +1047,39 @@ pub const FS = struct {
         }
         self.retained_pinned_awaiting_sync.shrinkRetainingCapacity(w_ret);
         var w_de: usize = 0;
+        var any_zoned_reset = false;
         for (self.pending_freed_dev_extents.items) |de| {
             if (de.gen > synced_gen) {
                 self.pending_freed_dev_extents.items[w_de] = de;
                 w_de += 1;
+            } else if (self.is_zoned and !self.read_only) {
+                if (self.getDeviceSlot(de.devid)) |slot| {
+                    if (!slot.dev.readOnly() and slot.dev.isZoned()) {
+                        var off = de.start;
+                        while (off < de.end) : (off += self.zone_size) {
+                            const zones = slot.dev.reportZones(self.allocator, off, 1) catch continue;
+                            defer self.allocator.free(zones);
+                            if (zones.len > 0 and zones[0].zone_type.isSequential()) {
+                                if (zones[0].condition != .empty or zones[0].write_pointer != zones[0].start) {
+                                    slot.dev.resetZone(off) catch {};
+                                    _ = self.metrics.zoned_resets.fetchAdd(1, .monotonic);
+                                    if (self.event_log) |ev| {
+                                        ev.logZonedZoneReset(de.devid, off, off / self.zone_size, "bg_reclaim");
+                                    }
+                                    any_zoned_reset = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         self.pending_freed_dev_extents.shrinkRetainingCapacity(w_de);
+        if (any_zoned_reset) {
+            self.node_cache.clear();
+            self.comp_cache.clear();
+            @import("zoned.zig").refreshActiveZones(self);
+        }
     }
 
     pub fn syncAllDevices(self: *FS) !void {
@@ -1858,7 +1929,59 @@ pub const FS = struct {
             .vhdx_open_ns_override = vhdx_open_ns_override,
             .vhdx = vhdx_agg,
             .winfsp = winfsp_metrics,
+            .zoned_enabled = self.is_zoned,
+            .zone_size = self.zone_size,
         };
+    }
+
+    /// Reclaims any completely empty, unpinned, already-written SWR Block Groups (removing their chunk
+    /// and triggering crash-safe ResetZone in `retireDurablePinsLocked`). Caller must hold `commit_lock`
+    /// and `lock` exclusively with no active `staged_tx`.
+    pub fn reclaimEmptyZonedBgsLocked(self: *FS) !usize {
+        if (!self.is_zoned or self.read_only or self.staged_tx != null) return 0;
+        const sp = self.space orelse return 0;
+        if (self.last_written_sb_gen.load(.acquire) > self.last_synced_sb_gen.load(.acquire)) return 0;
+
+        var sys_cnt: usize = 0;
+        var meta_cnt: usize = 0;
+        for (sp.groups.items) |bg| {
+            if ((bg.item.flags & c.block_group_system) != 0) sys_cnt += 1;
+            if ((bg.item.flags & c.block_group_metadata) != 0) meta_cnt += 1;
+        }
+
+        const EmptyBg = struct { start: u64, len: u64 };
+        var empties: std.ArrayList(EmptyBg) = .empty;
+        defer empties.deinit(self.allocator);
+
+        for (sp.groups.items) |bg| {
+            if (!bg.is_sequential or bg.ro_relocating) continue;
+            if (bg.item.used != 0 or bg.alloc_offset == 0) continue;
+            if (bg.allocated.items.len != 0 or bg.hasAnyPins()) continue;
+            if ((bg.item.flags & c.block_group_system) != 0) {
+                if (sys_cnt <= 1) continue;
+                sys_cnt -= 1;
+            }
+            if ((bg.item.flags & c.block_group_metadata) != 0) {
+                if (meta_cnt <= 1) continue;
+                meta_cnt -= 1;
+            }
+            try empties.append(self.allocator, .{ .start = bg.item.start, .len = bg.item.length });
+        }
+        if (empties.items.len == 0) return 0;
+
+        var reclaimed: usize = 0;
+        for (empties.items) |eb| {
+            const cur_sp = self.space orelse break;
+            const bg = cur_sp.findBg(eb.start) orelse continue;
+            if (bg.item.used != 0 or bg.allocated.items.len != 0 or bg.hasAnyPins()) continue;
+
+            const rtx = try tx_mod.Tx.begin(self);
+            defer rtx.deinit();
+            try rtx.removeEmptyBlockGroupTx(eb.start, eb.len);
+            try rtx.commitLocked(.durable);
+            reclaimed += 1;
+        }
+        return reclaimed;
     }
 
     fn clearSubvolLinks(self: *FS) void {
@@ -2066,6 +2189,7 @@ pub const FS = struct {
     /// writable startup (AFTER the first startup SyncAll barrier and BEFORE any allocations).
     /// Returns true if at least one mirror was repaired (caller must follow with a second SyncAll barrier).
     fn syncStartupSuperblockMirrorsLocked(self: *FS) !bool {
+        if (self.is_zoned) return false;
         var repaired_any = false;
         var cur_buf: [c.superblock_size]u8 = undefined;
         var fix_buf: [c.superblock_size]u8 = undefined;
@@ -4432,6 +4556,17 @@ pub const FS = struct {
 };
 
 pub fn readBestSuperblock(dev: blockdev.Device) !ondisk.Superblock {
+    return readBestSuperblockWithAlloc(std.heap.page_allocator, dev);
+}
+
+pub fn readBestSuperblockWithAlloc(allocator: std.mem.Allocator, dev: blockdev.Device) !ondisk.Superblock {
+    if (dev.zonedInfo()) |zi| {
+        if (@import("zoned.zig").readBestSuperblock(allocator, dev)) |sb| {
+            return sb;
+        } else |err| {
+            if (zi.model == .host_managed) return err;
+        }
+    }
     var best: ?ondisk.Superblock = null;
     var buf: [c.superblock_size]u8 = undefined;
     for (c.superblock_offsets) |off| {

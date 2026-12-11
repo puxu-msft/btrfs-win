@@ -186,6 +186,7 @@ public static class BtrfsConstants
         IncompatNoHoles |
         IncompatMetadataUuid |
         IncompatRaid1C34 |
+        IncompatZoned |
         IncompatRaidStripeTree |
         IncompatSimpleQuota;
 
