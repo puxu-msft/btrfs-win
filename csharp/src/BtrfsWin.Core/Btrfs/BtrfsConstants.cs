@@ -26,6 +26,7 @@ public static class BtrfsConstants
     public const ulong DataRelocTreeObjectId = unchecked((ulong)-9L); // 0xfffffffffffffff7
 
     public const ulong DevItemsObjectId = 1;
+    public const ulong DevStatsObjectId = 0;
     public const ulong EmptySubvolDirObjectId = 2;
     public const ulong FirstChunkTreeObjectId = 256;
     public const ulong FirstFreeObjectId = 256;
@@ -71,6 +72,8 @@ public static class BtrfsConstants
     public const byte QgroupInfoKey = 242;
     public const byte QgroupLimitKey = 244;
     public const byte QgroupRelationKey = 246;
+    public const byte PersistentItemKey = 249;
+    public const byte DevStatsKey = 249;
     public const byte UuidKeySubvol = 251;
     public const byte UuidKeyReceivedSubvol = 252;
     public const byte StringItemKey = 253;

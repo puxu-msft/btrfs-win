@@ -35,6 +35,7 @@ pub const DevicePool = struct {
     ctx: *anyopaque,
     getFn: *const fn (ctx: *anyopaque, devid: u64) ?blockdev.Device,
     read_only: bool = false,
+    allow_degraded_write: bool = false,
     healed_counter: ?*std.atomic.Value(u64) = null,
     read_dev_io_ns: ?*std.atomic.Value(u64) = null,
 
@@ -382,9 +383,68 @@ pub const ChunkMap = struct {
     }
 
     pub fn writeSegment(pool: DevicePool, seg: SegmentMapping, seg_data: []const u8) anyerror!void {
+        var written: usize = 0;
         for (seg.slice()) |copy| {
-            const dev = pool.get(copy.devid) orelse return ChunkError.MissingDevice;
+            const dev = pool.get(copy.devid) orelse {
+                if (pool.allow_degraded_write) continue;
+                return ChunkError.MissingDevice;
+            };
             _ = try dev.writeAt(seg_data, copy.offset);
+            written += 1;
+        }
+        if (written == 0) return ChunkError.MissingDevice;
+    }
+
+    pub fn minDevicesForProfile(profile: u64) usize {
+        return switch (profile & c.block_group_profile_mask) {
+            0, c.block_group_dup => 1,
+            c.block_group_raid0, c.block_group_raid1 => 2,
+            c.block_group_raid1c3 => 3,
+            c.block_group_raid10, c.block_group_raid1c4 => 4,
+            else => 999,
+        };
+    }
+
+    /// Verifies that `ch` meets per-profile RAID missing-device tolerance against `pool`.
+    pub fn validateChunkDegraded(ch: ondisk.ChunkItem, pool: DevicePool) bool {
+        if (ch.stripes.len == 0) return false;
+        const profile = ch.chunk_type & c.block_group_profile_mask;
+        switch (profile) {
+            0, c.block_group_dup, c.block_group_raid0 => {
+                for (ch.stripes) |s| {
+                    if (pool.get(s.devid) == null) return false;
+                }
+                return true;
+            },
+            c.block_group_raid1, c.block_group_raid1c3, c.block_group_raid1c4 => {
+                const max_missing: usize = switch (profile) {
+                    c.block_group_raid1 => 1,
+                    c.block_group_raid1c3 => 2,
+                    else => 3,
+                };
+                var miss: usize = 0;
+                var healthy: usize = 0;
+                for (ch.stripes) |s| {
+                    if (pool.get(s.devid) != null) healthy += 1 else miss += 1;
+                }
+                return miss <= max_missing and healthy >= 1;
+            },
+            c.block_group_raid10 => {
+                const sub: usize = if (ch.sub_stripes >= 2) ch.sub_stripes else 2;
+                if (ch.stripes.len < sub or ch.stripes.len % sub != 0) return false;
+                const max_group_miss = sub - 1;
+                var g: usize = 0;
+                while (g < ch.stripes.len) : (g += sub) {
+                    var g_miss: usize = 0;
+                    var g_healthy: usize = 0;
+                    for (0..sub) |j| {
+                        if (pool.get(ch.stripes[g + j].devid) != null) g_healthy += 1 else g_miss += 1;
+                    }
+                    if (g_miss > max_group_miss or g_healthy < 1) return false;
+                }
+                return true;
+            },
+            else => return false,
         }
     }
 };

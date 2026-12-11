@@ -92,6 +92,13 @@ internal sealed class CowTree
         }
     }
 
+    public void ForceCowRoot()
+    {
+        if (Root == 0) return;
+        var rn = CowNode(Root);
+        Root = rn.Header.Bytenr;
+    }
+
     private TreeNode CowNode(ulong bytenr)
     {
         var orig = ReadNode(bytenr);

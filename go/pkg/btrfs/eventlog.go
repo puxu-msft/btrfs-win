@@ -318,3 +318,32 @@ func (l *EventLog) LogMaintenanceRejected(taskType, source, reason string) {
 		"reason": reason,
 	})
 }
+
+// LogDegradedMount records a structured degraded_mount event when a volume is opened/mounted
+// in degraded mode (read-only by default, or explicitly confirmed degraded-rw).
+func (l *EventLog) LogDegradedMount(readOnly bool, degradedRW bool, expectedDevices uint64, presentDevices int, missingDevIDs []uint64) {
+	if l == nil {
+		return
+	}
+	missing := missingDevIDs
+	if missing == nil {
+		missing = []uint64{}
+	}
+	l.WriteEvent("degraded_mount", map[string]any{
+		"degraded":         true,
+		"read_only":        readOnly,
+		"degraded_rw":      degradedRW,
+		"expected_devices": expectedDevices,
+		"present_devices":  presentDevices,
+		"missing_dev_ids":  missing,
+	})
+}
+
+// LogDeviceLifecycleOp records a low-frequency offline device lifecycle event
+// (device_add, device_remove, device_resize).
+func (l *EventLog) LogDeviceLifecycleOp(eventName string, fields map[string]any) {
+	if l == nil {
+		return
+	}
+	l.WriteEvent(eventName, fields)
+}

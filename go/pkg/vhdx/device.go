@@ -135,6 +135,11 @@ type Device struct {
 	sectorSize  int
 	chunkRatio  uint64
 	batFileOff  int64
+	batLen      uint32
+	metaFileOff int64
+	metaLen     uint32
+	vdsItemOff  uint32 // offset of VirtualDiskSize 8-byte value inside metadata region
+	regTableBuf [65536]byte
 	batEntries  []uint64
 	fileEndOff  int64
 	minDataOff  int64
@@ -451,6 +456,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 				}
 			}
 		}
+		d.regTableBuf = regBuf
 		regFound = true
 		break
 	}
@@ -491,6 +497,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 
 	var blockSize uint64
 	var virtualSize uint64
+	var vdsItemOff uint32
 	var logicalSectorSize uint32 = 512
 	var leaveAlloc bool
 	var hasParent bool
@@ -524,6 +531,7 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 		case guidMetaVirtualDiskSize:
 			if len(val) >= 8 {
 				virtualSize = binary.LittleEndian.Uint64(val[0:8])
+				vdsItemOff = itemOff
 			}
 		case guidMetaLogicalSectorSize:
 			if len(val) >= 4 {
@@ -756,6 +764,10 @@ func openDeviceInternal(path string, readOnly bool, opts OpenOptions, depth int)
 	d.sectorSize = int(logicalSectorSize)
 	d.chunkRatio = chunkRatio
 	d.batFileOff = batOff
+	d.batLen = batLen
+	d.metaFileOff = metaOff
+	d.metaLen = metaLen
+	d.vdsItemOff = vdsItemOff
 	d.batEntries = batEntries
 	d.fileEndOff = fileEnd
 	d.minDataOff = minDataOff

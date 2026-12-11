@@ -33,6 +33,7 @@ pub const tree_log_objectid: u64 = ~@as(u64, 5); // -6 (root of log trees)
 pub const data_reloc_tree_objectid: u64 = ~@as(u64, 8); // -9 (DATA_RELOC_TREE)
 
 pub const dev_items_objectid: u64 = 1;
+pub const dev_stats_objectid: u64 = 0;
 pub const first_chunk_tree_objectid: u64 = 256;
 pub const first_free_objectid: u64 = 256;
 pub const last_free_objectid: u64 = ~@as(u64, 255); // 0xffffffffffffff00
@@ -78,6 +79,8 @@ pub const qgroup_status_key: u8 = 240;
 pub const qgroup_info_key: u8 = 242;
 pub const qgroup_limit_key: u8 = 244;
 pub const qgroup_relation_key: u8 = 246;
+pub const persistent_item_key: u8 = 249;
+pub const dev_stats_key: u8 = 249;
 pub const uuid_key_subvol: u8 = 251;
 pub const uuid_key_received_subvol: u8 = 252;
 pub const string_item_key: u8 = 253;

@@ -1,6 +1,8 @@
 package btrfs
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -98,18 +100,193 @@ func openBlockPathWithOptions(path string, readOnly bool, vhdxOpts vhdx.OpenOpti
 // DeviceMember pairs an open block device with its Btrfs DEV_ITEM metadata and latest superblock.
 type DeviceMember struct {
 	Dev        blockdev.Device
+	Path       string
 	DevItem    DevItem
 	Superblock *Superblock
 }
 
 // DeviceSet manages all member devices of a single- or multi-device Btrfs volume, indexed by DevID.
 type DeviceSet struct {
-	fsid           [16]byte
-	singleDev      blockdev.Device // fast path when len(members) == 1
-	singleDevID    uint64
-	members        map[uint64]*DeviceMember
-	order          []uint64 // sorted ascending by DevID
-	openDurationNs int64
+	fsid               [16]byte
+	singleDev          blockdev.Device // fast path when len(members) == 1
+	singleDevID        uint64
+	members            map[uint64]*DeviceMember
+	order              []uint64 // sorted ascending by DevID
+	openDurationNs     int64
+	AllowDegradedWrite bool // true only when explicitly opened in degraded-rw or device-remove-missing mode
+}
+
+// Has reports whether devID is present in the live DeviceSet.
+func (ds *DeviceSet) Has(devID uint64) bool {
+	if ds == nil {
+		return false
+	}
+	if ds.singleDev != nil {
+		return devID == ds.singleDevID
+	}
+	_, ok := ds.members[devID]
+	return ok
+}
+
+// AddMember inserts a newly formatted member device into the DeviceSet.
+func (ds *DeviceSet) AddMember(m *DeviceMember) {
+	if ds == nil || m == nil {
+		return
+	}
+	devID := m.DevItem.DevID
+	if _, exists := ds.members[devID]; !exists {
+		ds.order = append(ds.order, devID)
+		sort.Slice(ds.order, func(i, j int) bool { return ds.order[i] < ds.order[j] })
+	}
+	ds.members[devID] = m
+	if len(ds.order) == 1 {
+		ds.singleDevID = ds.order[0]
+		ds.singleDev = ds.members[ds.singleDevID].Dev
+	} else {
+		ds.singleDev = nil
+		ds.singleDevID = 0
+	}
+}
+
+// RemoveMember removes devID from the DeviceSet without closing its underlying Device.
+func (ds *DeviceSet) RemoveMember(devID uint64) (*DeviceMember, bool) {
+	if ds == nil {
+		return nil, false
+	}
+	m, ok := ds.members[devID]
+	if !ok {
+		return nil, false
+	}
+	delete(ds.members, devID)
+	for i, id := range ds.order {
+		if id == devID {
+			ds.order = append(ds.order[:i], ds.order[i+1:]...)
+			break
+		}
+	}
+	if len(ds.order) == 1 {
+		ds.singleDevID = ds.order[0]
+		ds.singleDev = ds.members[ds.singleDevID].Dev
+	} else {
+		ds.singleDev = nil
+		ds.singleDevID = 0
+	}
+	return m, true
+}
+
+// OpenNewBlockDevice opens a candidate device (raw image, VHDX, or partition) for `device add`.
+func OpenNewBlockDevice(path string, vhdxOpts vhdx.OpenOptions, partIndex int) (blockdev.Device, error) {
+	return openBlockPathWithOptions(path, false, vhdxOpts, partIndex)
+}
+
+// DetectExistingFilesystemSignature probes a candidate device for existing Btrfs, common
+// filesystem, or partition-table signatures so `device add` fails closed unless -force is passed.
+func DetectExistingFilesystemSignature(dev blockdev.Device) (string, bool) {
+	if dev == nil {
+		return "", false
+	}
+	devSize := dev.Size()
+	// 1. Check Btrfs superblock magic at all valid superblock offsets.
+	var magicBuf [8]byte
+	for _, sbOff := range SuperblockOffsets {
+		if sbOff+0x48 <= devSize {
+			if _, err := dev.ReadAt(magicBuf[:], sbOff+0x40); err == nil && bytes.Equal(magicBuf[:], SuperblockMagic[:]) {
+				return fmt.Sprintf("Btrfs superblock at 0x%x", sbOff), true
+			}
+		}
+	}
+	// 2. Check header area [0, 8 KiB) for NTFS, exFAT, FAT, XFS, ext2/3/4, GPT, or MBR signatures.
+	probeLen := int64(8192)
+	if devSize < probeLen {
+		probeLen = devSize
+	}
+	if probeLen >= 512 {
+		buf := make([]byte, probeLen)
+		if _, err := dev.ReadAt(buf, 0); err == nil {
+			if string(buf[0:4]) == "XFSB" {
+				return "XFS filesystem", true
+			}
+			if string(buf[3:11]) == "NTFS    " {
+				return "NTFS filesystem", true
+			}
+			if string(buf[3:11]) == "EXFAT   " {
+				return "exFAT filesystem", true
+			}
+			if len(buf) >= 0x52+8 && string(buf[0x52:0x52+8]) == "FAT32   " {
+				return "FAT32 filesystem", true
+			}
+			if len(buf) >= 0x36+8 && (string(buf[0x36:0x36+5]) == "FAT16" || string(buf[0x36:0x36+5]) == "FAT12") {
+				return "FAT filesystem", true
+			}
+			if len(buf) >= 0x43a && binary.LittleEndian.Uint16(buf[0x438:0x43a]) == 0xEF53 {
+				return "ext2/3/4 filesystem", true
+			}
+			if len(buf) >= 0x208 && string(buf[0x200:0x208]) == "EFI PART" {
+				return "GPT partition table", true
+			}
+			if len(buf) >= 0x1008 && string(buf[0x1000:0x1008]) == "EFI PART" {
+				return "GPT partition table (4K)", true
+			}
+			if buf[510] == 0x55 && buf[511] == 0xAA {
+				// Non-empty MBR partition entry check
+				for p := 0; p < 4; p++ {
+					entry := buf[446+p*16 : 446+(p+1)*16]
+					if entry[4] != 0 {
+						return "MBR partition table", true
+					}
+				}
+			}
+		}
+	}
+	return "", false
+}
+
+// WipeSuperblocks zeroes all Btrfs superblock mirrors on dev and syncs, preventing stale
+// removed members from being accidentally re-scanned into the array.
+func WipeSuperblocks(dev blockdev.Device) error {
+	if dev == nil || dev.ReadOnly() {
+		return nil
+	}
+	zeros := make([]byte, SuperblockSize)
+	devSize := dev.Size()
+	wiped := false
+	for _, sbOff := range SuperblockOffsets {
+		if sbOff+SuperblockSize > devSize {
+			continue
+		}
+		if _, err := dev.WriteAt(zeros, sbOff); err != nil {
+			return fmt.Errorf("btrfs: wipe superblock at 0x%x: %w", sbOff, err)
+		}
+		wiped = true
+	}
+	if wiped {
+		return dev.Sync()
+	}
+	return nil
+}
+
+// WipeSuperblocksAbove zeroes any stale backup superblock mirrors at offsets >= limitBytes
+// (used when shrinking a device below backup superblock thresholds like 64 MiB or 256 GiB).
+func WipeSuperblocksAbove(dev blockdev.Device, limitBytes uint64) error {
+	if dev == nil || dev.ReadOnly() {
+		return nil
+	}
+	zeros := make([]byte, SuperblockSize)
+	devSize := dev.Size()
+	wiped := false
+	for _, sbOff := range SuperblockOffsets {
+		if uint64(sbOff) < limitBytes || sbOff+SuperblockSize > devSize {
+			continue
+		}
+		if _, err := dev.WriteAt(zeros, sbOff); err != nil {
+			return fmt.Errorf("btrfs: wipe out-of-range backup superblock at 0x%x: %w", sbOff, err)
+		}
+		wiped = true
+	}
+	if wiped {
+		return dev.Sync()
+	}
+	return nil
 }
 
 // OpenDurationNs returns the wall-clock duration in nanoseconds spent opening and probing devices.
@@ -389,8 +566,9 @@ func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx
 	}
 
 	type openedDev struct {
-		dev blockdev.Device
-		sb  *Superblock
+		dev  blockdev.Device
+		path string
+		sb   *Superblock
 	}
 	opened := make([]openedDev, 0, len(paths))
 	openedAbs := make(map[string]struct{}, len(paths))
@@ -428,7 +606,7 @@ func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx
 			_ = d.Close()
 			continue
 		}
-		opened = append(opened, openedDev{dev: d, sb: sb})
+		opened = append(opened, openedDev{dev: d, path: p, sb: sb})
 		seenDevID[sb.DevItem.DevID] = struct{}{}
 		if abs, err := filepath.Abs(p); err == nil {
 			openedAbs[strings.ToLower(abs)] = struct{}{}
@@ -444,7 +622,7 @@ func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx
 			fsid:           sb.FSID,
 			singleDev:      opened[0].dev,
 			singleDevID:    devID,
-			members:        map[uint64]*DeviceMember{devID: {Dev: opened[0].dev, DevItem: sb.DevItem, Superblock: sb}},
+			members:        map[uint64]*DeviceMember{devID: {Dev: opened[0].dev, Path: opened[0].path, DevItem: sb.DevItem, Superblock: sb}},
 			order:          []uint64{devID},
 			openDurationNs: time.Since(openT0).Nanoseconds(),
 		}
@@ -489,7 +667,7 @@ func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx
 				closeAll()
 				return nil, nil, err
 			}
-			opened = append(opened, openedDev{dev: d, sb: sb})
+			opened = append(opened, openedDev{dev: d, path: full, sb: sb})
 			seenDevID[sb.DevItem.DevID] = struct{}{}
 			if abs != "" {
 				openedAbs[strings.ToLower(abs)] = struct{}{}
@@ -511,6 +689,7 @@ func OpenDeviceSetFull(spec string, scanDir string, readOnly bool, vhdxOpts vhdx
 		devID := o.sb.DevItem.DevID
 		ds.members[devID] = &DeviceMember{
 			Dev:        o.dev,
+			Path:       o.path,
 			DevItem:    o.sb.DevItem,
 			Superblock: o.sb,
 		}

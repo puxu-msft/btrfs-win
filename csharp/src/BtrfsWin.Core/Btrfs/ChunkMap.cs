@@ -297,8 +297,120 @@ public sealed class ChunkMap
         }
     }
 
+    public static int MinDevicesForProfile(ulong profile) => (profile & BtrfsConstants.BlockGroupProfileMask) switch
+    {
+        0 or BtrfsConstants.BlockGroupDup => 1,
+        BtrfsConstants.BlockGroupRaid0 or BtrfsConstants.BlockGroupRaid1 => 2,
+        BtrfsConstants.BlockGroupRaid1C3 => 3,
+        BtrfsConstants.BlockGroupRaid10 or BtrfsConstants.BlockGroupRaid1C4 => 4,
+        _ => 999,
+    };
+
+    /// <summary>
+    /// Validates whether <paramref name="c"/> satisfies per-profile RAID missing-device tolerance.
+    /// </summary>
+    public static bool ValidateChunkDegraded(
+        ChunkItem c,
+        Func<ulong, bool> hasDev,
+        out List<ulong> missingDevIds,
+        out string? error)
+    {
+        var missing = new List<ulong>();
+        missingDevIds = missing;
+        error = null;
+        if (c.Stripes.Length == 0)
+        {
+            error = $"btrfs: chunk 0x{c.Logical:x} has no stripes";
+            return false;
+        }
+
+        ulong profile = c.Type & BtrfsConstants.BlockGroupProfileMask;
+        var seenMissing = new HashSet<ulong>();
+        void AddMissing(ulong id)
+        {
+            if (seenMissing.Add(id)) missing.Add(id);
+        }
+
+        switch (profile)
+        {
+            case 0:
+            case BtrfsConstants.BlockGroupDup:
+            case BtrfsConstants.BlockGroupRaid0:
+            {
+                foreach (var s in c.Stripes)
+                    if (!hasDev(s.DevId)) AddMissing(s.DevId);
+                missingDevIds.Sort();
+                if (missingDevIds.Count > 0)
+                {
+                    error = $"btrfs: chunk 0x{c.Logical:x} ({BtrfsFormatting.BlockGroupFlagsString(c.Type)}) tolerates 0 missing devices; missing dev_id=[{string.Join(",", missingDevIds)}]";
+                    return false;
+                }
+                return true;
+            }
+
+            case BtrfsConstants.BlockGroupRaid1:
+            case BtrfsConstants.BlockGroupRaid1C3:
+            case BtrfsConstants.BlockGroupRaid1C4:
+            {
+                int maxMissing = profile switch
+                {
+                    BtrfsConstants.BlockGroupRaid1 => 1,
+                    BtrfsConstants.BlockGroupRaid1C3 => 2,
+                    _ => 3,
+                };
+                int miss = 0, healthy = 0;
+                foreach (var s in c.Stripes)
+                {
+                    if (hasDev(s.DevId)) healthy++;
+                    else { miss++; AddMissing(s.DevId); }
+                }
+                missingDevIds.Sort();
+                if (miss > maxMissing || healthy < 1)
+                {
+                    error = $"btrfs: chunk 0x{c.Logical:x} ({BtrfsFormatting.BlockGroupFlagsString(c.Type)}) has {miss} missing / {healthy} healthy replicas (max tolerated missing={maxMissing}); missing dev_id=[{string.Join(",", missingDevIds)}]";
+                    return false;
+                }
+                return true;
+            }
+
+            case BtrfsConstants.BlockGroupRaid10:
+            {
+                int sub = Math.Max(2, (int)c.SubStripes);
+                if (c.Stripes.Length < sub || c.Stripes.Length % sub != 0)
+                {
+                    error = $"btrfs: invalid RAID10 chunk 0x{c.Logical:x} (stripes={c.Stripes.Length} sub={sub})";
+                    return false;
+                }
+                int maxGroupMiss = sub - 1;
+                for (int g = 0; g < c.Stripes.Length; g += sub)
+                {
+                    int gMiss = 0, gHealthy = 0;
+                    var gIds = new List<ulong>();
+                    for (int j = 0; j < sub; j++)
+                    {
+                        ulong id = c.Stripes[g + j].DevId;
+                        if (hasDev(id)) gHealthy++;
+                        else { gMiss++; gIds.Add(id); AddMissing(id); }
+                    }
+                    if ((gMiss > maxGroupMiss || gHealthy < 1) && error is null)
+                    {
+                        error = $"btrfs: RAID10 chunk 0x{c.Logical:x} stripe group {g / sub} has {gMiss} missing / {gHealthy} healthy replicas (max tolerated={maxGroupMiss}); missing dev_id=[{string.Join(",", gIds)}]";
+                    }
+                }
+                missingDevIds.Sort();
+                return error is null;
+            }
+
+            default:
+                error = $"btrfs: chunk 0x{c.Logical:x} has unsupported profile {BtrfsFormatting.BlockGroupFlagsString(c.Type)}";
+                return false;
+        }
+    }
+
     /// <summary>
     /// Writes a logical range across all stripes and all mirror replicas on their respective member devices.
+    /// In degraded-write mode (<see cref="DeviceSet.AllowDegradedWrite"/>), missing devices are skipped while
+    /// enforcing at least one healthy replica write per segment.
     /// </summary>
     public void WriteLogical(DeviceSet devs, ulong logical, ReadOnlySpan<byte> data)
     {
@@ -313,8 +425,24 @@ public sealed class ChunkMap
         {
             int count = MapStripeSegment(c, logical + pos, total - pos, reps, out ulong segLen);
             ReadOnlySpan<byte> segData = data.Slice((int)pos, (int)segLen);
+            int written = 0;
+            ulong lastMissing = 0;
             for (int r = 0; r < count; r++)
-                devs.GetDevice(reps[r].DevId).WriteAt(segData, reps[r].PhysOffset);
+            {
+                if (!devs.TryGetDevice(reps[r].DevId, out var targetDev) || targetDev is null)
+                {
+                    if (devs.AllowDegradedWrite)
+                    {
+                        lastMissing = reps[r].DevId;
+                        continue;
+                    }
+                    throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: missing member device devid={reps[r].DevId}");
+                }
+                targetDev.WriteAt(segData, reps[r].PhysOffset);
+                written++;
+            }
+            if (written == 0)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: degraded write logical 0x{logical + pos:x} has no healthy replica (missing devid={lastMissing})");
             pos += segLen;
         }
     }

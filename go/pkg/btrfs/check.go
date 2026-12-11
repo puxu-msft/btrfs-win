@@ -81,6 +81,9 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	if opts.Repair && fs.readOnly {
 		return CheckReport{}, ErrReadOnlyFS
 	}
+	if opts.Repair && fs.degraded {
+		return CheckReport{}, fmt.Errorf("btrfs: check -repair is not allowed on a degraded volume; run 'device remove missing' first")
+	}
 	if !fs.readOnly {
 		// Hold commitMu across Check/repair (strict commitMu -> fs.mu order) so no background
 		// decoupled commit can publish provisional roots between the initial flush and fs.mu.Lock().
@@ -130,6 +133,9 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 	authSB := *fs.sb
 	for _, m := range fs.devices.Members() {
 		devSize := m.Dev.Size()
+		if m.DevItem.TotalBytes > 0 && int64(m.DevItem.TotalBytes) < devSize {
+			devSize = int64(m.DevItem.TotalBytes)
+		}
 		for _, sbOff := range SuperblockOffsets {
 			if sbOff+SuperblockSize > devSize {
 				continue
@@ -221,12 +227,16 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 		if len(segs) == 1 {
 			seg := segs[0]
 			for _, tgt := range seg.Targets {
-				rep.TreeCopiesChecked++
 				dev, derr := fs.devices.Get(tgt.DevID)
 				if derr != nil {
+					if fs.degraded {
+						continue
+					}
+					rep.TreeCopiesChecked++
 					badTargets = append(badTargets, tgt)
 					continue
 				}
+				rep.TreeCopiesChecked++
 				buf := make([]byte, nodeSize)
 				if _, rerr := dev.ReadAt(buf, tgt.Offset); rerr != nil {
 					badTargets = append(badTargets, tgt)
@@ -1142,13 +1152,19 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 				// Multi-replica path (DUP / RAID1 / RAID1C3 / RAID1C4 / RAID10): batch read each replica and heal any bad sector.
 				replicaBufs := make([][]byte, len(seg.Targets))
 				replicaOK := make([][]bool, len(seg.Targets))
+				replicaMissing := make([]bool, len(seg.Targets))
 				for ti, tgt := range seg.Targets {
-					rep.DataSectorsChecked += chunkSectors
 					replicaOK[ti] = make([]bool, chunkSectors)
 					dev, derr := fs.devices.Get(tgt.DevID)
 					if derr != nil {
+						if fs.degraded {
+							replicaMissing[ti] = true
+							continue
+						}
+						rep.DataSectorsChecked += chunkSectors
 						continue
 					}
+					rep.DataSectorsChecked += chunkSectors
 					rbuf := make([]byte, chunkLen)
 					if _, rerr := dev.ReadAt(rbuf, tgt.Offset+int64(chunkOff)); rerr != nil {
 						for s := 0; s < chunkSectors; s++ {
@@ -1191,7 +1207,7 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 						}
 					}
 					for ti, tgt := range seg.Targets {
-						if replicaOK[ti][s] {
+						if replicaOK[ti][s] || (replicaMissing[ti] && goodData != nil) {
 							continue
 						}
 						msg := fmt.Sprintf("corrupt data sector logical=0x%x devid=%d phys=0x%x", de.diskBytenr+seg.BufOff+off, tgt.DevID, tgt.Offset+int64(off))

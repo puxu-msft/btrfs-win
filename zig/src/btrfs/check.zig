@@ -17,6 +17,7 @@ const write_mod = @import("write.zig");
 pub const CheckOptions = struct {
     repair: bool = false,
     check_data: bool = false,
+    degraded: bool = false,
 };
 
 pub const CheckIssue = struct {
@@ -306,6 +307,9 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         return report;
     };
 
+    if (opts.repair and opts.degraded) {
+        return fs_mod.FsError.Unsupported;
+    }
     if (opts.repair) {
         if ((best_sb.compat_ro_flags & ~c.compat_ro_flags_known) != 0) {
             return fs_mod.FsError.ReadOnlyFs;
@@ -329,10 +333,11 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
         }
         total_dev_bytes += d_item.total_bytes;
 
+        const dev_limit: u64 = if (d_item.total_bytes > 0) @min(d.size(), d_item.total_bytes) else d.size();
         const dev_issue_start = report.issues.items.len;
         var dev_sb_repaired = false;
         for (c.superblock_offsets, 0..) |sb_off, oi| {
-            if (sb_off + c.superblock_size > d.size()) continue;
+            if (sb_off + c.superblock_size > dev_limit) continue;
             const copy_opt = dev_sbs[di].copies[oi];
             const needs_fix = if (copy_opt) |cp|
                 (!superblocksGlobalEqual(cp, best_sb) or !devItemsEqual(cp.dev_item, d_item))
@@ -387,6 +392,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
     const fs = FS.openMulti(allocator, devs, .{
         .writeback = false,
         .read_only = !opts.repair,
+        .degraded = opts.degraded,
         .disable_read_heal = true,
     }) catch |err| {
         try report.record(allocator, 1, false, "failed to open filesystem trees: {s}", .{@errorName(err)});
@@ -646,6 +652,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
 
             for (seg.slice(), 0..) |copy, idx| {
                 const dev = self.pool.get(copy.devid) orelse {
+                    if (self.opts.degraded) continue;
                     bad_mask |= @as(u8, 1) << @intCast(idx);
                     continue;
                 };
@@ -2094,6 +2101,7 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                 var unverified_divergence = false;
                 for (seg.slice(), 0..) |copy, idx| {
                     const dev = pool.get(copy.devid) orelse {
+                        if (opts.degraded) continue;
                         bad_mask |= @as(u8, 1) << @intCast(idx);
                         continue;
                     };

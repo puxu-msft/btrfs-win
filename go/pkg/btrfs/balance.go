@@ -282,7 +282,65 @@ func (fs *FS) BalanceWithControl(opts BalanceOptions, cancel <-chan struct{}, on
 	return rep, nil
 }
 
+// relocConstraints restricts where relocated extents and newly allocated chunks may be placed
+// during offline resize shrink or device remove.
+type relocConstraints struct {
+	excludedBGs  map[uint64]bool
+	excludedDevs map[uint64]bool
+	devMaxBytes  map[uint64]uint64
+}
+
+func (rc *relocConstraints) isExcludedBG(start uint64) bool {
+	return rc != nil && rc.excludedBGs != nil && rc.excludedBGs[start]
+}
+
+func (rc *relocConstraints) applyToTx(t *tx) {
+	if rc == nil {
+		return
+	}
+	if len(rc.excludedDevs) > 0 {
+		t.excludedDevIDs = rc.excludedDevs
+	}
+	if len(rc.devMaxBytes) > 0 {
+		t.devMaxTotalBytes = rc.devMaxBytes
+	}
+}
+
+func (fs *FS) applyNoAllocLocked(alloc *spaceAllocator, extraBG uint64, rc *relocConstraints) func() {
+	prev := make(map[uint64]bool)
+	setOne := func(start uint64) {
+		if g := alloc.findBG(start); g != nil {
+			if _, seen := prev[start]; !seen {
+				prev[start] = g.noAlloc
+			}
+			g.noAlloc = true
+		}
+	}
+	if extraBG != 0 {
+		setOne(extraBG)
+	}
+	if rc != nil {
+		for bgStart := range rc.excludedBGs {
+			setOne(bgStart)
+		}
+	}
+	return func() {
+		if fs.alloc == nil {
+			return
+		}
+		for start, old := range prev {
+			if g := fs.alloc.findBG(start); g != nil {
+				g.noAlloc = old
+			}
+		}
+	}
+}
+
 func (fs *FS) relocateDataBGLocked(oldBG BlockGroupItem, targetProfile uint64) (int, bool, error) {
+	return fs.relocateDataBGWithConstraintsLocked(oldBG, targetProfile, nil)
+}
+
+func (fs *FS) relocateDataBGWithConstraintsLocked(oldBG BlockGroupItem, targetProfile uint64, rc *relocConstraints) (int, bool, error) {
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return 0, false, err
@@ -333,11 +391,11 @@ func (fs *FS) relocateDataBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 		return 0, false, err
 	}
 
-	// Ensure at least one writable DATA chunk of targetProfile exists even if oldBG is empty
-	// (so converting an empty DATA chunk leaves a valid DATA chunk of targetProfile).
+	// Ensure at least one writable DATA chunk of targetProfile exists outside excluded BGs.
 	hasOtherTarget := false
 	for _, g := range alloc.groups {
-		if g.item.Start != oldBG.Start && (g.item.Flags&BlockGroupData != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
+		if g.item.Start != oldBG.Start && !g.noAlloc && !rc.isExcludedBG(g.item.Start) &&
+			(g.item.Flags&BlockGroupData != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
 			hasOtherTarget = true
 			break
 		}
@@ -370,19 +428,14 @@ func (fs *FS) relocateDataBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 			re.rawBytes = buf
 		}
 
-		bgState.noAlloc = true
-		defer func() {
-			if st := fs.alloc; st != nil {
-				if g := st.findBG(oldBG.Start); g != nil {
-					g.noAlloc = false
-				}
-			}
-		}()
+		restoreNoAlloc := fs.applyNoAllocLocked(alloc, oldBG.Start, rc)
+		defer restoreNoAlloc()
 
 		t, err := fs.beginTxLocked()
 		if err != nil {
 			return 0, false, err
 		}
+		rc.applyToTx(t)
 		t.hasOverrideDataProfile = true
 		t.overrideDataProfile = targetProfile
 		fs.activeTx = t
@@ -478,13 +531,17 @@ func (fs *FS) relocateDataBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 	if curBG == nil || curBG.item.Used != 0 {
 		return len(ordered), false, fmt.Errorf("btrfs: balance DATA BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
 	}
-	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+	if err := fs.removeEmptyBlockGroupWithConstraintsLocked(oldBG.Start, rc); err != nil {
 		return len(ordered), false, err
 	}
 	return len(ordered), true, nil
 }
 
 func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (bool, error) {
+	return fs.relocateMetaBGWithConstraintsLocked(oldBG, targetProfile, nil)
+}
+
+func (fs *FS) relocateMetaBGWithConstraintsLocked(oldBG BlockGroupItem, targetProfile uint64, rc *relocConstraints) (bool, error) {
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return false, err
@@ -497,28 +554,24 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 	bgStart := oldBG.Start
 	bgEnd := oldBG.Start + oldBG.Length
 
-	bgState.noAlloc = true
-	defer func() {
-		if st := fs.alloc; st != nil {
-			if g := st.findBG(oldBG.Start); g != nil {
-				g.noAlloc = false
-			}
-		}
-	}()
+	restoreNoAlloc := fs.applyNoAllocLocked(alloc, oldBG.Start, rc)
+	defer restoreNoAlloc()
 
 	t, err := fs.beginTxLocked()
 	if err != nil {
 		return false, err
 	}
+	rc.applyToTx(t)
 	t.hasOverrideMetaProfile = true
 	t.overrideMetaProfile = targetProfile
 	t.evacuateMetaRange = &interval{start: bgStart, end: bgEnd}
 	fs.activeTx = t
 
-	// Ensure a target-profile METADATA chunk exists.
+	// Ensure a target-profile METADATA chunk exists outside excluded BGs.
 	hasOtherTarget := false
 	for _, g := range alloc.groups {
-		if g.item.Start != oldBG.Start && (g.item.Flags&BlockGroupMetadata != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
+		if g.item.Start != oldBG.Start && !g.noAlloc && !rc.isExcludedBG(g.item.Start) &&
+			(g.item.Flags&BlockGroupMetadata != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
 			hasOtherTarget = true
 			break
 		}
@@ -630,7 +683,96 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 	if curBG == nil || curBG.item.Used != 0 {
 		return false, fmt.Errorf("btrfs: balance METADATA BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
 	}
-	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+	if err := fs.removeEmptyBlockGroupWithConstraintsLocked(oldBG.Start, rc); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// relocateSystemBGWithConstraintsLocked evacuates CHUNK_TREE out of a SYSTEM block group
+// (pre-allocating a safe target SYSTEM chunk first to avoid recursive CHUNK_TREE allocation)
+// and deletes the emptied SYSTEM chunk + rebuilds sys_chunk_array.
+func (fs *FS) relocateSystemBGWithConstraintsLocked(oldBG BlockGroupItem, targetProfile uint64, rc *relocConstraints) (bool, error) {
+	alloc, err := fs.ensureAllocatorLocked()
+	if err != nil {
+		return false, err
+	}
+	if alloc.findBG(oldBG.Start) == nil {
+		return false, nil
+	}
+
+	bgStart := oldBG.Start
+	bgEnd := oldBG.Start + oldBG.Length
+
+	// Step 0: Pre-allocate a target SYSTEM chunk BEFORE setting noAlloc on oldBG
+	// so CHUNK_TREE updates during chunk allocation never recurse.
+	hasOtherTarget := false
+	for _, g := range alloc.groups {
+		if g.item.Start != oldBG.Start && !g.noAlloc && !rc.isExcludedBG(g.item.Start) &&
+			(g.item.Flags&BlockGroupSystem != 0) && (g.item.Flags&BlockGroupProfileMask) == targetProfile {
+			hasOtherTarget = true
+			break
+		}
+	}
+	if !hasOtherTarget {
+		t0, err := fs.beginTxLocked()
+		if err != nil {
+			return false, err
+		}
+		rc.applyToTx(t0)
+		fs.activeTx = t0
+		if _, err := t0.allocateNewChunkWithProfile(BlockGroupSystem, targetProfile); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+		if err := t0.commit(); err != nil {
+			fs.rollbackFailedCommitLocked()
+			return false, err
+		}
+		fs.activeTx = nil
+	}
+
+	// Step 1: Evacuate all CHUNK_TREE nodes out of [bgStart, bgEnd) into the safe SYSTEM chunk.
+	alloc, err = fs.ensureAllocatorLocked()
+	if err != nil {
+		return false, err
+	}
+	restoreNoAlloc := fs.applyNoAllocLocked(alloc, oldBG.Start, rc)
+	defer restoreNoAlloc()
+
+	t1, err := fs.beginTxLocked()
+	if err != nil {
+		return false, err
+	}
+	rc.applyToTx(t1)
+	t1.hasOverrideSysProfile = true
+	t1.overrideSysProfile = targetProfile
+	t1.evacuateSysRange = &interval{start: bgStart, end: bgEnd}
+	fs.activeTx = t1
+
+	ct, err := t1.tree(ChunkTreeObjectID)
+	if err != nil {
+		fs.rollbackFailedCommitLocked()
+		return false, err
+	}
+	if _, err := ct.relocateNodesInRange(bgStart, bgEnd); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return false, err
+	}
+	t1.chunkTreeDirty = true
+	t1.forceCommit = true
+	if err := t1.commit(); err != nil {
+		fs.rollbackFailedCommitLocked()
+		return false, err
+	}
+	fs.activeTx = nil
+
+	// Step 2: Verify oldBG is now empty and remove it (automatically updates sys_chunk_array).
+	curBG := fs.alloc.findBG(oldBG.Start)
+	if curBG == nil || curBG.item.Used != 0 {
+		return false, fmt.Errorf("btrfs: SYSTEM BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
+	}
+	if err := fs.removeEmptyBlockGroupWithConstraintsLocked(oldBG.Start, rc); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -638,6 +780,10 @@ func (fs *FS) relocateMetaBGLocked(oldBG BlockGroupItem, targetProfile uint64) (
 
 // relocateMixedBGLocked evacuates BOTH data extents and metadata tree blocks from a mixed DATA|METADATA BG.
 func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) (int, bool, error) {
+	return fs.relocateMixedBGWithConstraintsLocked(oldBG, targetProfile, nil)
+}
+
+func (fs *FS) relocateMixedBGWithConstraintsLocked(oldBG BlockGroupItem, targetProfile uint64, rc *relocConstraints) (int, bool, error) {
 	alloc, err := fs.ensureAllocatorLocked()
 	if err != nil {
 		return 0, false, err
@@ -711,19 +857,14 @@ func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) 
 		re.rawBytes = buf
 	}
 
-	bgState.noAlloc = true
-	defer func() {
-		if st := fs.alloc; st != nil {
-			if g := st.findBG(oldBG.Start); g != nil {
-				g.noAlloc = false
-			}
-		}
-	}()
+	restoreNoAlloc := fs.applyNoAllocLocked(alloc, oldBG.Start, rc)
+	defer restoreNoAlloc()
 
 	t, err := fs.beginTxLocked()
 	if err != nil {
 		return 0, false, err
 	}
+	rc.applyToTx(t)
 	t.hasOverrideDataProfile = true
 	t.overrideDataProfile = targetProfile
 	t.hasOverrideMetaProfile = true
@@ -733,7 +874,8 @@ func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) 
 
 	hasOtherTarget := false
 	for _, g := range alloc.groups {
-		if g.item.Start != oldBG.Start && (g.item.Flags&(BlockGroupData|BlockGroupMetadata) == (BlockGroupData | BlockGroupMetadata)) &&
+		if g.item.Start != oldBG.Start && !g.noAlloc && !rc.isExcludedBG(g.item.Start) &&
+			(g.item.Flags&(BlockGroupData|BlockGroupMetadata) == (BlockGroupData | BlockGroupMetadata)) &&
 			(g.item.Flags&BlockGroupProfileMask) == targetProfile {
 			hasOtherTarget = true
 			break
@@ -894,7 +1036,7 @@ func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) 
 	if curBG == nil || curBG.item.Used != 0 {
 		return len(ordered), false, fmt.Errorf("btrfs: balance MIXED BG 0x%x still has %d bytes used after evacuation", oldBG.Start, curBG.item.Used)
 	}
-	if err := fs.removeEmptyBlockGroupLocked(oldBG.Start); err != nil {
+	if err := fs.removeEmptyBlockGroupWithConstraintsLocked(oldBG.Start, rc); err != nil {
 		return len(ordered), false, err
 	}
 	return len(ordered), true, nil
@@ -903,6 +1045,10 @@ func (fs *FS) relocateMixedBGLocked(oldBG BlockGroupItem, targetProfile uint64) 
 // removeEmptyBlockGroupLocked deletes an empty, unpinned block group and its backing chunk,
 // DEV_EXTENTs, FREE_SPACE_TREE entries, BLOCK_GROUP_ITEM, and DEV_ITEM.BytesUsed in one commit.
 func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
+	return fs.removeEmptyBlockGroupWithConstraintsLocked(bgStart, nil)
+}
+
+func (fs *FS) removeEmptyBlockGroupWithConstraintsLocked(bgStart uint64, rc *relocConstraints) error {
 	if fs.needsDiskSync.Load() {
 		if err := fs.devices.SyncAll(); err != nil {
 			fs.recordStickyWriteError(err)
@@ -927,12 +1073,16 @@ func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
 	}
 	bgItem := bg.item
 
+	restoreNoAlloc := fs.applyNoAllocLocked(alloc, 0, rc)
+	defer restoreNoAlloc()
+
 	// Exclude from allocation during removal tx, and drop from alloc.groups before commit
 	// so commit step 3d/3e does not re-create its BLOCK_GROUP_ITEM or FREE_SPACE_TREE entries.
 	t, err := fs.beginTxLocked()
 	if err != nil {
 		return err
 	}
+	rc.applyToTx(t)
 	fs.activeTx = t
 	alloc.removeBG(bgStart)
 
@@ -999,24 +1149,38 @@ func (fs *FS) removeEmptyBlockGroupLocked(bgStart uint64) error {
 		freedByDev[s.DevID] += stripeSize
 	}
 	for devID, sub := range freedByDev {
-		m, ok := fs.devices.Member(devID)
-		if !ok {
+		var di DevItem
+		if m, ok := fs.devices.Member(devID); ok {
+			if m.DevItem.BytesUsed >= sub {
+				m.DevItem.BytesUsed -= sub
+			} else {
+				m.DevItem.BytesUsed = 0
+			}
+			di = m.DevItem
+			if fs.allDevItems != nil {
+				fs.allDevItems[devID] = di
+			}
+		} else if existing, ok := fs.allDevItems[devID]; ok {
+			// Missing device during degraded `device remove missing` chunk evacuation.
+			if existing.BytesUsed >= sub {
+				existing.BytesUsed -= sub
+			} else {
+				existing.BytesUsed = 0
+			}
+			di = existing
+			fs.allDevItems[devID] = di
+		} else {
 			fs.rollbackFailedCommitLocked()
 			return fmt.Errorf("btrfs: missing devid=%d during chunk removal", devID)
 		}
-		if m.DevItem.BytesUsed >= sub {
-			m.DevItem.BytesUsed -= sub
-		} else {
-			m.DevItem.BytesUsed = 0
-		}
 		devBuf := make([]byte, DevItemSize)
-		PutDevItem(devBuf, m.DevItem)
+		PutDevItem(devBuf, di)
 		if err := chunkTree.Put(DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}, devBuf); err != nil {
 			fs.rollbackFailedCommitLocked()
 			return err
 		}
 		if devID == fs.sb.DevItem.DevID {
-			fs.sb.DevItem.BytesUsed = m.DevItem.BytesUsed
+			fs.sb.DevItem.BytesUsed = di.BytesUsed
 		}
 	}
 

@@ -55,14 +55,17 @@ func configSummaryFields(fs *btrfs.FS, host *winfsp.Host) map[string]any {
 		"flush_interval_ms":    flushMs,
 		"node_cache_capacity":  opts.NodeCacheCapacity,
 		"file_info_timeout_ms": fit,
+		"degraded":             fs.Degraded(),
+		"degraded_rw":          fs.DegradedRW(),
 		"live_upgrade_active":  host.LiveUpgradeActive(),
 	}
 }
 
 func openEngineFromConfig(cfg winfsp.LiveUpgradeMountConfig, evLog *btrfs.EventLog) (*btrfs.DeviceSet, *btrfs.FS, float64, float64, error) {
+	openRO := cfg.ReadOnly || (cfg.Degraded && !cfg.DegradedRW)
 	vhdxT0 := time.Now()
-	ds, sb, err := btrfs.OpenDeviceSetFull(cfg.DeviceSpec, cfg.ScanDir, cfg.ReadOnly, vhdx.OpenOptions{
-		EnableWriteLog: !cfg.ReadOnly && cfg.VhdxLog,
+	ds, sb, err := btrfs.OpenDeviceSetFull(cfg.DeviceSpec, cfg.ScanDir, openRO, vhdx.OpenOptions{
+		EnableWriteLog: !openRO && cfg.VhdxLog,
 	}, cfg.Part)
 	vhdxOpenMs := float64(time.Since(vhdxT0).Nanoseconds()) / 1e6
 	if err != nil {
@@ -95,6 +98,8 @@ func openEngineFromConfig(cfg winfsp.LiveUpgradeMountConfig, evLog *btrfs.EventL
 func cmdMount(args []string) error {
 	fl := flag.NewFlagSet("mount", flag.ContinueOnError)
 	ro := fl.Bool("ro", false, "mount read-only")
+	degraded := fl.Bool("degraded", false, "allow mounting with missing RAID member devices (forces read-only unless -degraded-rw is also set)")
+	degradedRW := fl.Bool("degraded-rw", false, "explicitly allow degraded read-write mount when all chunks satisfy RAID profile redundancy")
 	syncMode := fl.Bool("sync", false, "commit every write synchronously (disables writeback coalescing)")
 	discardMode := fl.Bool("discard", false, "enable online discard/TRIM of freed extents after commit")
 	vhdxLog := fl.Bool("vhdx-log", false, "opt-in: enable [MS-VHDX] metadata log journaling on BAT updates (default off)")
@@ -183,6 +188,12 @@ func cmdMount(args []string) error {
 		mis = 1
 	}
 
+	if *ro && *degradedRW {
+		return fmt.Errorf("mount: -ro and -degraded-rw are mutually exclusive")
+	}
+	effectiveDegraded := *degraded || *degradedRW
+	effectiveROCfg := *ro || (effectiveDegraded && !*degradedRW)
+
 	cfg := winfsp.LiveUpgradeMountConfig{
 		DeviceSpec:             src,
 		ScanDir:                *scanDir,
@@ -191,7 +202,9 @@ func cmdMount(args []string) error {
 		VolumeName:             *volName,
 		UncPrefix:              *uncPrefix,
 		Subvol:                 *subvolSpec,
-		ReadOnly:               *ro,
+		ReadOnly:               effectiveROCfg,
+		Degraded:               effectiveDegraded,
+		DegradedRW:             *degradedRW,
 		SyncMode:               *syncMode,
 		Discard:                *discardMode,
 		VhdxLog:                *vhdxLog,

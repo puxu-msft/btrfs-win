@@ -239,6 +239,25 @@ public sealed class BtrfsEventLog
         });
     }
 
+    public void LogDegradedMount(bool readOnly, bool degradedRw, ulong expectedDevices, int presentDevices, IReadOnlyList<ulong> missingDevIds)
+    {
+        WriteEvent("degraded_mount", w =>
+        {
+            w.WriteBoolean("degraded", true);
+            w.WriteBoolean("read_only", readOnly);
+            w.WriteBoolean("degraded_rw", degradedRw);
+            w.WriteNumber("expected_devices", expectedDevices);
+            w.WriteNumber("present_devices", presentDevices);
+            w.WriteStartArray("missing_dev_ids");
+            for (int i = 0; i < missingDevIds.Count; i++)
+                w.WriteNumberValue(missingDevIds[i]);
+            w.WriteEndArray();
+        });
+    }
+
+    public void LogDeviceLifecycleOp(string eventName, Action<Utf8JsonWriter> writeFields) =>
+        WriteEvent(eventName, writeFields);
+
     private bool TryAcquireThrottleSlot(ref long lastTicksField, ref long suppressedField, out long suppressed)
     {
         if (_throttleTicks <= 0)

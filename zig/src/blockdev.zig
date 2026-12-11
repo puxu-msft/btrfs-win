@@ -306,6 +306,30 @@ extern "kernel32" fn GetFileSizeEx(
     lpFileSize: *i64,
 ) callconv(.winapi) BOOL;
 
+extern "kernel32" fn GetFullPathNameW(
+    lpFileName: [*:0]const u16,
+    nBufferLength: DWORD,
+    lpBuffer: ?[*]u16,
+    lpFilePart: ?*?[*]u16,
+) callconv(.winapi) DWORD;
+
+pub fn canonicalizePathAlloc(allocator: std.mem.Allocator, path: []const u8) Error![]u8 {
+    if (path.len == 0) return Error.InvalidPath;
+    if (comptime builtin.os.tag == .windows) {
+        const wpath = std.unicode.utf8ToUtf16LeAllocZ(allocator, path) catch return Error.InvalidPath;
+        defer allocator.free(wpath);
+        const needed = GetFullPathNameW(wpath.ptr, 0, null, null);
+        if (needed == 0) return allocator.dupe(u8, path) catch return Error.OutOfMemory;
+        const wbuf = allocator.alloc(u16, needed + 1) catch return Error.OutOfMemory;
+        defer allocator.free(wbuf);
+        const written = GetFullPathNameW(wpath.ptr, @intCast(wbuf.len), wbuf.ptr, null);
+        if (written == 0 or written >= wbuf.len) return allocator.dupe(u8, path) catch return Error.OutOfMemory;
+        return std.unicode.utf16LeToUtf8Alloc(allocator, wbuf[0..written]) catch return Error.OutOfMemory;
+    } else {
+        return std.fs.path.resolve(allocator, &.{path}) catch return Error.OutOfMemory;
+    }
+}
+
 extern "kernel32" fn FlushFileBuffers(hFile: HANDLE) callconv(.winapi) BOOL;
 extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
 
@@ -462,6 +486,8 @@ pub const OpenedDeviceSet = struct {
     holders: []OpenedDevice,
     slices: []?partition.PartitionSliceDevice,
     devs: []Device,
+    owned_paths: [][]u8,
+    path_views: [][]const u8,
     open_duration_ns: u64 = 0,
 
     pub fn openSpec(allocator: std.mem.Allocator, spec: []const u8, read_only: bool) Error!OpenedDeviceSet {
@@ -484,36 +510,36 @@ pub const OpenedDeviceSet = struct {
         vhdx_opts: vhdx.VhdxOpenOptions,
         part_num: u32,
     ) Error!OpenedDeviceSet {
-        const paths = try splitDevicePaths(allocator, spec);
-        defer allocator.free(paths);
-        return openPathsWithOptions(allocator, paths, read_only, vhdx_opts, part_num);
+        const split_paths = try splitDevicePaths(allocator, spec);
+        defer allocator.free(split_paths);
+        return openPathsWithOptions(allocator, split_paths, read_only, vhdx_opts, part_num);
     }
 
-    pub fn openPaths(allocator: std.mem.Allocator, paths: []const []const u8, read_only: bool) Error!OpenedDeviceSet {
-        return openPathsWithOptions(allocator, paths, read_only, .{}, 0);
+    pub fn openPaths(allocator: std.mem.Allocator, paths_in: []const []const u8, read_only: bool) Error!OpenedDeviceSet {
+        return openPathsWithOptions(allocator, paths_in, read_only, .{}, 0);
     }
 
     pub fn openPathsWithVhdxOptions(
         allocator: std.mem.Allocator,
-        paths: []const []const u8,
+        paths_in: []const []const u8,
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
     ) Error!OpenedDeviceSet {
-        return openPathsWithOptions(allocator, paths, read_only, vhdx_opts, 0);
+        return openPathsWithOptions(allocator, paths_in, read_only, vhdx_opts, 0);
     }
 
     pub fn openPathsWithOptions(
         allocator: std.mem.Allocator,
-        paths: []const []const u8,
+        paths_in: []const []const u8,
         read_only: bool,
         vhdx_opts: vhdx.VhdxOpenOptions,
         part_num: u32,
     ) Error!OpenedDeviceSet {
-        if (paths.len == 0) return Error.InvalidPath;
-        const holders = allocator.alloc(OpenedDevice, paths.len) catch return Error.OutOfMemory;
+        if (paths_in.len == 0) return Error.InvalidPath;
+        const holders = allocator.alloc(OpenedDevice, paths_in.len) catch return Error.OutOfMemory;
         errdefer allocator.free(holders);
 
-        const slices = allocator.alloc(?partition.PartitionSliceDevice, paths.len) catch return Error.OutOfMemory;
+        const slices = allocator.alloc(?partition.PartitionSliceDevice, paths_in.len) catch return Error.OutOfMemory;
         errdefer allocator.free(slices);
         @memset(slices, null);
 
@@ -522,14 +548,30 @@ pub const OpenedDeviceSet = struct {
         errdefer {
             for (0..opened) |i| holders[i].close();
         }
-        for (paths, 0..) |p, i| {
+        for (paths_in, 0..) |p, i| {
             holders[i] = try OpenedDevice.openWithVhdxOptions(allocator, p, read_only, vhdx_opts);
             opened += 1;
         }
         const open_ns = @import("btrfs/metrics.zig").elapsedNs(open_t0);
 
-        const devs = allocator.alloc(Device, paths.len) catch return Error.OutOfMemory;
+        const devs = allocator.alloc(Device, paths_in.len) catch return Error.OutOfMemory;
         errdefer allocator.free(devs);
+
+        const owned_paths = allocator.alloc([]u8, paths_in.len) catch return Error.OutOfMemory;
+        var owned_count: usize = 0;
+        errdefer {
+            for (0..owned_count) |i| allocator.free(owned_paths[i]);
+            allocator.free(owned_paths);
+        }
+        const path_views = allocator.alloc([]const u8, paths_in.len) catch return Error.OutOfMemory;
+        errdefer allocator.free(path_views);
+
+        for (paths_in, 0..) |p, i| {
+            const cp = canonicalizePathAlloc(allocator, p) catch (allocator.dupe(u8, p) catch return Error.OutOfMemory);
+            owned_paths[i] = cp;
+            path_views[i] = cp;
+            owned_count += 1;
+        }
 
         for (holders, 0..) |*h, i| {
             const raw_dev = h.device();
@@ -551,6 +593,8 @@ pub const OpenedDeviceSet = struct {
             .holders = holders,
             .slices = slices,
             .devs = devs,
+            .owned_paths = owned_paths,
+            .path_views = path_views,
             .open_duration_ns = open_ns,
         };
     }
@@ -634,13 +678,23 @@ pub const OpenedDeviceSet = struct {
                 while (it.next(io) catch null) |entry| {
                     if (entry.kind != .file) continue;
                     const full = std.fs.path.join(allocator, &.{ scan_dir, entry.name }) catch continue;
+                    const canon_full = canonicalizePathAlloc(allocator, full) catch null;
+                    defer if (canon_full) |cf| allocator.free(cf);
                     var dup = false;
                     for (all_paths.items) |existing| {
-                        if (std.ascii.eqlIgnoreCase(existing, full) or
-                            std.ascii.eqlIgnoreCase(std.fs.path.basename(existing), entry.name))
-                        {
+                        if (std.ascii.eqlIgnoreCase(existing, full)) {
                             dup = true;
                             break;
+                        }
+                        if (canon_full) |cf| {
+                            const canon_ex = canonicalizePathAlloc(allocator, existing) catch null;
+                            defer if (canon_ex) |ce| allocator.free(ce);
+                            if (canon_ex) |ce| {
+                                if (std.ascii.eqlIgnoreCase(ce, cf)) {
+                                    dup = true;
+                                    break;
+                                }
+                            }
                         }
                     }
                     if (dup) {
@@ -676,7 +730,14 @@ pub const OpenedDeviceSet = struct {
         return self.devs;
     }
 
+    pub fn paths(self: *const OpenedDeviceSet) []const []const u8 {
+        return self.path_views;
+    }
+
     pub fn close(self: *OpenedDeviceSet) void {
+        self.allocator.free(self.path_views);
+        for (self.owned_paths) |p| self.allocator.free(p);
+        self.allocator.free(self.owned_paths);
         self.allocator.free(self.devs);
         self.allocator.free(self.slices);
         for (self.holders) |*h| h.close();

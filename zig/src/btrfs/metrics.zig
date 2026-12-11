@@ -976,6 +976,35 @@ pub const BtrfsEventLog = struct {
         writeJsonEscaped(w, reason) catch return;
         self.writeEventRawFields("maintenance_rejected", buf.written());
     }
+
+    pub fn logDegradedMount(
+        self: *BtrfsEventLog,
+        read_only: bool,
+        degraded_rw: bool,
+        expected_devices: u64,
+        present_devices: usize,
+        missing_dev_ids: []const u64,
+    ) void {
+        var buf: std.Io.Writer.Allocating = .init(self.allocator);
+        defer buf.deinit();
+        const w = &buf.writer;
+        w.print("\"degraded\":true,\"read_only\":{s},\"degraded_rw\":{s},\"expected_devices\":{d},\"present_devices\":{d},\"missing_dev_ids\":[", .{
+            if (read_only) "true" else "false",
+            if (degraded_rw) "true" else "false",
+            expected_devices,
+            present_devices,
+        }) catch return;
+        for (missing_dev_ids, 0..) |id, i| {
+            if (i > 0) w.writeByte(',') catch return;
+            w.print("{d}", .{id}) catch return;
+        }
+        w.writeByte(']') catch return;
+        self.writeEventRawFields("degraded_mount", buf.written());
+    }
+
+    pub fn logDeviceLifecycleOp(self: *BtrfsEventLog, event_name: []const u8, raw_fields: []const u8) void {
+        self.writeEventRawFields(event_name, raw_fields);
+    }
 };
 
 fn dupeZeroAlloc(allocator: std.mem.Allocator, s: []const u8) std.mem.Allocator.Error![:0]u8 {

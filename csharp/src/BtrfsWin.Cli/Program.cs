@@ -44,6 +44,8 @@ internal static class Program
                 "chattr" => CmdChattr(rest),
                 "scrub" => CmdScrub(rest),
                 "balance" => CmdBalance(rest),
+                "resize" => CmdResize(rest),
+                "device" => CmdDevice(rest),
                 "discard" => CmdDiscard(rest),
                 "send" => CmdSend(rest),
                 "receive" => CmdReceive(rest),
@@ -77,11 +79,11 @@ internal static class Program
         Console.Error.WriteLine("Note: <devices> accepts a single path or comma-separated multi-device paths (e.g. d1.img,d2.img),");
         Console.Error.WriteLine("      and commands accept [-scan-dir DIR] to discover peer devices and [-part N] (1-based MBR/GPT partition).");
         Console.Error.WriteLine("Commands:");
-        Console.Error.WriteLine("  inspect [-backends] [-partitions] [-part N] [devices]  Show superblock/chunks/subvols, partitions, or active backends + CPU ISA");
-        Console.Error.WriteLine("  ls [-subvol ID] <devices> [path]      List directory entries");
-        Console.Error.WriteLine("  cat [-subvol ID] <devices> <path>     Print file contents to stdout");
-        Console.Error.WriteLine("  verify <devices>                      Verify all tree blocks, checksums, and compressed extents");
-        Console.Error.WriteLine("  check [-repair] [-data] <devices>     Offline 7-dimension filesystem integrity check and lightweight repair");
+        Console.Error.WriteLine("  inspect [-backends] [-partitions] [-degraded] [-part N] [devices]  Show superblock/chunks/subvols, partitions, or active backends + CPU ISA");
+        Console.Error.WriteLine("  ls [-degraded] [-subvol ID] <devices> [path]      List directory entries");
+        Console.Error.WriteLine("  cat [-degraded] [-subvol ID] <devices> <path>     Print file contents to stdout");
+        Console.Error.WriteLine("  verify [-degraded] <devices>                      Verify all tree blocks, checksums, and compressed extents");
+        Console.Error.WriteLine("  check [-repair] [-data] [-degraded] <devices>     Offline 7-dimension filesystem integrity check and lightweight repair");
         Console.Error.WriteLine("  write [-compress none|zlib|zstd|lzo] [-nocow] <devices> <path> [srcfile]");
         Console.Error.WriteLine("  mkdir <devices> <path>                Create directory");
         Console.Error.WriteLine("  rm <devices> <path>                   Remove file, symlink, or empty directory");
@@ -101,15 +103,18 @@ internal static class Program
         Console.Error.WriteLine("  chattr <devices> <path> <+C|-C|+m|-m> Change inode flags (NOCOW/NODATASUM/NOCOMPRESS)");
         Console.Error.WriteLine("  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
         Console.Error.WriteLine("  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
+        Console.Error.WriteLine("  resize [-devid ID] [-part N] [-scan-dir DIR] <devices> <size|+delta|-delta|max>");
+        Console.Error.WriteLine("  device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device>");
+        Console.Error.WriteLine("  device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>");
         Console.Error.WriteLine("  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
         Console.Error.WriteLine("  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->");
         Console.Error.WriteLine("  receive <devices> <target_dir> <infile|->");
         Console.Error.WriteLine("  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]");
         Console.Error.WriteLine("  verity enable <devices> <path> | verity measure <devices> <path>");
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
-        Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx>");
+        Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
-        Console.Error.WriteLine("  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
         Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
@@ -139,11 +144,13 @@ internal static class Program
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool showBackends = false;
         bool showPartitions = false;
+        bool degraded = false;
         var pos = new List<string>();
         foreach (string a in args)
         {
             if (a is "-backends" or "--backends") showBackends = true;
             else if (a is "-partitions" or "--partitions") showPartitions = true;
+            else if (a is "-degraded" or "--degraded") degraded = true;
             else if (a.StartsWith('-')) throw new ArgumentException($"unknown inspect flag: {a}");
             else pos.Add(a);
         }
@@ -174,9 +181,9 @@ internal static class Program
             return 0;
         }
 
-        if (pos.Count != 1) throw new ArgumentException("usage: inspect [-backends] [-partitions] [-part N] [devices]");
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
-        using var fs = BtrfsFileSystem.Open(devs);
+        if (pos.Count != 1) throw new ArgumentException("usage: inspect [-backends] [-partitions] [-degraded] [-part N] [devices]");
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part, allowDegraded: degraded);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { Degraded = degraded });
 
         var sb = fs.Superblock;
         Console.WriteLine($"Label:           \"{sb.LabelString}\"");
@@ -196,13 +203,18 @@ internal static class Program
             Console.WriteLine($"LogRoot:         0x{sb.LogRoot:x} (transid={sb.LogRootTransId}, dirty)");
         if (fs.ReadOnlyForced)
             Console.WriteLine($"ReadOnlyForced:  true ({fs.ReadOnlyReason})");
+        if (fs.Degraded)
+            Console.WriteLine($"Degraded:        true (missing_dev_ids=[{string.Join(",", fs.MissingDevIds)}])");
         Console.WriteLine($"DefaultSubvol:   {fs.DefaultSubvolId}");
 
-        Console.WriteLine($"\nDevices ({devs.Count}):");
-        foreach (var m in devs.Members)
+        var allDevs = fs.AllDevices();
+        Console.WriteLine($"\nDevices ({allDevs.Count}):");
+        foreach (var di in allDevs)
         {
-            var di = m.InitialSuperblock.DevItem;
-            Console.WriteLine($"  devid={m.DevId} total={di.TotalBytes} used={di.BytesUsed} uuid={BtrfsFormatting.FormatUuid(di.Uuid)} path={m.Path}");
+            string extra = devs.TryGetMember(di.DevId, out var m) && m is not null
+                ? $" path={m.Path}"
+                : " [MISSING]";
+            Console.WriteLine($"  devid={di.DevId} total={di.TotalBytes} used={di.BytesUsed} uuid={BtrfsFormatting.FormatUuid(di.Uuid)}{extra}");
         }
 
         var chunks = fs.Chunks;
@@ -223,14 +235,19 @@ internal static class Program
         return 0;
     }
 
-    private static (ulong Subvol, List<string> Positional) ParseSubvolArgs(string[] args)
+    private static (ulong Subvol, bool Degraded, List<string> Positional) ParseSubvolArgs(string[] args)
     {
         ulong subvol = 0;
+        bool degraded = false;
         var pos = new List<string>();
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i];
-            if (a is "-subvol" or "--subvol")
+            if (a is "-degraded" or "--degraded")
+            {
+                degraded = true;
+            }
+            else if (a is "-subvol" or "--subvol")
             {
                 if (i + 1 >= args.Length) throw new ArgumentException("missing value for -subvol");
                 subvol = ulong.Parse(args[++i], CultureInfo.InvariantCulture);
@@ -244,18 +261,18 @@ internal static class Program
                 pos.Add(a);
             }
         }
-        return (subvol, pos);
+        return (subvol, degraded, pos);
     }
 
     private static int CmdLs(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
-        var (subvol, pos) = ParseSubvolArgs(args);
-        if (pos.Count is < 1 or > 2) throw new ArgumentException("usage: ls [-subvol ID] [-part N] <devices> [path]");
+        var (subvol, degraded, pos) = ParseSubvolArgs(args);
+        if (pos.Count is < 1 or > 2) throw new ArgumentException("usage: ls [-degraded] [-subvol ID] [-part N] <devices> [path]");
         string p = pos.Count == 2 ? pos[1] : "/";
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
-        using var fs = BtrfsFileSystem.Open(devs);
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part, allowDegraded: degraded);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { Degraded = degraded });
         ulong sv = subvol == 0 ? fs.DefaultSubvolId : subvol;
 
         var entries = fs.ReadDirInSubvol(sv, p);
@@ -289,11 +306,11 @@ internal static class Program
     private static int CmdCat(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
-        var (subvol, pos) = ParseSubvolArgs(args);
-        if (pos.Count != 2) throw new ArgumentException("usage: cat [-subvol ID] [-part N] <devices> <path>");
+        var (subvol, degraded, pos) = ParseSubvolArgs(args);
+        if (pos.Count != 2) throw new ArgumentException("usage: cat [-degraded] [-subvol ID] [-part N] <devices> <path>");
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part);
-        using var fs = BtrfsFileSystem.Open(devs);
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part, allowDegraded: degraded);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { Degraded = degraded });
         ulong sv = subvol == 0 ? fs.DefaultSubvolId : subvol;
 
         byte[] data = fs.ReadFileInSubvol(sv, pos[1]);
@@ -306,9 +323,17 @@ internal static class Program
     private static int CmdVerify(string[] rawArgs)
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
-        if (args.Length != 1) throw new ArgumentException("usage: verify [-part N] <devices>");
-        using var devs = DeviceSet.Open(args[0], readOnly: true, scanDir: scanDir, part: part);
-        using var fs = BtrfsFileSystem.Open(devs);
+        bool degraded = false;
+        var pos = new List<string>();
+        foreach (string a in args)
+        {
+            if (a is "-degraded" or "--degraded") degraded = true;
+            else if (a.StartsWith('-')) throw new ArgumentException($"unknown verify flag: {a}");
+            else pos.Add(a);
+        }
+        if (pos.Count != 1) throw new ArgumentException("usage: verify [-degraded] [-part N] <devices>");
+        using var devs = DeviceSet.Open(pos[0], readOnly: true, scanDir: scanDir, part: part, allowDegraded: degraded);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { Degraded = degraded });
         var rep = fs.Verify();
         Console.WriteLine($"OK: roots={rep.RootsChecked} tree_blocks={rep.TreeBlocksChecked} files={rep.FilesChecked} data_sectors={rep.DataSectorsChecked}");
         return 0;
@@ -319,6 +344,7 @@ internal static class Program
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool repair = false;
         bool checkData = false;
+        bool degraded = false;
         var pos = new List<string>();
 
         for (int i = 0; i < args.Length; i++)
@@ -326,6 +352,7 @@ internal static class Program
             string a = args[i];
             if (a is "-repair" or "--repair") repair = true;
             else if (a is "-data" or "--data" or "--check-data-csum") checkData = true;
+            else if (a is "-degraded" or "--degraded") degraded = true;
             else if (a == "--")
             {
                 for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
@@ -336,11 +363,13 @@ internal static class Program
             else
                 pos.Add(a);
         }
+        if (repair && degraded)
+            throw new ArgumentException("check: -repair cannot be used with -degraded; run 'device remove missing' first");
         if (pos.Count != 1)
-            throw new ArgumentException("usage: check [-repair] [-data] [-part N] <devices>");
+            throw new ArgumentException("usage: check [-repair] [-data] [-degraded] [-part N] <devices>");
 
-        using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir, part: part);
-        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+        using var devs = DeviceSet.Open(pos[0], readOnly: !repair, scanDir: scanDir, part: part, allowDegraded: degraded);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true, Degraded = degraded });
         var rep = fs.Check(repair: repair, checkData: checkData);
 
         foreach (var f in rep.Findings)
@@ -1117,6 +1146,8 @@ internal static class Program
     {
         string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
         bool ro = false;
+        bool degraded = false;
+        bool degradedRw = false;
         bool syncMode = false;
         bool discard = false;
         bool vhdxLog = false;
@@ -1156,6 +1187,8 @@ internal static class Program
         {
             string a = args[i];
             if (a is "-ro" or "--ro") ro = true;
+            else if (a is "-degraded" or "--degraded") degraded = true;
+            else if (a is "-degraded-rw" or "--degraded-rw") degradedRw = true;
             else if (a is "-sync" or "--sync") syncMode = true;
             else if (a is "-discard" or "--discard") discard = true;
             else if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
@@ -1224,6 +1257,12 @@ internal static class Program
         if (pos.Count is < 1 or > 2)
             throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
 
+        if (ro && degradedRw)
+            throw new ArgumentException("mount: -ro and -degraded-rw are mutually exclusive");
+
+        bool effDegraded = degraded || degradedRw;
+        bool effRo = ro || (effDegraded && !degradedRw);
+
         string src = pos[0];
         string mountPoint = pos.Count == 2 ? pos[1] : string.Empty;
 
@@ -1236,7 +1275,9 @@ internal static class Program
             VolumeName = volName,
             UncPrefix = uncPrefix,
             Subvol = subvol,
-            ReadOnly = ro,
+            ReadOnly = effRo,
+            Degraded = effDegraded,
+            DegradedRw = degradedRw,
             SyncMode = syncMode,
             Discard = discard,
             VhdxLog = vhdxLog,
@@ -1269,8 +1310,8 @@ internal static class Program
         var eventLog = BtrfsEventLog.TryCreate(eventLogPath);
         var (resolvedFileInfoTimeout, maxDirs, maxEntries) = cfg.ResolveWinFspTuning();
 
-        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !ro && vhdxLog };
-        var devs = DeviceSet.Open(src, readOnly: ro, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part);
+        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !effRo && vhdxLog };
+        var devs = DeviceSet.Open(src, readOnly: effRo, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part, allowDegraded: effDegraded);
         BtrfsFileSystem? fs = null;
         WinFspHost? host = null;
         try
@@ -1285,7 +1326,7 @@ internal static class Program
                 VolumeName = volName,
                 UncPrefix = uncPrefix,
                 Subvol = subvol,
-                ReadOnly = ro || fs.ReadOnlyForced,
+                ReadOnly = effRo || fs.IsReadOnly,
                 SyncMode = syncMode,
                 HideDotFiles = hideDotFiles,
                 CaseSensitive = caseSensitive,
@@ -1348,6 +1389,8 @@ internal static class Program
             w.WriteString("file_info_timeout_ms", "infinite");
         else
             w.WriteNumber("file_info_timeout_ms", host.EffectiveFileInfoTimeoutMs);
+        w.WriteBoolean("degraded", fs.Degraded);
+        w.WriteBoolean("degraded_rw", fs.DegradedRW);
         w.WriteBoolean("live_upgrade_active", host.LiveUpgradeActive);
     }
 
@@ -1432,10 +1475,11 @@ internal static class Program
                         if (standbyOverrides is not null && !string.IsNullOrEmpty(standbyOverrides.OverrideVolumeName))
                             payload.VolumeLabel = standbyOverrides.OverrideVolumeName;
                         eventLog = BtrfsEventLog.TryCreate(cfg.EventLog);
-                        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !cfg.ReadOnly && cfg.VhdxLog };
+                        bool standbyOpenRo = cfg.ReadOnly || (cfg.Degraded && !cfg.DegradedRw);
+                        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !standbyOpenRo && cfg.VhdxLog };
 
                         long vhdxT0 = Stopwatch.GetTimestamp();
-                        devs = DeviceSet.Open(cfg.DeviceSpec, readOnly: cfg.ReadOnly, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part);
+                        devs = DeviceSet.Open(cfg.DeviceSpec, readOnly: standbyOpenRo, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part, allowDegraded: cfg.Degraded || cfg.DegradedRw);
                         double vhdxOpenMs = BtrfsMetrics.ToMilliseconds(Stopwatch.GetTimestamp() - vhdxT0);
 
                         long fsT0 = Stopwatch.GetTimestamp();
@@ -1984,8 +2028,9 @@ internal static class Program
             string reason = takeoverError ?? (takeoverReply ?? "standby process closed without reply");
             try
             {
-                var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !cfg.ReadOnly && cfg.VhdxLog };
-                var reopenedDevs = DeviceSet.Open(cfg.DeviceSpec, readOnly: cfg.ReadOnly, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part);
+                bool rollbackRo = cfg.ReadOnly || (cfg.Degraded && !cfg.DegradedRw);
+                var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !rollbackRo && cfg.VhdxLog };
+                var reopenedDevs = DeviceSet.Open(cfg.DeviceSpec, readOnly: rollbackRo, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part, allowDegraded: cfg.Degraded || cfg.DegradedRw);
                 var reopenedFs = BtrfsFileSystem.Open(reopenedDevs, cfg.BuildBtrfsOptions(eventLog));
                 lock (engineLock)
                 {
@@ -2502,8 +2547,155 @@ internal static class Program
                     Console.Error.WriteLine("warning: FILE_ATTRIBUTE_SPARSE_FILE could not be cleared; native Windows Mount-DiskImage may reject this VHDX");
                 return 0;
             }
+            case "resize":
+            {
+                bool vhdxLog = false;
+                var pos = new List<string>();
+                for (int i = 0; i < rest.Length; i++)
+                {
+                    string a = rest[i];
+                    if (a is "-vhdx-log" or "--vhdx-log") vhdxLog = true;
+                    else if (a == "--")
+                    {
+                        for (int j = i + 1; j < rest.Length; j++) pos.Add(rest[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown vhdx resize flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+                if (pos.Count != 2)
+                    throw new ArgumentException("usage: vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
+
+                ulong newSize = BtrfsFileSystem.ParseLifecycleByteSize(pos[1]);
+                var rep = VhdxBlockDevice.Resize(pos[0], newSize, enableWriteLog: vhdxLog);
+                Console.WriteLine($"vhdx resize: {pos[0]} {rep.OldVirtualSize} -> {rep.NewVirtualSize} (bat_relocated={rep.BatRelocated.ToString().ToLowerInvariant()})");
+                return 0;
+            }
             default:
-                throw new ArgumentException($"unknown vhdx subcommand '{sub}' (expected diff|compact)");
+                throw new ArgumentException($"unknown vhdx subcommand '{sub}' (expected diff|compact|resize)");
+        }
+    }
+
+    private static int CmdResize(string[] rawArgs)
+    {
+        string[] args = ExtractCommonFlags(rawArgs, out string? scanDir, out int part);
+        ulong devId = 0;
+        var pos = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (TryFlagVal(args, ref i, "-devid", "--devid", out string idStr))
+                devId = ulong.Parse(idStr, CultureInfo.InvariantCulture);
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a.StartsWith('-') && !(a.Length >= 2 && char.IsDigit(a[1])))
+                throw new ArgumentException($"unknown resize flag: {a}");
+            else
+                pos.Add(a);
+        }
+        if (pos.Count != 2)
+            throw new ArgumentException("usage: resize [-devid ID] [-part N] [-scan-dir DIR] <devices> <size|+delta|-delta|max>");
+
+        string sizeSpec = pos[1];
+        if (BtrfsFileSystem.TrySplitResizeSpec(sizeSpec, out ulong prefId, out string prefSpec))
+        {
+            if (devId == 0) devId = prefId;
+            sizeSpec = prefSpec;
+        }
+
+        using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
+        using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+        var rep = fs.ResizeDevice(devId, sizeSpec);
+        Console.WriteLine($"resize: devid={rep.DevId} {rep.OldBytes} -> {rep.NewBytes} (total_bytes={rep.TotalBytes}, chunks_relocated={rep.ChunksRelocated})");
+        return 0;
+    }
+
+    private static int CmdDevice(string[] rawArgs)
+    {
+        if (rawArgs.Length < 1)
+            throw new ArgumentException("usage: device <add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device> | remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>>");
+
+        string sub = rawArgs[0].Trim().ToLowerInvariant();
+        string[] args = ExtractCommonFlags(rawArgs[1..], out string? scanDir, out int part);
+
+        switch (sub)
+        {
+            case "add":
+            {
+                bool force = false;
+                var pos = new List<string>();
+                for (int i = 0; i < args.Length; i++)
+                {
+                    string a = args[i];
+                    if (a is "-force" or "--force" or "-f") force = true;
+                    else if (a == "--")
+                    {
+                        for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown device add flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+                if (pos.Count != 2)
+                    throw new ArgumentException("usage: device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device>");
+
+                using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part);
+                using var newDev = BlockDeviceFactory.Open(pos[1], readOnly: false);
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions { SyncMode = true });
+                var rep = fs.AddDevice(newDev, pos[1], force: force, takeOwnership: false);
+                Console.WriteLine($"device add: devid={rep.DevId} uuid={BtrfsFormatting.FormatUuid(rep.Uuid)} size={rep.DevBytes} (num_devices={rep.NumDevices}, total_bytes={rep.TotalBytes})");
+                return 0;
+            }
+            case "remove":
+            {
+                var pos = new List<string>();
+                for (int i = 0; i < args.Length; i++)
+                {
+                    string a = args[i];
+                    if (a == "--")
+                    {
+                        for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                        break;
+                    }
+                    else if (a.StartsWith('-'))
+                        throw new ArgumentException($"unknown device remove flag: {a}");
+                    else
+                        pos.Add(a);
+                }
+                if (pos.Count != 2)
+                    throw new ArgumentException("usage: device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>");
+
+                bool isMissingArg = pos[1].Trim().Equals("missing", StringComparison.OrdinalIgnoreCase);
+                bool allowDeg = isMissingArg;
+                if (!allowDeg && ulong.TryParse(pos[1].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out _))
+                    allowDeg = true;
+
+                using var devs = DeviceSet.Open(pos[0], readOnly: false, scanDir: scanDir, part: part, allowDegraded: allowDeg);
+                bool needDegradedOpen = isMissingArg ||
+                    ((ulong)devs.Count < devs.AuthoritativeSuperblock.NumDevices &&
+                     ulong.TryParse(pos[1].Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out ulong numId) &&
+                     !devs.HasDevice(numId));
+
+                using var fs = BtrfsFileSystem.Open(devs, new BtrfsOptions
+                {
+                    SyncMode = true,
+                    Degraded = needDegradedOpen,
+                    DegradedRW = needDegradedOpen,
+                });
+                var (targetId, isMissing) = fs.ResolveDeviceTarget(pos[1]);
+                var rep = fs.RemoveDevice(targetId, isMissing);
+                Console.WriteLine($"device remove: devid={rep.DevId} chunks_relocated={rep.ChunksRelocated} superblocks_wiped={rep.SuperblocksWiped.ToString().ToLowerInvariant()} (num_devices={rep.NumDevices}, total_bytes={rep.TotalBytes})");
+                return 0;
+            }
+            default:
+                throw new ArgumentException($"unknown device subcommand '{sub}' (expected add|remove)");
         }
     }
 

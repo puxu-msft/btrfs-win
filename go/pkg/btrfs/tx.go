@@ -73,14 +73,24 @@ type tx struct {
 	sysChunkDirty  bool
 	newChunks      []ChunkItem
 
-	// Optional profile override used during balance (-dconvert / -mconvert)
+	// Optional profile override used during balance (-dconvert / -mconvert) and lifecycle ops
 	hasOverrideDataProfile bool
 	overrideDataProfile    uint64
 	hasOverrideMetaProfile bool
 	overrideMetaProfile    uint64
+	hasOverrideSysProfile  bool
+	overrideSysProfile     uint64
 
-	// Optional metadata block group range to evacuate during balance commit convergence
+	// Optional metadata/system block group range to evacuate during balance/lifecycle commit convergence
 	evacuateMetaRange *interval
+	evacuateSysRange  *interval
+
+	// Optional device allocation constraints for offline resize shrink & device remove
+	excludedDevIDs       map[uint64]bool
+	devMaxTotalBytes     map[uint64]uint64
+	overrideNumDevices   *uint64
+	overrideTotalBytes   *uint64
+	priorityFirstSbDevID uint64 // when non-zero (e.g. device add), write & sync this member's superblocks FIRST
 
 	// Feature flag / metadata updates accumulated in this tx
 	usedCompressMask  uint8 // bitmask of (1 << CompressAlgo)
@@ -489,8 +499,15 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 	if owner == ChunkTreeObjectID {
 		reqType = BlockGroupSystem
 	}
-	filterProfile := reqType == BlockGroupMetadata && t.hasOverrideMetaProfile
-	targetProfile := t.overrideMetaProfile
+	filterProfile := false
+	var targetProfile uint64
+	if reqType == BlockGroupMetadata && t.hasOverrideMetaProfile {
+		filterProfile = true
+		targetProfile = t.overrideMetaProfile
+	} else if reqType == BlockGroupSystem && t.hasOverrideSysProfile {
+		filterProfile = true
+		targetProfile = t.overrideSysProfile
+	}
 	addr, err := t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
 	if err != nil && errors.Is(err, ErrNoSpace) {
 		if reqType == BlockGroupMetadata {
@@ -509,14 +526,19 @@ func (t *tx) allocTreeBlock(owner uint64) (uint64, error) {
 				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
 			}
 		} else if reqType == BlockGroupSystem {
-			cerr := t.allocateNewChunk(BlockGroupSystem)
+			var cerr error
+			if filterProfile {
+				_, cerr = t.allocateNewChunkWithProfile(BlockGroupSystem, targetProfile)
+			} else {
+				cerr = t.allocateNewChunk(BlockGroupSystem)
+			}
 			if cerr == nil {
-				addr, err = t.alloc.allocRangeWithProfile(reqType, false, 0, nodeSize, nodeSize)
+				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
 			} else if !errors.Is(cerr, ErrNoSpace) {
 				return 0, cerr
 			}
 			if err != nil && errors.Is(err, ErrNoSpace) && t.reclaimPinnedAwaitingOnNoSpaceLocked() {
-				addr, err = t.alloc.allocRangeWithProfile(reqType, false, 0, nodeSize, nodeSize)
+				addr, err = t.alloc.allocRangeWithProfile(reqType, filterProfile, targetProfile, nodeSize, nodeSize)
 			}
 		}
 	}
@@ -905,6 +927,9 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 	candidates := make([]*devGap, 0, len(members))
 	for _, m := range members {
 		devID := m.DevItem.DevID
+		if t.excludedDevIDs != nil && t.excludedDevIDs[devID] {
+			continue
+		}
 		usedPhys := []interval{{start: 0, end: oneMiB}} // always protect [0, 1 MiB)
 		minKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: 0}
 		maxKey := DiskKey{ObjectID: devID, Type: DevExtentKey, Offset: math.MaxUint64}
@@ -921,6 +946,11 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 		devTotal := m.DevItem.TotalBytes
 		if sz := uint64(m.Dev.Size()); sz < devTotal {
 			devTotal = sz
+		}
+		if t.devMaxTotalBytes != nil {
+			if lim, ok := t.devMaxTotalBytes[devID]; ok && lim < devTotal {
+				devTotal = lim
+			}
 		}
 		bs, bl := findBestGap(usedPhys, devTotal, oneMiB)
 		if bl < oneMiB {
@@ -1018,6 +1048,11 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 			devTotal := c.member.DevItem.TotalBytes
 			if sz := uint64(c.member.Dev.Size()); sz < devTotal {
 				devTotal = sz
+			}
+			if t.devMaxTotalBytes != nil {
+				if lim, ok := t.devMaxTotalBytes[c.member.DevItem.DevID]; ok && lim < devTotal {
+					devTotal = lim
+				}
 			}
 			used2 := insertInterval(c.usedPhys, interval{start: c.bestStart, end: c.bestStart + tryLen})
 			o2, l2 := findBestGap(used2, devTotal, oneMiB)
@@ -1194,6 +1229,9 @@ func (t *tx) allocateNewChunkWithProfile(kind, profile uint64) (ChunkItem, error
 			return ChunkItem{}, fmt.Errorf("btrfs: missing member devid=%d", devID)
 		}
 		m.DevItem.BytesUsed += added
+		if t.fs.allDevItems != nil {
+			t.fs.allDevItems[devID] = m.DevItem
+		}
 		devKey := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: devID}
 		devBuf := make([]byte, DevItemSize)
 		PutDevItem(devBuf, m.DevItem)
@@ -1725,6 +1763,21 @@ func (t *tx) commitPhase1PrepareInMemory() (*preparedCommitPlan, error) {
 			}
 		}
 
+		// When evacuating a SYSTEM block group, ensure CHUNK_TREE has zero remaining nodes in that range.
+		if t.evacuateSysRange != nil && !changed && len(t.delayedRefs) == 0 && len(t.csumRemoves) == 0 && len(t.rstRemoves) == 0 {
+			ct, err := t.tree(ChunkTreeObjectID)
+			if err != nil {
+				return nil, err
+			}
+			moved, err := ct.relocateNodesInRange(t.evacuateSysRange.start, t.evacuateSysRange.end)
+			if err != nil {
+				return nil, err
+			}
+			if moved {
+				changed = true
+			}
+		}
+
 		iterTrace = append(iterTrace, fmt.Sprintf("i%d[C]:refs=%d,bgt=%d,fst=%d(+%d/-%d),roots=%d->+%d,dirty=%d,bgs=%d",
 			iter, iterRefs, iterBgtUpd, iterFstUpd, iterFstPuts, iterFstDels, iterRootUpd, len(t.delayedRefs), len(t.dirtyNodes), len(t.alloc.groups)))
 
@@ -1902,6 +1955,12 @@ func (t *tx) commitPhase1PrepareInMemory() (*preparedCommitPlan, error) {
 		newSB.LogRootTransID = 0
 		newSB.LogRootLevel = 0
 	}
+	if t.overrideNumDevices != nil {
+		newSB.NumDevices = *t.overrideNumDevices
+	}
+	if t.overrideTotalBytes != nil {
+		newSB.TotalBytes = *t.overrideTotalBytes
+	}
 	if !hasFST {
 		newSB.CacheGeneration = 0
 	}
@@ -1909,11 +1968,16 @@ func (t *tx) commitPhase1PrepareInMemory() (*preparedCommitPlan, error) {
 
 	members := t.fs.devices.Members()
 	memberSnaps := make([]memberDevSnapshot, len(members))
+	matchedSBDev := false
 	for i, m := range members {
 		memberSnaps[i] = memberDevSnapshot{member: m, devItem: m.DevItem}
 		if m.DevItem.DevID == newSB.DevItem.DevID {
 			newSB.DevItem = m.DevItem
+			matchedSBDev = true
 		}
+	}
+	if !matchedSBDev && len(memberSnaps) > 0 {
+		newSB.DevItem = memberSnaps[0].devItem
 	}
 	newSB.Bytenr = SuperblockOffset0
 
@@ -2081,13 +2145,20 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 	}
 
 	// 4. Write superblock mirrors on EVERY member device using the immutable DevItem snapshots.
+	// When priorityFirstSbDevID != 0 (e.g. device add), persist and sync the new device's superblocks
+	// FIRST before updating existing members so a torn crash never leaves existing members declaring
+	// NumDevices=N+1 while the new device still lacks a valid superblock.
 	sbWriteT0 := time.Now()
 	t.sbPublishAmbiguous = true
-	for _, ms := range plan.memberSnaps {
+	writeMemberSuperblocks := func(ms memberDevSnapshot) error {
 		devSB := plan.newSB
 		devSB.DevItem = ms.devItem
+		devLimit := ms.member.Dev.Size()
+		if ms.devItem.TotalBytes > 0 && int64(ms.devItem.TotalBytes) < devLimit {
+			devLimit = int64(ms.devItem.TotalBytes)
+		}
 		for _, sbOff := range SuperblockOffsets {
-			if sbOff+SuperblockSize > ms.member.Dev.Size() {
+			if sbOff+SuperblockSize > devLimit {
 				continue
 			}
 			rawSB, err := devSB.Marshal(uint64(sbOff))
@@ -2097,6 +2168,28 @@ func (t *tx) commitPhase2PersistToDisk(plan *preparedCommitPlan, syncToDisk bool
 			if _, err := ms.member.Dev.WriteAt(rawSB, sbOff); err != nil {
 				return fmt.Errorf("btrfs: write superblock devid=%d at 0x%x: %w", ms.devItem.DevID, sbOff, err)
 			}
+		}
+		return nil
+	}
+	if t.priorityFirstSbDevID != 0 {
+		for _, ms := range plan.memberSnaps {
+			if ms.devItem.DevID != t.priorityFirstSbDevID {
+				continue
+			}
+			if err := writeMemberSuperblocks(ms); err != nil {
+				return err
+			}
+			if err := ms.member.Dev.Sync(); err != nil {
+				return fmt.Errorf("btrfs: sync priority superblock devid=%d: %w", ms.devItem.DevID, err)
+			}
+		}
+	}
+	for _, ms := range plan.memberSnaps {
+		if t.priorityFirstSbDevID != 0 && ms.devItem.DevID == t.priorityFirstSbDevID {
+			continue
+		}
+		if err := writeMemberSuperblocks(ms); err != nil {
+			return err
 		}
 	}
 	plan.sbWriteNs = time.Since(sbWriteT0).Nanoseconds()

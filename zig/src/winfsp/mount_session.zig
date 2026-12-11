@@ -516,15 +516,16 @@ pub const MountSession = struct {
         detail: []const u8,
     ) live_upgrade.LiveUpgradeHandoffResponse {
         const open_opts = self.cfg.buildOpenOptions(self.event_log, 0);
+        const open_ro = self.cfg.readOnly or (self.cfg.degraded and !self.cfg.degradedRw);
         var rollback_detail: ?[]const u8 = null;
         if (OpenedVolume.openWithVhdx(
             self.allocator,
             self.io,
             self.cfg.deviceSpec,
             self.cfg.scanDirStr(),
-            self.cfg.readOnly,
+            open_ro,
             open_opts,
-            .{ .enable_log_journal = self.cfg.vhdxLog and !self.cfg.readOnly },
+            .{ .enable_log_journal = self.cfg.vhdxLog and !open_ro },
             self.cfg.part,
         )) |reopened| {
             var reopened_vol = reopened;

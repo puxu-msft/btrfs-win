@@ -143,6 +143,10 @@ public sealed partial class BtrfsFileSystem : IDisposable
     public bool IsReadOnly => ReadOnly;
     public bool ReadOnlyForced { get; private set; }
     public string ReadOnlyReason { get; private set; } = string.Empty;
+    public bool Degraded { get; private set; }
+    public bool DegradedRW { get; private set; }
+    private ulong[] _missingDevIds = [];
+    public IReadOnlyList<ulong> MissingDevIds => _missingDevIds;
     public BtrfsOptions Options { get; }
     public BtrfsMetrics Metrics { get; } = new();
     public OnlineMaintenanceManager Maintenance { get; }
@@ -497,12 +501,12 @@ public sealed partial class BtrfsFileSystem : IDisposable
         InodeItem Item,
         bool IsEmptySubvolStub);
 
-    private BtrfsFileSystem(DeviceSet devices, BtrfsOptions options, bool forceReadOnly = false, string? readOnlyReason = null)
+    private BtrfsFileSystem(DeviceSet devices, BtrfsOptions options, bool forceReadOnly = false, string? readOnlyReason = null, bool defaultReadOnly = false)
     {
         Devices = devices;
         ReadOnlyForced = forceReadOnly;
         ReadOnlyReason = readOnlyReason ?? string.Empty;
-        ReadOnly = devices.ReadOnly || forceReadOnly;
+        ReadOnly = devices.ReadOnly || forceReadOnly || defaultReadOnly;
         Options = options;
         Maintenance = new OnlineMaintenanceManager(this);
         _readerSlots = new ThreadLocal<PaddedReaderSlot>(CreateAndRegisterReaderSlot, trackAllValues: false);
@@ -532,13 +536,22 @@ public sealed partial class BtrfsFileSystem : IDisposable
             Options.EventLog?.LogForcedReadOnly(reason);
     }
 
-    public static BtrfsFileSystem Open(IBlockDevice dev, BtrfsOptions? options = null) =>
-        Open(DeviceSet.FromSingle(dev), options);
+    public static BtrfsFileSystem Open(IBlockDevice dev, BtrfsOptions? options = null)
+    {
+        bool allowDeg = options is not null && (options.Degraded || options.DegradedRW);
+        return Open(DeviceSet.FromSingle(dev, allowDegraded: allowDeg), options);
+    }
 
     public static BtrfsFileSystem Open(DeviceSet devices, BtrfsOptions? options = null)
     {
         var opts = options ?? BtrfsOptions.Default;
         var sb = devices.AuthoritativeSuperblock.Clone();
+
+        bool allowDegraded = opts.Degraded || opts.DegradedRW;
+        if ((ulong)devices.Count < sb.NumDevices && !allowDegraded)
+            throw new BtrfsException(
+                BtrfsErrorKind.CorruptData,
+                $"btrfs: incomplete multi-device volume {BtrfsFormatting.FormatUuid(sb.Fsid)}: found {devices.Count} of {sb.NumDevices} devices (pass -degraded for read-only degraded rescue)");
 
         ulong unknownIncompat = sb.IncompatFlags & ~BtrfsConstants.SupportedIncompatFlags;
         if (unknownIncompat != 0)
@@ -551,121 +564,206 @@ public sealed partial class BtrfsFileSystem : IDisposable
         bool forceRo = unknownCompatRo != 0 || hasDirtyLog;
         string? roReason = unknownCompatRo != 0 ? $"unknown compat_ro_flags 0x{unknownCompatRo:x}" : null;
 
-        var fs = new BtrfsFileSystem(devices, opts, forceRo, roReason);
-        Volatile.Write(ref fs.Metrics.VhdxOpenTicks, devices.OpenDurationTicks);
-        var chunks = new ChunkMap();
-        chunks.LoadSysChunkArray(sb.SysChunkArray.AsSpan(0, (int)sb.SysChunkArraySize));
-
-        // Bootstrap temporary snapshot to read CHUNK_TREE and ROOT_TREE.
-        var bootSnap = new FsSnapshot
+        // Safety default: degraded mode defaults to read-only unless DegradedRW is explicitly requested.
+        bool degradedDefaultRo = allowDegraded && !opts.DegradedRW;
+        var fs = new BtrfsFileSystem(devices, opts, forceRo, roReason, defaultReadOnly: degradedDefaultRo);
+        try
         {
-            Sb = sb,
-            ChunksMap = chunks,
-            ChunkTreeUuid = new byte[16],
-            ExtentRoot = new RootItem(),
-            DevRoot = new RootItem(),
-            CsumRoot = new RootItem(),
-            FreeSpaceRoot = new RootItem(),
-            HasFreeSpace = false,
-            BlockGroupRoot = new RootItem(),
-            HasBlockGroup = false,
-            UuidRoot = new RootItem(),
-            HasUuidTree = false,
-            QuotaRoot = new RootItem(),
-            HasQuotaTree = false,
-            HasSimpleQuota = false,
-            RaidStripeRoot = new RootItem(),
-            HasRaidStripeTree = false,
-            ExtraRoots = [],
-            DevItems = [],
-            Subvols = [],
-            SubvolLinks = [],
-            DefaultSubvol = BtrfsConstants.FsTreeObjectId,
-        };
+            fs.Degraded = allowDegraded;
+            fs.DegradedRW = allowDegraded && opts.DegradedRW && !fs.ReadOnly;
 
-        long chunkT0 = Stopwatch.GetTimestamp();
-        var chunkRootNode = fs.ReadNodeSnap(bootSnap, sb.ChunkRoot);
-        byte[] chunkTreeUuid = (byte[])chunkRootNode.Header.ChunkTreeUuid.Clone();
-        var devItems = new Dictionary<ulong, DevItem>();
-        // Single-pass CHUNK_TREE scan for both DEV_ITEMs (objid=1) and CHUNK_ITEMs (objid=256).
-        fs.ScanRangeSnap(
-            bootSnap,
-            sb.ChunkRoot,
-            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, 0),
-            new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, ulong.MaxValue),
-            item =>
+            Volatile.Write(ref fs.Metrics.VhdxOpenTicks, devices.OpenDurationTicks);
+            var chunks = new ChunkMap();
+            chunks.LoadSysChunkArray(sb.SysChunkArray.AsSpan(0, (int)sb.SysChunkArraySize));
+            ValidateAllChunksDegraded(chunks, devices, allowDegraded, out _);
+
+            // Bootstrap temporary snapshot to read CHUNK_TREE and ROOT_TREE.
+            var bootSnap = new FsSnapshot
             {
-                if (item.Key.ObjectId == BtrfsConstants.DevItemsObjectId && item.Key.Type == BtrfsConstants.DevItemKey)
+                Sb = sb,
+                ChunksMap = chunks,
+                ChunkTreeUuid = new byte[16],
+                ExtentRoot = new RootItem(),
+                DevRoot = new RootItem(),
+                CsumRoot = new RootItem(),
+                FreeSpaceRoot = new RootItem(),
+                HasFreeSpace = false,
+                BlockGroupRoot = new RootItem(),
+                HasBlockGroup = false,
+                UuidRoot = new RootItem(),
+                HasUuidTree = false,
+                QuotaRoot = new RootItem(),
+                HasQuotaTree = false,
+                HasSimpleQuota = false,
+                RaidStripeRoot = new RootItem(),
+                HasRaidStripeTree = false,
+                ExtraRoots = [],
+                DevItems = [],
+                Subvols = [],
+                SubvolLinks = [],
+                DefaultSubvol = BtrfsConstants.FsTreeObjectId,
+            };
+
+            long chunkT0 = Stopwatch.GetTimestamp();
+            var chunkRootNode = fs.ReadNodeSnap(bootSnap, sb.ChunkRoot);
+            byte[] chunkTreeUuid = (byte[])chunkRootNode.Header.ChunkTreeUuid.Clone();
+            var devItems = new Dictionary<ulong, DevItem>();
+            // Single-pass CHUNK_TREE scan for both DEV_ITEMs (objid=1) and CHUNK_ITEMs (objid=256).
+            fs.ScanRangeSnap(
+                bootSnap,
+                sb.ChunkRoot,
+                new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, 0),
+                new DiskKey(BtrfsConstants.FirstChunkTreeObjectId, BtrfsConstants.ChunkItemKey, ulong.MaxValue),
+                item =>
                 {
-                    var di = DevItem.Parse(item.Span);
-                    devItems[di.DevId] = di;
-                }
-                else if (item.Key.ObjectId == BtrfsConstants.FirstChunkTreeObjectId && item.Key.Type == BtrfsConstants.ChunkItemKey)
-                {
-                    chunks.Add(ChunkItem.Parse(item.Key.Offset, item.Span, out _));
-                }
-                return true;
-            });
-        // Ensure every member device has a DevItem entry even on minimal synthetic images.
-        foreach (var m in devices.Members)
-        {
-            if (!devItems.ContainsKey(m.DevId))
-                devItems[m.DevId] = m.InitialSuperblock.DevItem.Clone();
-        }
-        Volatile.Write(ref fs.Metrics.ChunkTreeLoadTicks, Stopwatch.GetTimestamp() - chunkT0);
+                    if (item.Key.ObjectId == BtrfsConstants.DevItemsObjectId && item.Key.Type == BtrfsConstants.DevItemKey)
+                    {
+                        var di = DevItem.Parse(item.Span);
+                        devItems[di.DevId] = di;
+                    }
+                    else if (item.Key.ObjectId == BtrfsConstants.FirstChunkTreeObjectId && item.Key.Type == BtrfsConstants.ChunkItemKey)
+                    {
+                        chunks.Add(ChunkItem.Parse(item.Key.Offset, item.Span, out _));
+                    }
+                    return true;
+                });
+            // Ensure every member device has a DevItem entry even on minimal synthetic images.
+            foreach (var m in devices.Members)
+            {
+                if (!devItems.ContainsKey(m.DevId))
+                    devItems[m.DevId] = m.InitialSuperblock.DevItem.Clone();
+            }
+            Volatile.Write(ref fs.Metrics.ChunkTreeLoadTicks, Stopwatch.GetTimestamp() - chunkT0);
 
-        long rootT0 = Stopwatch.GetTimestamp();
-        var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid, devItems);
-        Volatile.Write(ref fs.Metrics.RootTreeLoadTicks, Stopwatch.GetTimestamp() - rootT0);
-        fs._committedSnap = fullSnap;
-        fs._baseForNextTx = fullSnap;
-        fs._syncedSbGen = fullSnap.Sb.Generation;
-        Volatile.Write(ref fs._snapshot, fullSnap);
+            // Identify all missing member dev_ids and strictly validate RAID profile tolerance across all chunks.
+            var missingSet = new HashSet<ulong>();
+            foreach (ulong id in devItems.Keys)
+            {
+                if (!devices.HasDevice(id))
+                    missingSet.Add(id);
+            }
+            ValidateAllChunksDegraded(chunks, devices, allowDegraded, out var chunkMissing);
+            foreach (ulong id in chunkMissing)
+                missingSet.Add(id);
 
-        if (forceRo && !string.IsNullOrEmpty(roReason))
-            opts.EventLog?.LogForcedReadOnly(roReason);
+            if (missingSet.Count > 0)
+            {
+                var sortedMissing = missingSet.ToArray();
+                Array.Sort(sortedMissing);
+                if (!allowDegraded)
+                    throw new BtrfsException(
+                        BtrfsErrorKind.CorruptData,
+                        $"btrfs: missing member device(s) dev_id=[{string.Join(",", sortedMissing)}] (pass -degraded for read-only degraded rescue)");
+                fs._missingDevIds = sortedMissing;
+                fs.Degraded = true;
+            }
+            if (fs.DegradedRW)
+                devices.AllowDegradedWrite = true;
+            if (fs.Degraded)
+                opts.EventLog?.LogDegradedMount(fs.ReadOnly, fs.DegradedRW, sb.NumDevices, devices.Count, fs._missingDevIds);
 
-        if (fullSnap.Sb.LogRoot != 0)
-        {
-            // LOG-REPLAY-TRUNCATED safety: never silently clear or partially replay a Linux fsync tree log
-            // on open. Preserve sb.LogRoot intact on disk and degrade cleanly to ReadOnlyForced = true.
-            if (!fs.TryValidateDirtyLogTree(fullSnap, out string? logErr))
-                fs.ForceReadOnly($"corrupt/unreplayable log_root at 0x{fullSnap.Sb.LogRoot:x}: {logErr}");
-            else
-                fs.ForceReadOnly($"dirty Linux log_root at 0x{fullSnap.Sb.LogRoot:x} (preserved intact; mount read-only until Linux replays)");
-        }
+            long rootT0 = Stopwatch.GetTimestamp();
+            var fullSnap = fs.BuildInitialSnapshot(sb, chunks, chunkTreeUuid, devItems);
+            Volatile.Write(ref fs.Metrics.RootTreeLoadTicks, Stopwatch.GetTimestamp() - rootT0);
+            fs._committedSnap = fullSnap;
+            fs._baseForNextTx = fullSnap;
+            fs._syncedSbGen = fullSnap.Sb.Generation;
+            Volatile.Write(ref fs._snapshot, fullSnap);
 
-        // Crash-recovery reopen barrier:
-        // 1. Flush all writable member devices so any deferred post_sb_sync data/tree/superblock writes in the
-        //    OS page cache become durable BEFORE treating the selected superblock as durable.
-        // 2. If a prior torn power loss flushed only a subset of superblock mirrors (e.g., mirror 0 or mirror 1
-        //    only), heal any lagging/corrupt superblock mirrors to fullSnap.Sb.Generation and sync them durably!
-        if (!fs.ReadOnly)
-        {
-            devices.SyncAll();
-            if (HealStaleSuperblockMirrorsOnWritableOpen(devices, fullSnap))
+            if (forceRo && !string.IsNullOrEmpty(roReason))
+                opts.EventLog?.LogForcedReadOnly(roReason);
+
+            if (fullSnap.Sb.LogRoot != 0)
+            {
+                // LOG-REPLAY-TRUNCATED safety: never silently clear or partially replay a Linux fsync tree log
+                // on open. Preserve sb.LogRoot intact on disk and degrade cleanly to ReadOnlyForced = true.
+                if (!fs.TryValidateDirtyLogTree(fullSnap, out string? logErr))
+                    fs.ForceReadOnly($"corrupt/unreplayable log_root at 0x{fullSnap.Sb.LogRoot:x}: {logErr}");
+                else
+                    fs.ForceReadOnly($"dirty Linux log_root at 0x{fullSnap.Sb.LogRoot:x} (preserved intact; mount read-only until Linux replays)");
+            }
+
+            // Crash-recovery reopen barrier:
+            // 1. Flush all writable member devices so any deferred post_sb_sync data/tree/superblock writes in the
+            //    OS page cache become durable BEFORE treating the selected superblock as durable.
+            // 2. If a prior torn power loss flushed only a subset of superblock mirrors (e.g., mirror 0 or mirror 1
+            //    only), heal any lagging/corrupt superblock mirrors to fullSnap.Sb.Generation and sync them durably!
+            if (!fs.ReadOnly)
+            {
                 devices.SyncAll();
-        }
+                if (HealStaleSuperblockMirrorsOnWritableOpen(devices, fullSnap))
+                    devices.SyncAll();
+            }
 
-        return fs;
+            return fs;
+        }
+        catch
+        {
+            fs.Dispose();
+            throw;
+        }
     }
 
-    internal void WriteSuperblockMirrors(Superblock sb, IReadOnlyDictionary<ulong, DevItem> devItems)
+    private static void ValidateAllChunksDegraded(ChunkMap chunks, DeviceSet devices, bool allowDegraded, out List<ulong> missingIds)
     {
-        foreach (var member in Devices.Members)
+        var missingSet = new HashSet<ulong>();
+        foreach (var c in chunks.Chunks)
+        {
+            bool ok = ChunkMap.ValidateChunkDegraded(c, devices.HasDevice, out var cMiss, out string? err);
+            foreach (ulong id in cMiss)
+                missingSet.Add(id);
+            if (!ok)
+                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: degraded redundancy check failed: {err}");
+            if (!allowDegraded && cMiss.Count > 0)
+                throw new BtrfsException(
+                    BtrfsErrorKind.CorruptData,
+                    $"btrfs: chunk 0x{c.Logical:x} ({BtrfsFormatting.BlockGroupFlagsString(c.Type)}) references missing member dev_id=[{string.Join(",", cMiss)}] (pass -degraded)");
+        }
+        missingIds = missingSet.Order().ToList();
+    }
+
+    public IReadOnlyList<DevItem> AllDevices()
+    {
+        using var lease = AcquireSnapshotLease();
+        return lease.Snapshot.DevItems.Values.OrderBy(d => d.DevId).Select(d => d.Clone()).ToArray();
+    }
+
+    internal void WriteSuperblockMirrors(Superblock sb, IReadOnlyDictionary<ulong, DevItem> devItems, ulong priorityFirstDevId = 0)
+    {
+        void WriteOne(MemberDevice member)
         {
             var devSb = sb.Clone();
+            long devLimit = member.Device.Size;
             if (devItems.TryGetValue(member.DevId, out var di))
+            {
                 devSb.DevItem = di.Clone();
+                if (di.TotalBytes > 0 && (long)di.TotalBytes < devLimit)
+                    devLimit = (long)di.TotalBytes;
+            }
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
-                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                if (sbOff + BtrfsConstants.SuperblockSize > devLimit)
                     continue;
                 byte[] rawSb = devSb.Marshal((ulong)sbOff);
                 int written = member.Device.WriteAt(rawSb, sbOff);
                 if (written != rawSb.Length)
                     throw new IOException($"btrfs: short superblock write on devid={member.DevId} at 0x{sbOff:x} (wrote {written}/{rawSb.Length} bytes)");
             }
+        }
+
+        // When adding a new device, write and sync the new device's superblocks FIRST so a torn crash
+        // never leaves existing members declaring NumDevices=N+1 while the new member has no superblock.
+        if (priorityFirstDevId != 0 && Devices.TryGetMember(priorityFirstDevId, out var prioMember) && prioMember is not null)
+        {
+            WriteOne(prioMember);
+            prioMember.Device.Sync();
+        }
+
+        foreach (var member in Devices.Members)
+        {
+            if (priorityFirstDevId != 0 && member.DevId == priorityFirstDevId)
+                continue;
+            WriteOne(member);
         }
     }
 
@@ -676,12 +774,17 @@ public sealed partial class BtrfsFileSystem : IDisposable
         foreach (var member in devices.Members)
         {
             var devSb = snap.Sb.Clone();
+            long devLimit = member.Device.Size;
             if (snap.DevItems.TryGetValue(member.DevId, out var di))
+            {
                 devSb.DevItem = di.Clone();
+                if (di.TotalBytes > 0 && (long)di.TotalBytes < devLimit)
+                    devLimit = (long)di.TotalBytes;
+            }
 
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
-                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                if (sbOff + BtrfsConstants.SuperblockSize > devLimit)
                     continue;
                 bool needsHeal = false;
                 try

@@ -300,12 +300,39 @@ internal sealed class BtrfsTransaction
         _updatedRoots[BtrfsConstants.QuotaTreeObjectId] = quotaRi;
     }
 
-    // Balance policy knobs (null during normal operations).
+    // Balance & offline lifecycle policy knobs (null during normal operations).
     public HashSet<ulong>? ExcludedBgs { get; set; }
     public ulong? PreferredDataProfile { get; set; }
     public ulong? PreferredMetadataProfile { get; set; }
     public ulong? PreferredSystemProfile { get; set; }
     public HashSet<ulong>? RelocateTreeExcludedBgs { get; set; }
+    public HashSet<ulong>? ExcludedDevIds { get; set; }
+    public Dictionary<ulong, ulong>? DevMaxTotalBytes { get; set; }
+    public ulong? OverrideNumDevices { get; set; }
+    public ulong? OverrideTotalBytes { get; set; }
+    public ulong PriorityFirstSbDevId { get; set; }
+    public bool ForceCommit { get; set; }
+
+    public void SetDevItem(DevItem di)
+    {
+        CaptureChunkAndDevUndoIfNeeded();
+        _devItems[di.DevId] = di.Clone();
+        var buf = new byte[BtrfsConstants.DevItemSize];
+        di.WriteTo(buf);
+        Tree(BtrfsConstants.ChunkTreeObjectId).Put(
+            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, di.DevId),
+            buf);
+        ChunkTreeDirty = true;
+    }
+
+    public void RemoveDevItem(ulong devId)
+    {
+        CaptureChunkAndDevUndoIfNeeded();
+        _devItems.Remove(devId);
+        Tree(BtrfsConstants.ChunkTreeObjectId).Delete(
+            new DiskKey(BtrfsConstants.DevItemsObjectId, BtrfsConstants.DevItemKey, devId));
+        ChunkTreeDirty = true;
+    }
 
     private readonly Dictionary<ulong, DevItem> _devItems;
     private readonly Dictionary<ulong, RootItem> _updatedRoots = [];
@@ -1456,13 +1483,20 @@ internal sealed class BtrfsTransaction
             return bestLen >= minLen;
         }
 
-        // Rank all member devices by largest available free space (most-free-first for balanced multi-device allocation).
-        var candidates = new List<(ulong DevId, ulong FreeTotal, ulong GapOff, ulong GapLen)>(_devItems.Count);
+        // Rank all present, non-excluded member devices by largest available free space.
+        var candidates = new List<(ulong DevId, ulong FreeTotal, ulong GapOff, ulong GapLen, ulong EffectiveTotal)>(_devItems.Count);
         foreach (var (devId, di) in _devItems)
         {
-            ulong freeTotal = di.TotalBytes > di.BytesUsed ? di.TotalBytes - di.BytesUsed : 0;
-            if (FindLargestPhysGap(usedByDev[devId], di.TotalBytes, desiredStripeLen, minStripeLen, out ulong gOff, out ulong gLen))
-                candidates.Add((devId, freeTotal, gOff, gLen));
+            if (ExcludedDevIds is not null && ExcludedDevIds.Contains(devId))
+                continue;
+            if (!Fs.Devices.TryGetDevice(devId, out var physDev) || physDev is null)
+                continue;
+            ulong effTotal = Math.Min(di.TotalBytes, (ulong)physDev.Size);
+            if (DevMaxTotalBytes is not null && DevMaxTotalBytes.TryGetValue(devId, out ulong maxLim) && maxLim < effTotal)
+                effTotal = maxLim;
+            ulong freeTotal = effTotal > di.BytesUsed ? effTotal - di.BytesUsed : 0;
+            if (FindLargestPhysGap(usedByDev[devId], effTotal, desiredStripeLen, minStripeLen, out ulong gOff, out ulong gLen))
+                candidates.Add((devId, freeTotal, gOff, gLen, effTotal));
         }
         candidates.Sort((a, b) =>
         {
@@ -1496,7 +1530,7 @@ internal sealed class BtrfsTransaction
                 {
                     var usedCopy = new List<ByteInterval>(usedByDev[c0.DevId]);
                     SpaceAllocator.InsertIntervalInPlace(usedCopy, new ByteInterval(c0.GapOff, c0.GapOff + c0.GapLen));
-                    if (FindLargestPhysGap(usedCopy, _devItems[c0.DevId].TotalBytes, c0.GapLen, minStripeLen, out ulong off2, out ulong l2))
+                    if (FindLargestPhysGap(usedCopy, c0.EffectiveTotal, c0.GapLen, minStripeLen, out ulong off2, out ulong l2))
                     {
                         dupLen = Math.Min(c0.GapLen, l2);
                         byte[] uuid = _devItems[c0.DevId].Uuid;
@@ -1837,6 +1871,14 @@ internal sealed class BtrfsTransaction
         FlushCsumWrites();
         FlushRstWrites();
 
+        // Ensure ROOT_TREE is COWed whenever ForceCommit is requested (e.g. device add/remove/resize)
+        // so sb.Root's header.generation matches the newly published sb.Generation.
+        if (ForceCommit)
+        {
+            var rtForce = Tree(BtrfsConstants.RootTreeObjectId);
+            rtForce.ForceCowRoot();
+        }
+
         // 2. Phased convergence loop across:
         //    Phase A: EXTENT_TREE (DelayedRefs) + CSUM_TREE/RST removals + Quota + non-skinny first-key fixes
         //    Phase B: BLOCK_GROUP_TREE / EXTENT_TREE BG items + incremental-diff FREE_SPACE_TREE sync
@@ -2086,6 +2128,10 @@ internal sealed class BtrfsTransaction
             newSb.ChunkRootLevel = chkt.Level;
             newSb.ChunkRootGeneration = Gen;
         }
+        if (OverrideNumDevices.HasValue)
+            newSb.NumDevices = OverrideNumDevices.Value;
+        if (OverrideTotalBytes.HasValue)
+            newSb.TotalBytes = OverrideTotalBytes.Value;
         if (ChunkTreeDirty)
             newSb.SysChunkArraySize = ActiveChunks.RebuildSysChunkArray(newSb.SysChunkArray);
         if (!hasFst)
@@ -2101,6 +2147,8 @@ internal sealed class BtrfsTransaction
         snapSb.Bytenr = BtrfsConstants.SuperblockOffset0;
         if (devItemsSnapshot.TryGetValue(snapSb.DevItem.DevId, out var primaryDi))
             snapSb.DevItem = primaryDi.Clone();
+        else if (Fs.Devices.Count > 0 && devItemsSnapshot.TryGetValue(Fs.Devices.Members[0].DevId, out var fallbackDi))
+            snapSb.DevItem = fallbackDi.Clone();
 
         var nextSubvols = BaseSnap.Subvols;
         bool clonedSubvols = false;
@@ -2334,7 +2382,7 @@ internal sealed class BtrfsTransaction
         // 5. Write updated superblock mirrors for EVERY member device (each with its own DevItem!).
         long sbWriteT0 = Stopwatch.GetTimestamp();
         SuperblockPublishStarted = true;
-        Fs.WriteSuperblockMirrors(plan.NewSb, plan.DevItemsSnapshot);
+        Fs.WriteSuperblockMirrors(plan.NewSb, plan.DevItemsSnapshot, PriorityFirstSbDevId);
         long sbWriteDt = Stopwatch.GetTimestamp() - sbWriteT0;
         Interlocked.Add(ref Fs.Metrics.SbWriteTicks, sbWriteDt);
 

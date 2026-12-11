@@ -128,6 +128,16 @@ public sealed class BtrfsOptions
     public PostSbSyncMode PostSbSync { get; init; } = PostSbSyncMode.Always;
 
     /// <summary>
+    /// Allows opening a multi-device volume with missing RAID member devices (forces read-only unless <see cref="DegradedRW"/> is also true).
+    /// </summary>
+    public bool Degraded { get; init; }
+
+    /// <summary>
+    /// Explicitly allows degraded read-write access when all chunks satisfy per-profile redundancy tolerance.
+    /// </summary>
+    public bool DegradedRW { get; init; }
+
+    /// <summary>
     /// Optional low-frequency JSONL structured event log sink (null = zero overhead, zero file I/O).
     /// </summary>
     public BtrfsEventLog? EventLog { get; init; }
@@ -298,7 +308,9 @@ public sealed class BtrfsOptions
         int stagedMaxDirtyNodes,
         int stagedMaxDelayedRefs,
         BtrfsEventLog? eventLog,
-        PostSbSyncMode postSbSync)
+        PostSbSyncMode postSbSync,
+        bool degraded = false,
+        bool degradedRw = false)
     {
         var preset = GetTuningPreset(profile);
         long dirtyBytes = dirtyMb > 0 ? (long)dirtyMb * 1024L * 1024L : preset.DirtyFlushThresholdBytes;
@@ -310,13 +322,18 @@ public sealed class BtrfsOptions
         else
             bpBytes = preset.DirtyBackpressureBytes;
 
+        bool effDegraded = degraded || degradedRw;
+        bool effReadOnly = readOnly || (effDegraded && !degradedRw);
+
         return new BtrfsOptions
         {
             Profile = preset.Profile,
             SyncMode = syncMode,
             Compression = compression,
-            DiscardOnFree = !readOnly && discard,
+            DiscardOnFree = !effReadOnly && discard,
             PostSbSync = postSbSync,
+            Degraded = effDegraded,
+            DegradedRW = !effReadOnly && degradedRw,
             DirtyFlushThresholdBytes = dirtyBytes,
             DirtyBackpressureBytes = bpBytes,
             BackgroundFlushInterval = flushIntervalMs > 0 ? TimeSpan.FromMilliseconds(flushIntervalMs) : preset.BackgroundFlushInterval,

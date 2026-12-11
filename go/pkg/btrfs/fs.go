@@ -168,6 +168,10 @@ type FS struct {
 	sb            *Superblock
 	chunks        *ChunkMap
 	chunkTreeUUID [16]byte
+	allDevItems   map[uint64]DevItem // all DEV_ITEMs from CHUNK_TREE (including missing members in degraded mode)
+	degraded      bool
+	degradedRW    bool
+	missingDevIDs []uint64
 
 	// Cached system tree roots from ROOT_TREE
 	extentRoot     RootItem
@@ -286,6 +290,10 @@ type startupHealNode struct {
 type OpenOptions struct {
 	// SuppressSelfHeal disables automatic read-time self-healing (used by scrub so all bad replicas are reported).
 	SuppressSelfHeal bool
+	// Degraded allows opening a multi-device volume with missing member devices (forces read-only unless DegradedRW is also set).
+	Degraded bool
+	// DegradedRW explicitly allows degraded read-write access when all chunks satisfy per-profile redundancy tolerance.
+	DegradedRW bool
 }
 
 // Open mounts a single-device Btrfs filesystem from blockdev.Device.
@@ -307,6 +315,8 @@ func OpenMulti(devs []blockdev.Device) (*FS, error) {
 func OpenMultiWithOptions(devs []blockdev.Device, opts OpenOptions) (*FS, error) {
 	fsOpts := DefaultFSOptions()
 	fsOpts.SuppressSelfHeal = opts.SuppressSelfHeal
+	fsOpts.Degraded = opts.Degraded || opts.DegradedRW
+	fsOpts.DegradedRW = opts.DegradedRW
 	return OpenMultiWithFSOptions(devs, fsOpts)
 }
 
@@ -325,8 +335,9 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 	if ds == nil || sb == nil {
 		return nil, fmt.Errorf("btrfs: nil DeviceSet or Superblock")
 	}
-	if uint64(ds.Count()) < sb.NumDevices {
-		return nil, fmt.Errorf("btrfs: incomplete multi-device volume (provided %d of %d devices)", ds.Count(), sb.NumDevices)
+	allowDegraded := opts.Degraded || opts.DegradedRW
+	if uint64(ds.Count()) < sb.NumDevices && !allowDegraded {
+		return nil, fmt.Errorf("btrfs: incomplete multi-device volume (provided %d of %d devices; pass -degraded for read-only degraded rescue)", ds.Count(), sb.NumDevices)
 	}
 	if unknownIncompat := sb.IncompatFlags &^ IncompatSupportedMask; unknownIncompat != 0 {
 		return nil, fmt.Errorf("%w: unsupported incompat_flags 0x%x", ErrUnsupported, unknownIncompat)
@@ -374,6 +385,10 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		readOnlyForced = true
 		readOnlyReason = fmt.Sprintf("unknown compat_ro_flags 0x%x", unknownCompatRO)
 	}
+	// Safety default: degraded mode is strictly read-only unless DegradedRW is explicitly requested.
+	degradedRO := allowDegraded && !opts.DegradedRW
+	effectiveRO := ds.AnyReadOnly() || readOnlyForced || degradedRO
+	effectiveDegradedRW := allowDegraded && opts.DegradedRW && !effectiveRO
 
 	metrics := newMetrics()
 	metrics.VhdxOpenNs.Store(ds.OpenDurationNs())
@@ -382,18 +397,21 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 		devices:          ds,
 		opts:             opts,
 		metrics:          metrics,
-		readOnly:         ds.AnyReadOnly() || readOnlyForced,
+		readOnly:         effectiveRO,
 		readOnlyForced:   readOnlyForced,
 		readOnlyReason:   readOnlyReason,
 		sb:               sb,
 		chunks:           NewChunkMap(0),
+		allDevItems:      make(map[uint64]DevItem),
+		degraded:         allowDegraded,
+		degradedRW:       effectiveDegradedRW,
 		subvols:          make(map[uint64]RootItem),
 		defaultCompress:  opts.Compression,
-		discardOnCommit:  !ds.AnyReadOnly() && !readOnlyForced && opts.DiscardOnFree,
+		discardOnCommit:  !effectiveRO && opts.DiscardOnFree,
 		// Always suppress read-time self-healing during startup tree loading until the
 		// writable open SyncAll() crash barrier and stale-mirror healing have completed.
 		suppressSelfHeal: true,
-		deferStartupHeal: !ds.AnyReadOnly() && !readOnlyForced && !opts.SuppressSelfHeal,
+		deferStartupHeal: !effectiveRO && !opts.SuppressSelfHeal,
 		nodeCache:        newShardedNodeCache(opts.NodeCacheCapacity),
 		compCache:        newShardedCompCache(int(opts.CompressedExtentCache)),
 		dirLower:         make(map[inodeKey]map[string]string),
@@ -410,11 +428,29 @@ func OpenDeviceSetWithFSOptions(ds *DeviceSet, sb *Superblock, opts FSOptions) (
 	if err := fs.chunks.LoadSysChunkArray(sb.SysChunkArray[:sb.SysChunkArraySize]); err != nil {
 		return nil, err
 	}
+	// Validate bootstrap SYSTEM chunks against missing devices before touching CHUNK_TREE.
+	if err := fs.validateChunksDegradedLocked(allowDegraded); err != nil {
+		return nil, err
+	}
 	chunkT0 := time.Now()
 	if err := fs.loadChunkTree(); err != nil {
 		return nil, err
 	}
 	fs.metrics.ChunkTreeLoadNs.Store(time.Since(chunkT0).Nanoseconds())
+
+	// Enforce per-profile RAID missing-device tolerance across ALL loaded chunks (SYSTEM/METADATA/DATA/MIXED).
+	if err := fs.validateChunksDegradedLocked(allowDegraded); err != nil {
+		return nil, err
+	}
+	if len(fs.missingDevIDs) > 0 {
+		fs.degraded = true
+	}
+	if fs.degradedRW {
+		ds.AllowDegradedWrite = true
+	}
+	if fs.degraded && opts.EventLog != nil {
+		opts.EventLog.LogDegradedMount(fs.readOnly, fs.degradedRW, sb.NumDevices, ds.Count(), fs.missingDevIDs)
+	}
 
 	rootT0 := time.Now()
 	if err := fs.loadRootTree(); err != nil {
@@ -508,6 +544,9 @@ func (fs *FS) healStaleSuperblockMirrorsOnWritableOpenLocked() (bool, error) {
 		devSB := *fs.sb
 		devSB.DevItem = m.DevItem
 		devSize := m.Dev.Size()
+		if m.DevItem.TotalBytes > 0 && int64(m.DevItem.TotalBytes) < devSize {
+			devSize = int64(m.DevItem.TotalBytes)
+		}
 		for _, sbOff := range SuperblockOffsets {
 			if sbOff+SuperblockSize > devSize {
 				continue
@@ -638,6 +677,41 @@ func (fs *FS) ReadOnlyForced() bool { return fs.readOnlyForced }
 
 // ReadOnlyReason returns the human-readable reason when ReadOnlyForced() is true.
 func (fs *FS) ReadOnlyReason() string { return fs.readOnlyReason }
+
+// Degraded reports whether this volume was opened in degraded mode or has missing member devices.
+func (fs *FS) Degraded() bool {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.degraded || len(fs.missingDevIDs) > 0
+}
+
+// DegradedRW reports whether degraded read-write mode is active.
+func (fs *FS) DegradedRW() bool {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	return fs.degradedRW && !fs.readOnly
+}
+
+// MissingDevIDs returns a sorted copy of member dev_ids declared in CHUNK_TREE but absent from DeviceSet.
+func (fs *FS) MissingDevIDs() []uint64 {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	out := make([]uint64, len(fs.missingDevIDs))
+	copy(out, fs.missingDevIDs)
+	return out
+}
+
+// AllDevices returns all DEV_ITEMs known from CHUNK_TREE (including missing devices in degraded mode), sorted by DevID.
+func (fs *FS) AllDevices() []DevItem {
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	out := make([]DevItem, 0, len(fs.allDevItems))
+	for _, di := range fs.allDevItems {
+		out = append(out, di)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DevID < out[j].DevID })
+	return out
+}
 
 // Devices returns a snapshot of all member DevItems sorted by ascending DevID.
 func (fs *FS) Devices() []DevItem {
@@ -958,21 +1032,24 @@ func (fs *FS) loadChunkTree() error {
 		return err
 	}
 	fs.chunkTreeUUID = rootNode.Header.ChunkTreeUUID
+	fs.allDevItems = make(map[uint64]DevItem)
+	var missing []uint64
 
 	// Single-pass CHUNK_TREE scan for both DEV_ITEMs (objid=1) and CHUNK_ITEMs (objid=256).
 	minKey := DiskKey{ObjectID: DevItemsObjectID, Type: DevItemKey, Offset: 0}
 	maxKey := DiskKey{ObjectID: FirstChunkTreeObjectID, Type: ChunkItemKey, Offset: math.MaxUint64}
-	return fs.ScanRange(fs.sb.ChunkRoot, minKey, maxKey, func(item LeafItem) error {
+	err = fs.ScanRange(fs.sb.ChunkRoot, minKey, maxKey, func(item LeafItem) error {
 		if item.Key.ObjectID == DevItemsObjectID && item.Key.Type == DevItemKey {
 			di, err := ParseDevItem(item.Data)
 			if err != nil {
 				return err
 			}
-			m, ok := fs.devices.Member(di.DevID)
-			if !ok {
-				return fmt.Errorf("btrfs: missing member device devid=%d (%s)", di.DevID, FormatUUID(di.UUID))
+			fs.allDevItems[di.DevID] = di
+			if m, ok := fs.devices.Member(di.DevID); ok {
+				m.DevItem = di
+			} else {
+				missing = append(missing, di.DevID)
 			}
-			m.DevItem = di
 		} else if item.Key.ObjectID == FirstChunkTreeObjectID && item.Key.Type == ChunkItemKey {
 			chunk, _, err := ParseChunkItem(item.Key.Offset, item.Data)
 			if err != nil {
@@ -982,6 +1059,45 @@ func (fs *FS) loadChunkTree() error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+	fs.missingDevIDs = missing
+	if len(missing) > 0 && !fs.degraded {
+		return fmt.Errorf("btrfs: missing member device(s) dev_id=%v (pass -degraded for read-only degraded rescue)", missing)
+	}
+	return nil
+}
+
+// validateChunksDegradedLocked verifies every loaded chunk against RAID profile missing-device tolerance.
+func (fs *FS) validateChunksDegradedLocked(allowDegraded bool) error {
+	missingSet := make(map[uint64]struct{}, len(fs.missingDevIDs))
+	for _, id := range fs.missingDevIDs {
+		missingSet[id] = struct{}{}
+	}
+	for _, c := range fs.chunks.Chunks() {
+		miss, err := ValidateChunkDegraded(c, fs.devices.Has)
+		for _, id := range miss {
+			missingSet[id] = struct{}{}
+		}
+		if err != nil {
+			return fmt.Errorf("btrfs: degraded redundancy check failed: %w", err)
+		}
+		if !allowDegraded && len(miss) > 0 {
+			return fmt.Errorf("btrfs: chunk 0x%x (%s) references missing member dev_id=%v (pass -degraded)",
+				c.Logical, BlockGroupFlagsString(c.Type), miss)
+		}
+	}
+	if len(missingSet) > len(fs.missingDevIDs) {
+		out := make([]uint64, 0, len(missingSet))
+		for id := range missingSet {
+			out = append(out, id)
+		}
+		sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+		fs.missingDevIDs = out
+	}
+	return nil
 }
 
 func (fs *FS) loadRootTree() error {

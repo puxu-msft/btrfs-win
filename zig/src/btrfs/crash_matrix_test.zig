@@ -317,6 +317,8 @@ test "DataSafety Invariant 2: forced-RO barrier, pre_sb_sync fault abort, and Ch
             .label = "multi-member-check",
             .free_space_tree = true,
             .csum_type = c.csum_type_crc32c,
+            .data_profile = c.block_group_raid1,
+            .metadata_profile = c.block_group_raid1,
         });
         d0.markCurrentDurable();
         d1.markCurrentDurable();
@@ -325,7 +327,11 @@ test "DataSafety Invariant 2: forced-RO barrier, pre_sb_sync fault abort, and Ch
             fs_mod.FsError.MissingDevice,
             fs_mod.FS.openMulti(alloc, &.{d0.device()}, .{ .read_only = false }),
         );
-        const ro_degraded = try fs_mod.FS.openMulti(alloc, &.{d0.device()}, .{ .read_only = true });
+        try std.testing.expectError(
+            fs_mod.FsError.MissingDevice,
+            fs_mod.FS.openMulti(alloc, &.{d0.device()}, .{ .read_only = true }),
+        );
+        const ro_degraded = try fs_mod.FS.openMulti(alloc, &.{d0.device()}, .{ .read_only = true, .degraded = true });
         ro_degraded.close();
     }
 }

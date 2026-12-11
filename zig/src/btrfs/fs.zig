@@ -56,6 +56,8 @@ pub const PendingDevExtent = struct {
 
 pub const OpenOptions = struct {
     read_only: bool = false,
+    degraded: bool = false,
+    degraded_rw: bool = false,
     disable_read_heal: bool = false,
     writeback: bool = false,
     async_writeback: bool = false,
@@ -453,6 +455,11 @@ pub const FS = struct {
     dev: blockdev.Device, // primary device (first/lowest-devid member)
     devices: std.ArrayList(DeviceSlot) = .empty,
     dev_by_id: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    all_dev_items: std.AutoHashMapUnmanaged(u64, ondisk.DevItem) = .empty,
+    missing_dev_ids: std.ArrayList(u64) = .empty,
+    degraded: bool = false,
+    degraded_rw: bool = false,
+    allow_degraded_write: bool = false,
     read_only: bool,
     read_only_atomic: std.atomic.Value(bool) = .init(false),
     disable_read_heal: bool = false,
@@ -630,10 +637,14 @@ pub const FS = struct {
 
         const unknown_compat_ro = sb.compat_ro_flags & ~c.compat_ro_flags_known;
         const forced_ro_compat = unknown_compat_ro != 0;
-        const effective_ro = any_ro or opts.read_only or forced_ro_compat;
+        const allow_degraded = opts.degraded or opts.degraded_rw;
+        // Safety default: degraded open forces read-only unless degraded_rw is explicitly set.
+        const degraded_default_ro = allow_degraded and !opts.degraded_rw;
+        const effective_ro = any_ro or opts.read_only or forced_ro_compat or degraded_default_ro;
+        const effective_degraded_rw = allow_degraded and opts.degraded_rw and !effective_ro;
 
-        // Writable mounts MUST provide all member devices declared by the superblock (fail closed on missing disk!).
-        if (!effective_ro and sb.num_devices > 0 and slots.items.len < sb.num_devices) {
+        // Fail closed on missing member devices unless degraded mode was explicitly requested.
+        if (!allow_degraded and sb.num_devices > 0 and slots.items.len < sb.num_devices) {
             return FsError.MissingDevice;
         }
 
@@ -655,6 +666,9 @@ pub const FS = struct {
             .allocator = allocator,
             .dev = slots.items[0].dev,
             .devices = slots,
+            .degraded = allow_degraded,
+            .degraded_rw = effective_degraded_rw,
+            .allow_degraded_write = effective_degraded_rw,
             .read_only = effective_ro,
             .read_only_atomic = .init(effective_ro),
             // Suppress read-time mirror self-healing writes during startup tree loading BEFORE the initial SyncAll barrier!
@@ -693,9 +707,26 @@ pub const FS = struct {
         }
 
         try self.chunks.loadSysChunkArray(sb.sys_chunk_array[0..sb.sys_chunk_array_size]);
+        try self.validateAllChunksDegradedLocked(allow_degraded);
         const ct_t0 = metrics_mod.monotonicNs();
         try self.loadChunkTreeLocked();
         self.metrics.chunk_tree_load_ns.store(metrics_mod.elapsedNs(ct_t0), .monotonic);
+        try self.validateAllChunksDegradedLocked(allow_degraded);
+        if (self.missing_dev_ids.items.len > 0) {
+            if (!allow_degraded) return FsError.MissingDevice;
+            self.degraded = true;
+        }
+        if (self.degraded) {
+            if (self.event_log) |log| {
+                log.logDegradedMount(
+                    self.read_only,
+                    self.degraded_rw,
+                    self.sb.num_devices,
+                    self.devices.items.len,
+                    self.missing_dev_ids.items,
+                );
+            }
+        }
 
         const rt_t0 = metrics_mod.monotonicNs();
         try self.loadRootTreeLocked();
@@ -715,6 +746,19 @@ pub const FS = struct {
             }
         }
         self.disable_read_heal = opts.disable_read_heal;
+        // Post-barrier startup mirror heal: if CHUNK_TREE or ROOT_TREE root had a corrupt mirror during
+        // startup while disable_read_heal was held for the SyncAll barrier, evict and re-read once now.
+        if (!self.read_only and !self.disable_read_heal and !self.isDegraded()) {
+            self.node_cache.clear();
+            if (self.readNodeExpected(self.sb.chunk_root, .{
+                .level = self.sb.chunk_root_level,
+                .gen = if (self.sb.chunk_root_generation != 0) self.sb.chunk_root_generation else null,
+            })) |blk| blk.release() else |_| {}
+            if (self.readNodeExpected(self.sb.root, .{
+                .level = self.sb.root_level,
+                .gen = if (self.sb.generation != 0) self.sb.generation else null,
+            })) |blk| blk.release() else |_| {}
+        }
 
         if (self.sb.log_root != 0) {
             if (!self.read_only) {
@@ -862,8 +906,43 @@ pub const FS = struct {
             .ctx = self,
             .getFn = lookupDeviceById,
             .read_only = self.read_only or self.disable_read_heal,
+            .allow_degraded_write = self.allow_degraded_write,
             .healed_counter = &self.healed_blocks,
         };
+    }
+
+    pub fn isDegraded(self: *const FS) bool {
+        return self.degraded or self.missing_dev_ids.items.len > 0;
+    }
+
+    pub fn isDegradedRW(self: *const FS) bool {
+        return self.degraded_rw and !self.read_only;
+    }
+
+    pub fn addDeviceSlotLocked(self: *FS, slot: DeviceSlot) !void {
+        try self.devices.append(self.allocator, slot);
+        std.mem.sort(DeviceSlot, self.devices.items, {}, struct {
+            fn lt(_: void, a: DeviceSlot, b: DeviceSlot) bool {
+                return a.devid < b.devid;
+            }
+        }.lt);
+        self.dev_by_id.clearRetainingCapacity();
+        for (self.devices.items, 0..) |s, idx| {
+            try self.dev_by_id.put(self.allocator, s.devid, idx);
+        }
+        try self.all_dev_items.put(self.allocator, slot.devid, slot.dev_item);
+        if (self.devices.items.len > 0) self.dev = self.devices.items[0].dev;
+    }
+
+    pub fn removeDeviceSlotLocked(self: *FS, devid: u64) ?DeviceSlot {
+        const idx = self.dev_by_id.get(devid) orelse return null;
+        const removed = self.devices.orderedRemove(idx);
+        self.dev_by_id.clearRetainingCapacity();
+        for (self.devices.items, 0..) |s, i| {
+            self.dev_by_id.put(self.allocator, s.devid, i) catch {};
+        }
+        if (self.devices.items.len > 0) self.dev = self.devices.items[0].dev;
+        return removed;
     }
 
     fn lookupDeviceById(ctx: *anyopaque, devid: u64) ?blockdev.Device {
@@ -1035,6 +1114,8 @@ pub const FS = struct {
         }
         self.retained_pinned_awaiting_sync.deinit(self.allocator);
         self.pending_freed_dev_extents.deinit(self.allocator);
+        self.all_dev_items.deinit(self.allocator);
+        self.missing_dev_ids.deinit(self.allocator);
         self.clearSubvolLinks();
         self.subvol_links.deinit(self.allocator);
         self.subvols.deinit(self.allocator);
@@ -1822,13 +1903,19 @@ pub const FS = struct {
         const min_key: ondisk.DiskKey = .{ .objectid = c.dev_items_objectid, .key_type = 0, .offset = 0 };
         const max_key: ondisk.DiskKey = .{ .objectid = c.first_chunk_tree_objectid, .key_type = c.chunk_item_key, .offset = std.math.maxInt(u64) };
 
+        self.all_dev_items.clearRetainingCapacity();
+        self.missing_dev_ids.clearRetainingCapacity();
+
         const Ctx = struct {
             fs: *FS,
             fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 if (item.key.objectid == c.dev_items_objectid and item.key.key_type == c.dev_item_key) {
                     const di = try ondisk.DevItem.parse(item.data);
+                    try ctx.fs.all_dev_items.put(ctx.fs.allocator, di.devid, di);
                     if (ctx.fs.getDeviceSlot(di.devid)) |slot| {
                         slot.dev_item = di;
+                    } else {
+                        try ctx.fs.missing_dev_ids.append(ctx.fs.allocator, di.devid);
                     }
                 } else if (item.key.objectid == c.first_chunk_tree_objectid and item.key.key_type == c.chunk_item_key) {
                     const parsed = try ondisk.ChunkItem.parse(ctx.fs.allocator, item.key.offset, item.data);
@@ -1838,6 +1925,97 @@ pub const FS = struct {
         };
         var ctx: Ctx = .{ .fs = self };
         try self.scanRange(self.sb.chunk_root, min_key, max_key, &ctx, Ctx.onItem);
+        for (self.devices.items) |slot| {
+            if (!self.all_dev_items.contains(slot.devid)) {
+                try self.all_dev_items.put(self.allocator, slot.devid, slot.dev_item);
+            }
+        }
+        std.mem.sort(u64, self.missing_dev_ids.items, {}, std.sort.asc(u64));
+    }
+
+    pub fn validateAllChunksDegradedLocked(self: *FS, allow_degraded: bool) !void {
+        const pool = self.devicePool();
+        for (self.chunks.chunks.items) |ch| {
+            if (!chunk.ChunkMap.validateChunkDegraded(ch, pool)) {
+                return FsError.MissingDevice;
+            }
+            for (ch.stripes) |s| {
+                if (pool.get(s.devid) == null) {
+                    if (!allow_degraded) return FsError.MissingDevice;
+                    var exists = false;
+                    for (self.missing_dev_ids.items) |m| {
+                        if (m == s.devid) {
+                            exists = true;
+                            break;
+                        }
+                    }
+                    if (!exists) try self.missing_dev_ids.append(self.allocator, s.devid);
+                }
+            }
+        }
+        std.mem.sort(u64, self.missing_dev_ids.items, {}, std.sort.asc(u64));
+    }
+
+    /// Detects existing Btrfs, common filesystem, or partition-table signatures on a candidate device.
+    pub fn detectExistingFilesystemSignature(dev: blockdev.Device) ?[]const u8 {
+        const dev_size = dev.size();
+        var magic_buf: [8]u8 = undefined;
+        for (c.superblock_offsets) |sb_off| {
+            if (sb_off + 0x48 <= dev_size) {
+                if (dev.readAt(&magic_buf, sb_off + 0x40)) |_| {
+                    if (std.mem.eql(u8, &magic_buf, &c.superblock_magic)) {
+                        return "Btrfs superblock";
+                    }
+                } else |_| {}
+            }
+        }
+        if (dev_size >= 512) {
+            var buf: [8192]u8 = undefined;
+            const probe_len: usize = @intCast(@min(@as(u64, buf.len), dev_size));
+            if (dev.readAt(buf[0..probe_len], 0)) |_| {
+                if (std.mem.eql(u8, buf[0..4], "XFSB")) return "XFS filesystem";
+                if (std.mem.eql(u8, buf[3..11], "NTFS    ")) return "NTFS filesystem";
+                if (std.mem.eql(u8, buf[3..11], "EXFAT   ")) return "exFAT filesystem";
+                if (probe_len >= 0x52 + 8 and std.mem.eql(u8, buf[0x52 .. 0x52 + 8], "FAT32   ")) return "FAT32 filesystem";
+                if (probe_len >= 0x36 + 5 and (std.mem.eql(u8, buf[0x36 .. 0x36 + 5], "FAT16") or std.mem.eql(u8, buf[0x36 .. 0x36 + 5], "FAT12"))) return "FAT filesystem";
+                if (probe_len >= 0x43a and std.mem.readInt(u16, buf[0x438..0x43a], .little) == 0xEF53) return "ext2/3/4 filesystem";
+                if (probe_len >= 0x208 and std.mem.eql(u8, buf[0x200..0x208], "EFI PART")) return "GPT partition table";
+                if (probe_len >= 0x1008 and std.mem.eql(u8, buf[0x1000..0x1008], "EFI PART")) return "GPT partition table (4K)";
+                if (buf[510] == 0x55 and buf[511] == 0xAA) {
+                    for (0..4) |p| {
+                        if (buf[446 + p * 16 + 4] != 0) return "MBR partition table";
+                    }
+                }
+            } else |_| {}
+        }
+        return null;
+    }
+
+    pub fn wipeSuperblocks(dev: blockdev.Device) !bool {
+        if (dev.readOnly()) return false;
+        const zeros: [c.superblock_size]u8 = @splat(0);
+        const dev_size = dev.size();
+        var wiped = false;
+        for (c.superblock_offsets) |sb_off| {
+            if (sb_off + c.superblock_size > dev_size) continue;
+            _ = try dev.writeAt(&zeros, sb_off);
+            wiped = true;
+        }
+        if (wiped) try dev.sync();
+        return wiped;
+    }
+
+    pub fn wipeSuperblocksAbove(dev: blockdev.Device, limit_bytes: u64) !void {
+        if (dev.readOnly()) return;
+        const zeros: [c.superblock_size]u8 = @splat(0);
+        const dev_size = dev.size();
+        var wiped = false;
+        for (c.superblock_offsets) |sb_off| {
+            if (sb_off < limit_bytes or sb_off + c.superblock_size > dev_size) continue;
+            _ = try dev.writeAt(&zeros, sb_off);
+            wiped = true;
+        }
+        if (wiped) try dev.sync();
     }
 
     /// Detects and repairs any corrupt or lagging superblock mirrors across all member devices during
@@ -1852,9 +2030,10 @@ pub const FS = struct {
             if (slot.dev.readOnly()) continue;
             var auth_sb = self.sb;
             auth_sb.dev_item = slot.dev_item;
+            const dev_limit: u64 = if (slot.dev_item.total_bytes > 0) @min(slot.dev.size(), slot.dev_item.total_bytes) else slot.dev.size();
 
             for (c.superblock_offsets) |sb_off| {
-                if (sb_off + c.superblock_size > slot.dev.size()) continue;
+                if (sb_off + c.superblock_size > dev_limit) continue;
                 var needs_repair = false;
                 if (slot.dev.readAt(&cur_buf, sb_off)) |_| {
                     if (ondisk.Superblock.parse(&cur_buf, sb_off)) |parsed| {
@@ -4023,7 +4202,7 @@ pub const FS = struct {
     }
 };
 
-fn readBestSuperblock(dev: blockdev.Device) !ondisk.Superblock {
+pub fn readBestSuperblock(dev: blockdev.Device) !ondisk.Superblock {
     var best: ?ondisk.Superblock = null;
     var buf: [c.superblock_size]u8 = undefined;
     for (c.superblock_offsets) |off| {

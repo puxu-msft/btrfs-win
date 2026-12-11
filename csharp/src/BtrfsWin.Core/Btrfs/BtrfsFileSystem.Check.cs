@@ -62,6 +62,10 @@ public sealed partial class BtrfsFileSystem
                 ReadOnlyForced
                     ? $"btrfs: cannot run check -repair on forced read-only filesystem ({ReadOnlyReason})"
                     : "btrfs: cannot run check -repair on read-only filesystem");
+        if (repair && Degraded)
+            throw new BtrfsException(
+                BtrfsErrorKind.InvalidPath,
+                "btrfs: check -repair is not allowed on a degraded volume; run 'device remove missing' first");
 
         if (repair)
         {
@@ -99,9 +103,12 @@ public sealed partial class BtrfsFileSystem
         byte[] sbBuf = new byte[BtrfsConstants.SuperblockSize];
         foreach (var member in Devices.Members)
         {
+            long devLimit = member.Device.Size;
+            if (snap.DevItems.TryGetValue(member.DevId, out var di) && di.TotalBytes > 0 && (long)di.TotalBytes < devLimit)
+                devLimit = (long)di.TotalBytes;
             foreach (long sbOff in BtrfsConstants.SuperblockOffsets)
             {
-                if (sbOff + BtrfsConstants.SuperblockSize > member.Device.Size)
+                if (sbOff + BtrfsConstants.SuperblockSize > devLimit)
                     continue;
                 report.SuperblocksChecked++;
 
@@ -810,9 +817,16 @@ public sealed partial class BtrfsFileSystem
 
                         var repBufs = new byte[repCount][];
                         var repIoOk = new bool[repCount];
+                        var repMissing = new bool[repCount];
                         for (int r = 0; r < repCount; r++)
                         {
                             repBufs[r] = ArrayPool<byte>.Shared.Rent(segLenInt);
+                            if (Degraded && !Devices.HasDevice(reps[r].DevId))
+                            {
+                                repMissing[r] = true;
+                                repIoOk[r] = false;
+                                continue;
+                            }
                             try
                             {
                                 Devices.GetDevice(reps[r].DevId).ReadAt(repBufs[r].AsSpan(0, segLenInt), reps[r].PhysOffset);
@@ -949,6 +963,7 @@ public sealed partial class BtrfsFileSystem
                                             for (int r = 0; r < repCount; r++)
                                             {
                                                 if ((badMask & (1 << r)) == 0) continue;
+                                                if (repMissing[r] && goodIdx >= 0) continue;
                                                 bool canHeal = repair && goodIdx >= 0;
                                                 if (canHeal)
                                                 {
@@ -1002,6 +1017,7 @@ public sealed partial class BtrfsFileSystem
                                         for (int r = 0; r < repCount; r++)
                                         {
                                             if ((badMask & (1 << r)) == 0) continue;
+                                            if (repMissing[r] && goodIdx >= 0) continue;
                                             bool canHeal = repair && goodIdx >= 0;
                                             if (canHeal)
                                             {
@@ -1154,10 +1170,16 @@ public sealed partial class BtrfsFileSystem
         var repRaw = new byte[repCount][];
         var repNodes = new TreeNode?[repCount];
         var repErrors = new string?[repCount];
+        var repMissing = new bool[repCount];
         int goodIdx = -1;
 
         for (int r = 0; r < repCount; r++)
         {
+            if (Degraded && !Devices.HasDevice(reps[r].DevId))
+            {
+                repMissing[r] = true;
+                continue;
+            }
             repRaw[r] = new byte[nodeSize];
             try
             {
@@ -1182,6 +1204,8 @@ public sealed partial class BtrfsFileSystem
         for (int r = 0; r < repCount; r++)
         {
             if (repNodes[r] is not null)
+                continue;
+            if (repMissing[r] && goodIdx >= 0)
                 continue;
             bool canHeal = repair && goodIdx >= 0;
             if (canHeal)

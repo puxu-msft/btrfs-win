@@ -36,6 +36,8 @@ pub const LiveUpgradeMountConfig = struct {
     uncPrefix: []const u8 = "",
     subvol: []const u8 = "",
     readOnly: bool = false,
+    degraded: bool = false,
+    degradedRw: bool = false,
     syncMode: bool = false,
     discard: bool = false,
     vhdxLog: bool = false,
@@ -98,13 +100,17 @@ pub const LiveUpgradeMountConfig = struct {
 
     pub fn buildOpenOptions(self: *const LiveUpgradeMountConfig, event_log: ?*metrics.BtrfsEventLog, vhdx_open_ns: u64) btrfs.OpenOptions {
         const t = self.resolveTuning();
-        const wb_on = !self.readOnly and !self.syncMode;
+        const eff_degraded = self.degraded or self.degradedRw;
+        const eff_ro = self.readOnly or (eff_degraded and !self.degradedRw);
+        const wb_on = !eff_ro and !self.syncMode;
         return .{
-            .read_only = self.readOnly,
+            .read_only = eff_ro,
+            .degraded = eff_degraded,
+            .degraded_rw = !eff_ro and self.degradedRw,
             .writeback = wb_on,
             .async_writeback = wb_on and t.flush_interval_ms > 0,
             .compress = self.compression,
-            .discard = !self.readOnly and self.discard,
+            .discard = !eff_ro and self.discard,
             .profile = t.profile,
             .post_sb_sync = self.effectivePostSbSync(),
             .dirty_threshold_bytes = t.dirty_threshold_bytes,

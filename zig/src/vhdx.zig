@@ -39,6 +39,16 @@ pub const CompactReport = struct {
     bytes_reclaimed: u64 = 0,
 };
 
+pub const ResizeOptions = struct {
+    enable_log_journal: bool = false,
+};
+
+pub const ResizeReport = struct {
+    old_virtual_size: u64 = 0,
+    new_virtual_size: u64 = 0,
+    bat_relocated: bool = false,
+};
+
 const HANDLE = if (builtin.os.tag == .windows) std.os.windows.HANDLE else *anyopaque;
 const HMODULE = *opaque {};
 const INVALID_HANDLE_VALUE: HANDLE = @ptrFromInt(std.math.maxInt(usize));
@@ -1133,6 +1143,7 @@ const WindowsVhdxDevice = struct {
     bat_len: u32,
     meta_file_off: u64,
     meta_len: u32,
+    vds_item_off: u32 = 0,
     bat_entries: []u64,
     extra_regions: []FileRange = &.{},
     file_end_off: u64,
@@ -1375,6 +1386,7 @@ const WindowsVhdxDevice = struct {
         var has_physical_ss = false;
         var block_size: u64 = 0;
         var virtual_size: u64 = 0;
+        var vds_item_off: u32 = 0;
         var logical_sector_size: u32 = 0;
         var physical_sector_size: u32 = 0;
         var leave_alloc = false;
@@ -1422,6 +1434,7 @@ const WindowsVhdxDevice = struct {
             } else if (std.mem.eql(u8, g, &guid_meta_virtual_disk_size)) {
                 if (val.len < 8) return blockdev.Error.IoFailed;
                 virtual_size = std.mem.readInt(u64, val[0..8], .little);
+                vds_item_off = @intCast(item_off);
                 has_virtual_size = true;
             } else if (std.mem.eql(u8, g, &guid_meta_logical_sector_size)) {
                 if (val.len < 4) return blockdev.Error.IoFailed;
@@ -1602,6 +1615,7 @@ const WindowsVhdxDevice = struct {
             .bat_len = bat_len,
             .meta_file_off = meta_off,
             .meta_len = meta_len,
+            .vds_item_off = vds_item_off,
             .bat_entries = bat_entries,
             .extra_regions = extra_regions,
             .file_end_off = file_end_off,
@@ -1768,6 +1782,10 @@ const WindowsVhdxDevice = struct {
 
         // 1. Write & flush the valid log entry to the circular log region BEFORE publishing a dirty LogGuid header!
         const log_len: usize = self.header.log_length;
+        if (entry_raw.len > log_len) {
+            self.sticky_err = blockdev.Error.IoFailed;
+            return blockdev.Error.IoFailed;
+        }
         const head: usize = active_head;
         const first = @min(entry_raw.len, log_len - head);
         if (!writeExactAt(self.handle, entry_raw[0..first], self.header.log_offset + head)) {
@@ -2471,8 +2489,273 @@ const WindowsVhdxDevice = struct {
 ///      through the [MS-VHDX] log (ZIG-VHDX-COMPACT-ORDER).
 ///   3. Preserves all unknown optional regions (ZIG-VHDX-RANGES).
 ///   4. Checkpoints the log before truncating the physical file and clearing FILE_ATTRIBUTE_SPARSE_FILE.
+/// Computes the exact maximum number of 4 KiB metadata sector updates that fit in a single
+/// valid [MS-VHDX] circular log entry without overflowing `log_length`.
+fn maxLogUpdatesForRegion(log_length: u32) usize {
+    if (log_length < 2 * log_sector_size) return 0;
+    const total_sectors: usize = log_length / log_sector_size;
+    var n: usize = total_sectors - 1;
+    while (n > 0) : (n -= 1) {
+        const desc_bytes: usize = 64 + n * 32;
+        const desc_sectors: usize = (desc_bytes + log_sector_size - 1) / log_sector_size;
+        if ((desc_sectors + n) * log_sector_size <= log_length) return n;
+    }
+    return 0;
+}
+
 pub fn compact(allocator: std.mem.Allocator, path: []const u8) VhdxError!CompactReport {
     return compactWithOptions(allocator, path, .{});
+}
+
+/// Resizes a standalone dynamic [MS-VHDX] 1.0 container to `new_size` bytes.
+/// Growth updates Metadata VirtualDiskSize and expands (or relocates when crossing BAT region capacity)
+/// the BAT table per [MS-VHDX] 1.0 with GUID rotation and optional circular-log journaling.
+/// Shrinking fails closed if any allocated payload block overlaps `[new_size, old_size)`.
+pub fn resize(allocator: std.mem.Allocator, path: []const u8, new_size: u64, opts: ResizeOptions) VhdxError!ResizeReport {
+    if (comptime builtin.os.tag != .windows) return VhdxError.VirtDiskLoadFailed;
+    const min_size: u64 = 4 * vhdx_mib;
+    const max_size: u64 = 64 * 1024 * 1024 * 1024 * 1024; // 64 TiB [MS-VHDX] spec limit
+
+    var dev = VhdxDevice.openWithOptions(allocator, path, false, .{ .enable_log_journal = opts.enable_log_journal }) catch |err| switch (err) {
+        blockdev.Error.OpenFailed => return VhdxError.OpenFailed,
+        blockdev.Error.OutOfMemory => return VhdxError.OutOfMemory,
+        blockdev.Error.InvalidPath => return VhdxError.InvalidPath,
+        else => return VhdxError.IoFailed,
+    };
+    defer dev.close();
+
+    if (dev.has_parent or dev.leave_alloc) return VhdxError.InvalidVhdx;
+    if (dev.vds_item_off == 0 or dev.meta_file_off < vhdx_mib) return VhdxError.InvalidVhdx;
+    if (new_size < min_size or new_size > max_size) return VhdxError.InvalidSize;
+    const sec_sz: u64 = dev.sector_size;
+    if ((new_size % sec_sz) != 0) return VhdxError.InvalidSize;
+
+    const old_size = dev.virtual_size;
+    if (new_size == old_size) {
+        return .{
+            .old_virtual_size = old_size,
+            .new_virtual_size = new_size,
+            .bat_relocated = false,
+        };
+    }
+
+    dev.lock.lockExclusive();
+    defer dev.lock.unlockExclusive();
+
+    if (dev.pending_bat_indices.items.len > 0) {
+        dev.flushPendingBatLocked() catch return VhdxError.IoFailed;
+    }
+
+    const old_payload_blocks = (old_size + dev.block_size - 1) / dev.block_size;
+    const new_payload_blocks = (new_size + dev.block_size - 1) / dev.block_size;
+    const old_bat_entries = if (old_payload_blocks > 0) old_payload_blocks + (old_payload_blocks - 1) / dev.chunk_ratio else 0;
+    const new_bat_entries = if (new_payload_blocks > 0) new_payload_blocks + (new_payload_blocks - 1) / dev.chunk_ratio else 0;
+
+    // Fail-closed shrink verification: refuse if any allocated block overlaps [new_size, old_size).
+    if (new_size < old_size) {
+        var blk_idx: u64 = new_payload_blocks;
+        while (blk_idx < old_payload_blocks) : (blk_idx += 1) {
+            const bat_idx: usize = @intCast(dev.payloadBatIndex(blk_idx));
+            if (bat_idx >= dev.bat_entries.len) continue;
+            const state = dev.bat_entries[bat_idx] & 0x7;
+            if (state == bat_state_fully_present or state == bat_state_partially_present) {
+                return VhdxError.InvalidSize;
+            }
+        }
+        const rem = new_size % dev.block_size;
+        if (rem != 0 and new_payload_blocks > 0) {
+            const last_blk = new_payload_blocks - 1;
+            const bat_idx: usize = @intCast(dev.payloadBatIndex(last_blk));
+            if (bat_idx < dev.bat_entries.len) {
+                const entry = dev.bat_entries[bat_idx];
+                const state = entry & 0x7;
+                if (state == bat_state_fully_present or state == bat_state_partially_present) {
+                    const phys_off: u64 = (entry >> 20) << 20;
+                    const tail_len: usize = @intCast(dev.block_size - rem);
+                    const tail_buf = allocator.alloc(u8, tail_len) catch return VhdxError.OutOfMemory;
+                    defer allocator.free(tail_buf);
+                    if (!readExactAt(dev.handle, tail_buf, phys_off + rem)) return VhdxError.IoFailed;
+                    if (!std.mem.allEqual(u8, tail_buf, 0)) return VhdxError.InvalidSize;
+                }
+            }
+        }
+    }
+
+    // Rotate FileWriteGuid & DataWriteGuid before mutating container metadata.
+    dev.ensureWriteGuidRotatedLocked() catch return VhdxError.IoFailed;
+
+    // Build updated 4 KiB metadata sector for VirtualDiskSize.
+    const vds_file_off: u64 = dev.meta_file_off + dev.vds_item_off;
+    const vds_sec_off: u64 = (vds_file_off / log_sector_size) * log_sector_size;
+    const in_vds_sec: usize = @intCast(vds_file_off - vds_sec_off);
+    if (in_vds_sec + 8 > log_sector_size) return VhdxError.InvalidVhdx;
+    var vds_sec: [log_sector_size]u8 = undefined;
+    if (!readExactAt(dev.handle, &vds_sec, vds_sec_off)) return VhdxError.IoFailed;
+    std.mem.writeInt(u64, vds_sec[in_vds_sec..][0..8], new_size, .little);
+
+    const needed_bat_bytes = new_bat_entries * 8;
+    var bat_relocated = false;
+
+    if (needed_bat_bytes <= dev.bat_len) {
+        // Case 1: Existing BAT region fits all new BAT entries.
+        var sec_map: std.AutoHashMapUnmanaged(u64, [log_sector_size]u8) = .empty;
+        defer sec_map.deinit(allocator);
+        var sec_order: std.ArrayList(u64) = .empty;
+        defer sec_order.deinit(allocator);
+
+        const start_e = @min(old_bat_entries, new_bat_entries);
+        const end_e = @max(old_bat_entries, new_bat_entries);
+        var idx = start_e;
+        while (idx < end_e) : (idx += 1) {
+            const e_off = dev.bat_file_off + idx * 8;
+            const s_off = (e_off / log_sector_size) * log_sector_size;
+            const in_s: usize = @intCast(e_off - s_off);
+            const gop = sec_map.getOrPut(allocator, s_off) catch return VhdxError.OutOfMemory;
+            if (!gop.found_existing) {
+                if (!readExactAt(dev.handle, gop.value_ptr, s_off)) return VhdxError.IoFailed;
+                sec_order.append(allocator, s_off) catch return VhdxError.OutOfMemory;
+            }
+            std.mem.writeInt(u64, gop.value_ptr.*[in_s..][0..8], 0, .little);
+        }
+
+        var updates: std.ArrayList(JournalSector) = .empty;
+        defer updates.deinit(allocator);
+        for (sec_order.items) |s_off| {
+            updates.append(allocator, .{ .file_off = s_off, .data = sec_map.get(s_off).? }) catch return VhdxError.OutOfMemory;
+        }
+
+        if (dev.enable_log_journal) {
+            updates.append(allocator, .{ .file_off = vds_sec_off, .data = vds_sec }) catch return VhdxError.OutOfMemory;
+            // Exact [MS-VHDX] log capacity bound and per-chunk checkpoint so circular wrap-around
+            // can never overwrite an active uncheckpointed entry header!
+            const max_per_entry = maxLogUpdatesForRegion(dev.header.log_length);
+            if (max_per_entry < 1) return VhdxError.InvalidVhdx;
+            var pos: usize = 0;
+            while (pos < updates.items.len) {
+                const end = @min(updates.items.len, pos + max_per_entry);
+                dev.writeJournaledMetadataSectorsLocked(updates.items[pos..end]) catch return VhdxError.IoFailed;
+                dev.checkpointLocked() catch return VhdxError.IoFailed;
+                pos = end;
+            }
+        } else {
+            if (updates.items.len > 0) {
+                for (updates.items) |u| {
+                    if (!writeExactAt(dev.handle, &u.data, u.file_off)) return VhdxError.IoFailed;
+                }
+                if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+            }
+            if (!writeExactAt(dev.handle, &vds_sec, vds_sec_off)) return VhdxError.IoFailed;
+            if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+        }
+    } else {
+        // Case 2: Relocate BAT to a new 1 MiB-aligned region at file_end_off and update both Region Tables + VirtualDiskSize.
+        const new_bat_len_u64 = ((needed_bat_bytes + vhdx_mib - 1) / vhdx_mib) * vhdx_mib;
+        if (new_bat_len_u64 > std.math.maxInt(u32)) return VhdxError.InvalidSize;
+        const new_bat_len: u32 = @intCast(new_bat_len_u64);
+
+        var new_bat_off = dev.file_end_off;
+        const rem_off = new_bat_off % vhdx_mib;
+        if (rem_off != 0) new_bat_off += vhdx_mib - rem_off;
+        const new_file_end = new_bat_off + new_bat_len_u64;
+
+        if (SetFilePointerEx(dev.handle, @intCast(new_file_end), null, FILE_BEGIN) == 0 or
+            SetEndOfFile(dev.handle) == 0)
+        {
+            return VhdxError.IoFailed;
+        }
+
+        const old_bat_bytes: usize = @intCast(old_bat_entries * 8);
+        if (old_bat_bytes > 0) {
+            const old_raw = allocator.alloc(u8, old_bat_bytes) catch return VhdxError.OutOfMemory;
+            defer allocator.free(old_raw);
+            if (!readExactAt(dev.handle, old_raw, dev.bat_file_off)) return VhdxError.IoFailed;
+            if (!writeExactAt(dev.handle, old_raw, new_bat_off)) return VhdxError.IoFailed;
+        }
+        const zchunk = allocator.alloc(u8, 128 * 1024) catch return VhdxError.OutOfMemory;
+        defer allocator.free(zchunk);
+        @memset(zchunk, 0);
+        var zpos: u64 = old_bat_bytes;
+        while (zpos < new_bat_len_u64) {
+            const n: usize = @intCast(@min(@as(u64, zchunk.len), new_bat_len_u64 - zpos));
+            if (!writeExactAt(dev.handle, zchunk[0..n], new_bat_off + zpos)) return VhdxError.IoFailed;
+            zpos += n;
+        }
+        if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+        dev.file_end_off = new_file_end;
+
+        // Read active Region Table (64 KiB), patch BAT offset & length, recompute CRC32C.
+        const reg_buf = allocator.alloc(u8, 65536) catch return VhdxError.OutOfMemory;
+        defer allocator.free(reg_buf);
+        var got_reg = false;
+        for ([_]u64{ 0x30000, 0x40000 }) |roff| {
+            if (!readExactAt(dev.handle, reg_buf, roff)) continue;
+            if (!std.mem.eql(u8, reg_buf[0..4], vhdx_region_sig)) continue;
+            const scrc = std.mem.readInt(u32, reg_buf[4..8], .little);
+            std.mem.writeInt(u32, reg_buf[4..8], 0, .little);
+            if (Crc32c.hash(reg_buf) == scrc) {
+                got_reg = true;
+                break;
+            }
+        }
+        if (!got_reg) return VhdxError.InvalidVhdx;
+
+        const entry_count = std.mem.readInt(u32, reg_buf[8..12], .little);
+        var patched = false;
+        var ri: u32 = 0;
+        while (ri < entry_count) : (ri += 1) {
+            const base: usize = 16 + @as(usize, ri) * 32;
+            if (base + 32 > reg_buf.len) break;
+            if (std.mem.eql(u8, reg_buf[base .. base + 16], &guid_region_bat)) {
+                std.mem.writeInt(u64, reg_buf[base + 16 ..][0..8], new_bat_off, .little);
+                std.mem.writeInt(u32, reg_buf[base + 24 ..][0..4], new_bat_len, .little);
+                patched = true;
+                break;
+            }
+        }
+        if (!patched) return VhdxError.InvalidVhdx;
+        std.mem.writeInt(u32, reg_buf[4..8], 0, .little);
+        std.mem.writeInt(u32, reg_buf[4..8], Crc32c.hash(reg_buf), .little);
+
+        var updates: std.ArrayList(JournalSector) = .empty;
+        defer updates.deinit(allocator);
+        for ([_]u64{ 0x30000, 0x40000 }) |roff| {
+            var s: usize = 0;
+            while (s < reg_buf.len) : (s += log_sector_size) {
+                var sec: [log_sector_size]u8 = undefined;
+                @memcpy(&sec, reg_buf[s .. s + log_sector_size]);
+                updates.append(allocator, .{ .file_off = roff + s, .data = sec }) catch return VhdxError.OutOfMemory;
+            }
+        }
+        updates.append(allocator, .{ .file_off = vds_sec_off, .data = vds_sec }) catch return VhdxError.OutOfMemory;
+
+        if (dev.enable_log_journal) {
+            const max_per_entry = maxLogUpdatesForRegion(dev.header.log_length);
+            if (max_per_entry < 1) return VhdxError.InvalidVhdx;
+            var pos: usize = 0;
+            while (pos < updates.items.len) {
+                const end = @min(updates.items.len, pos + max_per_entry);
+                dev.writeJournaledMetadataSectorsLocked(updates.items[pos..end]) catch return VhdxError.IoFailed;
+                dev.checkpointLocked() catch return VhdxError.IoFailed;
+                pos = end;
+            }
+        } else {
+            // Strict 3-barrier non-journaled ordering:
+            // Region Table 1 (0x30000) + Flush -> Region Table 2 (0x40000) + Flush -> VirtualDiskSize + Flush.
+            for ([_]u64{ 0x30000, 0x40000 }) |roff| {
+                if (!writeExactAt(dev.handle, reg_buf, roff)) return VhdxError.IoFailed;
+                if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+            }
+            if (!writeExactAt(dev.handle, &vds_sec, vds_sec_off)) return VhdxError.IoFailed;
+            if (FlushFileBuffers(dev.handle) == 0) return VhdxError.IoFailed;
+        }
+        bat_relocated = true;
+    }
+
+    return .{
+        .old_virtual_size = old_size,
+        .new_virtual_size = new_size,
+        .bat_relocated = bat_relocated,
+    };
 }
 
 pub fn compactWithOptions(allocator: std.mem.Allocator, path: []const u8, opts: CompactOptions) VhdxError!CompactReport {

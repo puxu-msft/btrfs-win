@@ -70,6 +70,10 @@ func main() {
 		err = cmdScrub(args)
 	case "balance":
 		err = cmdBalance(args)
+	case "resize":
+		err = cmdResize(args)
+	case "device":
+		err = cmdDevice(args)
 	case "discard":
 		err = cmdDiscard(args)
 	case "send":
@@ -106,11 +110,11 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, "Usage: btrfs-win-go <command> [args...]")
 	fmt.Fprintln(os.Stderr, "Commands:")
-	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-partitions] [-part N] [-scan-dir DIR] [devices]")
-	fmt.Fprintln(os.Stderr, "  ls [-part N] [-subvol ID|PATH] <image> [path]      List directory entries")
-	fmt.Fprintln(os.Stderr, "  cat [-part N] [-subvol ID|PATH] <image> <path>     Print file contents to stdout")
-	fmt.Fprintln(os.Stderr, "  verify [-part N] [-scan-dir DIR] <devices>         Verify all tree blocks, checksums, and compressed extents")
-	fmt.Fprintln(os.Stderr, "  check [-repair] [-data] [-part N] [-scan-dir DIR] <devices>")
+	fmt.Fprintln(os.Stderr, "  inspect [-backends] [-partitions] [-degraded] [-part N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  ls [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> [path]")
+	fmt.Fprintln(os.Stderr, "  cat [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> <path>")
+	fmt.Fprintln(os.Stderr, "  verify [-degraded] [-part N] [-scan-dir DIR] <devices>         Verify all tree blocks, checksums, and compressed extents")
+	fmt.Fprintln(os.Stderr, "  check [-repair] [-data] [-degraded] [-part N] [-scan-dir DIR] <devices>")
 	fmt.Fprintln(os.Stderr, "  write [-part N] [-compress none|zlib|zstd|lzo] [-nocow] <image> <path> [srcfile]")
 	fmt.Fprintln(os.Stderr, "  mkdir <image> <path>                               Create directory on image")
 	fmt.Fprintln(os.Stderr, "  rm <image> <path>                                  Remove file, symlink, or empty directory")
@@ -130,16 +134,19 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  chattr <devices> <path> <+C|-C|+m|-m>              Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
 	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
 	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
+	fmt.Fprintln(os.Stderr, "  resize [-devid ID] [-part N] [-scan-dir DIR] <devices> <size|+delta|-delta|max>")
+	fmt.Fprintln(os.Stderr, "  device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device>")
+	fmt.Fprintln(os.Stderr, "  device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>")
 	fmt.Fprintln(os.Stderr, "  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
 	fmt.Fprintln(os.Stderr, "  send [-p <parent>] [-proto 1|2] [-compressed] <devices> <subvol_path> <outfile|->")
 	fmt.Fprintln(os.Stderr, "  receive <devices> <target_dir_path> <infile|->")
 	fmt.Fprintln(os.Stderr, "  quota show <devices> | quota enable [-simple] <devices> | quota limit <devices> <subvol> <max_ref> [max_excl]")
 	fmt.Fprintln(os.Stderr, "  verity enable <devices> <path> | verity measure <devices> <path>")
 	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
-	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx>")
+	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
 	fmt.Fprintln(os.Stderr, "  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }
@@ -182,11 +189,15 @@ func openROWithScan(deviceSpec, scanDir string) (*btrfs.FS, []blockdev.Device, e
 }
 
 func openROWithScanPart(deviceSpec, scanDir string, part int) (*btrfs.FS, []blockdev.Device, error) {
+	return openROWithScanPartDegraded(deviceSpec, scanDir, part, false)
+}
+
+func openROWithScanPartDegraded(deviceSpec, scanDir string, part int, degraded bool) (*btrfs.FS, []blockdev.Device, error) {
 	devs, err := btrfs.OpenDevicesFull(deviceSpec, scanDir, true, vhdx.OpenOptions{}, part)
 	if err != nil {
 		return nil, nil, err
 	}
-	fs, err := btrfs.OpenMulti(devs)
+	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{Degraded: degraded})
 	if err != nil {
 		closeDevices(devs)
 		return nil, nil, err
@@ -198,6 +209,7 @@ func cmdInspect(args []string) error {
 	fl := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = raw or auto-detect single Btrfs partition)")
+	degraded := fl.Bool("degraded", false, "allow inspecting a degraded multi-device volume with missing members")
 	showPartitions := fl.Bool("partitions", false, "scan and print MBR/GPT partition table and Btrfs markers")
 	showBackends := fl.Bool("backends", false, "print build codec/hash backends and detected CPU SIMD instructions")
 	if err := fl.Parse(args); err != nil {
@@ -256,7 +268,7 @@ func cmdInspect(args []string) error {
 		}
 		return nil
 	}
-	fs, devs, err := openROWithScanPart(rest[0], *scanDir, *part)
+	fs, devs, err := openROWithScanPartDegraded(rest[0], *scanDir, *part, *degraded)
 	if err != nil {
 		return err
 	}
@@ -281,11 +293,21 @@ func cmdInspect(args []string) error {
 	} else {
 		fmt.Printf("ReadOnlyForced:  false\n")
 	}
+	if fs.Degraded() {
+		fmt.Printf("Degraded:        true (missing_dev_ids=%v)\n", fs.MissingDevIDs())
+	}
 
-	devItems := fs.Devices()
+	devItems := fs.AllDevices()
+	if len(devItems) == 0 {
+		devItems = fs.Devices()
+	}
 	fmt.Printf("\nDevices (%d):\n", len(devItems))
 	for _, di := range devItems {
-		fmt.Printf("  devid=%d total=%d used=%d uuid=%s\n", di.DevID, di.TotalBytes, di.BytesUsed, btrfs.FormatUUID(di.UUID))
+		tag := ""
+		if !fs.DeviceSet().Has(di.DevID) {
+			tag = " [MISSING]"
+		}
+		fmt.Printf("  devid=%d total=%d used=%d uuid=%s%s\n", di.DevID, di.TotalBytes, di.BytesUsed, btrfs.FormatUUID(di.UUID), tag)
 	}
 
 	chunks := fs.Chunks()
@@ -324,19 +346,21 @@ func cmdLS(args []string) error {
 	fl := flag.NewFlagSet("ls", flag.ContinueOnError)
 	subvol := fl.String("subvol", "", "subvolume ID or path (empty = default)")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	degraded := fl.Bool("degraded", false, "allow degraded read-only access with missing RAID members")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: ls [-part N] [-subvol ID|PATH] <image> [path]")
+		return fmt.Errorf("usage: ls [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> [path]")
 	}
 	p := "/"
 	if len(rest) == 2 {
 		p = rest[1]
 	}
 
-	fs, devs, err := openROWithScanPart(rest[0], "", *part)
+	fs, devs, err := openROWithScanPartDegraded(rest[0], *scanDir, *part, *degraded)
 	if err != nil {
 		return err
 	}
@@ -394,15 +418,17 @@ func cmdCat(args []string) error {
 	fl := flag.NewFlagSet("cat", flag.ContinueOnError)
 	subvol := fl.String("subvol", "", "subvolume ID or path (empty = default)")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	degraded := fl.Bool("degraded", false, "allow degraded read-only access with missing RAID members")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 2 {
-		return fmt.Errorf("usage: cat [-part N] [-subvol ID|PATH] <image> <path>")
+		return fmt.Errorf("usage: cat [-degraded] [-part N] [-scan-dir DIR] [-subvol ID|PATH] <devices> <path>")
 	}
 
-	fs, devs, err := openROWithScanPart(rest[0], "", *part)
+	fs, devs, err := openROWithScanPartDegraded(rest[0], *scanDir, *part, *degraded)
 	if err != nil {
 		return err
 	}
@@ -428,14 +454,15 @@ func cmdVerify(args []string) error {
 	fl := flag.NewFlagSet("verify", flag.ContinueOnError)
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	degraded := fl.Bool("degraded", false, "allow degraded read-only verification with missing RAID members")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: verify [-part N] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: verify [-degraded] [-part N] [-scan-dir DIR] <devices>")
 	}
-	fs, devs, err := openROWithScanPart(rest[0], *scanDir, *part)
+	fs, devs, err := openROWithScanPartDegraded(rest[0], *scanDir, *part, *degraded)
 	if err != nil {
 		return err
 	}
@@ -455,14 +482,18 @@ func cmdCheck(args []string) error {
 	fl := flag.NewFlagSet("check", flag.ContinueOnError)
 	repair := fl.Bool("repair", false, "safely repair deterministically recomputable metadata and redundant replicas")
 	checkData := fl.Bool("data", false, "verify all file data sectors against CSUM_TREE across all replicas")
+	degraded := fl.Bool("degraded", false, "allow read-only check on a degraded RAID volume with missing members")
 	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
 	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
 	if err := fl.Parse(args); err != nil {
 		return err
 	}
+	if *repair && *degraded {
+		return fmt.Errorf("check: -repair cannot be used with -degraded; run 'device remove missing' first")
+	}
 	rest := fl.Args()
 	if len(rest) != 1 {
-		return fmt.Errorf("usage: check [-repair] [-data] [-part N] [-scan-dir DIR] <devices>")
+		return fmt.Errorf("usage: check [-repair] [-data] [-degraded] [-part N] [-scan-dir DIR] <devices>")
 	}
 
 	devs, err := btrfs.OpenDevicesFull(rest[0], *scanDir, !*repair, vhdx.OpenOptions{}, *part)
@@ -471,7 +502,7 @@ func cmdCheck(args []string) error {
 	}
 	defer closeDevices(devs)
 
-	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{SuppressSelfHeal: true})
+	fs, err := btrfs.OpenMultiWithOptions(devs, btrfs.OpenOptions{SuppressSelfHeal: true, Degraded: *degraded})
 	if err != nil {
 		return err
 	}
@@ -1453,8 +1484,194 @@ func cmdVHDX(args []string) error {
 			rep.BeforeBytes, rep.AfterBytes, rep.BeforeBytes-rep.AfterBytes, rep.BlocksReclaimed, rep.BlocksMoved)
 		return nil
 
+	case "resize":
+		fl := flag.NewFlagSet("vhdx resize", flag.ContinueOnError)
+		vhdxLog := fl.Bool("vhdx-log", false, "journal metadata/BAT updates via [MS-VHDX] circular log")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: vhdx resize [-vhdx-log] <file.vhdx> <new_size>")
+		}
+		newSize, err := btrfs.ParseByteSize(pos[1])
+		if err != nil {
+			return fmt.Errorf("vhdx resize: %w", err)
+		}
+		rep, err := vhdx.Resize(pos[0], newSize, vhdx.ResizeOptions{EnableWriteLog: *vhdxLog})
+		if err != nil {
+			return err
+		}
+		fmt.Printf("vhdx resize: %s %d -> %d (bat_relocated=%v)\n",
+			pos[0], rep.OldVirtualSize, rep.NewVirtualSize, rep.BatRelocated)
+		return nil
+
 	default:
-		return fmt.Errorf("unknown vhdx subcommand %q (expected diff|compact)", sub)
+		return fmt.Errorf("unknown vhdx subcommand %q (expected diff|compact|resize)", sub)
+	}
+}
+
+func cmdResize(args []string) error {
+	fl := flag.NewFlagSet("resize", flag.ContinueOnError)
+	devID := fl.Uint64("devid", 0, "target member devid (0 = sole device or devid=1)")
+	part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+	scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+	if err := fl.Parse(args); err != nil {
+		return err
+	}
+	rest := fl.Args()
+	if len(rest) != 2 {
+		return fmt.Errorf("usage: resize [-devid ID] [-part N] [-scan-dir DIR] <devices> <size|+delta|-delta|max>")
+	}
+	targetID := *devID
+	sizeSpec := rest[1]
+	if prefID, prefSpec, hasPref, err := btrfs.SplitResizeSpec(sizeSpec); err == nil && hasPref {
+		if targetID == 0 {
+			targetID = prefID
+		}
+		sizeSpec = prefSpec
+	}
+
+	ds, sb, err := btrfs.OpenDeviceSetFull(rest[0], *scanDir, false, vhdx.OpenOptions{}, *part)
+	if err != nil {
+		return err
+	}
+	defer ds.Close()
+
+	fs, err := btrfs.OpenDeviceSetWithFSOptions(ds, sb, btrfs.DefaultFSOptions())
+	if err != nil {
+		return err
+	}
+	rep, rerr := fs.ResizeDevice(targetID, sizeSpec)
+	cerr := fs.Close()
+	if rerr != nil {
+		return rerr
+	}
+	if cerr != nil {
+		return cerr
+	}
+	fmt.Printf("resize: devid=%d %d -> %d (total_bytes=%d, chunks_relocated=%d)\n",
+		rep.DevID, rep.OldBytes, rep.NewBytes, rep.TotalBytes, rep.ChunksRelocated)
+	return nil
+}
+
+func cmdDevice(args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device> | device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	switch sub {
+	case "add":
+		fl := flag.NewFlagSet("device add", flag.ContinueOnError)
+		force := fl.Bool("force", false, "overwrite existing filesystem/Btrfs signature on new device")
+		part := fl.Int("part", 0, "1-based partition index for existing devices (0 = auto)")
+		scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device>")
+		}
+		ds, sb, err := btrfs.OpenDeviceSetFull(pos[0], *scanDir, false, vhdx.OpenOptions{}, *part)
+		if err != nil {
+			return err
+		}
+		origMembers := ds.Members()
+		newDev, err := btrfs.OpenNewBlockDevice(pos[1], vhdx.OpenOptions{}, 0)
+		if err != nil {
+			_ = ds.Close()
+			return err
+		}
+		defer func() {
+			closed := make(map[blockdev.Device]struct{})
+			for _, m := range origMembers {
+				if m.Dev != nil {
+					_ = m.Dev.Close()
+					closed[m.Dev] = struct{}{}
+				}
+			}
+			if _, ok := closed[newDev]; !ok {
+				_ = newDev.Close()
+			}
+		}()
+
+		fs, err := btrfs.OpenDeviceSetWithFSOptions(ds, sb, btrfs.DefaultFSOptions())
+		if err != nil {
+			return err
+		}
+		rep, aerr := fs.AddDevice(newDev, pos[1], *force)
+		cerr := fs.Close()
+		if aerr != nil {
+			return aerr
+		}
+		if cerr != nil {
+			return cerr
+		}
+		fmt.Printf("device add: devid=%d uuid=%s size=%d (num_devices=%d, total_bytes=%d)\n",
+			rep.DevID, btrfs.FormatUUID(rep.UUID), rep.DevBytes, rep.NumDevices, rep.TotalBytes)
+		return nil
+
+	case "remove":
+		fl := flag.NewFlagSet("device remove", flag.ContinueOnError)
+		part := fl.Int("part", 0, "1-based partition index (0 = auto)")
+		scanDir := fl.String("scan-dir", "", "optional directory to scan for additional FSID members")
+		if err := fl.Parse(rest); err != nil {
+			return err
+		}
+		pos := fl.Args()
+		if len(pos) != 2 {
+			return fmt.Errorf("usage: device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>")
+		}
+		isMissingArg := strings.EqualFold(strings.TrimSpace(pos[1]), "missing")
+		ds, sb, err := btrfs.OpenDeviceSetFull(pos[0], *scanDir, false, vhdx.OpenOptions{}, *part)
+		if err != nil {
+			return err
+		}
+		// Keep references to all opened devices so removed devices are still cleanly closed after superblock wipe.
+		origMembers := ds.Members()
+		defer func() {
+			for _, m := range origMembers {
+				if m.Dev != nil {
+					_ = m.Dev.Close()
+				}
+			}
+		}()
+
+		openOpts := btrfs.DefaultFSOptions()
+		if isMissingArg {
+			openOpts.Degraded = true
+			openOpts.DegradedRW = true
+		} else if uint64(ds.Count()) < sb.NumDevices {
+			if id, perr := strconv.ParseUint(strings.TrimSpace(pos[1]), 10, 64); perr == nil && id > 0 && !ds.Has(id) {
+				openOpts.Degraded = true
+				openOpts.DegradedRW = true
+			}
+		}
+		fs, err := btrfs.OpenDeviceSetWithFSOptions(ds, sb, openOpts)
+		if err != nil {
+			return err
+		}
+		targetID, isMissing, err := fs.ResolveDeviceTarget(pos[1])
+		if err != nil {
+			_ = fs.Close()
+			return err
+		}
+		rep, rerr := fs.RemoveDevice(targetID, isMissing)
+		cerr := fs.Close()
+		if rerr != nil {
+			return rerr
+		}
+		if cerr != nil {
+			return cerr
+		}
+		fmt.Printf("device remove: devid=%d chunks_relocated=%d superblocks_wiped=%v (num_devices=%d, total_bytes=%d)\n",
+			rep.DevID, rep.ChunksRelocated, rep.SuperblocksWiped, rep.NumDevices, rep.TotalBytes)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown device subcommand %q (expected add|remove)", sub)
 	}
 }
 

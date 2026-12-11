@@ -172,9 +172,18 @@ pub const Tx = struct {
 
     force_meta_profile: ?u64 = null,
     force_data_profile: ?u64 = null,
+    force_sys_profile: ?u64 = null,
     allow_ro_subvol_write: bool = false,
     relocating_meta_bg: ?Interval = null,
     relocating_data_bg: ?Interval = null,
+    relocating_sys_bg: ?Interval = null,
+    excluded_devid: ?u64 = null,
+    dev_max_bytes_id: ?u64 = null,
+    dev_max_bytes_limit: u64 = 0,
+    override_num_devices: ?u64 = null,
+    override_total_bytes: ?u64 = null,
+    priority_first_sb_devid: ?u64 = null,
+    force_commit: bool = false,
 
     incompat_flags_or: u64 = 0,
     compat_ro_flags_or: u64 = 0,
@@ -484,7 +493,7 @@ pub const Tx = struct {
     pub fn allocTreeBlock(self: *Tx, owner: u64) anyerror!u64 {
         const node_size: u64 = self.fs.sb.nodesize;
         const req_type: u64 = if (owner == c.chunk_tree_objectid) c.block_group_system else c.block_group_metadata;
-        const req_prof: ?u64 = if (req_type == c.block_group_metadata) self.force_meta_profile else null;
+        const req_prof: ?u64 = if (req_type == c.block_group_metadata) self.force_meta_profile else self.force_sys_profile;
         return self.space.allocRangeWithProfile(req_type, req_prof, node_size, node_size) catch |err| {
             if (err == fs_mod.FsError.NoSpace) {
                 // Before allocating a new chunk, try retiring durable awaiting-sync pins via a device sync barrier!
@@ -1024,19 +1033,28 @@ pub const Tx = struct {
             best_off: u64 = 0,
             best_len: u64 = 0,
         };
-        var cands = try self.allocator.alloc(DevCand, self.fs.devices.items.len);
+        var cands_list: std.ArrayList(DevCand) = .empty;
         for (self.fs.devices.items, 0..) |slot, i| {
-            cands[i] = .{
+            if (self.excluded_devid) |ex_id| {
+                if (slot.devid == ex_id) continue;
+            }
+            var eff_total: u64 = @min(slot.dev_item.total_bytes, slot.dev.size());
+            if (self.dev_max_bytes_id) |lim_id| {
+                if (slot.devid == lim_id and self.dev_max_bytes_limit < eff_total) {
+                    eff_total = self.dev_max_bytes_limit;
+                }
+            }
+            var cand: DevCand = .{
                 .slot_idx = i,
                 .devid = slot.devid,
                 .dev_uuid = slot.dev_item.uuid,
-                .total_bytes = slot.dev_item.total_bytes,
-                .free_bytes = if (slot.dev_item.total_bytes > slot.dev_item.bytes_used)
-                    slot.dev_item.total_bytes - slot.dev_item.bytes_used
+                .total_bytes = eff_total,
+                .free_bytes = if (eff_total > slot.dev_item.bytes_used)
+                    eff_total - slot.dev_item.bytes_used
                 else
                     0,
             };
-            try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = 0, .end = one_mib });
+            try alloc_mod.insertInterval(self.allocator, &cand.used, .{ .start = 0, .end = one_mib });
 
             const ScanCtx = struct {
                 alloc: std.mem.Allocator,
@@ -1049,7 +1067,7 @@ pub const Tx = struct {
                     });
                 }
             };
-            var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &cands[i].used };
+            var sctx: ScanCtx = .{ .alloc = self.allocator, .list = &cand.used };
             try dev_tree.scanRange(
                 .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = 0 },
                 .{ .objectid = slot.devid, .key_type = c.dev_extent_key, .offset = std.math.maxInt(u64) },
@@ -1060,19 +1078,21 @@ pub const Tx = struct {
             // so a new chunk can NEVER overwrite stripes still referenced by the last durable Superblock!
             for (self.fs.pending_freed_dev_extents.items) |pde| {
                 if (pde.devid == slot.devid) {
-                    try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = pde.start, .end = pde.end });
+                    try alloc_mod.insertInterval(self.allocator, &cand.used, .{ .start = pde.start, .end = pde.end });
                 }
             }
             for (self.freed_dev_extents.items) |fde| {
                 if (fde.devid == slot.devid) {
-                    try alloc_mod.insertInterval(self.allocator, &cands[i].used, .{ .start = fde.start, .end = fde.end });
+                    try alloc_mod.insertInterval(self.allocator, &cand.used, .{ .start = fde.start, .end = fde.end });
                 }
             }
-            if (findBestGap(cands[i].used.items, slot.dev_item.total_bytes, desired_stripe)) |g| {
-                cands[i].best_off = g.off;
-                cands[i].best_len = g.len;
+            if (findBestGap(cand.used.items, eff_total, desired_stripe)) |g| {
+                cand.best_off = g.off;
+                cand.best_len = g.len;
             }
+            try cands_list.append(self.allocator, cand);
         }
+        const cands = cands_list.items;
 
         // Sort candidates by most free space descending (balances space across member devices!).
         std.mem.sort(DevCand, cands, {}, struct {
@@ -1229,6 +1249,7 @@ pub const Tx = struct {
         for (owned_stripes) |s| {
             const slot = self.fs.getDeviceSlot(s.devid) orelse return fs_mod.FsError.MissingDevice;
             slot.dev_item.bytes_used += stripe_size;
+            try self.fs.all_dev_items.put(self.fs.allocator, s.devid, slot.dev_item);
 
             const de: extent_ondisk.DevExtent = .{
                 .chunk_tree = c.chunk_tree_objectid,
@@ -1338,15 +1359,20 @@ pub const Tx = struct {
             });
             if (self.fs.getDeviceSlot(s.devid)) |slot| {
                 slot.dev_item.bytes_used -|= stripe_disk_len;
+                try self.fs.all_dev_items.put(self.fs.allocator, s.devid, slot.dev_item);
+            } else if (self.fs.all_dev_items.getPtr(s.devid)) |di| {
+                // Missing device during degraded `device remove missing` chunk evacuation.
+                di.bytes_used -|= stripe_disk_len;
             }
         }
-        for (self.fs.devices.items) |slot| {
+        var dit = self.fs.all_dev_items.iterator();
+        while (dit.next()) |e| {
             var dev_buf: [c.dev_item_size]u8 = undefined;
-            slot.dev_item.write(&dev_buf);
+            e.value_ptr.*.write(&dev_buf);
             try chunk_tree.put(.{
                 .objectid = c.dev_items_objectid,
                 .key_type = c.dev_item_key,
-                .offset = slot.devid,
+                .offset = e.key_ptr.*,
             }, &dev_buf);
         }
         if (self.fs.devices.items.len > 0) {
@@ -1754,15 +1780,38 @@ pub const Tx = struct {
 
             const sw_t0 = metrics.monotonicNs();
             var raw_sb: [c.superblock_size]u8 = undefined;
-            for (self.dev_snaps) |snap| {
-                var dev_sb = self.new_sb;
-                dev_sb.dev_item = snap.dev_item;
-                for (c.superblock_offsets) |sb_off| {
-                    if (sb_off + c.superblock_size > snap.dev.size()) continue;
-                    try dev_sb.marshal(sb_off, &raw_sb);
-                    tx.commit_state = .uncertain;
-                    _ = try snap.dev.writeAt(&raw_sb, sb_off);
+            const writeSnapSuperblocks = struct {
+                fn call(tx_ptr: *Tx, base_sb: ondisk.Superblock, snap: DevSbSnap, buf: *[c.superblock_size]u8) !void {
+                    var dev_sb = base_sb;
+                    dev_sb.dev_item = snap.dev_item;
+                    const dev_limit: u64 = if (snap.dev_item.total_bytes > 0)
+                        @min(snap.dev.size(), snap.dev_item.total_bytes)
+                    else
+                        snap.dev.size();
+                    for (c.superblock_offsets) |sb_off| {
+                        if (sb_off + c.superblock_size > dev_limit) continue;
+                        try dev_sb.marshal(sb_off, buf);
+                        tx_ptr.commit_state = .uncertain;
+                        _ = try snap.dev.writeAt(buf, sb_off);
+                    }
                 }
+            }.call;
+
+            // When adding a new device, write & sync the new member's superblock FIRST before updating
+            // existing members so a torn crash never leaves existing members declaring NumDevices=N+1
+            // while the new member has no superblock.
+            if (tx.priority_first_sb_devid) |prio_id| {
+                for (self.dev_snaps) |snap| {
+                    if (snap.dev_item.devid != prio_id) continue;
+                    try writeSnapSuperblocks(tx, self.new_sb, snap, &raw_sb);
+                    try snap.dev.sync();
+                }
+            }
+            for (self.dev_snaps) |snap| {
+                if (tx.priority_first_sb_devid) |prio_id| {
+                    if (snap.dev_item.devid == prio_id) continue;
+                }
+                try writeSnapSuperblocks(tx, self.new_sb, snap, &raw_sb);
             }
             timings.sb_write_ns = metrics.elapsedNs(sw_t0);
             _ = tx.fs.metrics.sb_write_ns.fetchAdd(timings.sb_write_ns, .monotonic);
@@ -1869,6 +1918,12 @@ pub const Tx = struct {
         try self.flushCsumWrites();
         try self.flushRstWrites();
 
+        if (self.force_commit) {
+            const rt = try self.tree(c.root_tree_objectid);
+            const rn = try rt.cowNode(rt.root);
+            rt.root = rn.header.bytenr;
+        }
+
         const max_iters: usize = 64;
         const is_skinny = (self.fs.sb.incompat_flags & c.incompat_skinny_metadata) != 0;
         const has_fst = (self.fs.sb.compat_ro_flags & c.compat_ro_free_space_tree) != 0 and
@@ -1930,6 +1985,14 @@ pub const Tx = struct {
             if (self.relocating_meta_bg) |rbg| {
                 const moved = try self.relocateAllMetadataInRange(rbg.start, rbg.end);
                 if (moved > 0) changed = true;
+            }
+            if (self.relocating_sys_bg) |sbg| {
+                const ct = try self.tree(c.chunk_tree_objectid);
+                const moved = try ct.relocateBlocksInRange(sbg.start, sbg.end);
+                if (moved > 0) {
+                    self.chunk_tree_dirty = true;
+                    changed = true;
+                }
             }
 
             if (!is_skinny) {
@@ -2125,6 +2188,18 @@ pub const Tx = struct {
         if (total_bytes_sum > 0 and self.fs.devices.items.len == new_sb.num_devices) {
             new_sb.total_bytes = total_bytes_sum;
         }
+        if (self.override_num_devices) |nd| new_sb.num_devices = nd;
+        if (self.override_total_bytes) |tb| new_sb.total_bytes = tb;
+        if (self.fs.devices.items.len > 0) {
+            if (self.fs.getDeviceSlot(new_sb.dev_item.devid)) |s| {
+                new_sb.dev_item = s.dev_item;
+            } else {
+                new_sb.dev_item = self.fs.devices.items[0].dev_item;
+            }
+        }
+        if (self.chunk_tree_dirty) {
+            try self.rebuildSysChunkArray(&new_sb);
+        }
         if (self.clear_log_root) {
             new_sb.log_root = 0;
             new_sb.log_root_transid = 0;
@@ -2274,6 +2349,27 @@ pub const Tx = struct {
                 trace,
             );
         }
+    }
+
+    fn rebuildSysChunkArray(self: *Tx, sb: *ondisk.Superblock) !void {
+        @memset(&sb.sys_chunk_array, 0);
+        var pos: usize = 0;
+        for (self.fs.chunks.chunks.items) |ch| {
+            if ((ch.chunk_type & c.block_group_system) == 0) continue;
+            const raw = try extent_ondisk.marshalChunkItem(self.allocator, ch);
+            const need = c.disk_key_size + raw.len;
+            if (pos + need > sb.sys_chunk_array.len) return fs_mod.FsError.NoSpace;
+            const k: ondisk.DiskKey = .{
+                .objectid = c.first_chunk_tree_objectid,
+                .key_type = c.chunk_item_key,
+                .offset = ch.logical,
+            };
+            k.write(sb.sys_chunk_array[pos .. pos + c.disk_key_size]);
+            pos += c.disk_key_size;
+            @memcpy(sb.sys_chunk_array[pos .. pos + raw.len], raw);
+            pos += raw.len;
+        }
+        sb.sys_chunk_array_size = @intCast(pos);
     }
 
     fn applyRootUpdate(ri: *ondisk.RootItem, ct: *const CowTree, gen: u64, is_subvol: bool) void {

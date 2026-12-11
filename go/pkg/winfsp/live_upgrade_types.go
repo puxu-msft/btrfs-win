@@ -63,6 +63,8 @@ type LiveUpgradeMountConfig struct {
 	UncPrefix              string  `json:"uncPrefix"`
 	Subvol                 string  `json:"subvol"`
 	ReadOnly               bool    `json:"readOnly"`
+	Degraded               bool    `json:"degraded,omitempty"`
+	DegradedRW             bool    `json:"degradedRw,omitempty"`
 	SyncMode               bool    `json:"syncMode"`
 	Discard                bool    `json:"discard"`
 	VhdxLog                bool    `json:"vhdxLog"`
@@ -119,10 +121,12 @@ func (c LiveUpgradeMountConfig) BuildFSOptions(evLog *btrfs.EventLog) btrfs.FSOp
 	return btrfs.ResolveFSOptions(btrfs.ResolveOptionsInput{
 		Profile:              c.EffectiveProfile(),
 		PostSbSync:           c.EffectivePostSbSync(),
-		ReadOnly:             c.ReadOnly,
+		ReadOnly:             c.ReadOnly || (c.Degraded && !c.DegradedRW),
 		SyncMode:             c.SyncMode,
 		Compression:          c.Compression,
 		Discard:              c.Discard,
+		Degraded:             c.Degraded || c.DegradedRW,
+		DegradedRW:           !c.ReadOnly && c.DegradedRW,
 		DirtyMB:              c.DirtyMB,
 		BackpressureMB:       c.BackpressureMB,
 		FlushIntervalMs:      c.FlushIntervalMs,

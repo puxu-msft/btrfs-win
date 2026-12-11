@@ -22,6 +22,7 @@ pub const write = @import("write.zig");
 pub const subvol = @import("subvol.zig");
 pub const ops = @import("ops.zig");
 pub const maintenance = @import("maintenance.zig");
+pub const lifecycle = @import("lifecycle.zig");
 pub const quota = @import("quota.zig");
 pub const verity = @import("verity.zig");
 pub const sendrecv = @import("sendrecv.zig");
@@ -32,6 +33,9 @@ pub const ScrubReport = ops.ScrubReport;
 pub const BalanceOptions = ops.BalanceOptions;
 pub const BalanceReport = ops.BalanceReport;
 pub const DiscardReport = ops.DiscardReport;
+pub const ResizeReport = lifecycle.ResizeReport;
+pub const DeviceAddReport = lifecycle.DeviceAddReport;
+pub const DeviceRemoveReport = lifecycle.DeviceRemoveReport;
 pub const CheckOptions = check.CheckOptions;
 pub const CheckIssue = check.CheckIssue;
 pub const CheckReport = check.CheckReport;
@@ -99,4 +103,5 @@ test {
     _ = @import("crash_sim.zig");
     _ = @import("crash_matrix_test.zig");
     _ = @import("parity_test.zig");
+    _ = lifecycle;
 }

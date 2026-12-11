@@ -32,6 +32,7 @@ const (
 	RaidStripeTreeObjectID uint64 = 12
 
 	DevItemsObjectID       uint64 = 1
+	DevStatsObjectID       uint64 = 0
 	FirstChunkTreeObjectID uint64 = 256
 	FirstFreeObjectID      uint64 = 256
 	LastFreeObjectID       uint64 = ^uint64(255) // 0xffffffffffffff00
@@ -75,9 +76,11 @@ const (
 	RaidStripeKey     uint8 = 230
 	QgroupStatusKey   uint8 = 240
 	QgroupInfoKey     uint8 = 242
-	QgroupLimitKey    uint8 = 244
-	QgroupRelationKey uint8 = 246
-	UUIDKeySubvol     uint8 = 251
+	QgroupLimitKey        uint8 = 244
+	QgroupRelationKey     uint8 = 246
+	PersistentItemKey     uint8 = 249
+	DevStatsKey           uint8 = 249
+	UUIDKeySubvol         uint8 = 251
 	UUIDKeyReceivedSubvol uint8 = 252
 	StringItemKey     uint8 = 253
 )

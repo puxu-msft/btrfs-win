@@ -184,6 +184,8 @@ type FSOptions struct {
 	CompressedExtentCache    int64
 	Compression              uint8
 	DiscardOnFree            bool
+	Degraded                 bool
+	DegradedRW               bool
 	SuppressSelfHeal         bool
 	EventLog                 *EventLog
 }
@@ -216,6 +218,8 @@ type ResolveOptionsInput struct {
 	SyncMode             bool
 	Compression          uint8
 	Discard              bool
+	Degraded             bool
+	DegradedRW           bool
 	DirtyMB              int
 	BackpressureMB       int
 	FlushIntervalMs      int // < 0 disables background timer; 0 uses profile; > 0 sets explicit ms
@@ -287,6 +291,8 @@ func ResolveFSOptions(in ResolveOptionsInput) FSOptions {
 		SyncMode:                 in.SyncMode,
 		Compression:              in.Compression,
 		DiscardOnFree:            !in.ReadOnly && in.Discard,
+		Degraded:                 in.Degraded || in.DegradedRW,
+		DegradedRW:               !in.ReadOnly && in.DegradedRW,
 		DirtyFlushThresholdBytes: dirtyBytes,
 		DirtyBackpressureBytes:   bpBytes,
 		AsyncWriteback:           in.AsyncWriteback,

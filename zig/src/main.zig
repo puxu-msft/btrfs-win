@@ -126,6 +126,10 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdScrub(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "balance")) {
             break :blk cmdBalance(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "resize")) {
+            break :blk cmdResize(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "device")) {
+            break :blk cmdDevice(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "discard")) {
             break :blk cmdDiscard(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "send")) {
@@ -171,13 +175,13 @@ fn printUsage(w: *Io.Writer) !void {
         \\Usage: btrfs-win-zig <command> [args...]
         \\  (<devices> accepts a single path or comma-separated multi-device list d1.img,d2.img,...; use -part N for GPT/MBR partition slicing)
         \\Commands:
-        \\  inspect [-part N] [-scan-dir DIR] <devices>         Show superblock, devices, chunks, block groups, and subvolumes
+        \\  inspect [-degraded] [-part N] [-scan-dir DIR] <devices>  Show superblock, devices, chunks, block groups, and subvolumes
         \\  inspect -partitions <disk-or-image>                 Scan MBR/GPT partition table and probe Btrfs partitions
         \\  inspect -backends [<devices>]                       Show build backends and runtime CPU features
-        \\  ls [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
-        \\  cat [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
-        \\  verify [-scan-dir DIR] <devices>                     Verify all tree blocks, checksums, and compressed extents
-        \\  check [-repair] [-data] [-scan-dir DIR] <devices>    Offline 7-dimension integrity check and lightweight repair
+        \\  ls [-degraded] [-subvol ID] [-scan-dir DIR] <devices> [path]     List directory entries
+        \\  cat [-degraded] [-subvol ID] [-scan-dir DIR] <devices> <path>    Print file contents to stdout
+        \\  verify [-degraded] [-scan-dir DIR] <devices>                     Verify all tree blocks, checksums, and compressed extents
+        \\  check [-repair] [-data] [-degraded] [-scan-dir DIR] <devices>    Offline 7-dimension integrity check and lightweight repair
         \\  write [-compress none|zlib|zstd|lzo] [-nocow] [-scan-dir DIR] <devices> <path> [srcfile]
         \\  mkdir [-scan-dir DIR] <devices> <path>               Create directory
         \\  rm [-scan-dir DIR] <devices> <path>                  Remove file, symlink, or empty directory
@@ -191,6 +195,9 @@ fn printUsage(w: *Io.Writer) !void {
         \\  chattr <devices> <path> <+C|-C|+m|-m>                Toggle NOCOW/NODATASUM or NOCOMPRESS flags
         \\  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
         \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
+        \\  resize [-devid ID] [-part N] [-scan-dir DIR] <devices> <size|+delta|-delta|max>
+        \\  device add [-force] [-part N] [-scan-dir DIR] <existing_devices> <new_device>
+        \\  device remove [-part N] [-scan-dir DIR] <devices> <dev_path_or_devid|missing>
         \\  discard [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
         \\  send [-p PARENT] [-proto 1|2] [-compressed] <devices> <subvol> <outfile|->
         \\  receive <devices> <target_dir> <infile|->            Receive Linux btrfs-stream v1/v2
@@ -199,8 +206,9 @@ fn printUsage(w: *Io.Writer) !void {
         \\  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data PROF] [-metadata PROF] [-features f1,f2] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>
         \\  vhdx diff [-force] <parent.vhdx> <child.avhdx>       Create differencing VHDX child referencing parent
         \\  vhdx compact [-no-vhdx-log] <file.vhdx>              Reclaim holes and shrink physical VHDX size (journaled by default)
+        \\  vhdx resize [-vhdx-log] <file.vhdx> <new_size>       Grow (or safely shrink) dynamic VHDX container capacity
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
-        \\  mount [-ro] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]
         \\
     );
@@ -376,11 +384,31 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
         }
         return;
     }
+    var degraded = false;
+    var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
-    const scan_dir = try extractScanDir(allocator, args, &pos);
+    {
+        var ai: usize = 0;
+        while (ai < args.len) : (ai += 1) {
+            const a = args[ai];
+            if (isFlag(a, "degraded")) {
+                degraded = true;
+            } else if (isFlag(a, "scan-dir")) {
+                if (ai + 1 >= args.len) return error.InvalidArguments;
+                ai += 1;
+                scan_dir = args[ai];
+            } else if (flagValueEq(a, "scan-dir")) |v| {
+                scan_dir = v;
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+    }
     if (pos.items.len != 1) return error.InvalidArguments;
-    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{ .degraded = degraded });
     defer vol.close();
     const fs = vol.fs;
 
@@ -402,15 +430,26 @@ fn cmdInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []con
     } else {
         try out.print("ReadOnlyForced:  false\n", .{});
     }
+    if (fs.isDegraded()) {
+        try out.print("Degraded:        true (missing={d})\n", .{fs.missing_dev_ids.items.len});
+    }
     try out.print("DefaultSubvol:   {d}\n", .{fs.defaultSubvolId()});
 
-    try out.print("\nDevices ({d}):\n", .{fs.devices.items.len});
-    for (fs.devices.items) |slot| {
-        try out.print("  devid={d} total={d} used={d} uuid={s}\n", .{
-            slot.devid,
-            slot.dev_item.total_bytes,
-            slot.dev_item.bytes_used,
-            btrfs.ondisk.formatUuid(slot.dev_item.uuid, &uuid_buf),
+    var all_ids: std.ArrayList(u64) = .empty;
+    defer all_ids.deinit(allocator);
+    var dit = fs.all_dev_items.keyIterator();
+    while (dit.next()) |k| try all_ids.append(allocator, k.*);
+    std.mem.sort(u64, all_ids.items, {}, std.sort.asc(u64));
+    try out.print("\nDevices ({d}):\n", .{all_ids.items.len});
+    for (all_ids.items) |id| {
+        const di = fs.all_dev_items.get(id).?;
+        const tag: []const u8 = if (fs.getDeviceSlot(id) != null) "" else " [MISSING]";
+        try out.print("  devid={d} total={d} used={d} uuid={s}{s}\n", .{
+            di.devid,
+            di.total_bytes,
+            di.bytes_used,
+            btrfs.ondisk.formatUuid(di.uuid, &uuid_buf),
+            tag,
         });
     }
 
@@ -468,13 +507,16 @@ fn fileTypeChar(ft: u8) u8 {
 
 fn cmdLs(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var subvol: u64 = 0;
+    var degraded = false;
     var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (isFlag(args[i], "subvol")) {
+        if (isFlag(args[i], "degraded")) {
+            degraded = true;
+        } else if (isFlag(args[i], "subvol")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
             subvol = try std.fmt.parseInt(u64, args[i], 10);
@@ -493,7 +535,7 @@ fn cmdLs(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []
     if (pos.items.len < 1 or pos.items.len > 2) return error.InvalidArguments;
     const p = if (pos.items.len == 2) pos.items[1] else "/";
 
-    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{ .degraded = degraded });
     defer vol.close();
     const fs = vol.fs;
 
@@ -527,13 +569,16 @@ fn cmdLs(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []
 
 fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void {
     var subvol: u64 = 0;
+    var degraded = false;
     var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
-        if (isFlag(args[i], "subvol")) {
+        if (isFlag(args[i], "degraded")) {
+            degraded = true;
+        } else if (isFlag(args[i], "subvol")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
             subvol = try std.fmt.parseInt(u64, args[i], 10);
@@ -551,7 +596,7 @@ fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void 
     }
     if (pos.items.len != 2) return error.InvalidArguments;
 
-    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{ .degraded = degraded });
     defer vol.close();
     const fs = vol.fs;
 
@@ -563,11 +608,29 @@ fn cmdCat(allocator: std.mem.Allocator, io: Io, args: []const []const u8) !void 
 }
 
 fn cmdVerify(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var degraded = false;
+    var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
-    const scan_dir = try extractScanDir(allocator, args, &pos);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "degraded")) {
+            degraded = true;
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
     if (pos.items.len != 1) return error.InvalidArguments;
-    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{ .degraded = degraded });
     defer vol.close();
 
     const rep = try vol.fs.verify();
@@ -582,6 +645,7 @@ fn cmdVerify(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []cons
 fn cmdCheck(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
     var repair = false;
     var check_data = false;
+    var degraded = false;
     var scan_dir: []const u8 = "";
     var pos: std.ArrayList([]const u8) = .empty;
     defer pos.deinit(allocator);
@@ -597,6 +661,8 @@ fn cmdCheck(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             check_data = true;
         } else if (flagValueEq(a, "data")) |v| {
             check_data = try parseBoolFlagVal(v);
+        } else if (isFlag(a, "degraded")) {
+            degraded = true;
         } else if (isFlag(a, "scan-dir")) {
             if (i + 1 >= args.len) return error.InvalidArguments;
             i += 1;
@@ -609,6 +675,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             try pos.append(allocator, a);
         }
     }
+    if (repair and degraded) return error.InvalidArguments;
     if (pos.items.len != 1) return error.InvalidArguments;
 
     var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(allocator, io, pos.items[0], scan_dir, !repair, .{}, g_cli_part_num);
@@ -617,6 +684,7 @@ fn cmdCheck(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     var rep = try btrfs.check.checkVolume(allocator, dev_set.devices(), .{
         .repair = repair,
         .check_data = check_data,
+        .degraded = degraded,
     });
     defer rep.deinit(allocator);
 
@@ -1694,6 +1762,198 @@ fn cmdVhdx(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []const 
         return;
     }
 
+    if (std.mem.eql(u8, sub, "resize")) {
+        var enable_log = false;
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        for (rest) |a| {
+            if (isFlag(a, "vhdx-log")) {
+                enable_log = true;
+            } else if (flagValueEq(a, "vhdx-log")) |v| {
+                enable_log = try parseBoolFlagVal(v);
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 2) return error.InvalidArguments;
+        const new_size = try btrfs.lifecycle.parseByteSize(pos.items[1]);
+        const rep = try vhdx.resize(allocator, pos.items[0], new_size, .{ .enable_log_journal = enable_log });
+        try out.print("vhdx resize: {s} {d} -> {d} (bat_relocated={})\n", .{
+            pos.items[0], rep.old_virtual_size, rep.new_virtual_size, rep.bat_relocated,
+        });
+        return;
+    }
+
+    return error.InvalidArguments;
+}
+
+fn cmdResize(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var devid: u64 = 0;
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "devid")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            devid = try std.fmt.parseInt(u64, args[i], 10);
+        } else if (flagValueEq(a, "devid")) |v| {
+            devid = try std.fmt.parseInt(u64, v, 10);
+        } else if (isFlag(a, "scan-dir")) {
+            if (i + 1 >= args.len) return error.InvalidArguments;
+            i += 1;
+            scan_dir = args[i];
+        } else if (flagValueEq(a, "scan-dir")) |v| {
+            scan_dir = v;
+        } else if (std.mem.eql(u8, a, "--")) {
+            i += 1;
+            while (i < args.len) : (i += 1) try pos.append(allocator, args[i]);
+            break;
+        } else if (a.len > 0 and a[0] == '-' and !(a.len >= 2 and std.ascii.isDigit(a[1]))) {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (pos.items.len != 2) return error.InvalidArguments;
+
+    const split = btrfs.lifecycle.splitResizeSpec(pos.items[1]);
+    if (split.has_prefix and devid == 0) devid = split.devid;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+    defer vol.close();
+    const rep = try btrfs.lifecycle.resizeDevice(vol.fs, devid, split.spec);
+    try out.print("resize: devid={d} {d} -> {d} (total_bytes={d}, chunks_relocated={d})\n", .{
+        rep.devid, rep.old_bytes, rep.new_bytes, rep.total_bytes, rep.chunks_relocated,
+    });
+}
+
+fn cmdDevice(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 2) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+
+    if (std.mem.eql(u8, sub, "add")) {
+        var force = false;
+        var scan_dir: []const u8 = "";
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (isFlag(a, "force") or std.mem.eql(u8, a, "-f")) {
+                force = true;
+            } else if (isFlag(a, "scan-dir")) {
+                if (i + 1 >= rest.len) return error.InvalidArguments;
+                i += 1;
+                scan_dir = rest[i];
+            } else if (flagValueEq(a, "scan-dir")) |v| {
+                scan_dir = v;
+            } else if (std.mem.eql(u8, a, "--")) {
+                i += 1;
+                while (i < rest.len) : (i += 1) try pos.append(allocator, rest[i]);
+                break;
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 2) return error.InvalidArguments;
+
+        var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, false, .{});
+        defer vol.close();
+
+        // Reject re-adding a path that is already open in this volume even when -force is set!
+        if (blockdev.canonicalizePathAlloc(allocator, pos.items[1])) |canon_new| {
+            defer allocator.free(canon_new);
+            for (vol.dev_set.paths()) |ep| {
+                if (std.ascii.eqlIgnoreCase(ep, canon_new)) {
+                    return btrfs.lifecycle.LifecycleError.DuplicateDevice;
+                }
+            }
+        } else |_| {}
+
+        var new_dev_set = try blockdev.OpenedDeviceSet.openSpecWithOptions(allocator, pos.items[1], false, .{}, 0);
+        defer new_dev_set.close();
+        if (new_dev_set.devices().len != 1) return error.InvalidArguments;
+
+        const rep = try btrfs.lifecycle.addDevice(vol.fs, new_dev_set.devices()[0], force);
+        var uuid_buf: [36]u8 = undefined;
+        try out.print("device add: devid={d} uuid={s} size={d} (num_devices={d}, total_bytes={d})\n", .{
+            rep.devid, btrfs.ondisk.formatUuid(rep.uuid, &uuid_buf), rep.dev_bytes, rep.num_devices, rep.total_bytes,
+        });
+        return;
+    }
+
+    if (std.mem.eql(u8, sub, "remove")) {
+        var scan_dir: []const u8 = "";
+        var pos: std.ArrayList([]const u8) = .empty;
+        defer pos.deinit(allocator);
+        var i: usize = 0;
+        while (i < rest.len) : (i += 1) {
+            const a = rest[i];
+            if (isFlag(a, "scan-dir")) {
+                if (i + 1 >= rest.len) return error.InvalidArguments;
+                i += 1;
+                scan_dir = rest[i];
+            } else if (flagValueEq(a, "scan-dir")) |v| {
+                scan_dir = v;
+            } else if (std.mem.eql(u8, a, "--")) {
+                i += 1;
+                while (i < rest.len) : (i += 1) try pos.append(allocator, rest[i]);
+                break;
+            } else if (a.len > 0 and a[0] == '-') {
+                return error.InvalidArguments;
+            } else {
+                try pos.append(allocator, a);
+            }
+        }
+        if (pos.items.len != 2) return error.InvalidArguments;
+
+        const is_missing_arg = std.ascii.eqlIgnoreCase(std.mem.trim(u8, pos.items[1], " \t"), "missing");
+        const is_numeric_arg = if (std.fmt.parseInt(u64, std.mem.trim(u8, pos.items[1], " \t"), 10)) |id| id > 0 else |_| false;
+
+        var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(allocator, io, pos.items[0], scan_dir, false, .{}, g_cli_part_num);
+        defer dev_set.close();
+
+        var need_degraded = is_missing_arg;
+        if (!need_degraded and is_numeric_arg) {
+            // Check if superblock expects more devices than provided and numeric target is absent.
+            const first_sb = try btrfs.fs.readBestSuperblock(dev_set.devices()[0]);
+            if (dev_set.devices().len < first_sb.num_devices) {
+                const target_num = std.fmt.parseInt(u64, std.mem.trim(u8, pos.items[1], " \t"), 10) catch 0;
+                var present = false;
+                for (dev_set.devices()) |d| {
+                    const dsb = btrfs.fs.readBestSuperblock(d) catch continue;
+                    if (dsb.dev_item.devid == target_num) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) need_degraded = true;
+            }
+        }
+
+        const fs = try btrfs.FS.openMulti(allocator, dev_set.devices(), .{
+            .degraded = need_degraded,
+            .degraded_rw = need_degraded,
+        });
+        defer fs.close();
+
+        const resolved = try btrfs.lifecycle.resolveDeviceTarget(fs, pos.items[1], dev_set.paths(), dev_set.devices());
+        const rep = try btrfs.lifecycle.removeDevice(fs, resolved.devid, resolved.is_missing);
+        try out.print("device remove: devid={d} chunks_relocated={d} superblocks_wiped={} (num_devices={d}, total_bytes={d})\n", .{
+            rep.devid, rep.chunks_relocated, rep.superblocks_wiped, rep.num_devices, rep.total_bytes,
+        });
+        return;
+    }
+
     return error.InvalidArguments;
 }
 
@@ -1838,6 +2098,11 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         const a = args[i];
         if (isFlag(a, "ro")) {
             cfg.readOnly = true;
+        } else if (isFlag(a, "degraded")) {
+            cfg.degraded = true;
+        } else if (isFlag(a, "degraded-rw")) {
+            cfg.degraded = true;
+            cfg.degradedRw = true;
         } else if (isFlag(a, "sync")) {
             cfg.syncMode = true;
         } else if (isFlag(a, "discard")) {
@@ -1945,16 +2210,20 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         null;
     defer if (event_log) |el| el.deinit();
 
+    if (cfg.readOnly and cfg.degradedRw) return error.InvalidArguments;
+    if (cfg.degraded and !cfg.degradedRw) cfg.readOnly = true;
+
     const tuning = cfg.resolveTuning();
     const open_opts = cfg.buildOpenOptions(event_log, 0);
+    const open_ro = cfg.readOnly or (cfg.degraded and !cfg.degradedRw);
     var vol = try winfsp.OpenedVolume.openWithVhdx(
         allocator,
         io,
         cfg.deviceSpec,
         cfg.scanDirStr(),
-        cfg.readOnly,
+        open_ro,
         open_opts,
-        .{ .enable_log_journal = cfg.vhdxLog and !cfg.readOnly },
+        .{ .enable_log_journal = cfg.vhdxLog and !open_ro },
         cfg.part,
     );
     var vol_owned = true;
@@ -1964,7 +2233,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         _ = try vol.fs.setMountSubvol(cfg.subvol);
     }
 
-    var effective_ro = cfg.readOnly;
+    var effective_ro = open_ro or vol.fs.isReadOnly();
     if (vol.fs.isReadOnlyForced()) {
         effective_ro = true;
         try out.print("Warning: volume degraded to read-only ({s})\n", .{vol.fs.readOnlyReason()});

@@ -261,6 +261,11 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
     private readonly int _sectorSize;
     private readonly ulong _chunkRatio;
     private readonly long _batFileOff;
+    private readonly uint _batLen;
+    private readonly long _metaFileOff;
+    private readonly uint _metaLen;
+    private readonly uint _vdsItemOff;
+    private readonly byte[] _regTableBuf;
     private readonly ulong[] _batEntries;
     private readonly List<(long Start, long End)> _fixedRegions;
     private readonly Dictionary<long, byte[]>? _readOverlay;
@@ -327,6 +332,11 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         int sectorSize,
         ulong chunkRatio,
         long batFileOff,
+        uint batLen,
+        long metaFileOff,
+        uint metaLen,
+        uint vdsItemOff,
+        byte[] regTableBuf,
         ulong[] batEntries,
         long fileEndOff,
         bool leaveAllocated,
@@ -346,6 +356,11 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
         _sectorSize = sectorSize;
         _chunkRatio = chunkRatio;
         _batFileOff = batFileOff;
+        _batLen = batLen;
+        _metaFileOff = metaFileOff;
+        _metaLen = metaLen;
+        _vdsItemOff = vdsItemOff;
+        _regTableBuf = regTableBuf;
         _batEntries = batEntries;
         _fileEndOff = fileEndOff;
         _leaveAllocated = leaveAllocated;
@@ -484,6 +499,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
             uint batLen = 0, metaLen = 0;
             var fixedRegions = new List<(long Start, long End)>();
             byte[] regBuf = new byte[65536];
+            byte[] savedRegBuf = new byte[65536];
             int validRegTables = 0;
 
             long logStart = bestHdr.LogLength > 0 && bestHdr.LogOffset >= (ulong)VhdxMiB ? checked((long)bestHdr.LogOffset) : 0;
@@ -507,6 +523,11 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
 
                 validRegTables++;
                 bool takeRegions = validRegTables == 1;
+                if (takeRegions)
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(regBuf.AsSpan(4, 4), storedCrc);
+                    Buffer.BlockCopy(regBuf, 0, savedRegBuf, 0, regBuf.Length);
+                }
                 for (uint i = 0; i < entryCount && 16 + (i + 1) * 32 <= regBuf.Length; i++)
                 {
                     int b = 16 + (int)(i * 32);
@@ -575,6 +596,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
 
             ulong blockSize = 0;
             ulong virtualSize = 0;
+            uint vdsItemOff = 0;
             uint logicalSectorSize = 512;
             bool leaveAlloc = false;
             bool hasParent = false;
@@ -608,6 +630,7 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                     if (val.Length < 8)
                         throw new IOException("vhdx: VirtualDiskSize metadata item truncated");
                     virtualSize = BinaryPrimitives.ReadUInt64LittleEndian(val[0..8]);
+                    vdsItemOff = itemOff;
                 }
                 else if (g.SequenceEqual(GuidMetaLogicalSectorSize))
                 {
@@ -709,6 +732,11 @@ public sealed unsafe partial class VhdxBlockDevice : IBlockDevice
                 checked((int)logicalSectorSize),
                 chunkRatio,
                 batOff,
+                batLen,
+                metaOff,
+                metaLen,
+                vdsItemOff,
+                savedRegBuf,
                 batEntries,
                 fileEnd,
                 leaveAlloc,

@@ -39,6 +39,8 @@ public sealed class WinFspLiveUpgradeMountConfig
     public string UncPrefix { get; set; } = string.Empty;
     public string Subvol { get; set; } = string.Empty;
     public bool ReadOnly { get; set; }
+    public bool Degraded { get; set; }
+    public bool DegradedRw { get; set; }
     public bool SyncMode { get; set; }
     public bool Discard { get; set; }
     public bool VhdxLog { get; set; }
@@ -88,7 +90,9 @@ public sealed class WinFspLiveUpgradeMountConfig
             stagedMaxDirtyNodes: StagedMaxDirtyNodes,
             stagedMaxDelayedRefs: StagedMaxDelayedRefs,
             eventLog: eventLog,
-            postSbSync: EffectivePostSbSync);
+            postSbSync: EffectivePostSbSync,
+            degraded: Degraded,
+            degradedRw: DegradedRw);
 
     public (uint? FileInfoTimeoutMs, int DirCaseCacheMaxDirs, int DirCaseCacheMaxEntries) ResolveWinFspTuning()
     {
@@ -109,6 +113,8 @@ public sealed class WinFspLiveUpgradeMountConfig
         UncPrefix = UncPrefix,
         Subvol = Subvol,
         ReadOnly = ReadOnly,
+        Degraded = Degraded,
+        DegradedRw = DegradedRw,
         SyncMode = SyncMode,
         Discard = Discard,
         VhdxLog = VhdxLog,
