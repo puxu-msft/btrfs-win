@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -195,7 +196,11 @@ func TestDegradedToleranceMatrixAndEventLog(t *testing.T) {
 
 func TestOfflineResizeGrowAndShrinkAcross64MiBThreshold(t *testing.T) {
 	dir := t.TempDir()
-	vp := filepath.Join(dir, "vol.vhdx")
+	useVHDX := runtime.GOOS == "windows"
+	vp := filepath.Join(dir, "vol.img")
+	if useVHDX {
+		vp = filepath.Join(dir, "vol.vhdx")
+	}
 	opts := DefaultMkfsOptions()
 	opts.DataProfile = 0
 	opts.HasDataProfile = true
@@ -203,13 +208,19 @@ func TestOfflineResizeGrowAndShrinkAcross64MiBThreshold(t *testing.T) {
 	opts.HasMetadataProfile = true
 
 	// Start at 48 MiB (below 64 MiB backup superblock threshold).
-	if _, err := PrepareAndFormatPaths([]string{vp}, 48*1024*1024, true, false, true, opts); err != nil {
-		t.Fatalf("mkfs 48 MiB vhdx: %v", err)
+	if _, err := PrepareAndFormatPaths([]string{vp}, 48*1024*1024, useVHDX, false, true, opts); err != nil {
+		t.Fatalf("mkfs 48 MiB (vhdx=%v): %v", useVHDX, err)
 	}
 
-	// Grow VHDX to 128 MiB -> resize max -> crosses 64 MiB backup superblock threshold!
-	if _, err := vhdx.Resize(vp, 128*1024*1024, vhdx.ResizeOptions{EnableWriteLog: true}); err != nil {
-		t.Fatalf("vhdx resize 128 MiB: %v", err)
+	// Grow backing container to 128 MiB -> resize max -> crosses 64 MiB backup superblock threshold!
+	if useVHDX {
+		if _, err := vhdx.Resize(vp, 128*1024*1024, vhdx.ResizeOptions{EnableWriteLog: true}); err != nil {
+			t.Fatalf("vhdx resize 128 MiB: %v", err)
+		}
+	} else {
+		if err := os.Truncate(vp, 128*1024*1024); err != nil {
+			t.Fatalf("truncate raw image 128 MiB: %v", err)
+		}
 	}
 	ds, sb, err := OpenDeviceSetFull(vp, "", false, vhdx.OpenOptions{}, 0)
 	if err != nil {

@@ -3,10 +3,14 @@ package vhdx
 import (
 	"bytes"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
 func TestVhdxResizeGrowShrinkAndLog(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	dir := t.TempDir()
 	p := filepath.Join(dir, "dyn.vhdx")
 	if err := Create(p, 64*vhdxMiB, false, true); err != nil {
@@ -92,6 +96,9 @@ func TestVhdxResizeGrowShrinkAndLog(t *testing.T) {
 }
 
 func TestVhdxResizeRelocatesBatBeyond1MiB(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("virtdisk.dll VHDX creation only runs on Windows")
+	}
 	dir := t.TempDir()
 	p := filepath.Join(dir, "batreloc.vhdx")
 	// 64 MiB dynamic VHDX uses 2 MiB blocks & 1 MiB BAT (covers up to 256 GiB).

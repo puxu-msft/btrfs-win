@@ -1,6 +1,9 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const btrfs = @import("../btrfs/btrfs.zig");
 const ondisk = btrfs.ondisk;
+
+pub const winapi_cc: std.builtin.CallingConvention = if (builtin.os.tag == .windows) .winapi else .c;
 
 pub const NTSTATUS = u32;
 pub const BOOLEAN = u8;
@@ -721,7 +724,7 @@ pub fn parseEaBuffer(allocator: std.mem.Allocator, raw: []const u8) ![]ParsedEa 
 /// Pure-Zig WinFsp-compatible `FspFileSystemAddEa` implementation (used as fallback & unit-test helper).
 /// Appends one `FILE_FULL_EA_INFORMATION` record to `buf_ptr[0..length]` with 4-byte alignment and updates
 /// the previous record's `NextEntryOffset`. Passing `ea_opt == null` finalizes the buffer and returns 1.
-pub fn appendEaToBuffer(ea_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(.winapi) BOOLEAN {
+pub fn appendEaToBuffer(ea_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(winapi_cc) BOOLEAN {
     const ea_raw = ea_opt orelse return 1;
     const src: [*]const u8 = @ptrCast(ea_raw);
     const name_len: usize = src[5];
@@ -762,7 +765,7 @@ pub fn appendEaToBuffer(ea_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, 
 }
 
 /// Pure-Zig WinFsp-compatible `FspFileSystemAddStreamInfo` implementation (fallback & unit-test helper).
-pub fn appendStreamInfoToBuffer(info_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(.winapi) BOOLEAN {
+pub fn appendStreamInfoToBuffer(info_opt: ?*const anyopaque, buf_ptr: [*]u8, length: u32, p_transferred: *u32) callconv(winapi_cc) BOOLEAN {
     const info_raw = info_opt orelse return 1;
     const hdr: *const StreamInfoHeader = @ptrCast(@alignCast(info_raw));
     const entry_size: usize = hdr.size;
@@ -925,39 +928,39 @@ pub fn splitStreamPath(win_path: []const u8) SplitStreamResult {
 
 /// FSP_FILE_SYSTEM_INTERFACE (64 function pointers = 512 bytes on x64).
 pub const FileSystemInterface = extern struct {
-    get_volume_info: ?*const fn (*FileSystem, *VolumeInfo) callconv(.winapi) NTSTATUS = null, // 0
-    set_volume_label: ?*const fn (*FileSystem, [*:0]const u16, *VolumeInfo) callconv(.winapi) NTSTATUS = null, // 1
-    get_security_by_name: ?*const fn (*FileSystem, [*:0]const u16, ?*u32, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 2
-    create: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 3
-    open: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 4
-    overwrite: ?*const fn (*FileSystem, ?*anyopaque, u32, BOOLEAN, u64, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 5
-    cleanup: ?*const fn (*FileSystem, ?*anyopaque, ?[*:0]const u16, u32) callconv(.winapi) void = null, // 6
-    close: ?*const fn (*FileSystem, ?*anyopaque) callconv(.winapi) void = null, // 7
-    read: ?*const fn (*FileSystem, ?*anyopaque, [*]u8, u64, u32, *u32) callconv(.winapi) NTSTATUS = null, // 8
-    write: ?*const fn (*FileSystem, ?*anyopaque, [*]const u8, u64, u32, BOOLEAN, BOOLEAN, *u32, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 9
-    flush: ?*const fn (*FileSystem, ?*anyopaque, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 10
-    get_file_info: ?*const fn (*FileSystem, ?*anyopaque, *FileInfo) callconv(.winapi) NTSTATUS = null, // 11
-    set_basic_info: ?*const fn (*FileSystem, ?*anyopaque, u32, u64, u64, u64, u64, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 12
-    set_file_size: ?*const fn (*FileSystem, ?*anyopaque, u64, BOOLEAN, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 13
-    can_delete: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16) callconv(.winapi) NTSTATUS = null, // 14
-    rename: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, [*:0]const u16, BOOLEAN) callconv(.winapi) NTSTATUS = null, // 15
-    get_security: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 16
-    set_security: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*anyopaque) callconv(.winapi) NTSTATUS = null, // 17
-    read_directory: ?*const fn (*FileSystem, ?*anyopaque, ?[*:0]const u16, ?[*:0]const u16, [*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 18
-    resolve_reparse_points: ?*const fn (*FileSystem, [*:0]const u16, u32, BOOLEAN, *IoStatusBlock, ?*anyopaque, ?*usize) callconv(.winapi) NTSTATUS = null, // 19
-    get_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]u8, ?*usize) callconv(.winapi) NTSTATUS = null, // 20
-    set_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(.winapi) NTSTATUS = null, // 21
-    delete_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(.winapi) NTSTATUS = null, // 22
-    get_stream_info: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 23
-    get_dir_info_by_name: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, *DirInfoHeader) callconv(.winapi) NTSTATUS = null, // 24
-    control: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32) callconv(.winapi) NTSTATUS = null, // 25
-    set_delete: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, BOOLEAN) callconv(.winapi) NTSTATUS = null, // 26
-    create_ex: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, ?*const anyopaque, u32, BOOLEAN, *?*anyopaque, ?*OpenFileInfo) callconv(.winapi) NTSTATUS = null, // 27
-    overwrite_ex: ?*const fn (*FileSystem, ?*anyopaque, u32, BOOLEAN, u64, ?*const anyopaque, u32, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 28
-    get_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(.winapi) NTSTATUS = null, // 29
-    set_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]const u8, u32, ?*FileInfo) callconv(.winapi) NTSTATUS = null, // 30
+    get_volume_info: ?*const fn (*FileSystem, *VolumeInfo) callconv(winapi_cc) NTSTATUS = null, // 0
+    set_volume_label: ?*const fn (*FileSystem, [*:0]const u16, *VolumeInfo) callconv(winapi_cc) NTSTATUS = null, // 1
+    get_security_by_name: ?*const fn (*FileSystem, [*:0]const u16, ?*u32, ?[*]u8, ?*usize) callconv(winapi_cc) NTSTATUS = null, // 2
+    create: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, *?*anyopaque, ?*OpenFileInfo) callconv(winapi_cc) NTSTATUS = null, // 3
+    open: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, *?*anyopaque, ?*OpenFileInfo) callconv(winapi_cc) NTSTATUS = null, // 4
+    overwrite: ?*const fn (*FileSystem, ?*anyopaque, u32, BOOLEAN, u64, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 5
+    cleanup: ?*const fn (*FileSystem, ?*anyopaque, ?[*:0]const u16, u32) callconv(winapi_cc) void = null, // 6
+    close: ?*const fn (*FileSystem, ?*anyopaque) callconv(winapi_cc) void = null, // 7
+    read: ?*const fn (*FileSystem, ?*anyopaque, [*]u8, u64, u32, *u32) callconv(winapi_cc) NTSTATUS = null, // 8
+    write: ?*const fn (*FileSystem, ?*anyopaque, [*]const u8, u64, u32, BOOLEAN, BOOLEAN, *u32, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 9
+    flush: ?*const fn (*FileSystem, ?*anyopaque, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 10
+    get_file_info: ?*const fn (*FileSystem, ?*anyopaque, *FileInfo) callconv(winapi_cc) NTSTATUS = null, // 11
+    set_basic_info: ?*const fn (*FileSystem, ?*anyopaque, u32, u64, u64, u64, u64, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 12
+    set_file_size: ?*const fn (*FileSystem, ?*anyopaque, u64, BOOLEAN, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 13
+    can_delete: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16) callconv(winapi_cc) NTSTATUS = null, // 14
+    rename: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, [*:0]const u16, BOOLEAN) callconv(winapi_cc) NTSTATUS = null, // 15
+    get_security: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, ?*usize) callconv(winapi_cc) NTSTATUS = null, // 16
+    set_security: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*anyopaque) callconv(winapi_cc) NTSTATUS = null, // 17
+    read_directory: ?*const fn (*FileSystem, ?*anyopaque, ?[*:0]const u16, ?[*:0]const u16, [*]u8, u32, *u32) callconv(winapi_cc) NTSTATUS = null, // 18
+    resolve_reparse_points: ?*const fn (*FileSystem, [*:0]const u16, u32, BOOLEAN, *IoStatusBlock, ?*anyopaque, ?*usize) callconv(winapi_cc) NTSTATUS = null, // 19
+    get_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]u8, ?*usize) callconv(winapi_cc) NTSTATUS = null, // 20
+    set_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(winapi_cc) NTSTATUS = null, // 21
+    delete_reparse_point: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, ?[*]const u8, usize) callconv(winapi_cc) NTSTATUS = null, // 22
+    get_stream_info: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(winapi_cc) NTSTATUS = null, // 23
+    get_dir_info_by_name: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, *DirInfoHeader) callconv(winapi_cc) NTSTATUS = null, // 24
+    control: ?*const fn (*FileSystem, ?*anyopaque, u32, ?*const anyopaque, u32, ?*anyopaque, u32, *u32) callconv(winapi_cc) NTSTATUS = null, // 25
+    set_delete: ?*const fn (*FileSystem, ?*anyopaque, [*:0]const u16, BOOLEAN) callconv(winapi_cc) NTSTATUS = null, // 26
+    create_ex: ?*const fn (*FileSystem, [*:0]const u16, u32, u32, u32, ?*anyopaque, u64, ?*const anyopaque, u32, BOOLEAN, *?*anyopaque, ?*OpenFileInfo) callconv(winapi_cc) NTSTATUS = null, // 27
+    overwrite_ex: ?*const fn (*FileSystem, ?*anyopaque, u32, BOOLEAN, u64, ?*const anyopaque, u32, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 28
+    get_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]u8, u32, *u32) callconv(winapi_cc) NTSTATUS = null, // 29
+    set_ea: ?*const fn (*FileSystem, ?*anyopaque, ?[*]const u8, u32, ?*FileInfo) callconv(winapi_cc) NTSTATUS = null, // 30
     obsolete0: ?*const anyopaque = null, // 31
-    dispatcher_stopped: ?*const fn (*FileSystem, BOOLEAN) callconv(.winapi) void = null, // 32
+    dispatcher_stopped: ?*const fn (*FileSystem, BOOLEAN) callconv(winapi_cc) void = null, // 32
     reserved: [31]?*const anyopaque = @splat(null), // 33..63
 };
 
