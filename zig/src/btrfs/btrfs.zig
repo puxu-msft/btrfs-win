@@ -28,6 +28,13 @@ pub const verity = @import("verity.zig");
 pub const sendrecv = @import("sendrecv.zig");
 pub const mkfs = @import("mkfs.zig");
 pub const check = @import("check.zig");
+pub const ads = @import("ads.zig");
+
+pub const AdsLayout = ads.AdsLayout;
+pub const AdsConflictPolicy = ads.AdsConflictPolicy;
+pub const AdsInspectReport = ads.AdsInspectReport;
+pub const AdsMigrateOptions = ads.AdsMigrateOptions;
+pub const AdsMigrateReport = ads.AdsMigrateReport;
 
 pub const ScrubReport = ops.ScrubReport;
 pub const BalanceOptions = ops.BalanceOptions;
@@ -90,6 +97,7 @@ test {
     _ = staged_map;
     _ = metrics;
     _ = writeback;
+    _ = ads;
     _ = @import("wsl_test_util.zig");
     _ = @import("readonly_test.zig");
     _ = @import("rw_test.zig");

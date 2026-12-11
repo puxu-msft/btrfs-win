@@ -37,8 +37,9 @@ type MountOptions struct {
 	SyncMode               bool    // When true, disables Windows Cache Manager writeback and commits every write synchronously
 	HideDotFiles           bool    // When true, sets FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)
 	CaseSensitive          bool    // When true, enables VolFlagCaseSensitiveSearch for strict case-sensitive lookup
-	DisableStreams         bool    // When true (-no-streams), disables NTFS Alternate Data Streams backed by user.ads.* xattrs
-	EnableACL              bool    // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
+	DisableStreams         bool            // When true (-no-streams), disables NTFS Alternate Data Streams
+	AdsLayout              btrfs.AdsLayout // ADS xattr layout: "default" (user.ads.<stream>) or "winbtrfs" (user.<stream>)
+	EnableACL              bool            // Opt-in (default false): enables persistent NT ACLs backed by security.NTACL xattr
 	DebugLog               bool
 	FileInfoTimeoutMs      *uint32 // Optional override (nil = infinite for writeback, 1000ms for sync)
 	DirCaseCacheMaxDirs    int     // Bounded LRU dir cache max directories (0 = default 1024)
@@ -48,6 +49,13 @@ type MountOptions struct {
 
 func (o MountOptions) streamsEnabled() bool {
 	return !o.DisableStreams
+}
+
+func (o MountOptions) EffectiveAdsLayout() btrfs.AdsLayout {
+	if o.AdsLayout == btrfs.AdsLayoutWinBtrfs {
+		return btrfs.AdsLayoutWinBtrfs
+	}
+	return btrfs.AdsLayoutDefault
 }
 
 type winfspDLL struct {
@@ -593,6 +601,7 @@ func Mount(fs *btrfs.FS, dev blockdev.Device, opts MountOptions) (*Host, error) 
 			HideDotFiles:           opts.HideDotFiles,
 			CaseSensitive:          opts.CaseSensitive,
 			DisableStreams:         opts.DisableStreams,
+			AdsLayout:              opts.EffectiveAdsLayout(),
 			EnableACL:              opts.EnableACL,
 			DebugLog:               opts.DebugLog,
 			FileInfoTimeoutMs:      &fileInfoTimeout,
@@ -1110,6 +1119,14 @@ func (h *Host) isSymlinkTargetDir(btrfsPath string, fi btrfs.FileInfo, xattrs []
 	return false
 }
 
+// EffectiveAdsLayout returns the active ADS xattr layout for this mounted host.
+func (h *Host) EffectiveAdsLayout() btrfs.AdsLayout {
+	if h == nil {
+		return btrfs.AdsLayoutDefault
+	}
+	return h.opts.EffectiveAdsLayout()
+}
+
 func (h *Host) fillFileInfoForPath(dst *FileInfo, btrfsPath string, fi btrfs.FileInfo) {
 	if dst == nil {
 		return
@@ -1118,7 +1135,7 @@ func (h *Host) fillFileInfoForPath(dst *FileInfo, btrfsPath string, fi btrfs.Fil
 	if h.fs != nil {
 		xattrs, _ = h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
 	}
-	FillFileInfoWithXattrs(dst, fi, h.sectorSize, h.opts.HideDotFiles, xattrs)
+	FillFileInfoWithXattrsForLayout(dst, fi, h.sectorSize, h.opts.HideDotFiles, xattrs, h.opts.EffectiveAdsLayout())
 	if fi.IsSymlink() {
 		dst.FileAttributes |= FileAttributeReparsePoint
 		dst.ReparseTag = IoReparseTagSymlink
@@ -1223,7 +1240,8 @@ func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDesc
 	}()
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
-	if isStream && !h.opts.streamsEnabled() {
+	layout := h.opts.EffectiveAdsLayout()
+	if isStream && (!h.opts.streamsEnabled() || !IsValidAdsStreamName(streamName, layout)) {
 		return uintptr(StatusObjectNameInvalid)
 	}
 
@@ -1242,7 +1260,7 @@ func cbGetSecurityByName(fsPtr, fileNamePtr, pFileAttrsPtr, secDescPtr, pSecDesc
 	}
 	if isStream {
 		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
-		if _, _, ok := FindNamedStream(pairs, streamName); !ok {
+		if _, _, ok := FindNamedStreamForLayout(pairs, streamName, layout); !ok {
 			return uintptr(StatusObjectNameNotFound)
 		}
 	}
@@ -1270,7 +1288,8 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 	}()
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
-	if isStream && !h.opts.streamsEnabled() {
+	layout := h.opts.EffectiveAdsLayout()
+	if isStream && (!h.opts.streamsEnabled() || !IsValidAdsStreamName(streamName, layout)) {
 		return uintptr(StatusObjectNameInvalid)
 	}
 	resolved, fi, err := h.resolvePath(baseWin)
@@ -1283,14 +1302,14 @@ func cbOpen(fsPtr, fileNamePtr, createOptions, grantedAccess, pFileContextPtr, f
 			return uintptr(StatusNotADirectory)
 		}
 		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
-		fullXattr, data, ok := FindNamedStream(pairs, streamName)
+		fullXattr, data, ok := FindNamedStreamForLayout(pairs, streamName, layout)
 		if !ok {
 			return uintptr(StatusObjectNameNotFound)
 		}
-		if opts&FileDirectoryFile != 0 {
-			return uintptr(StatusNotADirectory)
+		canonicalStream, okExtract := btrfs.ExtractAdsStreamName(fullXattr, layout)
+		if !okExtract {
+			return uintptr(StatusObjectNameInvalid)
 		}
-		canonicalStream := strings.TrimPrefix(fullXattr, AdsXattrPrefix)
 		handle := h.allocHandle(resolved, fi, canonicalStream, uint32(grantedAccess))
 		*cPtr[uintptr](pFileContextPtr) = handle
 		h.fillOpenFileInfo(fileInfoPtr, resolved, fi, canonicalStream, uint64(len(data)))
@@ -1320,8 +1339,9 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 	}
 	rawWin := readWideString(fileNamePtr)
 	baseWin, streamName, isStream := SplitStreamPath(rawWin)
+	layout := h.opts.EffectiveAdsLayout()
 	if isStream {
-		if !h.opts.streamsEnabled() {
+		if !h.opts.streamsEnabled() || !IsValidAdsStreamName(streamName, layout) {
 			return uintptr(StatusObjectNameInvalid)
 		}
 		if uint32(createOptions)&FileDirectoryFile != 0 {
@@ -1345,10 +1365,10 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 		}
 		// Reject duplicate named stream creation with StatusObjectNameCollision.
 		pairs, _ := h.fs.ListXattrsWithValuesByIno(fi.SubvolID, fi.Ino)
-		if _, _, exists := FindNamedStream(pairs, streamName); exists {
+		if _, _, exists := FindNamedStreamForLayout(pairs, streamName, layout); exists {
 			return uintptr(StatusObjectNameCollision)
 		}
-		if err := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, AdsXattrName(streamName), []byte{}); err != nil {
+		if err := h.fs.SetXattrByIno(fi.SubvolID, fi.Ino, AdsXattrNameForLayout(streamName, layout), []byte{}); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 		handle := h.allocHandle(resolved, fi, streamName, uint32(grantedAccess))
@@ -1365,7 +1385,7 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 		if perr != nil {
 			return uintptr(StatusInvalidParameter)
 		}
-		if verr := ValidateEAsForFS(h.fs, entries); verr != nil {
+		if verr := ValidateEAsForFSWithLayout(h.fs, entries, layout); verr != nil {
 			return uintptr(MapErrorToNTSTATUS(verr))
 		}
 		initialEAs = entries
@@ -1481,7 +1501,7 @@ func (h *Host) createImpl(fileNamePtr, createOptions, grantedAccess, fileAttrs, 
 
 	// Apply pre-validated initial Extended Attributes passed via CreateEx; roll back creation on failure.
 	if len(initialEAs) > 0 {
-		if aerr := ApplyEAsToFS(h.fs, fi.SubvolID, fi.Ino, initialEAs); aerr != nil {
+		if aerr := ApplyEAsToFSWithLayout(h.fs, fi.SubvolID, fi.Ino, initialEAs, layout, false); aerr != nil {
 			return rollbackCreate(aerr)
 		}
 	}
@@ -1530,8 +1550,9 @@ func (h *Host) overwriteImpl(fileCtx, fileAttrs, replaceAttrs, eaBufPtr, eaLen, 
 		return uintptr(StatusFileIsADirectory)
 	}
 	_, name := oh.getPathName()
+	layout := h.opts.EffectiveAdsLayout()
 	if oh.streamName != "" {
-		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), []byte{}); err != nil {
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrNameForLayout(oh.streamName, layout), []byte{}); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 		fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name)
@@ -1550,7 +1571,7 @@ func (h *Host) overwriteImpl(fileCtx, fileAttrs, replaceAttrs, eaBufPtr, eaLen, 
 		if perr != nil {
 			return uintptr(StatusInvalidParameter)
 		}
-		if verr := ValidateEAsForFS(h.fs, entries); verr != nil {
+		if verr := ValidateEAsForFSWithLayout(h.fs, entries, layout); verr != nil {
 			return uintptr(MapErrorToNTSTATUS(verr))
 		}
 		newEAs = entries
@@ -1582,7 +1603,7 @@ func (h *Host) overwriteImpl(fileCtx, fileAttrs, replaceAttrs, eaBufPtr, eaLen, 
 		}
 	}
 	if len(newEAs) > 0 {
-		if aerr := ApplyEAsToFS(h.fs, oh.subvolID, oh.ino, newEAs); aerr != nil {
+		if aerr := ApplyEAsToFSWithLayout(h.fs, oh.subvolID, oh.ino, newEAs, layout, layout == btrfs.AdsLayoutWinBtrfs); aerr != nil {
 			return uintptr(MapErrorToNTSTATUS(aerr))
 		}
 	}
@@ -1641,7 +1662,7 @@ func cbCleanup(fsPtr, fileCtx, fileNamePtr, flags uintptr) uintptr {
 
 	if f&FspCleanupDelete != 0 {
 		if oh.streamName != "" {
-			_ = h.fs.RemoveXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName))
+			_ = h.fs.RemoveXattrByIno(oh.subvolID, oh.ino, AdsXattrNameForLayout(oh.streamName, h.opts.EffectiveAdsLayout()))
 			h.markHandleDeleted(oh, false)
 			return 0
 		}
@@ -1718,7 +1739,7 @@ func cbRead(fsPtr, fileCtx, bufPtr, offset, length, pBytesTransferredPtr uintptr
 		if err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
-		_, data, found := FindNamedStream(pairs, oh.streamName)
+		_, data, found := FindNamedStreamForLayout(pairs, oh.streamName, h.opts.EffectiveAdsLayout())
 		if !found {
 			return uintptr(StatusObjectNameNotFound)
 		}
@@ -1777,11 +1798,12 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 	reqLen := uint64(uint32(length))
 
 	if oh.streamName != "" {
+		layout := h.opts.EffectiveAdsLayout()
 		pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
 		if err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
-		_, curData, _ := FindNamedStream(pairs, oh.streamName)
+		_, curData, _ := FindNamedStreamForLayout(pairs, oh.streamName, layout)
 		if byte(writeToEOF) != 0 {
 			writeOff = uint64(len(curData))
 		}
@@ -1810,7 +1832,7 @@ func cbWrite(fsPtr, fileCtx, bufPtr, offset, length, writeToEOF, constrainedIO, 
 			src := unsafe.Slice(cPtr[byte](bufPtr), reqLen)
 			copy(updated[writeOff:], src)
 		}
-		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), updated); err != nil {
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrNameForLayout(oh.streamName, layout), updated); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 		*pTrans = uint32(reqLen)
@@ -1883,7 +1905,7 @@ func cbFlush(fsPtr, fileCtx, fileInfoPtr uintptr) uintptr {
 			if fi, err := h.fs.StatByIno(oh.subvolID, oh.ino, name); err == nil {
 				if oh.streamName != "" {
 					pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
-					_, data, _ := FindNamedStream(pairs, oh.streamName)
+					_, data, _ := FindNamedStreamForLayout(pairs, oh.streamName, h.opts.EffectiveAdsLayout())
 					h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(data)))
 				} else {
 					h.fillFileInfoForPath(cPtr[FileInfo](fileInfoPtr), p, fi)
@@ -1915,7 +1937,7 @@ func cbGetFileInfo(fsPtr, fileCtx, fileInfoPtr uintptr) uintptr {
 	}
 	if oh.streamName != "" {
 		pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
-		_, data, found := FindNamedStream(pairs, oh.streamName)
+		_, data, found := FindNamedStreamForLayout(pairs, oh.streamName, h.opts.EffectiveAdsLayout())
 		if !found {
 			return uintptr(StatusObjectNameNotFound)
 		}
@@ -1961,7 +1983,7 @@ func cbSetBasicInfo(fsPtr, fileCtx, fileAttrs, creationTime, lastAccessTime, las
 		}
 		if fileInfoPtr != 0 {
 			pairs, _ := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
-			_, data, _ := FindNamedStream(pairs, oh.streamName)
+			_, data, _ := FindNamedStreamForLayout(pairs, oh.streamName, h.opts.EffectiveAdsLayout())
 			h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(data)))
 		}
 		return uintptr(StatusSuccess)
@@ -2027,11 +2049,12 @@ func cbSetFileSize(fsPtr, fileCtx, newSize, setAllocSize, fileInfoPtr uintptr) u
 
 	target := uint64(newSize)
 	if oh.streamName != "" {
+		layout := h.opts.EffectiveAdsLayout()
 		pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
 		if err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
-		_, curData, _ := FindNamedStream(pairs, oh.streamName)
+		_, curData, _ := FindNamedStreamForLayout(pairs, oh.streamName, layout)
 		if byte(setAllocSize) != 0 && target >= uint64(len(curData)) {
 			h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, uint64(len(curData)))
 			return uintptr(StatusSuccess)
@@ -2041,7 +2064,7 @@ func cbSetFileSize(fsPtr, fileCtx, newSize, setAllocSize, fileInfoPtr uintptr) u
 		}
 		updated := make([]byte, target)
 		copy(updated, curData)
-		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrName(oh.streamName), updated); err != nil {
+		if err := h.fs.SetXattrByIno(oh.subvolID, oh.ino, AdsXattrNameForLayout(oh.streamName, layout), updated); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 		h.fillStreamFileInfo(cPtr[FileInfo](fileInfoPtr), fi, target)
@@ -2636,7 +2659,7 @@ func cbGetStreamInfo(fsPtr, fileCtx, bufPtr, length, pBytesTransferredPtr uintpt
 	}
 	pairs, err := h.fs.ListXattrsWithValuesByIno(oh.subvolID, oh.ino)
 	if err == nil {
-		for _, s := range ExtractNamedStreams(pairs) {
+		for _, s := range ExtractNamedStreamsForLayout(pairs, h.opts.EffectiveAdsLayout()) {
 			sz := uint64(len(s.Data))
 			if !addOne(s.Name, sz, sz) {
 				return uintptr(StatusSuccess)
@@ -2667,7 +2690,7 @@ func cbGetEa(fsPtr, fileCtx, eaBufPtr, eaLen, pBytesTransferredPtr uintptr) uint
 	if err != nil {
 		return uintptr(MapErrorToNTSTATUS(err))
 	}
-	eas := VisibleEAsFromXattrs(pairs)
+	eas := VisibleEAsFromXattrsForLayout(pairs, h.opts.EffectiveAdsLayout())
 	for _, ea := range eas {
 		raw := EncodeSingleEA(ea)
 		okAdd, _, _ := h.api.fsAddEa.Call(
@@ -2703,7 +2726,7 @@ func cbSetEa(fsPtr, fileCtx, eaBufPtr, eaLen, fileInfoPtr uintptr) uintptr {
 		if err != nil {
 			return uintptr(StatusInvalidParameter)
 		}
-		if err := ApplyEAsToFS(h.fs, oh.subvolID, oh.ino, entries); err != nil {
+		if err := ApplyEAsToFSWithLayout(h.fs, oh.subvolID, oh.ino, entries, h.opts.EffectiveAdsLayout(), false); err != nil {
 			return uintptr(MapErrorToNTSTATUS(err))
 		}
 	}

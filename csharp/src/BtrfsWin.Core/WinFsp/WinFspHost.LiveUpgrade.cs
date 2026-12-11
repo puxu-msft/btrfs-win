@@ -47,6 +47,7 @@ public sealed class WinFspLiveUpgradeMountConfig
     public bool HideDotFiles { get; set; }
     public bool CaseSensitive { get; set; }
     public bool EnableStreams { get; set; } = true;
+    public string AdsLayout { get; set; } = string.Empty;
     public bool EnableAcl { get; set; }
     public bool DebugLog { get; set; }
     public byte Compression { get; set; }
@@ -73,6 +74,7 @@ public sealed class WinFspLiveUpgradeMountConfig
 
     public BtrfsTuningProfile EffectiveProfile => BtrfsOptions.ParseTuningProfile(Profile);
     public PostSbSyncMode EffectivePostSbSync => BtrfsOptions.ParsePostSbSyncMode(PostSbSync);
+    public AdsLayout EffectiveAdsLayout => AdsLayoutHelpers.ParseLayoutOrDefault(AdsLayout);
 
     public BtrfsOptions BuildBtrfsOptions(BtrfsEventLog? eventLog = null) =>
         BtrfsOptions.Resolve(
@@ -121,6 +123,7 @@ public sealed class WinFspLiveUpgradeMountConfig
         HideDotFiles = HideDotFiles,
         CaseSensitive = CaseSensitive,
         EnableStreams = EnableStreams,
+        AdsLayout = AdsLayout,
         EnableAcl = EnableAcl,
         DebugLog = DebugLog,
         Compression = req.OverrideCompression ?? Compression,
@@ -188,6 +191,8 @@ public sealed class WinFspLiveUpgradeStatusResponse
     public string DeviceSpec { get; set; } = string.Empty;
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? PostSbSync { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AdsLayout { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public WinFspStandbyTakeoverTimings? LastTakeover { get; set; }
 }
@@ -1151,6 +1156,7 @@ public sealed unsafe partial class WinFspHost
             HideDotFiles = cfg.HideDotFiles,
             CaseSensitive = cfg.CaseSensitive,
             EnableStreams = cfg.EnableStreams,
+            AdsLayout = cfg.EffectiveAdsLayout,
             EnableAcl = cfg.EnableAcl,
             DebugLog = cfg.DebugLog,
             FileInfoTimeoutMs = resolvedFileInfoTimeout ?? (syncMode ? 1000u : WinFspAbi.FileInfoTimeoutInfinite),

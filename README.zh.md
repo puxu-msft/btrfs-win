@@ -18,7 +18,7 @@
 - **保句柄在线热升级与跨引擎切换**：无需卸载盘符或关闭应用已打开的文件句柄，即可升级引擎二进制、在线调整参数（`-profile`、`-post-sb-sync`、`-compress`、缓存等），甚至在同一活盘符上跨 Go / C# / Zig 无缝接管（实测同引擎停顿 `13.1–19.6 ms`、三引擎闭环单跳 `10.2–21.8 ms`，接管失败自动回滚）。
 - **端到端校验和、透明压缩与快照**：支持 4 种全扇区校验算法（`crc32c`、`xxhash`、`sha256`、`blake2b`），透明 `zstd`/`zlib`/`lzo` 压缩配合 4 KiB 熵探针自动跳过不可压缩数据，以及 O(1) 子卷快照与元数据级 Reflink 克隆。
 - **显式双层持久性、可观测性与本地 Web 控制面**：Btrfs 超级块刷盘（`-post-sb-sync always|on-flush`，默认严格 `always`）与 VHDX 元数据日志（`-vhdx-log`）解耦可控；内置原子 `metrics.json`、JSONL `-event-log` 与仅绑定本机环回的 React 19 + Caddy 管理界面。
-- **开箱即用的 Windows 语义**：默认启用 NTFS 备用数据流（`user.ads.<name>`）以无缝兼容资源管理器与 SmartScreen，内置有界大小写不敏感目录缓存、UNC 挂载（`-unc`）、符号链接/联接点与按需开启的 NT ACL 持久化（`-acl`）。
+- **开箱即用的 Windows 语义**：默认启用 NTFS 备用数据流（`user.ads.<name>`，亦支持 `-ads-layout winbtrfs` 切换 WinBtrfs v1.10 兼容 `user.<stream>` 布局及离线 `ads inspect|migrate` 迁移），内置有界大小写不敏感目录缓存、UNC 挂载（`-unc`）、符号链接/联接点、按需开启的 NT ACL 持久化（`-acl`）以及 `WinFsp.Launcher` 声明式服务挂载（`launcher`）。
 
 ## 什么时候该选 `btrfs-win`？
 

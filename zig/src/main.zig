@@ -6,6 +6,7 @@ const blockdev = bw.blockdev;
 const partition = bw.partition;
 const vhdx = bw.vhdx;
 const defender = bw.defender;
+const launcher = bw.launcher;
 const btrfs = bw.btrfs;
 const winfsp = bw.winfsp;
 
@@ -57,7 +58,7 @@ pub fn main(init: std.process.Init) !void {
     g_cli_part_num = 0;
     var filtered_args: std.ArrayList([]const u8) = .empty;
     defer filtered_args.deinit(allocator);
-    const accept_part = !std.mem.eql(u8, cmd, "mkfs") and !std.mem.eql(u8, cmd, "vhdx") and !std.mem.eql(u8, cmd, "defender");
+    const accept_part = !std.mem.eql(u8, cmd, "mkfs") and !std.mem.eql(u8, cmd, "vhdx") and !std.mem.eql(u8, cmd, "defender") and !std.mem.eql(u8, cmd, "launcher");
     if (accept_part) {
         var ai: usize = 0;
         while (ai < raw_rest.len) : (ai += 1) {
@@ -120,6 +121,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdLn(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "xattr")) {
             break :blk cmdXattr(allocator, io, stdout, rest);
+        } else if (std.mem.eql(u8, cmd, "ads")) {
+            break :blk cmdAds(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "chattr")) {
             break :blk cmdChattr(allocator, io, rest);
         } else if (std.mem.eql(u8, cmd, "scrub")) {
@@ -146,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdVhdx(allocator, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "defender")) {
             break :blk cmdDefender(allocator, io, stdout, stderr, rest);
+        } else if (std.mem.eql(u8, cmd, "launcher")) {
+            break :blk cmdLauncher(allocator, io, stdout, stderr, rest);
         } else if (std.mem.eql(u8, cmd, "mount")) {
             break :blk cmdMount(allocator, io, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "upgrade")) {
@@ -192,6 +197,8 @@ fn printUsage(w: *Io.Writer) !void {
         \\  reflink <devices> <src> <dst> [src_off dst_off len]  Zero-copy clone file or byte range
         \\  ln <devices> <existing_path> <new_link_path>         Create hard link
         \\  xattr ls|get|set|rm <devices> <path> [name] [value]  Manage extended attributes
+        \\  ads inspect [-part N] [-scan-dir DIR] <devices>      Inspect default vs WinBtrfs ADS xattr layouts
+        \\  ads migrate -to default|winbtrfs [-dry-run] [-conflict error|skip|overwrite] [-part N] [-scan-dir DIR] <devices>
         \\  chattr <devices> <path> <+C|-C|+m|-m>                Toggle NOCOW/NODATASUM or NOCOMPRESS flags
         \\  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
         \\  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]
@@ -208,7 +215,8 @@ fn printUsage(w: *Io.Writer) !void {
         \\  vhdx compact [-no-vhdx-log] <file.vhdx>              Reclaim holes and shrink physical VHDX size (journaled by default)
         \\  vhdx resize [-vhdx-log] <file.vhdx> <new_size>       Grow (or safely shrink) dynamic VHDX container capacity
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
-        \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
+        \\  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests
+        \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]
         \\
     );
@@ -2127,6 +2135,9 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
             cfg.enableStreams = false;
         } else if (flagValueEq(a, "no-streams")) |v| {
             cfg.enableStreams = !(try parseBoolFlagVal(v));
+        } else if (try takeFlagValue(args, &i, "ads-layout")) |v| {
+            const al = btrfs.AdsLayout.parse(v) catch return error.InvalidArguments;
+            cfg.adsLayout = al.name();
         } else if (isFlag(a, "acl")) {
             cfg.enableAcl = true;
         } else if (flagValueEq(a, "acl")) |v| {
@@ -2204,6 +2215,19 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
     cfg.deviceSpec = pos.items[0];
     cfg.mountPoint = if (pos.items.len == 2) pos.items[1] else "";
 
+    try runMountFromConfig(allocator, io, out, cfg, enable_live_upgrade);
+}
+
+fn runMountFromConfig(
+    allocator: std.mem.Allocator,
+    io: Io,
+    out: *Io.Writer,
+    cfg_in: winfsp.live_upgrade.LiveUpgradeMountConfig,
+    enable_live_upgrade: bool,
+) !void {
+    const lu = winfsp.live_upgrade;
+    var cfg = cfg_in;
+
     const event_log: ?*btrfs.metrics.BtrfsEventLog = if (cfg.eventLog.len > 0)
         try btrfs.metrics.BtrfsEventLog.init(allocator, cfg.eventLog)
     else
@@ -2254,6 +2278,7 @@ fn cmdMount(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const
         .hide_dot_files = cfg.hideDotFiles,
         .case_sensitive = cfg.caseSensitive,
         .enable_streams = cfg.enableStreams,
+        .ads_layout = cfg.effectiveAdsLayout(),
         .enable_acl = cfg.enableAcl,
         .debug_log = cfg.debugLog,
         .file_info_timeout_ms = tuning.file_info_timeout_ms,
@@ -2947,4 +2972,448 @@ fn cmdUpgrade(allocator: std.mem.Allocator, out: *Io.Writer, args: []const []con
     );
     try out.flush();
     return error.LiveUpgradeFailed;
+}
+
+fn cmdAds(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 1) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+    if (std.ascii.eqlIgnoreCase(sub, "inspect")) {
+        return cmdAdsInspect(allocator, io, out, rest);
+    }
+    if (std.ascii.eqlIgnoreCase(sub, "migrate")) {
+        return cmdAdsMigrate(allocator, io, out, rest);
+    }
+    return error.InvalidArguments;
+}
+
+fn cmdAdsInspect(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args, &pos);
+    if (pos.items.len != 1) return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, true, .{});
+    defer vol.close();
+
+    var rep = try btrfs.ads.inspectAdsLayout(vol.fs, allocator);
+    defer rep.deinit(allocator);
+
+    try out.writeAll("ADS Layout Inspection:\n");
+    try out.print("  subvolumes_scanned: {d} (writable={d}, readonly={d})\n", .{ rep.subvolumes_scanned, rep.writable_subvolumes, rep.readonly_subvolumes });
+    try out.print("  inodes_with_ads: {d}\n", .{rep.inodes_with_ads});
+    try out.print("  default_streams: {d} (user.ads.<name>)\n", .{rep.default_streams});
+    try out.print("  winbtrfs_streams: {d} (user.<name>)\n", .{rep.winbtrfs_streams});
+    try out.print("  reserved_user_xattrs: {d} (DOSATTRIB/EA/reparse/casesensitive)\n", .{rep.reserved_user_xattrs});
+    try out.print("  mixed_inodes: {d}\n", .{rep.mixed_inodes});
+    try out.print("  conflicts: {d}\n", .{rep.conflicts});
+    try out.print("  detected_layout: {s}\n", .{rep.detected_layout});
+
+    for (rep.subvols.items) |sv| {
+        if (sv.default_streams > 0 or sv.winbtrfs_streams > 0 or sv.reserved_user_xattrs > 0 or sv.read_only) {
+            const mode = if (sv.read_only) "ro" else "rw";
+            try out.print(
+                "  subvol id={d} path={s} mode={s} inodes={d} default={d} winbtrfs={d} reserved={d} mixed={d} conflicts={d}\n",
+                .{ sv.subvol_id, sv.path, mode, sv.inodes_with_ads, sv.default_streams, sv.winbtrfs_streams, sv.reserved_user_xattrs, sv.mixed_inodes, sv.conflicts },
+            );
+        }
+    }
+    const max_shown: usize = 32;
+    for (rep.conflict_details.items, 0..) |cd, idx| {
+        if (idx >= max_shown) {
+            try out.print("  ... and {d} more conflict(s)\n", .{rep.conflict_details.items.len - max_shown});
+            break;
+        }
+        try out.print(
+            "  conflict: subvol={d} ({s}) ino={d} {s} -> {s} ({s})\n",
+            .{ cd.subvol_id, cd.subvol_path, cd.ino, cd.source_key, cd.target_key, cd.reason },
+        );
+    }
+}
+
+fn cmdAdsMigrate(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var to_raw: []const u8 = "";
+    var dry_run = false;
+    var conflict_raw: []const u8 = "error";
+    var scan_dir: []const u8 = "";
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "dry-run")) {
+            dry_run = true;
+        } else if (try takeFlagValue(args, &i, "to")) |v| {
+            to_raw = v;
+        } else if (try takeFlagValue(args, &i, "conflict")) |v| {
+            conflict_raw = v;
+        } else if (try takeFlagValue(args, &i, "scan-dir")) |v| {
+            scan_dir = v;
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+    if (to_raw.len == 0 or pos.items.len != 1) return error.InvalidArguments;
+
+    const target_layout = btrfs.AdsLayout.parse(to_raw) catch return error.InvalidArguments;
+    const conflict_policy = btrfs.AdsConflictPolicy.parse(conflict_raw) catch return error.InvalidArguments;
+
+    var vol = try OpenedVolume.open(allocator, io, pos.items[0], scan_dir, dry_run, .{});
+    defer vol.close();
+
+    var rep = try btrfs.ads.migrateAdsLayout(vol.fs, allocator, .{
+        .target_layout = target_layout,
+        .dry_run = dry_run,
+        .conflict = conflict_policy,
+    });
+    defer rep.deinit(allocator);
+
+    const mode_tag = if (rep.dry_run) "dry-run" else if (rep.committed) "applied" else "no-op";
+    try out.print("ADS Layout Migration ({s}):\n", .{mode_tag});
+    try out.print("  target_layout: {s}\n", .{rep.target_layout.name()});
+    try out.print("  conflict_policy: {s}\n", .{rep.conflict_policy.name()});
+    try out.print("  subvolumes_scanned: {d} (writable={d}, readonly_skipped={d})\n", .{ rep.subvolumes_scanned, rep.writable_subvolumes, rep.readonly_subvols_skipped });
+    try out.print("  inodes_modified: {d}\n", .{rep.inodes_modified});
+    try out.print("  migrated: {d}\n", .{rep.migrated});
+    try out.print("  deduplicated_identical: {d}\n", .{rep.deduplicated});
+    try out.print("  overwritten_conflicts: {d}\n", .{rep.overwritten});
+    try out.print("  skipped_conflicts: {d}\n", .{rep.skipped_conflicts});
+    try out.print("  reserved_preserved: {d}\n", .{rep.reserved_preserved});
+    try out.print("  committed: {}\n", .{rep.committed});
+
+    for (rep.subvols.items) |sv| {
+        if (sv.skipped_read_only) {
+            try out.print(
+                "  skipped readonly subvol id={d} path={s} (untouched_streams={d}, reserved={d})\n",
+                .{ sv.subvol_id, sv.path, sv.untouched_streams, sv.reserved_preserved },
+            );
+        } else if (sv.migrated > 0 or sv.deduplicated > 0 or sv.overwritten > 0 or sv.skipped_conflicts > 0) {
+            try out.print(
+                "  subvol id={d} path={s} migrated={d} dedup={d} overwritten={d} skipped_conflicts={d} reserved={d}\n",
+                .{ sv.subvol_id, sv.path, sv.migrated, sv.deduplicated, sv.overwritten, sv.skipped_conflicts, sv.reserved_preserved },
+            );
+        }
+    }
+    const max_shown: usize = 32;
+    for (rep.conflict_details.items, 0..) |cd, idx| {
+        if (idx >= max_shown) {
+            try out.print("  ... and {d} more conflict(s)\n", .{rep.conflict_details.items.len - max_shown});
+            break;
+        }
+        try out.print(
+            "  conflict: subvol={d} ({s}) ino={d} {s} -> {s} ({s})\n",
+            .{ cd.subvol_id, cd.subvol_path, cd.ino, cd.source_key, cd.target_key, cd.reason },
+        );
+    }
+}
+
+fn cmdLauncher(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 1) return error.InvalidArguments;
+    const sub = args[0];
+    const rest = args[1..];
+    if (std.ascii.eqlIgnoreCase(sub, "validate")) return cmdLauncherValidate(allocator, io, out, rest);
+    if (std.ascii.eqlIgnoreCase(sub, "export-reg")) return cmdLauncherExportReg(allocator, io, out, err_out, rest);
+    if (std.ascii.eqlIgnoreCase(sub, "register")) return cmdLauncherRegister(allocator, io, out, err_out, rest);
+    if (std.ascii.eqlIgnoreCase(sub, "unregister")) return cmdLauncherUnregister(allocator, out, err_out, rest);
+    if (std.ascii.eqlIgnoreCase(sub, "status")) return cmdLauncherStatus(allocator, io, out, rest);
+    if (std.ascii.eqlIgnoreCase(sub, "run")) return cmdLauncherRun(allocator, io, out, rest);
+    return error.InvalidArguments;
+}
+
+fn printLauncherManifestSummary(out: *Io.Writer, m: *const launcher.NormalizedManifest) !void {
+    try out.print("Launcher Manifest OK: version={d} mounts={d}\n", .{ m.version, m.mounts.len });
+    for (m.mounts) |mt| {
+        const mp = if (mt.mount_point.len > 0) mt.mount_point else "(auto)";
+        const unc = if (mt.unc.len > 0) mt.unc else "-";
+        try out.print(
+            "  - name={s} devices=\"{s}\" mountPoint={s} unc={s} readOnly={} degraded={} adsLayout={s} streams={} acl={} caseSensitive={} compress={s} profile={s} postSbSync={s} vhdxLog={} part={d}",
+            .{ mt.name, mt.devices, mp, unc, mt.read_only, mt.degraded, mt.ads_layout.name(), mt.streams, mt.acl, mt.case_sensitive, mt.compress_name, mt.profile_name, mt.post_sb_sync_name, mt.vhdx_log, mt.part },
+        );
+        if (mt.subvol.len > 0) try out.print(" subvol=\"{s}\"", .{mt.subvol});
+        if (mt.scan_dir.len > 0) try out.print(" scanDir=\"{s}\"", .{mt.scan_dir});
+        if (mt.metrics_file.len > 0) try out.print(" metricsFile=\"{s}\"", .{mt.metrics_file});
+        if (mt.event_log.len > 0) try out.print(" eventLog=\"{s}\"", .{mt.event_log});
+        if (mt.control_pipe.len > 0) try out.print(" controlPipe=\"{s}\"", .{mt.control_pipe});
+        try out.writeAll("\n");
+    }
+}
+
+fn loadManifestFile(allocator: std.mem.Allocator, io: Io, path: []const u8) !launcher.NormalizedManifest {
+    const raw = try Io.Dir.cwd().readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+    defer allocator.free(raw);
+    return launcher.parseAndValidateManifest(allocator, raw);
+}
+
+fn cmdLauncherValidate(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var config_path: []const u8 = "";
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try takeFlagValue(args, &i, "config")) |v| {
+            config_path = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+    if (config_path.len == 0) return error.InvalidArguments;
+    var m = try loadManifestFile(allocator, io, config_path);
+    defer m.deinit(allocator);
+    try printLauncherManifestSummary(out, &m);
+}
+
+fn cmdLauncherExportReg(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    var service_name: []const u8 = launcher.default_service_name;
+    var config_path: []const u8 = "";
+    var exe_path: []const u8 = "";
+    var work_dir: []const u8 = "";
+    var security: []const u8 = "";
+    var out_path: []const u8 = "";
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try takeFlagValue(args, &i, "service")) |v| {
+            service_name = v;
+        } else if (try takeFlagValue(args, &i, "config")) |v| {
+            config_path = v;
+        } else if (try takeFlagValue(args, &i, "exe")) |v| {
+            exe_path = v;
+        } else if (try takeFlagValue(args, &i, "workdir")) |v| {
+            work_dir = v;
+        } else if (try takeFlagValue(args, &i, "security")) |v| {
+            security = v;
+        } else if (try takeFlagValue(args, &i, "out")) |v| {
+            out_path = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    if (config_path.len > 0) {
+        var m = try loadManifestFile(allocator, io, config_path);
+        m.deinit(allocator);
+    }
+
+    var cfg = try launcher.prepareServiceRegConfig(allocator, service_name, exe_path, config_path, work_dir, security);
+    defer cfg.deinit(allocator);
+
+    const sec_desc = if (cfg.security.len > 0) cfg.security else "(omitted: WinFsp default LocalSystem + Administrators only)";
+
+    if (out_path.len > 0) {
+        const text = try launcher.writeRegFileAtomic(allocator, out_path, &cfg);
+        defer allocator.free(text);
+        try out.print("Exported WinFsp.Launcher registry file (UTF-16LE BOM): {s}\n", .{out_path});
+        try out.print("  key: {s}\\{s}\n", .{ launcher.winfsp_services_full_reg_path, cfg.service_name });
+        try out.print("  Executable: {s}\n", .{cfg.executable});
+        try out.print("  CommandLine: {s}\n", .{cfg.command_line});
+        try out.print("  JobControl: {d}\n", .{cfg.job_control});
+        if (cfg.work_directory.len > 0) try out.print("  WorkDirectory: {s}\n", .{cfg.work_directory});
+        try out.print("  Security: {s}\n", .{sec_desc});
+        return;
+    }
+
+    const text = try launcher.exportRegTextAlloc(allocator, &cfg);
+    defer allocator.free(text);
+    try out.writeAll(text);
+    try err_out.print("\n# Summary: key={s}\\{s} JobControl={d} Security={s}\n", .{
+        launcher.winfsp_services_full_reg_path, cfg.service_name, cfg.job_control, sec_desc,
+    });
+    try err_out.flush();
+}
+
+fn cmdLauncherRegister(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    var service_name: []const u8 = launcher.default_service_name;
+    var config_path: []const u8 = "";
+    var exe_path: []const u8 = "";
+    var work_dir: []const u8 = "";
+    var security: []const u8 = "";
+    var confirmed = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "confirm")) {
+            confirmed = true;
+        } else if (try takeFlagValue(args, &i, "service")) |v| {
+            service_name = v;
+        } else if (try takeFlagValue(args, &i, "config")) |v| {
+            config_path = v;
+        } else if (try takeFlagValue(args, &i, "exe")) |v| {
+            exe_path = v;
+        } else if (try takeFlagValue(args, &i, "workdir")) |v| {
+            work_dir = v;
+        } else if (try takeFlagValue(args, &i, "security")) |v| {
+            security = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    var cfg = try launcher.prepareServiceRegConfig(allocator, service_name, exe_path, config_path, work_dir, security);
+    defer cfg.deinit(allocator);
+    if (!launcher.fileExistsRegular(allocator, cfg.executable)) return launcher.LauncherError.ExecutableNotFound;
+    if (config_path.len > 0) {
+        var m = try loadManifestFile(allocator, io, cfg.config_path);
+        m.deinit(allocator);
+    }
+
+    const backend = launcher.defaultBackend();
+    launcher.registerService(backend, allocator, &cfg, confirmed) catch |err| {
+        if (err == launcher.LauncherError.ConfirmationRequired) {
+            try err_out.print(
+                "confirmation required: will write {s}\\{s} (Executable=\"{s}\", CommandLine=\"{s}\", JobControl={d}); re-run with -confirm to apply\n",
+                .{ launcher.winfsp_services_full_reg_path, cfg.service_name, cfg.executable, cfg.command_line, cfg.job_control },
+            );
+            try err_out.flush();
+        } else if (err == launcher.LauncherError.AdminRequired) {
+            try err_out.print(
+                "administrator privileges required to write {s}\\{s}; run from an elevated Administrator prompt or use 'launcher export-reg -out <file>.reg'\n",
+                .{ launcher.winfsp_services_full_reg_path, cfg.service_name },
+            );
+            try err_out.flush();
+        }
+        return err;
+    };
+
+    try out.print("Registered WinFsp.Launcher service: {s}\\{s}\n", .{ launcher.winfsp_services_full_reg_path, cfg.service_name });
+    try out.print("  Executable: {s}\n", .{cfg.executable});
+    try out.print("  CommandLine: {s}\n", .{cfg.command_line});
+    try out.print("  JobControl: {d}\n", .{cfg.job_control});
+}
+
+fn cmdLauncherUnregister(allocator: std.mem.Allocator, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    var service_name: []const u8 = launcher.default_service_name;
+    var confirmed = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "confirm")) {
+            confirmed = true;
+        } else if (try takeFlagValue(args, &i, "service")) |v| {
+            service_name = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    const backend = launcher.defaultBackend();
+    const existed = launcher.unregisterService(backend, allocator, service_name, confirmed) catch |err| {
+        if (err == launcher.LauncherError.ConfirmationRequired) {
+            try err_out.print("confirmation required: will delete {s}\\{s}; re-run with -confirm to apply\n", .{
+                launcher.winfsp_services_full_reg_path, service_name,
+            });
+            try err_out.flush();
+        } else if (err == launcher.LauncherError.AdminRequired) {
+            try err_out.print("administrator privileges required to delete {s}\\{s}; run from an elevated Administrator prompt\n", .{
+                launcher.winfsp_services_full_reg_path, service_name,
+            });
+            try err_out.flush();
+        }
+        return err;
+    };
+
+    if (existed) {
+        try out.print("Unregistered WinFsp.Launcher service: {s}\\{s}\n", .{ launcher.winfsp_services_full_reg_path, service_name });
+    } else {
+        try out.print("WinFsp.Launcher service {s}\\{s} was not registered.\n", .{ launcher.winfsp_services_full_reg_path, service_name });
+    }
+}
+
+fn cmdLauncherStatus(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var service_name: []const u8 = launcher.default_service_name;
+    var config_path: []const u8 = "";
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        if (try takeFlagValue(args, &i, "service")) |v| {
+            service_name = v;
+        } else if (try takeFlagValue(args, &i, "config")) |v| {
+            config_path = v;
+        } else {
+            return error.InvalidArguments;
+        }
+    }
+
+    var st = try launcher.queryStatus(launcher.defaultBackend(), allocator, service_name);
+    defer st.deinit(allocator);
+
+    try out.writeAll("WinFsp.Launcher Status:\n");
+    try out.print("  is_admin: {}\n", .{st.is_admin});
+    try out.print("  winfsp_launcher_service: installed={} state={s} start_type={s}\n", .{
+        st.launcher_service.installed, st.launcher_service.state, st.launcher_service.start_type,
+    });
+    try out.print("  registry_key: {s}\n", .{st.registry.key_path});
+    try out.print("  registered: {}\n", .{st.registry.registered});
+    if (st.registry.registered) {
+        try out.print("  Executable: {s}\n", .{st.registry.executable});
+        try out.print("  CommandLine: {s}\n", .{st.registry.command_line});
+        if (st.registry.has_job_control) {
+            try out.print("  JobControl: {d}\n", .{st.registry.job_control});
+        } else {
+            try out.writeAll("  JobControl: (default 1)\n");
+        }
+        if (st.registry.work_directory.len > 0) try out.print("  WorkDirectory: {s}\n", .{st.registry.work_directory});
+        if (st.registry.security.len > 0) {
+            try out.print("  Security: {s}\n", .{st.registry.security});
+        } else {
+            try out.writeAll("  Security: (default: LocalSystem & Administrators only)\n");
+        }
+    }
+
+    if (config_path.len > 0) {
+        var m = try loadManifestFile(allocator, io, config_path);
+        defer m.deinit(allocator);
+        try printLauncherManifestSummary(out, &m);
+    }
+}
+
+fn cmdLauncherRun(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []const []const u8) !void {
+    var config_path: []const u8 = "";
+    var ready_file: []const u8 = "";
+    var stop_file: []const u8 = "";
+    var enable_live_upgrade = true;
+    var debug_log = false;
+    var pos: std.ArrayList([]const u8) = .empty;
+    defer pos.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (isFlag(a, "no-live-upgrade")) {
+            enable_live_upgrade = false;
+        } else if (isFlag(a, "debug")) {
+            debug_log = true;
+        } else if (try takeFlagValue(args, &i, "config")) |v| {
+            config_path = v;
+        } else if (try takeFlagValue(args, &i, "ready-file")) |v| {
+            ready_file = v;
+        } else if (try takeFlagValue(args, &i, "stop-file")) |v| {
+            stop_file = v;
+        } else if (std.mem.eql(u8, a, "--")) {
+            for (args[i + 1 ..]) |p| try pos.append(allocator, p);
+            break;
+        } else if (a.len > 0 and a[0] == '-') {
+            return error.InvalidArguments;
+        } else {
+            try pos.append(allocator, a);
+        }
+    }
+
+    if (config_path.len == 0 or pos.items.len < 1 or pos.items.len > 2) return error.InvalidArguments;
+
+    var m = try loadManifestFile(allocator, io, config_path);
+    defer m.deinit(allocator);
+
+    const mp_arg = if (pos.items.len == 2) pos.items[1] else "";
+    var resolved = try launcher.resolveProfileSpec(allocator, &m, pos.items[0], mp_arg);
+    defer resolved.deinit(allocator);
+
+    var cfg = resolved.toMountConfig(&m);
+    if (ready_file.len > 0) cfg.readyFile = ready_file;
+    if (stop_file.len > 0) cfg.stopFile = stop_file;
+    if (debug_log) cfg.debugLog = true;
+
+    try runMountFromConfig(allocator, io, out, cfg, enable_live_upgrade);
 }

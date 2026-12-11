@@ -484,7 +484,8 @@ public sealed partial class BtrfsFileSystem
         ulong ino,
         bool isEmptySubvolStub,
         out uint? dosAttrib,
-        out uint eaSize)
+        out uint eaSize,
+        AdsLayout adsLayout = AdsLayout.Default)
     {
         dosAttrib = null;
         eaSize = 0;
@@ -528,6 +529,14 @@ public sealed partial class BtrfsFileSystem
                         {
                             if (WinFsp.WinFspAbi.TryParseDosAttrib(valBytes, out uint parsed))
                                 foundDos = parsed;
+                        }
+                        else if (adsLayout == AdsLayout.WinBtrfs)
+                        {
+                            if (AsciiEqualsIgnoreCase(suffix, "EA"u8) &&
+                                AdsLayoutHelpers.TryComputePackedEaSizeFromBlob(valBytes, out uint packedEa))
+                            {
+                                totalEa = packedEa;
+                            }
                         }
                         else if (suffix.Length >= 4 && AsciiEqualsIgnoreCase(suffix[..4], "ads."u8))
                         {

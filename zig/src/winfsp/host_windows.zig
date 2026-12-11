@@ -130,6 +130,7 @@ pub const MountOptions = struct {
     hide_dot_files: bool = false,
     case_sensitive: bool = false,
     enable_streams: bool = true,
+    ads_layout: btrfs.AdsLayout = .default,
     enable_acl: bool = false,
     debug_log: bool = false,
     file_info_timeout_ms: ?u32 = null,
@@ -644,6 +645,7 @@ pub const Host = struct {
     hide_dot_files: bool = false,
     case_sensitive: bool = false,
     enable_streams: bool = true,
+    ads_layout: btrfs.AdsLayout = .default,
     enable_acl: bool = false,
     flush_interval_ms: u64,
     sector_size: u64,
@@ -875,6 +877,7 @@ pub const Host = struct {
             .hide_dot_files = opts.hide_dot_files,
             .case_sensitive = opts.case_sensitive,
             .enable_streams = opts.enable_streams,
+            .ads_layout = opts.ads_layout,
             .enable_acl = opts.enable_acl,
             .flush_interval_ms = opts.flush_interval_ms,
             .sector_size = sb.sectorsize,
@@ -1974,7 +1977,7 @@ pub const Host = struct {
             errdefer allocator.free(n_dup);
             const sn_dup: ?[]u8 = if (node.stream_name.len > 0) try allocator.dupe(u8, node.stream_name) else null;
             errdefer if (sn_dup) |s| allocator.free(s);
-            const sk_dup: ?[]u8 = if (node.stream_name.len > 0) try adsXattrKeyAlloc(allocator, node.stream_name) else null;
+            const sk_dup: ?[]u8 = if (node.stream_name.len > 0) try adsXattrKeyAlloc(allocator, self.ads_layout, node.stream_name) else null;
             errdefer if (sk_dup) |s| allocator.free(s);
 
             list[filled] = .{
@@ -2276,6 +2279,7 @@ pub const Host = struct {
             .hide_dot_files = cfg.hideDotFiles,
             .case_sensitive = cfg.caseSensitive,
             .enable_streams = cfg.enableStreams,
+            .ads_layout = cfg.effectiveAdsLayout(),
             .enable_acl = cfg.enableAcl,
             .flush_interval_ms = tuning.flush_interval_ms,
             .sector_size = sb.sectorsize,
@@ -2358,13 +2362,14 @@ fn lookupHost(fs_ptr: *abi.FileSystem) ?*Host {
     return @ptrCast(@alignCast(uc));
 }
 
-fn adsXattrKeyAlloc(allocator: std.mem.Allocator, stream_name: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}{s}", .{ abi.ads_xattr_prefix, stream_name });
+fn adsXattrKeyAlloc(allocator: std.mem.Allocator, layout: btrfs.AdsLayout, stream_name: []const u8) ![]u8 {
+    return btrfs.ads.xattrKeyAlloc(allocator, layout, stream_name);
 }
 
 fn findAdsXattrKeyByIno(h: *Host, subvol_id: u64, ino: u64, is_stub: bool, stream_name: []const u8) !?[]u8 {
+    if (!btrfs.ads.isValidStreamName(stream_name, h.ads_layout)) return null;
     // Fast path: exact match.
-    const exact = try adsXattrKeyAlloc(h.allocator, stream_name);
+    const exact = try adsXattrKeyAlloc(h.allocator, h.ads_layout, stream_name);
     if (h.fs.getXattrByIno(h.allocator, subvol_id, ino, is_stub, exact)) |v| {
         h.allocator.free(v);
         return exact;
@@ -2373,15 +2378,14 @@ fn findAdsXattrKeyByIno(h: *Host, subvol_id: u64, ino: u64, is_stub: bool, strea
     }
     if (h.case_sensitive) return null;
 
-    // Case-insensitive match across existing `user.ads.*` entries.
+    // Case-insensitive match across existing layout-specific ADS xattrs (strictly filtering WinBtrfs reserved keys).
     const entries = h.fs.listXattrsWithValuesByIno(h.allocator, subvol_id, ino, is_stub) catch return null;
     defer btrfs.freeXattrEntries(h.allocator, entries);
     for (entries) |e| {
-        if (e.name.len > abi.ads_xattr_prefix.len and
-            std.ascii.eqlIgnoreCase(e.name[0..abi.ads_xattr_prefix.len], abi.ads_xattr_prefix) and
-            std.ascii.eqlIgnoreCase(e.name[abi.ads_xattr_prefix.len..], stream_name))
-        {
-            return try h.allocator.dupe(u8, e.name);
+        if (btrfs.ads.extractStreamName(e.name, h.ads_layout)) |cand| {
+            if (std.ascii.eqlIgnoreCase(cand, stream_name)) {
+                return try h.allocator.dupe(u8, e.name);
+            }
         }
     }
     return null;
@@ -2484,7 +2488,7 @@ fn cbGetSecurityByName(
     defer h.allocator.free(raw);
 
     const sp = abi.splitStreamPath(raw);
-    if (sp.is_named_stream and !h.enable_streams) return abi.status_object_name_invalid;
+    if (sp.is_named_stream and (!h.enable_streams or !btrfs.ads.isValidStreamName(sp.stream_name, h.ads_layout))) return abi.status_object_name_invalid;
 
     var resolved = h.resolveCaseInsensitive(h.allocator, sp.base_win_path) catch |err| {
         // When an intermediate component is a symlink (NotDir), ask WinFsp to locate the reparse
@@ -2534,7 +2538,7 @@ fn cbOpen(
     defer h.allocator.free(raw);
 
     const sp = abi.splitStreamPath(raw);
-    if (sp.is_named_stream and !h.enable_streams) return abi.status_object_name_invalid;
+    if (sp.is_named_stream and (!h.enable_streams or !btrfs.ads.isValidStreamName(sp.stream_name, h.ads_layout))) return abi.status_object_name_invalid;
 
     var resolved = h.resolveCaseInsensitive(h.allocator, sp.base_win_path) catch |err| return abi.mapErrorToNtStatus(err);
     defer resolved.deinit(h.allocator);
@@ -2548,7 +2552,7 @@ fn cbOpen(
         const val = h.fs.getXattrByIno(h.allocator, resolved.stat.subvol_id, resolved.stat.ino, resolved.is_empty_subvol_stub, ads_key) catch |err| return abi.mapErrorToNtStatus(err);
         defer h.allocator.free(val);
 
-        const actual_stream = ads_key[abi.ads_xattr_prefix.len..];
+        const actual_stream = btrfs.ads.extractStreamName(ads_key, h.ads_layout) orelse return abi.status_object_name_invalid;
         const node = h.acquireFileNode(
             resolved.path,
             resolved.stat.subvol_id,
@@ -2696,10 +2700,25 @@ fn cbCreateEx(
 
     const sp = abi.splitStreamPath(raw);
     if (sp.is_named_stream) {
-        if (!h.enable_streams) return abi.status_object_name_invalid;
+        if (!h.enable_streams or !btrfs.ads.isValidStreamName(sp.stream_name, h.ads_layout)) return abi.status_object_name_invalid;
         if (reparse_symlink_target != null) return abi.status_invalid_parameter;
         if ((create_options & abi.file_directory_file) != 0) return abi.status_not_a_directory;
-        var base_res = h.resolveCaseInsensitive(h.allocator, sp.base_win_path) catch |err| return abi.mapErrorToNtStatus(err);
+        var base_res = h.resolveCaseInsensitive(h.allocator, sp.base_win_path) catch |err| blk: {
+            if (err != btrfs.FsError.NotFound) return abi.mapErrorToNtStatus(err);
+            // Match NTFS semantics: creating a named stream on a non-existent base file in an existing parent
+            // creates an empty regular base file first.
+            const target_p = h.resolveParentCaseInsensitive(h.allocator, sp.base_win_path) catch |perr| return abi.mapErrorToNtStatus(perr);
+            defer h.allocator.free(target_p);
+            const created = h.fs.createInodeFull(target_p, 0o644, false, null, &.{}, null) catch |cerr| return abi.mapErrorToNtStatus(cerr);
+            h.syncCaseCacheAdd(target_p);
+            break :blk btrfs.fs.ResolvedCI{
+                .path = h.allocator.dupe(u8, target_p) catch return abi.status_internal_error,
+                .stat = created.stat,
+                .xattr_meta = created.xattr_meta,
+                .is_dir_symlink = false,
+                .is_empty_subvol_stub = false,
+            };
+        };
         defer base_res.deinit(h.allocator);
         if (base_res.is_empty_subvol_stub) return abi.status_media_write_protected;
 
@@ -2708,7 +2727,7 @@ fn cbCreateEx(
             h.allocator.free(ek);
             return abi.status_object_name_collision;
         }
-        const ads_key = adsXattrKeyAlloc(h.allocator, sp.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, sp.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
 
         // ZIG-WIN-CREATE-PUBLISH: Pre-allocate open handle & table capacity BEFORE committing ADS xattr!
@@ -2849,7 +2868,7 @@ fn cbOverwriteEx(
     }
 
     if (node.stream_name.len > 0) {
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         h.fs.setXattrByIno(node.subvol_id, node.ino, ads_key, &.{}) catch |err| return abi.mapErrorToNtStatus(err);
         if (file_info != null) {
@@ -2903,9 +2922,9 @@ fn cbCleanup(
         const node = h.nodeFromCtx(file_ctx) orelse return;
         if (node.deleted) return;
 
-        // ADS named stream deletion: only removes user.ads.<stream>, never unlinks or orphans parent inode!
+        // ADS named stream deletion: only removes layout-specific ADS xattr, never unlinks or orphans parent inode!
         if (node.stream_name.len > 0) {
-            const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch {
+            const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch {
                 _ = h.cleanup_failed_count.fetchAdd(1, .monotonic);
                 return;
             };
@@ -2995,7 +3014,7 @@ fn cbRead(
     if (length == 0) return abi.status_success;
 
     if (node.stream_name.len > 0) {
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         const val = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key) catch |err| return abi.mapErrorToNtStatus(err);
         defer h.allocator.free(val);
@@ -3041,7 +3060,7 @@ fn cbWrite(
     if (node.is_dir) return abi.status_file_is_a_directory;
 
     if (node.stream_name.len > 0) {
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         const cur = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, false, ads_key) catch |err| switch (err) {
             btrfs.FsError.NotFound => h.allocator.alloc(u8, 0) catch return abi.status_internal_error,
@@ -3119,7 +3138,7 @@ fn cbFlush(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: ?*abi.File
         if (h.nodeFromCtx(file_ctx)) |node| {
             if (h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub)) |st| {
                 if (node.stream_name.len > 0) {
-                    if (adsXattrKeyAlloc(h.allocator, node.stream_name)) |ads_key| {
+                    if (adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name)) |ads_key| {
                         defer h.allocator.free(ads_key);
                         const slen: u64 = if (h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key)) |val| blk: {
                             defer h.allocator.free(val);
@@ -3166,7 +3185,7 @@ fn cbGetFileInfo(fs_ptr: *abi.FileSystem, file_ctx: ?*anyopaque, file_info: *abi
 
     const st = h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
     if (node.stream_name.len > 0) {
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         const val = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key) catch |err| return abi.mapErrorToNtStatus(err);
         defer h.allocator.free(val);
@@ -3206,7 +3225,7 @@ fn cbSetBasicInfo(
         else
             h.fs.statByIno(node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
         if (file_info != null) {
-            const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+            const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
             defer h.allocator.free(ads_key);
             const slen: u64 = if (h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub, ads_key)) |val| blk: {
                 defer h.allocator.free(val);
@@ -3266,7 +3285,7 @@ fn cbSetFileSize(
     if (node.is_dir) return abi.status_file_is_a_directory;
 
     if (node.stream_name.len > 0) {
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         const cur = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, false, ads_key) catch |err| switch (err) {
             btrfs.FsError.NotFound => h.allocator.alloc(u8, 0) catch return abi.status_internal_error,
@@ -3355,7 +3374,7 @@ fn cbSetDelete(
 
     if (node.stream_name.len > 0) {
         // Verify the ADS stream still exists without deleting it yet.
-        const ads_key = adsXattrKeyAlloc(h.allocator, node.stream_name) catch return abi.status_internal_error;
+        const ads_key = adsXattrKeyAlloc(h.allocator, h.ads_layout, node.stream_name) catch return abi.status_internal_error;
         defer h.allocator.free(ads_key);
         const val = h.fs.getXattrByIno(h.allocator, node.subvol_id, node.ino, false, ads_key) catch |err| return abi.mapErrorToNtStatus(err);
         h.allocator.free(val);
@@ -3863,13 +3882,12 @@ fn cbGetStreamInfo(
         if (!ok) return abi.status_success;
     }
 
-    // 2. Named ADS streams stored under `user.ads.<name>`.
+    // 2. Named ADS streams according to active ads_layout (filtering all WinBtrfs reserved keys).
     const entries = h.fs.listXattrsWithValuesByIno(h.allocator, node.subvol_id, node.ino, node.is_empty_subvol_stub) catch |err| return abi.mapErrorToNtStatus(err);
     defer btrfs.freeXattrEntries(h.allocator, entries);
 
     for (entries) |e| {
-        if (e.name.len <= abi.ads_xattr_prefix.len or !std.ascii.eqlIgnoreCase(e.name[0..abi.ads_xattr_prefix.len], abi.ads_xattr_prefix)) continue;
-        const stream_name = e.name[abi.ads_xattr_prefix.len..];
+        const stream_name = btrfs.ads.extractStreamName(e.name, h.ads_layout) orelse continue;
         const ok = emitStream(h, &scratch, buf, length, p_bytes_transferred, stream_name, e.value.len, ss) catch return abi.status_internal_error;
         if (!ok) return abi.status_success;
     }
@@ -4261,31 +4279,57 @@ fn cbGetEa(
     var rec_buf: std.ArrayList(u8) = .empty;
     defer rec_buf.deinit(h.allocator);
 
-    for (entries) |e| {
-        if (!std.mem.startsWith(u8, e.name, "user.") or e.name.len <= 5) continue;
-        if (std.ascii.eqlIgnoreCase(e.name, "user.DOSATTRIB")) continue;
-        if (e.name.len > abi.ads_xattr_prefix.len and std.ascii.eqlIgnoreCase(e.name[0..abi.ads_xattr_prefix.len], abi.ads_xattr_prefix)) continue;
-        const ea_name = e.name[5..];
-        if (ea_name.len > 255 or e.value.len > 65535) continue;
-
-        const out_buf = ea_buf orelse return abi.status_buffer_overflow;
-        const rec_len = @sizeOf(abi.FileFullEaInformation) + ea_name.len + 1 + e.value.len;
-        rec_buf.clearRetainingCapacity();
-        rec_buf.resize(h.allocator, rec_len) catch return abi.status_internal_error;
-
-        std.mem.writeInt(u32, rec_buf.items[0..4], 0, .little);
-        rec_buf.items[4] = 0; // flags
-        rec_buf.items[5] = @intCast(ea_name.len);
-        std.mem.writeInt(u16, rec_buf.items[6..8], @intCast(e.value.len), .little);
-        @memcpy(rec_buf.items[8 .. 8 + ea_name.len], ea_name);
-        rec_buf.items[8 + ea_name.len] = 0;
-        if (e.value.len > 0) {
-            @memcpy(rec_buf.items[8 + ea_name.len + 1 .. rec_len], e.value);
+    if (h.ads_layout == .winbtrfs) {
+        for (entries) |e| {
+            if (!std.ascii.eqlIgnoreCase(e.name, btrfs.ads.xattr_winbtrfs_ea) or e.value.len == 0) continue;
+            const parsed_items = btrfs.ads.parsePackedEaBlob(h.allocator, e.value) catch break;
+            defer btrfs.ads.freePackedEaItems(h.allocator, parsed_items);
+            for (parsed_items) |it| {
+                if (it.name.len == 0 or it.name.len > 255 or it.value.len > 65535) continue;
+                const out_buf = ea_buf orelse return abi.status_buffer_overflow;
+                const rec_len = @sizeOf(abi.FileFullEaInformation) + it.name.len + 1 + it.value.len;
+                rec_buf.clearRetainingCapacity();
+                rec_buf.resize(h.allocator, rec_len) catch return abi.status_internal_error;
+                std.mem.writeInt(u32, rec_buf.items[0..4], 0, .little);
+                rec_buf.items[4] = it.flags;
+                rec_buf.items[5] = @intCast(it.name.len);
+                std.mem.writeInt(u16, rec_buf.items[6..8], @intCast(it.value.len), .little);
+                @memcpy(rec_buf.items[8 .. 8 + it.name.len], it.name);
+                rec_buf.items[8 + it.name.len] = 0;
+                if (it.value.len > 0) @memcpy(rec_buf.items[8 + it.name.len + 1 .. rec_len], it.value);
+                const ok = h.api.fs_add_ea(rec_buf.items.ptr, out_buf, ea_len, p_bytes_transferred);
+                if (ok == 0) return abi.status_buffer_overflow;
+                any_emitted = true;
+            }
+            break;
         }
+    } else {
+        for (entries) |e| {
+            if (!std.mem.startsWith(u8, e.name, "user.") or e.name.len <= 5) continue;
+            if (std.ascii.eqlIgnoreCase(e.name, "user.DOSATTRIB")) continue;
+            if (e.name.len > abi.ads_xattr_prefix.len and std.ascii.eqlIgnoreCase(e.name[0..abi.ads_xattr_prefix.len], abi.ads_xattr_prefix)) continue;
+            const ea_name = e.name[5..];
+            if (ea_name.len > 255 or e.value.len > 65535) continue;
 
-        const ok = h.api.fs_add_ea(rec_buf.items.ptr, out_buf, ea_len, p_bytes_transferred);
-        if (ok == 0) return abi.status_buffer_overflow;
-        any_emitted = true;
+            const out_buf = ea_buf orelse return abi.status_buffer_overflow;
+            const rec_len = @sizeOf(abi.FileFullEaInformation) + ea_name.len + 1 + e.value.len;
+            rec_buf.clearRetainingCapacity();
+            rec_buf.resize(h.allocator, rec_len) catch return abi.status_internal_error;
+
+            std.mem.writeInt(u32, rec_buf.items[0..4], 0, .little);
+            rec_buf.items[4] = 0; // flags
+            rec_buf.items[5] = @intCast(ea_name.len);
+            std.mem.writeInt(u16, rec_buf.items[6..8], @intCast(e.value.len), .little);
+            @memcpy(rec_buf.items[8 .. 8 + ea_name.len], ea_name);
+            rec_buf.items[8 + ea_name.len] = 0;
+            if (e.value.len > 0) {
+                @memcpy(rec_buf.items[8 + ea_name.len + 1 .. rec_len], e.value);
+            }
+
+            const ok = h.api.fs_add_ea(rec_buf.items.ptr, out_buf, ea_len, p_bytes_transferred);
+            if (ok == 0) return abi.status_buffer_overflow;
+            any_emitted = true;
+        }
     }
 
     if (any_emitted) {
@@ -5874,6 +5918,125 @@ test "WinBtrfs v1.10 IOCTL fail-closed security, live trigger, metrics, and cont
         defer chk.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), chk.remaining);
     }
+}
+
+test "WinBtrfs ADS layout (-ads-layout winbtrfs): reserved key protection, user.EA isolation, and live-upgrade config" {
+    const alloc = std.testing.allocator;
+    const mkfs = btrfs.mkfs;
+    const img = try alloc.alloc(u8, 48 * 1024 * 1024);
+    defer alloc.free(img);
+    @memset(img, 0);
+    var md = blockdev.MemoryDevice.init(img, 512, false);
+    _ = try mkfs.format(alloc, &.{md.device()}, mkfs.defaultMkfsOptions());
+
+    const fs = try btrfs.FS.openWithOptions(alloc, md.device(), .{ .ads_layout = .winbtrfs });
+    defer fs.close();
+
+    try fs.writeFile("/f.txt", "body", 0o644);
+    try fs.setXattr("/f.txt", "user.DOSATTRIB", "0x22");
+    try fs.setXattr("/f.txt", "user.reparse", "rp");
+    try fs.setXattr("/f.txt", "user.casesensitive", "1");
+    try fs.setXattr("/f.txt", "user.ads.Legacy", "old");
+
+    var th = try makeTestHost(alloc, fs, md.device(), false, false);
+    defer th.host.deinit();
+    th.host.enable_streams = true;
+    th.host.ads_layout = .winbtrfs;
+
+    // 1. Opening or creating any WinBtrfs reserved key or user.ads.* as ADS MUST fail with StatusObjectNameInvalid.
+    const bad_streams = [_][]const u8{
+        "\\f.txt:DOSATTRIB:$DATA",
+        "\\f.txt:dosattrib",
+        "\\f.txt:EA",
+        "\\f.txt:reparse",
+        "\\f.txt:casesensitive",
+        "\\f.txt:ads.Legacy",
+    };
+    for (bad_streams) |bs| {
+        const bw = try std.unicode.wtf8ToWtf16LeAllocZ(alloc, bs);
+        defer alloc.free(bw);
+        var bfc: abi.FullContext = .{};
+        try std.testing.expectEqual(abi.status_object_name_invalid, cbCreateEx(&th.fsp_fs, bw.ptr, 0, abi.generic_all, 0, null, 0, null, 0, 0, bfc.asOutPtr(), null));
+        try std.testing.expectEqual(abi.status_object_name_invalid, cbOpen(&th.fsp_fs, bw.ptr, 0, abi.generic_read, bfc.asOutPtr(), null));
+    }
+
+    // 2. Create and write ADS :Zone.Identifier -> persisted directly as user.Zone.Identifier!
+    const z_create = std.unicode.utf8ToUtf16LeStringLiteral("\\f.txt:Zone.Identifier:$DATA");
+    var z_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbCreateEx(&th.fsp_fs, z_create, 0, abi.generic_all, 0, null, 0, null, 0, 0, z_fc.asOutPtr(), null));
+    defer cbClose(&th.fsp_fs, z_fc.asCtx());
+
+    const z_payload = "[ZoneTransfer]\r\nZoneId=3\r\n";
+    var wlen: u32 = 0;
+    try std.testing.expectEqual(abi.status_success, cbWrite(&th.fsp_fs, z_fc.asCtx(), z_payload.ptr, 0, z_payload.len, 0, 0, &wlen, null));
+    try std.testing.expectEqual(@as(u32, z_payload.len), wlen);
+
+    const z_disk = try fs.getXattr(alloc, "/f.txt", "user.Zone.Identifier");
+    defer alloc.free(z_disk);
+    try std.testing.expectEqualStrings(z_payload, z_disk);
+    try std.testing.expectError(btrfs.FsError.NotFound, fs.getXattr(alloc, "/f.txt", "user.ads.Zone.Identifier"));
+
+    // 3. Set NT EA -> stored inside user.EA (NOT user.AUTHOR!), never leaking into GetStreamInfo!
+    const f_w = std.unicode.utf8ToUtf16LeStringLiteral("\\f.txt");
+    var f_fc: abi.FullContext = .{};
+    try std.testing.expectEqual(abi.status_success, cbOpen(&th.fsp_fs, f_w, 0, abi.generic_all, f_fc.asOutPtr(), null));
+    defer cbClose(&th.fsp_fs, f_fc.asCtx());
+
+    const ea_in = try buildEaChain(alloc, &.{.{ .name = "Author", .value = "bob" }});
+    defer alloc.free(ea_in);
+    var fi_ea: abi.FileInfo = .{};
+    try std.testing.expectEqual(abi.status_success, cbSetEa(&th.fsp_fs, f_fc.asCtx(), ea_in.ptr, @intCast(ea_in.len), &fi_ea));
+    try std.testing.expectEqual(@as(u32, 5 + 6 + 3), fi_ea.ea_size);
+
+    const raw_ea_disk = try fs.getXattr(alloc, "/f.txt", "user.EA");
+    defer alloc.free(raw_ea_disk);
+    try std.testing.expect(raw_ea_disk.len > 0);
+    try std.testing.expectError(btrfs.FsError.NotFound, fs.getXattr(alloc, "/f.txt", "user.AUTHOR"));
+
+    var ea_out: [256]u8 = undefined;
+    var ea_xfer: u32 = 0;
+    try std.testing.expectEqual(abi.status_success, cbGetEa(&th.fsp_fs, f_fc.asCtx(), &ea_out, ea_out.len, &ea_xfer));
+    const got_eas = try abi.parseEaBuffer(alloc, ea_out[0..ea_xfer]);
+    defer alloc.free(got_eas);
+    try std.testing.expectEqual(@as(usize, 1), got_eas.len);
+    try std.testing.expectEqualStrings("AUTHOR", got_eas[0].name);
+    try std.testing.expectEqualStrings("bob", got_eas[0].value);
+
+    // 4. GetStreamInfo enumerates ONLY "" + "Zone.Identifier" (zero reserved/EA/legacy leak!).
+    var sbuf: [4096]u8 = undefined;
+    var sxfer: u32 = 0;
+    try std.testing.expectEqual(abi.status_success, cbGetStreamInfo(&th.fsp_fs, f_fc.asCtx(), &sbuf, sbuf.len, &sxfer));
+    var stream_count: usize = 0;
+    var saw_zone = false;
+    var off: usize = 0;
+    while (off + @sizeOf(abi.StreamInfoHeader) <= sxfer) {
+        const sz = std.mem.readInt(u16, sbuf[off..][0..2], .little);
+        if (sz < @sizeOf(abi.StreamInfoHeader)) break;
+        const name_bytes = sbuf[off + @sizeOf(abi.StreamInfoHeader) .. off + sz];
+        if (name_bytes.len > 0) {
+            const u16_ptr: [*]const u16 = @ptrCast(@alignCast(name_bytes.ptr));
+            const sname = try std.unicode.wtf16LeToWtf8Alloc(alloc, u16_ptr[0 .. name_bytes.len / 2]);
+            defer alloc.free(sname);
+            try std.testing.expectEqualStrings("Zone.Identifier", sname);
+            saw_zone = true;
+        }
+        stream_count += 1;
+        off = (off + sz + 7) & ~@as(usize, 7);
+    }
+    try std.testing.expectEqual(@as(usize, 2), stream_count);
+    try std.testing.expect(saw_zone);
+
+    // 5. ExportOpenHandles produces user.Zone.Identifier as streamXattrKey!
+    const exp = try th.host.exportOpenHandlesAlloc(alloc);
+    defer Host.freeExportedHandles(alloc, exp.handles);
+    var saw_stream_key = false;
+    for (exp.handles) |eh| {
+        if (eh.streamXattrKey) |sk| {
+            try std.testing.expectEqualStrings("user.Zone.Identifier", sk);
+            saw_stream_key = true;
+        }
+    }
+    try std.testing.expect(saw_stream_key);
 }
 
 

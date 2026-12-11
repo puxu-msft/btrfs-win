@@ -57,6 +57,7 @@ func configSummaryFields(fs *btrfs.FS, host *winfsp.Host) map[string]any {
 		"file_info_timeout_ms": fit,
 		"degraded":             fs.Degraded(),
 		"degraded_rw":          fs.DegradedRW(),
+		"ads_layout":           btrfs.AdsLayoutName(host.EffectiveAdsLayout()),
 		"live_upgrade_active":  host.LiveUpgradeActive(),
 	}
 }
@@ -108,8 +109,9 @@ func cmdMount(args []string) error {
 	subvolSpec := fl.String("subvol", "", "mount specified subvolume ID or path as Windows root \\")
 	hideDotFiles := fl.Bool("hide-dot-files", false, "set FILE_ATTRIBUTE_HIDDEN on dot-prefixed entries (excluding . and ..)")
 	caseSensitive := fl.Bool("case-sensitive", false, "enable strict case-sensitive lookup (VolFlagCaseSensitiveSearch)")
-	enableStreams := fl.Bool("streams", true, "enable NTFS Alternate Data Streams backed by user.ads.* xattrs (default on; use -no-streams to disable)")
-	noStreams := fl.Bool("no-streams", false, "disable NTFS Alternate Data Streams backed by user.ads.* xattrs")
+	enableStreams := fl.Bool("streams", true, "enable NTFS Alternate Data Streams (default on; use -no-streams to disable)")
+	noStreams := fl.Bool("no-streams", false, "disable NTFS Alternate Data Streams")
+	adsLayoutStr := fl.String("ads-layout", "default", "ADS xattr layout: default (user.ads.<stream>) | winbtrfs (user.<stream>)")
 	enableACL := fl.Bool("acl", false, "opt-in (default off): enable persistent NT ACLs backed by security.NTACL xattr")
 	compressStr := fl.String("compress", "none", "transparent write compression: none|zlib|zstd|lzo")
 	profileStr := fl.String("profile", "", "Layer 2 tuning profile: default|hdd|ssd|low-mem")
@@ -150,7 +152,7 @@ func cmdMount(args []string) error {
 
 	rest := fl.Args()
 	if len(rest) < 1 || len(rest) > 2 {
-		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+		return fmt.Errorf("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\btrfs\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
 	}
 
 	compAlgo, err := btrfs.ParseCompression(*compressStr)
@@ -162,6 +164,10 @@ func cmdMount(args []string) error {
 		return err
 	}
 	postSbSyncMode, err := btrfs.ParsePostSbSyncMode(*postSbSyncStr)
+	if err != nil {
+		return err
+	}
+	adsLayout, err := btrfs.ParseAdsLayout(*adsLayoutStr)
 	if err != nil {
 		return err
 	}
@@ -211,6 +217,7 @@ func cmdMount(args []string) error {
 		HideDotFiles:           *hideDotFiles,
 		CaseSensitive:          *caseSensitive,
 		EnableStreams:          *enableStreams && !*noStreams,
+		AdsLayout:              btrfs.AdsLayoutName(adsLayout),
 		EnableACL:              *enableACL,
 		DebugLog:               *debugLog,
 		Compression:            compAlgo,
@@ -235,31 +242,35 @@ func cmdMount(args []string) error {
 		EventLog:               *eventLogPath,
 	}
 
+	return runMountFromConfig(cfg, !*noLiveUpgrade)
+}
+
+func runMountFromConfig(cfg winfsp.LiveUpgradeMountConfig, enableLiveUpgrade bool) error {
 	evLog := btrfs.TryCreateEventLog(cfg.EventLog)
 	ds, fs, _, _, err := openEngineFromConfig(cfg, evLog)
 	if err != nil {
 		return err
 	}
 
-	effectiveRO := *ro || fs.ReadOnly()
+	effectiveRO := cfg.ReadOnly || fs.ReadOnly()
 	if fs.ReadOnlyForced() {
 		fmt.Fprintf(os.Stderr, "warning: forcing read-only mount (%s)\n", fs.ReadOnlyReason())
 	}
 
 	resolvedTimeout, maxDirs, maxEntries := cfg.ResolveWinFspTuning()
-	enableLiveUpgrade := !*noLiveUpgrade
 
 	host, err := winfsp.Mount(fs, ds.Primary(), winfsp.MountOptions{
-		MountPoint:             mountPoint,
-		UncPrefix:              *uncPrefix,
-		VolumeName:             *volName,
+		MountPoint:             cfg.MountPoint,
+		UncPrefix:              cfg.UncPrefix,
+		VolumeName:             cfg.VolumeName,
 		ReadOnly:               effectiveRO,
-		SyncMode:               *syncMode,
-		HideDotFiles:           *hideDotFiles,
-		CaseSensitive:          *caseSensitive,
+		SyncMode:               cfg.SyncMode,
+		HideDotFiles:           cfg.HideDotFiles,
+		CaseSensitive:          cfg.CaseSensitive,
 		DisableStreams:         !cfg.EnableStreams,
-		EnableACL:              *enableACL,
-		DebugLog:               *debugLog,
+		AdsLayout:              cfg.EffectiveAdsLayout(),
+		EnableACL:              cfg.EnableACL,
+		DebugLog:               cfg.DebugLog,
 		FileInfoTimeoutMs:      resolvedTimeout,
 		DirCaseCacheMaxDirs:    maxDirs,
 		DirCaseCacheMaxEntries: maxEntries,
@@ -273,7 +284,7 @@ func cmdMount(args []string) error {
 
 	effectiveMP := host.MountPoint()
 	if effectiveMP == "" {
-		effectiveMP = mountPoint
+		effectiveMP = cfg.MountPoint
 	}
 	if enableLiveUpgrade && !host.LiveUpgradeActive() && host.LiveUpgradeFallbackReason() != "" {
 		fmt.Fprintf(os.Stderr, "warning: live upgrade disabled (fallback to standard WinFsp dispatcher): %s\n", host.LiveUpgradeFallbackReason())

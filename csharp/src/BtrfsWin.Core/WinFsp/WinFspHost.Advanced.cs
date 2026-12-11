@@ -48,7 +48,7 @@ public sealed unsafe partial class WinFspHost
     {
         if (!WinFspAbi.TrySplitStreamPath(rawWinPath, out string baseWinPath, out string? streamName))
             return WinFspAbi.StatusObjectNameInvalid;
-        if (streamName is not null && !_opts.EnableStreams)
+        if (streamName is not null && (!_opts.EnableStreams || !AdsLayoutHelpers.IsValidStreamName(streamName, _opts.AdsLayout)))
             return WinFspAbi.StatusObjectNameInvalid;
 
         var (_, fi, status) = ResolveCaseInsensitive(baseWinPath);
@@ -109,7 +109,7 @@ public sealed unsafe partial class WinFspHost
         fileCtx = 0;
         if (!WinFspAbi.TrySplitStreamPath(rawWinPath, out string baseWinPath, out string? streamName))
             return WinFspAbi.StatusObjectNameInvalid;
-        if (streamName is not null && !_opts.EnableStreams)
+        if (streamName is not null && (!_opts.EnableStreams || !AdsLayoutHelpers.IsValidStreamName(streamName, _opts.AdsLayout)))
             return WinFspAbi.StatusObjectNameInvalid;
 
         var (resolved, fi, status) = ResolveCaseInsensitive(baseWinPath);
@@ -173,25 +173,35 @@ public sealed unsafe partial class WinFspHost
         List<(string Name, byte[]? Value)>? combinedChanges = null;
         if (!eaBuf.IsEmpty)
         {
-            uint eaSt = ParseEaBufferToXattrChanges([], eaBuf, out var newEas);
-            if (eaSt != WinFspAbi.StatusSuccess)
-                return eaSt;
-
-            // NTFS FILE_OVERWRITE / FILE_SUPERSEDE with EA replaces existing user EAs while preserving
-            // user.DOSATTRIB, user.ads.*, and security.NTACL.
-            combinedChanges = [];
             var existing = _fs.ListXattrsWithValuesByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
-            foreach (var (name, _) in existing)
+            if (_opts.AdsLayout == AdsLayout.WinBtrfs)
             {
-                if (!name.StartsWith("user.", StringComparison.Ordinal) || name.Length <= 5)
-                    continue;
-                string suffix = name[5..];
-                if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
-                    suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
-                    continue;
-                combinedChanges.Add((name, null));
+                uint eaSt = ParseEaBufferToXattrChanges(existing, eaBuf, _opts.AdsLayout, replaceExisting: true, out var newEas);
+                if (eaSt != WinFspAbi.StatusSuccess)
+                    return eaSt;
+                combinedChanges = newEas;
             }
-            combinedChanges.AddRange(newEas);
+            else
+            {
+                uint eaSt = ParseEaBufferToXattrChanges([], eaBuf, _opts.AdsLayout, replaceExisting: true, out var newEas);
+                if (eaSt != WinFspAbi.StatusSuccess)
+                    return eaSt;
+
+                // NTFS FILE_OVERWRITE / FILE_SUPERSEDE with EA replaces existing user EAs while preserving
+                // user.DOSATTRIB, user.ads.*, and security.NTACL.
+                combinedChanges = [];
+                foreach (var (name, _) in existing)
+                {
+                    if (!name.StartsWith("user.", StringComparison.Ordinal) || name.Length <= 5)
+                        continue;
+                    string suffix = name[5..];
+                    if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
+                        suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    combinedChanges.Add((name, null));
+                }
+                combinedChanges.AddRange(newEas);
+            }
         }
 
         uint? newPerm = null;
@@ -680,7 +690,10 @@ public sealed unsafe partial class WinFspHost
     {
         actualStreamName = string.Empty;
         xattrKey = string.Empty;
-        string exactKey = WinFspAbi.AdsXattrPrefix + requestedStreamName;
+        if (!AdsLayoutHelpers.IsValidStreamName(requestedStreamName, _opts.AdsLayout))
+            return false;
+
+        string exactKey = AdsLayoutHelpers.XattrKey(_opts.AdsLayout, requestedStreamName);
         if (_fs.TryGetXattrByIno(subvolId, ino, exactKey, out _, isStub))
         {
             actualStreamName = requestedStreamName;
@@ -692,16 +705,12 @@ public sealed unsafe partial class WinFspHost
 
         foreach (var (name, _) in _fs.ListXattrsWithValuesByIno(subvolId, ino, isStub))
         {
-            if (name.StartsWith(WinFspAbi.AdsXattrPrefix, StringComparison.Ordinal) &&
-                name.Length > WinFspAbi.AdsXattrPrefix.Length)
+            if (AdsLayoutHelpers.TryExtractStreamName(name, _opts.AdsLayout, out string cand) &&
+                cand.Equals(requestedStreamName, StringComparison.OrdinalIgnoreCase))
             {
-                string cand = name[WinFspAbi.AdsXattrPrefix.Length..];
-                if (cand.Equals(requestedStreamName, StringComparison.OrdinalIgnoreCase))
-                {
-                    actualStreamName = cand;
-                    xattrKey = name;
-                    return true;
-                }
+                actualStreamName = cand;
+                xattrKey = name;
+                return true;
             }
         }
         return false;
@@ -710,10 +719,12 @@ public sealed unsafe partial class WinFspHost
     private uint HandleCreateNamedStream(string baseWinPath, uint createOptions, string streamName, out nint fileCtx, FspOpenFileInfo* openFileInfo, uint grantedAccess = WinFspAbi.GenericAll)
     {
         fileCtx = 0;
+        if (!AdsLayoutHelpers.IsValidStreamName(streamName, _opts.AdsLayout))
+            return WinFspAbi.StatusObjectNameInvalid;
         if ((createOptions & WinFspAbi.FileDirectoryFile) != 0)
             return WinFspAbi.StatusNotADirectory;
 
-        string xattrKey = WinFspAbi.AdsXattrPrefix + streamName;
+        string xattrKey = AdsLayoutHelpers.XattrKey(_opts.AdsLayout, streamName);
         if (!_fs.ValidateXattrChangesCapacity([(xattrKey, [])]))
             return WinFspAbi.StatusObjectNameInvalid;
 
@@ -920,10 +931,8 @@ public sealed unsafe partial class WinFspHost
         var xattrs = _fs.ListXattrsWithValuesByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
         foreach (var (name, val) in xattrs)
         {
-            if (!name.StartsWith(WinFspAbi.AdsXattrPrefix, StringComparison.Ordinal) ||
-                name.Length <= WinFspAbi.AdsXattrPrefix.Length)
+            if (!AdsLayoutHelpers.TryExtractStreamName(name, _opts.AdsLayout, out string sName))
                 continue;
-            string sName = name[WinFspAbi.AdsXattrPrefix.Length..];
             if (!AddEntry(sName, (ulong)val.Length))
                 return WinFspAbi.StatusBufferOverflow;
         }

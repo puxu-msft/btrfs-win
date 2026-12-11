@@ -13,6 +13,7 @@ const staged_map_mod = @import("staged_map.zig");
 const tx_mod = @import("tx.zig");
 const metrics_mod = @import("metrics.zig");
 const maint_mgr = @import("maintenance.zig");
+const ads_mod = @import("ads.zig");
 
 pub const FsError = error{
     NotFound,
@@ -65,6 +66,7 @@ pub const OpenOptions = struct {
     discard: bool = false,
     profile: metrics_mod.TuningProfile = .default,
     post_sb_sync: metrics_mod.PostSbSyncMode = .always,
+    ads_layout: ads_mod.AdsLayout = .default,
     dirty_threshold_bytes: usize = 64 * 1024 * 1024, // 64 MiB batch commit threshold
     dirty_backpressure_bytes: usize = 192 * 1024 * 1024, // 192 MiB backpressure high-watermark
     flush_interval_ms: u64 = 5000,
@@ -548,6 +550,7 @@ pub const FS = struct {
     async_writeback_enabled: bool = false,
     profile: metrics_mod.TuningProfile = .default,
     post_sb_sync: metrics_mod.PostSbSyncMode = .always,
+    ads_layout: ads_mod.AdsLayout = .default,
     dirty_threshold_bytes: usize = 64 * 1024 * 1024,
     dirty_backpressure_bytes: usize = 192 * 1024 * 1024,
     flush_interval_ms: u64 = 5000,
@@ -683,6 +686,7 @@ pub const FS = struct {
             .async_writeback_enabled = opts.writeback and opts.async_writeback and !effective_ro,
             .profile = opts.profile,
             .post_sb_sync = opts.post_sb_sync,
+            .ads_layout = opts.ads_layout,
             .dirty_threshold_bytes = opts.dirty_threshold_bytes,
             .dirty_backpressure_bytes = effective_bp,
             .wb_buf_pool = wb.WritebackBufPool.initForBackpressure(effective_bp),
@@ -3767,6 +3771,7 @@ pub const FS = struct {
         const ri = self.getSubvolRootLocked(subvol_id) orelse return .{};
         const Ctx = struct {
             meta: XattrMeta = .{},
+            ads_layout: ads_mod.AdsLayout,
             fn onItem(ctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
                 var pos: usize = 0;
                 while (pos + c.dir_item_hdr_size <= item.data.len) {
@@ -3782,6 +3787,12 @@ pub const FS = struct {
                             ctx.meta.has_dos_attrib = true;
                             ctx.meta.dos_attrib = dos;
                         }
+                    } else if (ctx.ads_layout == .winbtrfs) {
+                        if (std.ascii.eqlIgnoreCase(name, "user.EA")) {
+                            if (ads_mod.computePackedEaSizeFromBlob(val)) |packed_sz| {
+                                ctx.meta.ea_size = packed_sz;
+                            }
+                        }
                     } else if (name.len > 9 and std.ascii.eqlIgnoreCase(name[0..9], "user.ads.")) {
                         // Named streams (`user.ads.*`) are internal ADS backing store; never count in NT EA size.
                     } else if (std.mem.startsWith(u8, name, "user.") and name.len > 5) {
@@ -3793,7 +3804,7 @@ pub const FS = struct {
                 }
             }
         };
-        var ctx: Ctx = .{};
+        var ctx: Ctx = .{ .ads_layout = self.ads_layout };
         self.scanRange(
             ri.bytenr,
             .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = 0 },

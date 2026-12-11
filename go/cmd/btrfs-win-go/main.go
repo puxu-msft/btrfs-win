@@ -64,6 +64,8 @@ func main() {
 		err = cmdLn(args)
 	case "xattr":
 		err = cmdXattr(args)
+	case "ads":
+		err = cmdAds(args)
 	case "chattr":
 		err = cmdChattr(args)
 	case "scrub":
@@ -90,6 +92,8 @@ func main() {
 		err = cmdVHDX(args)
 	case "defender":
 		err = cmdDefender(args)
+	case "launcher":
+		err = cmdLauncher(args)
 	case "ui", "api":
 		err = cmdUI(args)
 	case "mount":
@@ -131,6 +135,8 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  reflink <image> <src> <dst> [src_off dst_off len]  Zero-copy COW clone file or range")
 	fmt.Fprintln(os.Stderr, "  ln <image> <existing_path> <new_link_path>         Create hard link")
 	fmt.Fprintln(os.Stderr, "  xattr ls|get|set|rm <image> <path> [name] [value]  Manage extended attributes")
+	fmt.Fprintln(os.Stderr, "  ads inspect [-part N] [-scan-dir DIR] <devices>    Inspect default vs WinBtrfs ADS xattr layouts")
+	fmt.Fprintln(os.Stderr, "  ads migrate -to default|winbtrfs [-dry-run] [-conflict error|skip|overwrite] [-part N] [-scan-dir DIR] <devices>")
 	fmt.Fprintln(os.Stderr, "  chattr <devices> <path> <+C|-C|+m|-m>              Set/clear NOCOW(+C) or NOCOMPRESS(+m)")
 	fmt.Fprintln(os.Stderr, "  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
 	fmt.Fprintln(os.Stderr, "  balance [-dconvert P] [-mconvert P] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [-scan-dir DIR] [devices]")
@@ -145,8 +151,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
+	fmt.Fprintln(os.Stderr, "  launcher validate|export-reg|register|unregister|status|run ... Manage WinFsp.Launcher service & manifests")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
-	fmt.Fprintln(os.Stderr, "  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
+	fmt.Fprintln(os.Stderr, "  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
 	fmt.Fprintln(os.Stderr, "  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]")
 	fmt.Fprintln(os.Stderr, "Note: <devices> accepts a single path or comma-separated multi-device list (e.g. d1.img,d2.img).")
 }

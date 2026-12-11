@@ -9,7 +9,7 @@ using BtrfsWin.Core.WinFsp;
 
 namespace BtrfsWin.Cli;
 
-internal static class Program
+internal static partial class Program
 {
     private static int Main(string[] args)
     {
@@ -41,6 +41,7 @@ internal static class Program
                 "reflink" => CmdReflink(rest),
                 "ln" => CmdLn(rest),
                 "xattr" => CmdXattr(rest),
+                "ads" => CmdAds(rest),
                 "chattr" => CmdChattr(rest),
                 "scrub" => CmdScrub(rest),
                 "balance" => CmdBalance(rest),
@@ -54,6 +55,7 @@ internal static class Program
                 "mkfs" => CmdMkfs(rest),
                 "vhdx" => CmdVhdx(rest),
                 "defender" => CmdDefender(rest),
+                "launcher" => CmdLauncher(rest),
                 "mount" => CmdMount(rest),
                 "upgrade" => CmdUpgrade(rest),
                 "ui" or "api" => CmdUi(rest),
@@ -100,6 +102,8 @@ internal static class Program
         Console.Error.WriteLine("  reflink <devices> <src> <dst> [src_off dst_off length]  Zero-copy clone file or range");
         Console.Error.WriteLine("  ln <devices> <existing> <new_link>    Create a hard link");
         Console.Error.WriteLine("  xattr ls|get|set|rm <devices> <path> [name [value]]     Manage extended attributes");
+        Console.Error.WriteLine("  ads inspect [-part N] [-scan-dir DIR] <devices>         Inspect default vs WinBtrfs ADS xattr layouts");
+        Console.Error.WriteLine("  ads migrate -to default|winbtrfs [-dry-run] [-conflict error|skip|overwrite] [-part N] [-scan-dir DIR] <devices>");
         Console.Error.WriteLine("  chattr <devices> <path> <+C|-C|+m|-m> Change inode flags (NOCOW/NODATASUM/NOCOMPRESS)");
         Console.Error.WriteLine("  scrub [-repair] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
         Console.Error.WriteLine("  balance [-dconvert PROF] [-mconvert PROF] [-dusage PCT] [-mount X: | -control-pipe NAME] [-status] [-cancel] [-async] [-timeout-sec N] [devices]");
@@ -114,7 +118,8 @@ internal static class Program
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
-        Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+        Console.Error.WriteLine("  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests");
+        Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
         Console.Error.WriteLine("  upgrade [-mount X: | -pipe NAME] [-exe PATH] [-volname NAME] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-status] [-simulate-fail] [-timeout-sec N]  Live cross-process upgrade of an active WinFsp mount");
         Console.Error.WriteLine("  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] [-ready-file PATH] [-stop-file PATH]  Run REST API v1 control plane");
     }
@@ -1154,6 +1159,7 @@ internal static class Program
         bool hideDotFiles = false;
         bool caseSensitive = false;
         bool enableStreams = true;
+        AdsLayout adsLayout = AdsLayout.Default;
         bool enableAcl = false;
         bool debug = false;
         bool enableLiveUpgrade = true;
@@ -1196,6 +1202,7 @@ internal static class Program
             else if (a is "-case-sensitive" or "--case-sensitive") caseSensitive = true;
             else if (a is "-streams" or "--streams") enableStreams = true;
             else if (a is "-no-streams" or "--no-streams") enableStreams = false;
+            else if (TryFlagVal(args, ref i, "-ads-layout", "--ads-layout", out string al)) adsLayout = AdsLayoutHelpers.ParseLayout(al);
             else if (a is "-acl" or "--acl") enableAcl = true;
             else if (a is "-debug" or "--debug") debug = true;
             else if (a is "-no-live-upgrade" or "--no-live-upgrade") enableLiveUpgrade = false;
@@ -1255,7 +1262,7 @@ internal static class Program
             return RunTakeoverStandby(takeoverPipe);
 
         if (pos.Count is < 1 or > 2)
-            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
+            throw new ArgumentException("usage: mount [-ro] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
 
         if (ro && degradedRw)
             throw new ArgumentException("mount: -ro and -degraded-rw are mutually exclusive");
@@ -1284,9 +1291,11 @@ internal static class Program
             HideDotFiles = hideDotFiles,
             CaseSensitive = caseSensitive,
             EnableStreams = enableStreams,
+            AdsLayout = AdsLayoutHelpers.Format(adsLayout),
             EnableAcl = enableAcl,
             DebugLog = debug,
             Compression = compression,
+            ControlPipe = controlPipe,
             ReadyFile = readyFile,
             StopFile = stopFile,
             MetricsFile = metricsFile,
@@ -1307,11 +1316,21 @@ internal static class Program
             PostSbSync = postSbSyncName,
         };
 
-        var eventLog = BtrfsEventLog.TryCreate(eventLogPath);
+        return RunMountFromConfig(cfg, enableLiveUpgrade);
+    }
+
+    private static int RunMountFromConfig(WinFspLiveUpgradeMountConfig cfg, bool enableLiveUpgrade)
+    {
+        var eventLog = BtrfsEventLog.TryCreate(cfg.EventLog);
         var (resolvedFileInfoTimeout, maxDirs, maxEntries) = cfg.ResolveWinFspTuning();
 
-        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !effRo && vhdxLog };
-        var devs = DeviceSet.Open(src, readOnly: effRo, scanDir: scanDir, vhdxOptions: vhdxOpts, part: part, allowDegraded: effDegraded);
+        bool effDegraded = cfg.Degraded || cfg.DegradedRw;
+        bool effRo = cfg.ReadOnly || (effDegraded && !cfg.DegradedRw);
+        cfg.ReadOnly = effRo;
+        cfg.Degraded = effDegraded;
+
+        var vhdxOpts = new VhdxOpenOptions { EnableWriteLog = !effRo && cfg.VhdxLog };
+        var devs = DeviceSet.Open(cfg.DeviceSpec, readOnly: effRo, scanDir: cfg.ScanDir, vhdxOptions: vhdxOpts, part: cfg.Part, allowDegraded: effDegraded);
         BtrfsFileSystem? fs = null;
         WinFspHost? host = null;
         try
@@ -1322,17 +1341,18 @@ internal static class Program
 
             host = WinFspHost.Mount(fs, devs, new WinFspMountOptions
             {
-                MountPoint = mountPoint,
-                VolumeName = volName,
-                UncPrefix = uncPrefix,
-                Subvol = subvol,
+                MountPoint = cfg.MountPoint,
+                VolumeName = cfg.VolumeName,
+                UncPrefix = cfg.UncPrefix,
+                Subvol = cfg.Subvol,
                 ReadOnly = effRo || fs.IsReadOnly,
-                SyncMode = syncMode,
-                HideDotFiles = hideDotFiles,
-                CaseSensitive = caseSensitive,
-                EnableStreams = enableStreams,
-                EnableAcl = enableAcl,
-                DebugLog = debug,
+                SyncMode = cfg.SyncMode,
+                HideDotFiles = cfg.HideDotFiles,
+                CaseSensitive = cfg.CaseSensitive,
+                EnableStreams = cfg.EnableStreams,
+                AdsLayout = cfg.EffectiveAdsLayout,
+                EnableAcl = cfg.EnableAcl,
+                DebugLog = cfg.DebugLog,
                 FileInfoTimeoutMs = resolvedFileInfoTimeout,
                 DirCaseCacheMaxDirs = maxDirs,
                 DirCaseCacheMaxEntries = maxEntries,
@@ -1347,15 +1367,15 @@ internal static class Program
             throw;
         }
 
-        string effectiveMp = string.IsNullOrEmpty(host.MountPoint) ? mountPoint : host.MountPoint;
+        string effectiveMp = string.IsNullOrEmpty(host.MountPoint) ? cfg.MountPoint : host.MountPoint;
         if (enableLiveUpgrade && !host.LiveUpgradeActive && !string.IsNullOrEmpty(host.LiveUpgradeFallbackReason))
             Console.Error.WriteLine($"warning: live upgrade disabled (fallback to standard WinFsp dispatcher): {host.LiveUpgradeFallbackReason}");
 
         // Always keep control pipe active so online scrub/balance/discard RPC commands work
         // even when -no-live-upgrade is enabled (HANDOFF still checks LiveUpgradeActive).
-        string effectivePipe = string.IsNullOrWhiteSpace(controlPipe)
+        string effectivePipe = string.IsNullOrWhiteSpace(cfg.ControlPipe)
             ? WinFspLiveUpgrade.DefaultControlPipeName(effectiveMp)
-            : controlPipe.Trim();
+            : cfg.ControlPipe.Trim();
 
         cfg.MountPoint = effectiveMp;
         cfg.ControlPipe = effectivePipe;
@@ -1366,7 +1386,7 @@ internal static class Program
             fs,
             cfg,
             eventLog,
-            requestedRo: ro,
+            requestedRo: cfg.ReadOnly,
             writeReadyFile: true,
             waitPreviousPid: 0,
             takeoverTimings: null);
@@ -1391,6 +1411,7 @@ internal static class Program
             w.WriteNumber("file_info_timeout_ms", host.EffectiveFileInfoTimeoutMs);
         w.WriteBoolean("degraded", fs.Degraded);
         w.WriteBoolean("degraded_rw", fs.DegradedRW);
+        w.WriteString("ads_layout", AdsLayoutHelpers.Format(host.EffectiveAdsLayout));
         w.WriteBoolean("live_upgrade_active", host.LiveUpgradeActive);
     }
 
@@ -1723,6 +1744,7 @@ internal static class Program
                                 WinFspServiceVersion = host.WinFspServiceVersion,
                                 DeviceSpec = cfg.DeviceSpec,
                                 PostSbSync = BtrfsOptions.PostSbSyncModeName(curPostSbSync),
+                                AdsLayout = AdsLayoutHelpers.Format(host.EffectiveAdsLayout),
                                 LastTakeover = takeoverTimings,
                             };
                             WinFspLiveUpgrade.WriteFrame(srv, "OK\t" + WinFspLiveUpgrade.SerializeStatus(st));

@@ -71,6 +71,7 @@ type LiveUpgradeMountConfig struct {
 	HideDotFiles           bool    `json:"hideDotFiles"`
 	CaseSensitive          bool    `json:"caseSensitive"`
 	EnableStreams          bool    `json:"enableStreams"`
+	AdsLayout              string  `json:"adsLayout,omitempty"`
 	EnableACL              bool    `json:"enableAcl"`
 	DebugLog               bool    `json:"debugLog"`
 	Compression            uint8   `json:"compression"`
@@ -114,6 +115,15 @@ func (c LiveUpgradeMountConfig) EffectivePostSbSync() btrfs.PostSbSyncMode {
 		return btrfs.PostSbSyncAlways
 	}
 	return m
+}
+
+// EffectiveAdsLayout parses cfg.AdsLayout, falling back to AdsLayoutDefault when unset.
+func (c LiveUpgradeMountConfig) EffectiveAdsLayout() btrfs.AdsLayout {
+	l, err := btrfs.ParseAdsLayout(c.AdsLayout)
+	if err != nil {
+		return btrfs.AdsLayoutDefault
+	}
+	return l
 }
 
 // BuildFSOptions resolves Layer 2 FSOptions following explicit override > profile > default.
@@ -266,6 +276,7 @@ type LiveUpgradeStatusResponse struct {
 	WinFspServiceVersion uint32                  `json:"winFspServiceVersion"`
 	DeviceSpec           string                  `json:"deviceSpec"`
 	PostSbSync           string                  `json:"postSbSync,omitempty"`
+	AdsLayout            string                  `json:"adsLayout,omitempty"`
 	LastTakeover         *StandbyTakeoverTimings `json:"lastTakeover,omitempty"`
 }
 

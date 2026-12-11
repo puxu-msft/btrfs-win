@@ -1835,7 +1835,9 @@ pub const SetBasicWithDosResult = struct {
     xattr_meta: fs_mod.XattrMeta,
 };
 
-fn setXattrTx(t: *Tx, fs_tree: *CowTree, ino: u64, name: []const u8, value: []const u8) !void {
+const ads_mod = @import("ads.zig");
+
+pub fn setXattrTx(t: *Tx, fs_tree: *CowTree, ino: u64, name: []const u8, value: []const u8) !void {
     const xkey: ondisk.DiskKey = .{
         .objectid = ino,
         .key_type = c.xattr_item_key,
@@ -1883,7 +1885,7 @@ fn setXattrTx(t: *Tx, fs_tree: *CowTree, ino: u64, name: []const u8, value: []co
     try fs_tree.put(xkey, marshaled);
 }
 
-fn removeXattrTx(t: *Tx, fs_tree: *CowTree, ino: u64, name: []const u8) !bool {
+pub fn removeXattrTx(t: *Tx, fs_tree: *CowTree, ino: u64, name: []const u8) !bool {
     const xkey: ondisk.DiskKey = .{
         .objectid = ino,
         .key_type = c.xattr_item_key,
@@ -1940,8 +1942,87 @@ pub fn isInternalEaName(ea_name: []const u8) bool {
     return false;
 }
 
-fn applyEaOpsTx(t: *Tx, fs_tree: *CowTree, ino: u64, ops: []const EaOp) !bool {
+fn applyEaOpsTx(t: *Tx, fs_tree: *CowTree, ino: u64, ops: []const EaOp, replace_existing: bool) !bool {
     if (ops.len == 0) return false;
+    if (t.fs.ads_layout == .winbtrfs) {
+        var existing_key: ?[]u8 = null;
+        var existing_blob: ?[]u8 = null;
+        const ScanEaCtx = struct {
+            alloc: std.mem.Allocator,
+            key: *?[]u8,
+            blob: *?[]u8,
+            fn onItem(sctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                const dis = try ondisk.DirItem.parseAll(sctx.alloc, item.data);
+                for (dis) |di| {
+                    if (std.ascii.eqlIgnoreCase(di.name, ads_mod.xattr_winbtrfs_ea)) {
+                        sctx.key.* = try sctx.alloc.dupe(u8, di.name);
+                        sctx.blob.* = try sctx.alloc.dupe(u8, di.data);
+                    }
+                }
+            }
+        };
+        var sctx: ScanEaCtx = .{ .alloc = t.allocator, .key = &existing_key, .blob = &existing_blob };
+        try fs_tree.scanRange(
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = 0 },
+            .{ .objectid = ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
+            &sctx,
+            ScanEaCtx.onItem,
+        );
+
+        var merged: std.ArrayList(ads_mod.PackedEaItem) = .empty;
+        if (!replace_existing) {
+            if (existing_blob) |eb| {
+                if (ads_mod.parsePackedEaBlob(t.allocator, eb)) |prev| {
+                    try merged.appendSlice(t.allocator, prev);
+                } else |_| {}
+            }
+        }
+
+        for (ops) |op| {
+            if (op.name.len == 0 or op.name.len > 250) return fs_mod.FsError.InvalidPath;
+            for (op.name) |ch| {
+                if (ch == 0 or ch == '\\' or ch == '/') return fs_mod.FsError.InvalidPath;
+            }
+            var found_idx: ?usize = null;
+            for (merged.items, 0..) |it, idx| {
+                if (std.ascii.eqlIgnoreCase(it.name, op.name)) {
+                    found_idx = idx;
+                    break;
+                }
+            }
+            if (op.value.len == 0) {
+                if (found_idx) |fi| _ = merged.orderedRemove(fi);
+            } else if (found_idx) |fi| {
+                merged.items[fi].value = try t.allocator.dupe(u8, op.value);
+                merged.items[fi].flags = 0;
+            } else {
+                const up_name = try t.allocator.alloc(u8, op.name.len);
+                for (op.name, 0..) |ch, ci| up_name[ci] = std.ascii.toUpper(ch);
+                try merged.append(t.allocator, .{
+                    .name = up_name,
+                    .value = try t.allocator.dupe(u8, op.value),
+                    .flags = 0,
+                });
+            }
+        }
+
+        if (merged.items.len == 0) {
+            if (existing_key) |ek| {
+                _ = try removeXattrTx(t, fs_tree, ino, ek);
+                return true;
+            }
+            return false;
+        }
+        const blob = try ads_mod.serializePackedEaBlob(t.allocator, merged.items);
+        if (existing_key) |ek| {
+            if (!std.mem.eql(u8, ek, ads_mod.xattr_winbtrfs_ea)) {
+                _ = try removeXattrTx(t, fs_tree, ino, ek);
+            }
+        }
+        try setXattrTx(t, fs_tree, ino, ads_mod.xattr_winbtrfs_ea, blob);
+        return true;
+    }
+
     var existing_names: std.ArrayList([]u8) = .empty;
     const ScanCtx = struct {
         alloc: std.mem.Allocator,
@@ -2033,7 +2114,7 @@ pub fn applyEaBatchByIno(fs: *FS, subvol_id: u64, ino: u64, ops: []const EaOp) !
         fn exec(t: *Tx, ctx: Ctx) anyerror!void {
             const fs_tree = try t.tree(ctx.subvol_id);
             const now = ondisk.Timespec.nowUtc();
-            if (try applyEaOpsTx(t, fs_tree, ctx.ino, ctx.ops)) {
+            if (try applyEaOpsTx(t, fs_tree, ctx.ino, ctx.ops, false)) {
                 var in = try getInodeTx(fs_tree, ctx.ino);
                 in.ctime = now;
                 in.transid = t.gen;
@@ -2272,7 +2353,7 @@ pub fn createInodeFull(
                 try setXattrTx(t, fs_tree, created.ino, "security.NTACL", acl);
             }
             if (ctx.ea_ops.len > 0) {
-                _ = try applyEaOpsTx(t, fs_tree, created.ino, ctx.ea_ops);
+                _ = try applyEaOpsTx(t, fs_tree, created.ino, ctx.ea_ops, true);
             }
             ctx.out_sv.* = parent.parent.subvol_id;
             ctx.out_ino.* = created.ino;
@@ -2340,31 +2421,35 @@ pub fn overwriteInodeFull(
             }
 
             if (ctx.ea_ops) |ops| {
-                // Replace only regular user.* NT EAs while preserving user.DOSATTRIB, user.ads.*, and security.NTACL!
-                var old_ea_names: std.ArrayList([]u8) = .empty;
-                const ScanCtx = struct {
-                    alloc: std.mem.Allocator,
-                    list: *std.ArrayList([]u8),
-                    fn onItem(sctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
-                        const dis = try ondisk.DirItem.parseAll(sctx.alloc, item.data);
-                        for (dis) |di| {
-                            if (di.name.len > 5 and std.mem.startsWith(u8, di.name, "user.") and !isInternalEaName(di.name[5..])) {
-                                try sctx.list.append(sctx.alloc, try sctx.alloc.dupe(u8, di.name));
+                if (t.fs.ads_layout == .winbtrfs) {
+                    _ = try applyEaOpsTx(t, fs_tree, ctx.ino, ops, true);
+                } else {
+                    // Replace only regular user.* NT EAs while preserving user.DOSATTRIB, user.ads.*, and security.NTACL!
+                    var old_ea_names: std.ArrayList([]u8) = .empty;
+                    const ScanCtx = struct {
+                        alloc: std.mem.Allocator,
+                        list: *std.ArrayList([]u8),
+                        fn onItem(sctx: *@This(), item: btree.ConstLeafItem) anyerror!void {
+                            const dis = try ondisk.DirItem.parseAll(sctx.alloc, item.data);
+                            for (dis) |di| {
+                                if (di.name.len > 5 and std.mem.startsWith(u8, di.name, "user.") and !isInternalEaName(di.name[5..])) {
+                                    try sctx.list.append(sctx.alloc, try sctx.alloc.dupe(u8, di.name));
+                                }
                             }
                         }
+                    };
+                    var sctx: ScanCtx = .{ .alloc = t.allocator, .list = &old_ea_names };
+                    try fs_tree.scanRange(
+                        .{ .objectid = ctx.ino, .key_type = c.xattr_item_key, .offset = 0 },
+                        .{ .objectid = ctx.ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
+                        &sctx,
+                        ScanCtx.onItem,
+                    );
+                    for (old_ea_names.items) |nm| {
+                        _ = try removeXattrTx(t, fs_tree, ctx.ino, nm);
                     }
-                };
-                var sctx: ScanCtx = .{ .alloc = t.allocator, .list = &old_ea_names };
-                try fs_tree.scanRange(
-                    .{ .objectid = ctx.ino, .key_type = c.xattr_item_key, .offset = 0 },
-                    .{ .objectid = ctx.ino, .key_type = c.xattr_item_key, .offset = std.math.maxInt(u64) },
-                    &sctx,
-                    ScanCtx.onItem,
-                );
-                for (old_ea_names.items) |nm| {
-                    _ = try removeXattrTx(t, fs_tree, ctx.ino, nm);
+                    _ = try applyEaOpsTx(t, fs_tree, ctx.ino, ops, false);
                 }
-                _ = try applyEaOpsTx(t, fs_tree, ctx.ino, ops);
             }
 
             var in = try getInodeTx(fs_tree, ctx.ino);

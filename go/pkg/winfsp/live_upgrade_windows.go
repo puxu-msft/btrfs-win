@@ -539,7 +539,7 @@ func (h *Host) ExportOpenHandles() ([]OpenHandleState, int64) {
 		var sKey *string
 		if oh.streamName != "" {
 			sn := oh.streamName
-			sk := AdsXattrName(sn)
+			sk := AdsXattrNameForLayout(sn, h.opts.EffectiveAdsLayout())
 			sName = &sn
 			sKey = &sk
 		}
@@ -814,6 +814,7 @@ func AttachForLiveTakeover(
 			HideDotFiles:           cfg.HideDotFiles,
 			CaseSensitive:          cfg.CaseSensitive,
 			DisableStreams:         !cfg.EnableStreams,
+			AdsLayout:              cfg.EffectiveAdsLayout(),
 			EnableACL:              cfg.EnableACL,
 			DebugLog:               cfg.DebugLog,
 			FileInfoTimeoutMs:      &effTimeout,

@@ -277,6 +277,7 @@ pub const MountSession = struct {
             .winFspServiceVersion = self.host.api.service_version,
             .deviceSpec = self.cfg.deviceSpec,
             .postSbSync = self.cfg.effectivePostSbSync().name(),
+            .adsLayout = self.cfg.effectiveAdsLayout().name(),
             .lastTakeover = self.takeover_timings,
         };
     }
@@ -598,6 +599,8 @@ fn formatConfigSummaryJson(
     } else {
         try w.print("{d}", .{file_info_timeout_ms});
     }
+    try w.writeAll(",\"ads_layout\":");
+    try btrfs.metrics.writeJsonEscaped(w, fs.ads_layout.name());
     try w.print(",\"live_upgrade_active\":{}", .{live_upgrade_active});
     return out.toOwnedSlice();
 }

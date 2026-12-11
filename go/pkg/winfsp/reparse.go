@@ -171,40 +171,64 @@ func SplitStreamPath(winPath string) (baseWinPath string, streamName string, isN
 	return base, rest, true
 }
 
-// AdsXattrName returns the Btrfs xattr key for a named NTFS alternate data stream.
+// AdsXattrName returns the Btrfs xattr key for a named NTFS alternate data stream (default layout).
 func AdsXattrName(streamName string) string {
-	return AdsXattrPrefix + streamName
+	return AdsXattrNameForLayout(streamName, btrfs.AdsLayoutDefault)
 }
 
-// NamedStreamEntry represents an NTFS Alternate Data Stream stored under user.ads.<name>.
+// AdsXattrNameForLayout returns the Btrfs xattr key for a named NTFS ADS under layout.
+func AdsXattrNameForLayout(streamName string, layout btrfs.AdsLayout) string {
+	return btrfs.AdsXattrKey(layout, streamName)
+}
+
+// IsValidAdsStreamName validates streamName for layout (rejecting WinBtrfs reserved keys under winbtrfs layout).
+func IsValidAdsStreamName(streamName string, layout btrfs.AdsLayout) bool {
+	return btrfs.IsValidAdsStreamName(streamName, layout)
+}
+
+// NamedStreamEntry represents an NTFS Alternate Data Stream.
 type NamedStreamEntry struct {
 	Name string
 	Data []byte
 }
 
-// ExtractNamedStreams returns all user.ads.* streams on an inode.
+// ExtractNamedStreams returns all user.ads.* streams on an inode (default layout).
 func ExtractNamedStreams(pairs []btrfs.XattrPair) []NamedStreamEntry {
+	return ExtractNamedStreamsForLayout(pairs, btrfs.AdsLayoutDefault)
+}
+
+// ExtractNamedStreamsForLayout returns all ADS streams on an inode under layout,
+// strictly filtering WinBtrfs reserved keys (user.DOSATTRIB, user.EA, user.reparse, user.casesensitive, user.ads.*).
+func ExtractNamedStreamsForLayout(pairs []btrfs.XattrPair, layout btrfs.AdsLayout) []NamedStreamEntry {
 	var out []NamedStreamEntry
 	for _, p := range pairs {
-		if strings.HasPrefix(p.Name, AdsXattrPrefix) {
-			name := p.Name[len(AdsXattrPrefix):]
-			if name != "" {
-				out = append(out, NamedStreamEntry{Name: name, Data: p.Value})
-			}
+		if name, ok := btrfs.ExtractAdsStreamName(p.Name, layout); ok {
+			out = append(out, NamedStreamEntry{Name: name, Data: p.Value})
 		}
 	}
 	return out
 }
 
-// FindNamedStream looks up streamName in pairs (ASCII case-insensitive per NTFS ADS semantics),
-// returning the canonical xattr name, data bytes, and found flag.
+// FindNamedStream looks up streamName in pairs under the default layout.
 func FindNamedStream(pairs []btrfs.XattrPair, streamName string) (fullXattrName string, data []byte, found bool) {
+	return FindNamedStreamForLayout(pairs, streamName, btrfs.AdsLayoutDefault)
+}
+
+// FindNamedStreamForLayout looks up streamName in pairs under layout (exact match first, then
+// ASCII case-insensitive per NTFS ADS semantics), rejecting WinBtrfs reserved keys.
+func FindNamedStreamForLayout(pairs []btrfs.XattrPair, streamName string, layout btrfs.AdsLayout) (fullXattrName string, data []byte, found bool) {
+	if !btrfs.IsValidAdsStreamName(streamName, layout) {
+		return "", nil, false
+	}
+	exact := btrfs.AdsXattrKey(layout, streamName)
 	for _, p := range pairs {
-		if strings.HasPrefix(p.Name, AdsXattrPrefix) {
-			suffix := p.Name[len(AdsXattrPrefix):]
-			if strings.EqualFold(suffix, streamName) {
-				return p.Name, p.Value, true
-			}
+		if p.Name == exact {
+			return p.Name, p.Value, true
+		}
+	}
+	for _, p := range pairs {
+		if cand, ok := btrfs.ExtractAdsStreamName(p.Name, layout); ok && strings.EqualFold(cand, streamName) {
+			return p.Name, p.Value, true
 		}
 	}
 	return "", nil, false

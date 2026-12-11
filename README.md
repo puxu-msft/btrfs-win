@@ -18,7 +18,7 @@
 - **Handle-preserving live upgrade & cross-engine switching**: Upgrade the binary, retune runtime options (`-profile`, `-post-sb-sync`, `-compress`, caches), or hand off a live drive letter across Go, C#, and Zig without unmounting or breaking open file handles (`13.1–19.6 ms` same-engine / `10.2–21.8 ms` cross-engine I/O pause, with automatic rollback on failure).
 - **End-to-end integrity, transparent compression & snapshots**: Per-sector checksums (`crc32c`, `xxhash`, `sha256`, `blake2b`), transparent `zstd`/`zlib`/`lzo` compression with a 4 KiB entropy probe that skips incompressible data automatically, O(1) subvolume snapshots, and metadata-level Reflink cloning.
 - **Explicit durability, observability & local Web UI**: Independent Btrfs (`-post-sb-sync always|on-flush`, default strict `always`) and VHDX (`-vhdx-log`) durability controls, atomic `metrics.json` snapshots, JSONL `-event-log`, and a local loopback React 19 + Caddy Web control plane.
-- **Out-of-the-box Windows semantics**: NTFS Alternate Data Streams (`user.ads.<name>`) enabled by default for Explorer and SmartScreen compatibility, bounded case-insensitive directory caching, UNC mounts (`-unc`), symlinks/junctions, and opt-in NT ACL persistence (`-acl`).
+- **Out-of-the-box Windows semantics**: NTFS Alternate Data Streams (`user.ads.<name>` by default; opt-in WinBtrfs v1.10 compatible `user.<stream>` via `-ads-layout winbtrfs` + offline `ads inspect|migrate`), bounded case-insensitive directory caching, UNC mounts (`-unc`), symlinks/junctions, opt-in NT ACL persistence (`-acl`), and declarative `WinFsp.Launcher` service mounting (`launcher`).
 
 ## When to Choose `btrfs-win` vs Alternatives
 

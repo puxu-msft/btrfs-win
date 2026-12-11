@@ -44,6 +44,7 @@ pub const LiveUpgradeMountConfig = struct {
     hideDotFiles: bool = false,
     caseSensitive: bool = false,
     enableStreams: bool = true,
+    adsLayout: []const u8 = "default",
     enableAcl: bool = false,
     debugLog: bool = false,
     compression: u8 = 0,
@@ -81,6 +82,10 @@ pub const LiveUpgradeMountConfig = struct {
         return metrics.PostSbSyncMode.parse(raw) catch .always;
     }
 
+    pub fn effectiveAdsLayout(self: *const LiveUpgradeMountConfig) btrfs.AdsLayout {
+        return btrfs.AdsLayout.parseOrDefault(self.adsLayout);
+    }
+
     pub fn resolveTuning(self: *const LiveUpgradeMountConfig) metrics.ResolvedTuning {
         return metrics.resolveTuning(.{
             .profile = self.effectiveProfile(),
@@ -113,6 +118,7 @@ pub const LiveUpgradeMountConfig = struct {
             .discard = !eff_ro and self.discard,
             .profile = t.profile,
             .post_sb_sync = self.effectivePostSbSync(),
+            .ads_layout = self.effectiveAdsLayout(),
             .dirty_threshold_bytes = t.dirty_threshold_bytes,
             .dirty_backpressure_bytes = t.dirty_backpressure_bytes,
             .flush_interval_ms = t.flush_interval_ms,
@@ -195,6 +201,7 @@ pub const LiveUpgradeStatusResponse = struct {
     winFspServiceVersion: u32 = 0,
     deviceSpec: []const u8 = "",
     postSbSync: ?[]const u8 = "always",
+    adsLayout: ?[]const u8 = "default",
     lastTakeover: ?StandbyTakeoverTimings = null,
 
     pub fn effectivePostSbSyncStr(self: LiveUpgradeStatusResponse) []const u8 {

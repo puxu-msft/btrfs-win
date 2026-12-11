@@ -177,20 +177,97 @@ func EncodeSingleEA(e EAEntry) []byte {
 	return buf
 }
 
+// SerializeFullEABuffer encodes a slice of EAEntry into a Windows FILE_FULL_EA_INFORMATION
+// linked chain (4-byte aligned NextEntryOffset, final entry NextEntryOffset == 0), matching
+// Windows IoCheckEaBufferValidity and WinBtrfs user.EA on-disk format.
+func SerializeFullEABuffer(entries []EAEntry) []byte {
+	if len(entries) == 0 {
+		return nil
+	}
+	total := 0
+	for i, e := range entries {
+		nameLen := len(e.Name)
+		if nameLen > 255 {
+			nameLen = 255
+		}
+		valLen := len(e.Value)
+		if valLen > 0xFFFF {
+			valLen = 0xFFFF
+		}
+		recLen := 8 + nameLen + 1 + valLen
+		if i+1 < len(entries) {
+			recLen = (recLen + 3) &^ 3
+		}
+		total += recLen
+	}
+	buf := make([]byte, total)
+	off := 0
+	for i, e := range entries {
+		nameBytes := []byte(e.Name)
+		if len(nameBytes) > 255 {
+			nameBytes = nameBytes[:255]
+		}
+		valLen := len(e.Value)
+		if valLen > 0xFFFF {
+			valLen = 0xFFFF
+		}
+		recLen := 8 + len(nameBytes) + 1 + valLen
+		nextOff := uint32(0)
+		if i+1 < len(entries) {
+			recLen = (recLen + 3) &^ 3
+			nextOff = uint32(recLen)
+		}
+		binary.LittleEndian.PutUint32(buf[off:off+4], nextOff)
+		buf[off+4] = e.Flags
+		buf[off+5] = byte(len(nameBytes))
+		binary.LittleEndian.PutUint16(buf[off+6:off+8], uint16(valLen))
+		copy(buf[off+8:off+8+len(nameBytes)], nameBytes)
+		buf[off+8+len(nameBytes)] = 0
+		copy(buf[off+8+len(nameBytes)+1:off+8+len(nameBytes)+1+valLen], e.Value[:valLen])
+		off += recLen
+	}
+	return buf
+}
+
 // isDosAttribName reports whether xattrName is user.DOSATTRIB (case-insensitive).
 func isDosAttribName(xattrName string) bool {
 	return strings.EqualFold(xattrName, DosAttribXattrName)
 }
 
-// isHiddenInternalUserXattr reports whether xattrName is an internal user.* xattr
-// (user.DOSATTRIB or user.ads.*) that must NOT appear in NT Extended Attributes lists.
-func isHiddenInternalUserXattr(xattrName string) bool {
-	return isDosAttribName(xattrName) || strings.HasPrefix(xattrName, AdsXattrPrefix)
+func isWinBtrfsEAXattrName(xattrName string) bool {
+	return strings.EqualFold(xattrName, btrfs.XattrWinBtrfsEA)
 }
 
-// VisibleEAsFromXattrs converts Btrfs user.* xattrs into NT EA entries, hiding user.DOSATTRIB and user.ads.*.
+// isHiddenInternalUserXattr reports whether xattrName is an internal user.* xattr
+// (user.DOSATTRIB or user.ads.*) that must NOT appear in NT Extended Attributes lists in default layout.
+func isHiddenInternalUserXattr(xattrName string) bool {
+	return isDosAttribName(xattrName) ||
+		(len(xattrName) >= len(AdsXattrPrefix) && strings.EqualFold(xattrName[:len(AdsXattrPrefix)], AdsXattrPrefix))
+}
+
+// VisibleEAsFromXattrs converts Btrfs user.* xattrs into NT EA entries (default layout).
 func VisibleEAsFromXattrs(pairs []btrfs.XattrPair) []EAEntry {
+	return VisibleEAsFromXattrsForLayout(pairs, btrfs.AdsLayoutDefault)
+}
+
+// VisibleEAsFromXattrsForLayout converts Btrfs xattrs into NT EA entries according to ADS layout:
+//   - default: exposes user.* excluding user.DOSATTRIB and user.ads.*
+//   - winbtrfs: parses WinBtrfs's packed FILE_FULL_EA_INFORMATION blob in user.EA, completely isolating
+//     NT EAs from user.<stream> ADS and reserved keys (user.DOSATTRIB, user.reparse, user.casesensitive).
+func VisibleEAsFromXattrsForLayout(pairs []btrfs.XattrPair, layout btrfs.AdsLayout) []EAEntry {
 	if len(pairs) == 0 {
+		return nil
+	}
+	if layout == btrfs.AdsLayoutWinBtrfs {
+		for _, p := range pairs {
+			if isWinBtrfsEAXattrName(p.Name) && len(p.Value) > 0 {
+				entries, err := ParseFullEABuffer(p.Value)
+				if err != nil {
+					return nil
+				}
+				return entries
+			}
+		}
 		return nil
 	}
 	var out []EAEntry
@@ -210,11 +287,26 @@ func VisibleEAsFromXattrs(pairs []btrfs.XattrPair) []EAEntry {
 	return out
 }
 
-// EAPackedSize computes the NTFS/WinFsp packed EA size (sum of 5 + EaNameLength + EaValueLength)
-// for all visible user.* xattrs (excluding user.DOSATTRIB and user.ads.*). Returns 0 when none are present.
+// EAPackedSize computes the NTFS/WinFsp packed EA size (default layout).
 func EAPackedSize(pairs []btrfs.XattrPair) uint32 {
+	return EAPackedSizeForLayout(pairs, btrfs.AdsLayoutDefault)
+}
+
+// EAPackedSizeForLayout computes the NTFS/WinFsp packed EA size (sum of 5 + EaNameLength + EaValueLength)
+// according to the active ADS layout.
+func EAPackedSizeForLayout(pairs []btrfs.XattrPair, layout btrfs.AdsLayout) uint32 {
 	if len(pairs) == 0 {
 		return 0
+	}
+	if layout == btrfs.AdsLayoutWinBtrfs {
+		var total uint32
+		for _, e := range VisibleEAsFromXattrsForLayout(pairs, layout) {
+			if len(e.Name) == 0 || len(e.Name) > 255 {
+				continue
+			}
+			total += 5 + uint32(len(e.Name)) + uint32(len(e.Value))
+		}
+		return total
 	}
 	var total uint32
 	for _, p := range pairs {
@@ -240,13 +332,84 @@ func ExtractDosAttribFromXattrs(pairs []btrfs.XattrPair) (uint32, bool) {
 	return 0, false
 }
 
-// ApplyEAsToFS applies NT EA additions, updates, and deletions (len(Value)==0) to Btrfs user.* xattrs.
-// Matches existing user.* xattrs ASCII case-insensitively; brand new EAs are stored with uppercase suffix.
-// Rejects attempts to overwrite user.DOSATTRIB directly via EA APIs.
+// ApplyEAsToFS applies NT EA mutations under the default layout.
 func ApplyEAsToFS(fs *btrfs.FS, subvolID, ino uint64, entries []EAEntry) error {
+	return ApplyEAsToFSWithLayout(fs, subvolID, ino, entries, btrfs.AdsLayoutDefault, false)
+}
+
+// ApplyEAsToFSWithLayout applies NT EA additions, updates, and deletions (len(Value)==0) according to layout.
+// Under AdsLayoutDefault, EAs are stored as individual user.<EA> xattrs (protecting user.DOSATTRIB and user.ads.*).
+// Under AdsLayoutWinBtrfs, EAs are stored in the packed FILE_FULL_EA_INFORMATION xattr user.EA, leaving all
+// user.<stream> ADS and reserved keys untouched.
+func ApplyEAsToFSWithLayout(fs *btrfs.FS, subvolID, ino uint64, entries []EAEntry, layout btrfs.AdsLayout, replaceExisting bool) error {
 	if len(entries) == 0 {
 		return nil
 	}
+	if layout == btrfs.AdsLayoutWinBtrfs {
+		existing, err := fs.ListXattrsWithValuesByIno(subvolID, ino)
+		if err != nil {
+			return err
+		}
+		var merged []EAEntry
+		var existingEAKey string
+		for _, p := range existing {
+			if isWinBtrfsEAXattrName(p.Name) {
+				existingEAKey = p.Name
+				if !replaceExisting && len(p.Value) > 0 {
+					if parsed, perr := ParseFullEABuffer(p.Value); perr == nil {
+						merged = append(merged, parsed...)
+					}
+				}
+				break
+			}
+		}
+		for _, e := range entries {
+			if e.Flags != 0 {
+				return fmt.Errorf("%w: unsupported EA flags 0x%02x on %q", btrfs.ErrUnsupported, e.Flags, e.Name)
+			}
+			if e.Name == "" || len(e.Name) > 250 || strings.ContainsAny(e.Name, "\x00\\/") {
+				return fmt.Errorf("%w: invalid EA name %q", btrfs.ErrInvalidPath, e.Name)
+			}
+			idx := -1
+			for i := range merged {
+				if strings.EqualFold(merged[i].Name, e.Name) {
+					idx = i
+					break
+				}
+			}
+			if len(e.Value) == 0 {
+				if idx >= 0 {
+					merged = append(merged[:idx], merged[idx+1:]...)
+				}
+				continue
+			}
+			valCopy := append([]byte(nil), e.Value...)
+			if idx >= 0 {
+				merged[idx].Value = valCopy
+				merged[idx].Flags = 0
+			} else {
+				merged = append(merged, EAEntry{Name: strings.ToUpper(e.Name), Value: valCopy})
+			}
+		}
+		if len(merged) == 0 {
+			if existingEAKey != "" {
+				if err := fs.RemoveXattrByIno(subvolID, ino, existingEAKey); err != nil && !errors.Is(err, btrfs.ErrNotFound) {
+					return err
+				}
+			}
+			return nil
+		}
+		blob := SerializeFullEABuffer(merged)
+		maxPayload := int(fs.Superblock().NodeSize) - btrfs.HeaderSize - btrfs.ItemSize - 32
+		if 30+len(btrfs.XattrWinBtrfsEA)+len(blob) > maxPayload {
+			return fmt.Errorf("%w: packed user.EA payload (%d bytes) exceeds Btrfs leaf capacity", btrfs.ErrNoSpace, len(blob))
+		}
+		if existingEAKey != "" && existingEAKey != btrfs.XattrWinBtrfsEA {
+			_ = fs.RemoveXattrByIno(subvolID, ino, existingEAKey)
+		}
+		return fs.SetXattrByIno(subvolID, ino, btrfs.XattrWinBtrfsEA, blob)
+	}
+
 	existing, err := fs.ListXattrsWithValuesByIno(subvolID, ino)
 	if err != nil {
 		return err
@@ -296,13 +459,39 @@ func ApplyEAsToFS(fs *btrfs.FS, subvolID, ino uint64, entries []EAEntry) error {
 	return nil
 }
 
-// ValidateEAsForFS pre-validates an entire NT EA list (names, flags, reserved attributes, and
-// Btrfs single-leaf xattr payload capacity) BEFORE creating or truncating a file (WFS-02).
+// ValidateEAsForFS pre-validates an entire NT EA list (default layout).
 func ValidateEAsForFS(fs *btrfs.FS, entries []EAEntry) error {
+	return ValidateEAsForFSWithLayout(fs, entries, btrfs.AdsLayoutDefault)
+}
+
+// ValidateEAsForFSWithLayout pre-validates an entire NT EA list (names, flags, reserved attributes,
+// and Btrfs single-leaf xattr payload capacity) BEFORE creating or truncating a file (WFS-02).
+func ValidateEAsForFSWithLayout(fs *btrfs.FS, entries []EAEntry, layout btrfs.AdsLayout) error {
 	if len(entries) == 0 {
 		return nil
 	}
 	maxPayload := int(fs.Superblock().NodeSize) - btrfs.HeaderSize - btrfs.ItemSize - 32
+	if layout == btrfs.AdsLayoutWinBtrfs {
+		var nonEmpty []EAEntry
+		for _, e := range entries {
+			if e.Flags != 0 {
+				return fmt.Errorf("%w: unsupported EA flags 0x%02x on %q", btrfs.ErrUnsupported, e.Flags, e.Name)
+			}
+			if e.Name == "" || len(e.Name) > 250 || strings.ContainsAny(e.Name, "\x00\\/") {
+				return fmt.Errorf("%w: invalid EA name %q", btrfs.ErrInvalidPath, e.Name)
+			}
+			if len(e.Value) > 0 {
+				nonEmpty = append(nonEmpty, e)
+			}
+		}
+		if len(nonEmpty) > 0 {
+			blob := SerializeFullEABuffer(nonEmpty)
+			if 30+len(btrfs.XattrWinBtrfsEA)+len(blob) > maxPayload {
+				return fmt.Errorf("%w: packed user.EA payload (%d bytes) exceeds Btrfs leaf capacity", btrfs.ErrNoSpace, len(blob))
+			}
+		}
+		return nil
+	}
 	for _, e := range entries {
 		if e.Flags != 0 {
 			return fmt.Errorf("%w: unsupported EA flags 0x%02x on %q", btrfs.ErrUnsupported, e.Flags, e.Name)
@@ -325,8 +514,14 @@ func ValidateEAsForFS(fs *btrfs.FS, entries []EAEntry) error {
 }
 
 // FillFileInfoWithXattrs populates WinFsp FileInfo combining POSIX metadata, user.DOSATTRIB,
-// optional HideDotFiles, and packed EaSize.
+// optional HideDotFiles, and packed EaSize (default layout).
 func FillFileInfoWithXattrs(dst *FileInfo, src btrfs.FileInfo, sectorSize uint64, hideDotFiles bool, xattrs []btrfs.XattrPair) {
+	FillFileInfoWithXattrsForLayout(dst, src, sectorSize, hideDotFiles, xattrs, btrfs.AdsLayoutDefault)
+}
+
+// FillFileInfoWithXattrsForLayout populates WinFsp FileInfo combining POSIX metadata, user.DOSATTRIB,
+// optional HideDotFiles, and layout-aware packed EaSize.
+func FillFileInfoWithXattrsForLayout(dst *FileInfo, src btrfs.FileInfo, sectorSize uint64, hideDotFiles bool, xattrs []btrfs.XattrPair, layout btrfs.AdsLayout) {
 	if dst == nil {
 		return
 	}
@@ -355,5 +550,5 @@ func FillFileInfoWithXattrs(dst *FileInfo, src btrfs.FileInfo, sectorSize uint64
 		dst.FileAttributes = (dst.FileAttributes &^ FileAttributeNormal) | FileAttributeHidden
 	}
 
-	dst.EaSize = EAPackedSize(xattrs)
+	dst.EaSize = EAPackedSizeForLayout(xattrs, layout)
 }

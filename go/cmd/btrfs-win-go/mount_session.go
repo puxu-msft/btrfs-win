@@ -200,6 +200,7 @@ func (s *mountSession) BuildStatus(takeoverTimings *winfsp.StandbyTakeoverTiming
 		WinFspServiceVersion: s.callWinFspServiceVersion(),
 		DeviceSpec:           s.cfg.DeviceSpec,
 		PostSbSync:           btrfs.PostSbSyncModeName(s.cfg.EffectivePostSbSync()),
+		AdsLayout:            btrfs.AdsLayoutName(s.cfg.EffectiveAdsLayout()),
 		LastTakeover:         takeoverTimings,
 	}
 }

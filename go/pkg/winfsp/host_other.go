@@ -18,12 +18,20 @@ type MountOptions struct {
 	HideDotFiles           bool
 	CaseSensitive          bool
 	DisableStreams         bool
+	AdsLayout              btrfs.AdsLayout
 	EnableACL              bool
 	DebugLog               bool
 	FileInfoTimeoutMs      *uint32
 	DirCaseCacheMaxDirs    int
 	DirCaseCacheMaxEntries int
 	EnableLiveUpgrade      bool
+}
+
+func (o MountOptions) EffectiveAdsLayout() btrfs.AdsLayout {
+	if o.AdsLayout == btrfs.AdsLayoutWinBtrfs {
+		return btrfs.AdsLayoutWinBtrfs
+	}
+	return btrfs.AdsLayoutDefault
 }
 
 type Host struct {
@@ -34,6 +42,7 @@ func Mount(_ *btrfs.FS, _ blockdev.Device, _ MountOptions) (*Host, error) {
 	return nil, fmt.Errorf("winfsp: mounting is only supported on Windows")
 }
 
-func (h *Host) MountPoint() string { return "" }
-func (h *Host) Wait()              {}
-func (h *Host) Stop() error { return nil }
+func (h *Host) MountPoint() string                { return "" }
+func (h *Host) EffectiveAdsLayout() btrfs.AdsLayout { return btrfs.AdsLayoutDefault }
+func (h *Host) Wait()                             {}
+func (h *Host) Stop() error                       { return nil }

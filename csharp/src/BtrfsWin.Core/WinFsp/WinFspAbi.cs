@@ -159,6 +159,77 @@ public static class WinFspAbi
         return normalized;
     }
 
+    public static bool TryParseFullEaBuffer(ReadOnlySpan<byte> buf, out List<(string Name, byte[] Value, byte Flags)> entries)
+    {
+        entries = [];
+        if (buf.IsEmpty)
+            return true;
+        int off = 0;
+        while (off < buf.Length)
+        {
+            if (off + 8 > buf.Length)
+                return false;
+            uint nextOff = BinaryPrimitives.ReadUInt32LittleEndian(buf.Slice(off, 4));
+            byte flags = buf[off + 4];
+            byte nameLen = buf[off + 5];
+            ushort valLen = BinaryPrimitives.ReadUInt16LittleEndian(buf.Slice(off + 6, 2));
+            if (nameLen == 0)
+                return false;
+            int minLen = 8 + nameLen + 1 + valLen;
+            if (off + minLen > buf.Length || buf[off + 8 + nameLen] != 0)
+                return false;
+            string name = Encoding.ASCII.GetString(buf.Slice(off + 8, nameLen));
+            byte[] val = buf.Slice(off + 8 + nameLen + 1, valLen).ToArray();
+            entries.Add((name, val, flags));
+            if (nextOff == 0)
+                return true;
+            if (nextOff < (uint)minLen || (ulong)off + nextOff > (ulong)buf.Length)
+                return false;
+            off += (int)nextOff;
+        }
+        return true;
+    }
+
+    public static byte[] SerializeFullEaBuffer(IReadOnlyList<(string Name, byte[] Value, byte Flags)> entries)
+    {
+        if (entries.Count == 0)
+            return [];
+        int total = 0;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            int nameLen = Math.Min(255, Encoding.ASCII.GetByteCount(entries[i].Name));
+            int valLen = Math.Min(65535, entries[i].Value.Length);
+            int recLen = 8 + nameLen + 1 + valLen;
+            if (i + 1 < entries.Count)
+                recLen = (recLen + 3) & ~3;
+            total += recLen;
+        }
+        byte[] buf = new byte[total];
+        int off = 0;
+        for (int i = 0; i < entries.Count; i++)
+        {
+            byte[] nameBytes = Encoding.ASCII.GetBytes(entries[i].Name);
+            int nameLen = Math.Min(255, nameBytes.Length);
+            int valLen = Math.Min(65535, entries[i].Value.Length);
+            int recLen = 8 + nameLen + 1 + valLen;
+            uint nextOff = 0;
+            if (i + 1 < entries.Count)
+            {
+                recLen = (recLen + 3) & ~3;
+                nextOff = (uint)recLen;
+            }
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(off, 4), nextOff);
+            buf[off + 4] = entries[i].Flags;
+            buf[off + 5] = (byte)nameLen;
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(off + 6, 2), (ushort)valLen);
+            nameBytes.AsSpan(0, nameLen).CopyTo(buf.AsSpan(off + 8));
+            buf[off + 8 + nameLen] = 0;
+            entries[i].Value.AsSpan(0, valLen).CopyTo(buf.AsSpan(off + 8 + nameLen + 1));
+            off += recLen;
+        }
+        return buf;
+    }
+
     /// <summary>
     /// Splits a Windows path that may reference an NTFS Alternate Data Stream (e.g. <c>\dir\a.txt:stream:$DATA</c>).
     /// Returns false if the stream syntax is invalid or specifies a non-<c>$DATA</c> stream type.

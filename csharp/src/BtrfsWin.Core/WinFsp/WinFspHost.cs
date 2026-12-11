@@ -19,6 +19,7 @@ public sealed class WinFspMountOptions
     public bool HideDotFiles { get; init; }
     public bool CaseSensitive { get; init; }
     public bool EnableStreams { get; init; } = true;
+    public AdsLayout AdsLayout { get; init; } = AdsLayout.Default;
     public bool EnableAcl { get; init; }
     public bool DebugLog { get; init; }
     /// <summary>
@@ -216,7 +217,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
         string? mountDriveLetter = null,
         int caseCacheMaxDirs = WinFspDirCaseCache.DefaultMaxDirs,
         int caseCacheMaxEntries = WinFspDirCaseCache.DefaultMaxTotalEntries,
-        uint? fileInfoTimeoutMs = null)
+        uint? fileInfoTimeoutMs = null,
+        AdsLayout adsLayout = AdsLayout.Default)
     {
         _fs = fs;
         var (_, rootPrefix, svRo) = fs.ResolveSubvolumeMountPrefix(subvol);
@@ -228,6 +230,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             HideDotFiles = hideDotFiles,
             CaseSensitive = caseSensitive,
             EnableStreams = enableStreams,
+            AdsLayout = adsLayout,
             EnableAcl = enableAcl,
             Subvol = subvol ?? string.Empty,
             FileInfoTimeoutMs = fileInfoTimeoutMs,
@@ -407,6 +410,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             HideDotFiles = opts.HideDotFiles,
             CaseSensitive = opts.CaseSensitive,
             EnableStreams = opts.EnableStreams,
+            AdsLayout = opts.AdsLayout,
             EnableAcl = opts.EnableAcl,
             DebugLog = opts.DebugLog,
             FileInfoTimeoutMs = effectiveFileInfoTimeout,
@@ -960,6 +964,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
     private uint CopySdForInode(OpenHandle? oh, ulong subvolId, ulong ino, bool isEmptySubvolStub, void* sdBuf, nuint* pSdSize) =>
         CopySdBytes(GetEffectiveSdForInode(oh, subvolId, ino, isEmptySubvolStub), sdBuf, pSdSize);
 
+    public AdsLayout EffectiveAdsLayout => _opts.AdsLayout;
+
     private void GetOrLoadXattrSummary(OpenHandle oh, out uint? dosAttrib, out uint eaSize)
     {
         int observedVer;
@@ -975,7 +981,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
         }
 
         var target = oh.Target;
-        _fs.ReadInodeXattrSummaryByIno(target.SubvolId, target.Ino, target.IsEmptySubvolStub, out dosAttrib, out eaSize);
+        _fs.ReadInodeXattrSummaryByIno(target.SubvolId, target.Ino, target.IsEmptySubvolStub, out dosAttrib, out eaSize, _opts.AdsLayout);
         lock (oh.XattrLock)
         {
             if (oh.XattrVersion == observedVer)
@@ -1040,7 +1046,8 @@ public sealed unsafe partial class WinFspHost : IDisposable
             fi.Ino,
             fi.Ino == BtrfsConstants.EmptySubvolDirObjectId,
             out uint? dosAttrib,
-            out uint eaSize);
+            out uint eaSize,
+            _opts.AdsLayout);
         WinFspAbi.FillFileInfo(ref dst, fi, _sectorSize, dosAttrib, eaSize, _opts.HideDotFiles);
     }
 
@@ -1361,7 +1368,7 @@ public sealed unsafe partial class WinFspHost : IDisposable
             }
             else
             {
-                uint eaSt = ParseEaBufferToXattrChanges([], extraBuffer, out eaChanges);
+                uint eaSt = ParseEaBufferToXattrChanges([], extraBuffer, _opts.AdsLayout, replaceExisting: true, out eaChanges);
                 if (eaSt != WinFspAbi.StatusSuccess)
                     return eaSt;
             }
@@ -2137,37 +2144,76 @@ public sealed unsafe partial class WinFspHost : IDisposable
             return WinFspAbi.StatusInvalidParameter;
 
         var xattrs = _fs.ListXattrsWithValuesByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
-        foreach (var (name, val) in xattrs)
+        if (_opts.AdsLayout == AdsLayout.WinBtrfs)
         {
-            if (!name.StartsWith("user.", StringComparison.Ordinal) || name.Length <= 5)
-                continue;
-            string suffix = name[5..];
-            if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
-                suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
-                continue;
-
-            byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(suffix);
-            if (nameBytes.Length == 0 || nameBytes.Length > 255 || val.Length > 65535)
-                continue;
-
-            int entryLen = sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1 + val.Length;
-            byte[] singleBuf = new byte[entryLen];
-            fixed (byte* pSingle = singleBuf)
+            foreach (var (name, val) in xattrs)
             {
-                var hdr = (FspFullEaInfoHeader*)pSingle;
-                hdr->NextEntryOffset = 0;
-                hdr->Flags = 0;
-                hdr->EaNameLength = (byte)nameBytes.Length;
-                hdr->EaValueLength = (ushort)val.Length;
-                nameBytes.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader)));
-                singleBuf[sizeof(FspFullEaInfoHeader) + nameBytes.Length] = 0;
-                val.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1));
+                if (!name.Equals(AdsLayoutHelpers.XattrWinBtrfsEa, StringComparison.OrdinalIgnoreCase) || val.Length == 0)
+                    continue;
+                if (!WinFspAbi.TryParseFullEaBuffer(val, out var parsed))
+                    break;
+                foreach (var (eaName, eaVal, eaFlags) in parsed)
+                {
+                    byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(eaName);
+                    if (nameBytes.Length == 0 || nameBytes.Length > 255 || eaVal.Length > 65535)
+                        continue;
+                    int entryLen = sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1 + eaVal.Length;
+                    byte[] singleBuf = new byte[entryLen];
+                    fixed (byte* pSingle = singleBuf)
+                    {
+                        var hdr = (FspFullEaInfoHeader*)pSingle;
+                        hdr->NextEntryOffset = 0;
+                        hdr->Flags = eaFlags;
+                        hdr->EaNameLength = (byte)nameBytes.Length;
+                        hdr->EaValueLength = (ushort)eaVal.Length;
+                        nameBytes.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader)));
+                        singleBuf[sizeof(FspFullEaInfoHeader) + nameBytes.Length] = 0;
+                        eaVal.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1));
 
-                byte added = _api is not null && _api.FsAddEa != null
-                    ? _api.FsAddEa(pSingle, eaBuf, eaLength, pBytesTransferred)
-                    : AppendEaEntryOffline(pSingle, eaBuf, eaLength, pBytesTransferred);
-                if (added == 0)
-                    return WinFspAbi.StatusBufferOverflow;
+                        byte added = _api is not null && _api.FsAddEa != null
+                            ? _api.FsAddEa(pSingle, eaBuf, eaLength, pBytesTransferred)
+                            : AppendEaEntryOffline(pSingle, eaBuf, eaLength, pBytesTransferred);
+                        if (added == 0)
+                            return WinFspAbi.StatusBufferOverflow;
+                    }
+                }
+                break;
+            }
+        }
+        else
+        {
+            foreach (var (name, val) in xattrs)
+            {
+                if (!name.StartsWith("user.", StringComparison.Ordinal) || name.Length <= 5)
+                    continue;
+                string suffix = name[5..];
+                if (suffix.Equals("DOSATTRIB", StringComparison.OrdinalIgnoreCase) ||
+                    suffix.StartsWith("ads.", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                byte[] nameBytes = System.Text.Encoding.UTF8.GetBytes(suffix);
+                if (nameBytes.Length == 0 || nameBytes.Length > 255 || val.Length > 65535)
+                    continue;
+
+                int entryLen = sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1 + val.Length;
+                byte[] singleBuf = new byte[entryLen];
+                fixed (byte* pSingle = singleBuf)
+                {
+                    var hdr = (FspFullEaInfoHeader*)pSingle;
+                    hdr->NextEntryOffset = 0;
+                    hdr->Flags = 0;
+                    hdr->EaNameLength = (byte)nameBytes.Length;
+                    hdr->EaValueLength = (ushort)val.Length;
+                    nameBytes.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader)));
+                    singleBuf[sizeof(FspFullEaInfoHeader) + nameBytes.Length] = 0;
+                    val.CopyTo(singleBuf.AsSpan(sizeof(FspFullEaInfoHeader) + nameBytes.Length + 1));
+
+                    byte added = _api is not null && _api.FsAddEa != null
+                        ? _api.FsAddEa(pSingle, eaBuf, eaLength, pBytesTransferred)
+                        : AppendEaEntryOffline(pSingle, eaBuf, eaLength, pBytesTransferred);
+                    if (added == 0)
+                        return WinFspAbi.StatusBufferOverflow;
+                }
             }
         }
 
@@ -2187,12 +2233,14 @@ public sealed unsafe partial class WinFspHost : IDisposable
             return WinFspAbi.StatusInvalidParameter;
 
         var existing = _fs.ListXattrsWithValuesByIno(oh.SubvolId, oh.Ino, oh.IsEmptySubvolStub);
-        uint status = ParseEaBufferToXattrChanges(existing, eaBuf, out var changes);
+        uint status = ParseEaBufferToXattrChanges(existing, eaBuf, _opts.AdsLayout, replaceExisting: false, out var changes);
         if (status != WinFspAbi.StatusSuccess)
             return status;
 
         if (changes.Count > 0)
         {
+            if (!_fs.ValidateXattrChangesCapacity(changes))
+                return WinFspAbi.StatusEaTooLarge;
             _fs.ApplyXattrChangesByIno(oh.SubvolId, oh.Ino, changes);
             InvalidateXattrSummary(oh);
         }
@@ -2205,19 +2253,101 @@ public sealed unsafe partial class WinFspHost : IDisposable
         return WinFspAbi.StatusSuccess;
     }
 
-    /// <summary>
-    /// Parses a Windows FILE_FULL_EA_INFORMATION buffer into Btrfs <c>user.*</c> xattr sets/deletes:
-    /// ASCII case-insensitive match against existing <c>user.*</c> xattrs, new names stored uppercase,
-    /// <c>user.DOSATTRIB</c> protected/hidden, and <c>EaValueLength == 0</c> removes the matching EA.
-    /// </summary>
     private static uint ParseEaBufferToXattrChanges(
         List<(string Name, byte[] Value)> existingXattrs,
         ReadOnlySpan<byte> eaBuf,
+        AdsLayout adsLayout,
+        bool replaceExisting,
         out List<(string Name, byte[]? Value)> changes)
     {
         changes = [];
         if (eaBuf.IsEmpty)
             return WinFspAbi.StatusSuccess;
+
+        if (adsLayout == AdsLayout.WinBtrfs)
+        {
+            var merged = new List<(string Name, byte[] Value, byte Flags)>();
+            string? existingEaKey = null;
+            foreach (var (name, val) in existingXattrs)
+            {
+                if (name.Equals(AdsLayoutHelpers.XattrWinBtrfsEa, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingEaKey = name;
+                    if (!replaceExisting && val.Length > 0 && WinFspAbi.TryParseFullEaBuffer(val, out var prev))
+                        merged.AddRange(prev);
+                    break;
+                }
+            }
+
+            int wbOff = 0;
+            while (wbOff < eaBuf.Length)
+            {
+                if (wbOff + sizeof(FspFullEaInfoHeader) > eaBuf.Length)
+                    return WinFspAbi.StatusEaListInconsistent;
+
+                uint nextOff = BinaryPrimitives.ReadUInt32LittleEndian(eaBuf.Slice(wbOff, 4));
+                byte flags = eaBuf[wbOff + 4];
+                byte nameLen = eaBuf[wbOff + 5];
+                ushort valLen = BinaryPrimitives.ReadUInt16LittleEndian(eaBuf.Slice(wbOff + 6, 2));
+
+                if (flags != 0)
+                    return WinFspAbi.StatusNotSupported;
+                if (nameLen == 0)
+                    return WinFspAbi.StatusInvalidEaName;
+
+                int minEntryLen = sizeof(FspFullEaInfoHeader) + nameLen + 1 + valLen;
+                if (wbOff + minEntryLen > eaBuf.Length)
+                    return WinFspAbi.StatusEaListInconsistent;
+                if (eaBuf[wbOff + sizeof(FspFullEaInfoHeader) + nameLen] != 0)
+                    return WinFspAbi.StatusInvalidEaName;
+
+                string eaName = System.Text.Encoding.ASCII.GetString(eaBuf.Slice(wbOff + sizeof(FspFullEaInfoHeader), nameLen));
+                if (eaName.Length > 250 || eaName.IndexOfAny(['\0', '\\', '/']) >= 0)
+                    return WinFspAbi.StatusInvalidEaName;
+
+                ReadOnlySpan<byte> eaVal = eaBuf.Slice(wbOff + sizeof(FspFullEaInfoHeader) + nameLen + 1, valLen);
+                int idx = -1;
+                for (int i = 0; i < merged.Count; i++)
+                {
+                    if (merged[i].Name.Equals(eaName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (valLen == 0)
+                {
+                    if (idx >= 0) merged.RemoveAt(idx);
+                }
+                else if (idx >= 0)
+                {
+                    merged[idx] = (merged[idx].Name, eaVal.ToArray(), 0);
+                }
+                else
+                {
+                    merged.Add((eaName.ToUpperInvariant(), eaVal.ToArray(), 0));
+                }
+
+                if (nextOff == 0)
+                    break;
+                if (nextOff < (uint)minEntryLen || (nextOff & 3u) != 0 || (ulong)wbOff + nextOff > (ulong)eaBuf.Length)
+                    return WinFspAbi.StatusEaListInconsistent;
+                wbOff += (int)nextOff;
+            }
+
+            if (merged.Count == 0)
+            {
+                if (existingEaKey is not null)
+                    changes.Add((existingEaKey, null));
+            }
+            else
+            {
+                if (existingEaKey is not null && !existingEaKey.Equals(AdsLayoutHelpers.XattrWinBtrfsEa, StringComparison.Ordinal))
+                    changes.Add((existingEaKey, null));
+                changes.Add((AdsLayoutHelpers.XattrWinBtrfsEa, WinFspAbi.SerializeFullEaBuffer(merged)));
+            }
+            return WinFspAbi.StatusSuccess;
+        }
 
         // Track current user.* keys case-insensitively (suffix -> full Btrfs xattr name).
         var liveKeys = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
