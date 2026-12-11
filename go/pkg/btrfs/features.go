@@ -248,7 +248,11 @@ func (t *tx) cloneRangeInoTx(srcSubvol, srcIno, dstSubvol, dstIno, srcOff, dstOf
 		}
 		end := min(srcOff+length, uint64(len(plain)))
 		slice := append([]byte(nil), plain[srcOff:end]...)
-		return t.writeInodeDataTx(dstSubvol, dstTree, dstIno, slice, dstOff, now, CompressNone)
+		cloneComp := fe.Compression
+		if cloneComp == CompressNone {
+			cloneComp = t.fs.defaultCompress
+		}
+		return t.writeInodeDataTx(dstSubvol, dstTree, dstIno, slice, dstOff, now, cloneComp)
 	}
 
 	// Promote destination inline extent to regular if present.
@@ -617,6 +621,15 @@ func (fs *FS) SetInodeFlags(p string, addFlags, clearFlags uint64) error {
 			return autoCommitDecision{}, err
 		}
 		in.Flags = (in.Flags &^ clearFlags) | addFlags
+		if in.IsRegular() && (in.Flags&(InodeNoDataCow|InodeNoDataSum)) != 0 {
+			if _, isInline, ierr := t.tryGetInlineExtentTx(fsTree, r.ino); ierr != nil {
+				return autoCommitDecision{}, ierr
+			} else if isInline {
+				if err := t.promoteInlineToRegularTx(r.subvolID, fsTree, r.ino, &in); err != nil {
+					return autoCommitDecision{}, err
+				}
+			}
+		}
 		now := TimespecFromTime(time.Now().UTC())
 		in.CTime = now
 		in.TransID = t.gen

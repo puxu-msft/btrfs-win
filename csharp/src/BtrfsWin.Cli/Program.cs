@@ -55,6 +55,7 @@ internal static partial class Program
                 "mkfs" => CmdMkfs(rest),
                 "vhdx" => CmdVhdx(rest),
                 "defender" => CmdDefender(rest),
+                "rescue" => CmdRescue(rest),
                 "launcher" => CmdLauncher(rest),
                 "case-sensitive" => CmdCaseSensitive(rest),
                 "mount" => CmdMount(rest),
@@ -119,6 +120,7 @@ internal static partial class Program
         Console.Error.WriteLine("  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>");
         Console.Error.WriteLine("  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-vhdx-log] [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>");
         Console.Error.WriteLine("  defender status | defender add -confirm [-process] <target> | defender remove [-process] <target>");
+        Console.Error.WriteLine("  rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>  [HIGH RISK] Clear superblock log_root offline");
         Console.Error.WriteLine("  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests");
         Console.Error.WriteLine("  case-sensitive get|set [-mount Z: | -control-pipe NAME] [-part N] [-subvol ID|PATH] <devices_or_mount> <dir> [on|off]");
         Console.Error.WriteLine("  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-subvol ID|PATH] [-unc \\server\\share] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-uid N] [-gid N] [-uid-map PATH] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]");
@@ -2777,6 +2779,95 @@ internal static partial class Program
             }
             default:
                 throw new ArgumentException($"unknown device subcommand '{sub}' (expected add|remove)");
+        }
+    }
+
+    private static int CmdRescue(string[] rawArgs)
+    {
+        if (rawArgs.Length < 1)
+            throw new ArgumentException("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>");
+
+        string sub = rawArgs[0].Trim().ToLowerInvariant();
+        if (sub != "zero-log")
+            throw new ArgumentException($"unknown rescue subcommand '{sub}' (expected zero-log)");
+
+        string[] args = ExtractCommonFlags(rawArgs[1..], out string? scanDir, out int part);
+        bool dryRun = false;
+        bool confirm = false;
+        bool understandDataLoss = false;
+        var pos = new List<string>();
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (a is "-dry-run" or "--dry-run") dryRun = true;
+            else if (a is "-confirm" or "--confirm") confirm = true;
+            else if (a is "-i-understand-data-loss" or "--i-understand-data-loss") understandDataLoss = true;
+            else if (a == "--")
+            {
+                for (int j = i + 1; j < args.Length; j++) pos.Add(args[j]);
+                break;
+            }
+            else if (a.StartsWith('-'))
+                throw new ArgumentException($"unknown rescue zero-log flag: {a}");
+            else
+                pos.Add(a);
+        }
+
+        if (pos.Count != 1)
+            throw new ArgumentException("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>");
+
+        string deviceSpec = pos[0];
+        bool openRo = dryRun || !confirm || !understandDataLoss;
+        using var devs = DeviceSet.Open(deviceSpec, readOnly: openRo, scanDir: scanDir, part: part);
+
+        if (openRo && !dryRun)
+        {
+            var preview = BtrfsRescue.ZeroLog(devs, new ZeroLogOptions(DryRun: true));
+            if (preview.AlreadyClean)
+            {
+                PrintZeroLogReport(preview);
+                return 0;
+            }
+            Console.Error.WriteLine("HIGH-RISK RESCUE WARNING: clearing log_root permanently discards uncommitted Linux fsync tree log entries and may lose recently fsync'd data!");
+            Console.Error.WriteLine($"Volume FSID:         {BtrfsFormatting.FormatUuid(preview.Fsid)}");
+            Console.Error.WriteLine($"Volume Label:        \"{preview.Label}\"");
+            Console.Error.WriteLine($"Generation:          {preview.Generation}");
+            Console.Error.WriteLine($"CsumType:            {Checksums.CsumTypeName(preview.CsumType)}");
+            Console.Error.WriteLine($"Detected log_root:   0x{preview.PreviousLogRoot:x} (transid={preview.PreviousLogRootTransId}, level={preview.PreviousLogRootLevel})");
+            Console.Error.WriteLine($"Target Devices:      {preview.TargetDevices} ({preview.TargetSuperblocks} superblock mirror(s))");
+            Console.Error.WriteLine("No bytes were written. Re-run with BOTH confirmation flags to proceed:");
+            Console.Error.WriteLine($"  btrfs-win-csharp rescue zero-log -confirm -i-understand-data-loss {deviceSpec}");
+            return 1;
+        }
+
+        var rep = BtrfsRescue.ZeroLog(devs, new ZeroLogOptions(
+            DryRun: dryRun,
+            Confirm: confirm,
+            UnderstandDataLoss: understandDataLoss));
+        PrintZeroLogReport(rep);
+        return 0;
+    }
+
+    private static void PrintZeroLogReport(ZeroLogReport rep)
+    {
+        Console.WriteLine($"Volume FSID:         {BtrfsFormatting.FormatUuid(rep.Fsid)}");
+        Console.WriteLine($"Volume Label:        \"{rep.Label}\"");
+        Console.WriteLine($"Generation:          {rep.Generation}");
+        Console.WriteLine($"CsumType:            {Checksums.CsumTypeName(rep.CsumType)}");
+        Console.WriteLine($"Previous log_root:   0x{rep.PreviousLogRoot:x} (transid={rep.PreviousLogRootTransId}, level={rep.PreviousLogRootLevel})");
+        if (rep.AlreadyClean)
+        {
+            Console.WriteLine("Status:              no-op (log_root is already 0; no bytes written)");
+        }
+        else if (rep.DryRun)
+        {
+            Console.WriteLine($"Status:              dry-run (would clear log_root across {rep.TargetDevices} device(s), {rep.TargetSuperblocks} superblock mirror(s); no bytes written)");
+        }
+        else
+        {
+            Console.WriteLine($"DevicesUpdated:      {rep.DevicesUpdated}");
+            Console.WriteLine($"SuperblocksUpdated:  {rep.SuperblocksUpdated}");
+            Console.WriteLine("Status:              cleared (log_root=0, log_root_transid=0, log_root_level=0)");
         }
     }
 

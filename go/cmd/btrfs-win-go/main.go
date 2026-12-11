@@ -92,6 +92,8 @@ func main() {
 		err = cmdVHDX(args)
 	case "defender":
 		err = cmdDefender(args)
+	case "rescue":
+		err = cmdRescue(args)
 	case "launcher":
 		err = cmdLauncher(args)
 	case "case-sensitive":
@@ -154,6 +156,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  mkfs [-label NAME] [-csum crc32c|xxhash|sha256|blake2] [-data P] [-metadata P] [-features F] [-sectorsize 4096] [-nodesize 16384] [-size BYTES] [-vhdx] [-vhdx-fixed] [-vhdx-log] [-force] <devices>")
 	fmt.Fprintln(os.Stderr, "  vhdx diff [-force] <parent.vhdx> <child.avhdx> | vhdx compact [-no-vhdx-log] <file.vhdx> | vhdx resize [-vhdx-log] <file.vhdx> <new_size>")
 	fmt.Fprintln(os.Stderr, "  defender status [-json] | defender add -confirm [-process] <target> | defender remove [-process] <target>")
+	fmt.Fprintln(os.Stderr, "  rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>  [HIGH RISK] Clear superblock log_root offline")
 	fmt.Fprintln(os.Stderr, "  launcher validate|export-reg|register|unregister|status|run ... Manage WinFsp.Launcher service & manifests")
 	fmt.Fprintln(os.Stderr, "  ui|api [-listen 127.0.0.1:8787] [-state-file PATH] Start REST API v1 control plane (pair with Caddy + web/dist)")
 	fmt.Fprintln(os.Stderr, "  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-part N] [-unc \\\\btrfs\\\\share] [-subvol ID|PATH] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-uid N] [-gid N] [-uid-map PATH] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync on-flush|always] [-volname NAME] [-scan-dir DIR] [-ready-file P] [-stop-file P] [-metrics-file P] [-metrics-interval-sec N] [-event-log P] [-flush-interval-ms N] [-dirty-mb N] [-backpressure-mb N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-control-pipe NAME] [-no-live-upgrade] [-debug] <devices> [mountpoint]")
@@ -1799,6 +1802,131 @@ func printDefenderStatus(out io.Writer, st defender.Status) {
 	if st.Error != "" {
 		fmt.Fprintf(out, "Error:              %s\n", st.Error)
 	}
+}
+
+func cmdRescue(args []string) error {
+	return cmdRescueWithStreams(args, os.Stdout, os.Stderr)
+}
+
+func cmdRescueWithStreams(args []string, out io.Writer, errOut io.Writer) error {
+	if len(args) < 1 {
+		return fmt.Errorf("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	switch sub {
+	case "zero-log":
+		return cmdRescueZeroLog(args[1:], out, errOut)
+	default:
+		return fmt.Errorf("unknown rescue subcommand %q (expected zero-log)", sub)
+	}
+}
+
+func cmdRescueZeroLog(args []string, out io.Writer, errOut io.Writer) error {
+	var (
+		scanDir            string
+		part               int
+		dryRun             bool
+		confirm            bool
+		understandDataLoss bool
+		positional         []string
+	)
+	endOfFlags := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if endOfFlags {
+			positional = append(positional, a)
+			continue
+		}
+		switch {
+		case a == "--":
+			endOfFlags = true
+		case a == "-dry-run" || a == "--dry-run":
+			dryRun = true
+		case a == "-confirm" || a == "--confirm":
+			confirm = true
+		case a == "-i-understand-data-loss" || a == "--i-understand-data-loss":
+			understandDataLoss = true
+		case a == "-scan-dir" || a == "--scan-dir":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value for %s", a)
+			}
+			i++
+			scanDir = args[i]
+		case strings.HasPrefix(a, "-scan-dir=") || strings.HasPrefix(a, "--scan-dir="):
+			scanDir = a[strings.IndexByte(a, '=')+1:]
+		case a == "-part" || a == "--part":
+			if i+1 >= len(args) {
+				return fmt.Errorf("missing value for %s", a)
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid -part value %q", args[i])
+			}
+			part = n
+		case strings.HasPrefix(a, "-part=") || strings.HasPrefix(a, "--part="):
+			v := a[strings.IndexByte(a, '=')+1:]
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 0 {
+				return fmt.Errorf("invalid -part value %q", v)
+			}
+			part = n
+		case strings.HasPrefix(a, "-") && a != "-":
+			return fmt.Errorf("unknown flag %q for rescue zero-log", a)
+		default:
+			positional = append(positional, a)
+		}
+	}
+	if len(positional) != 1 {
+		return fmt.Errorf("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>")
+	}
+
+	deviceSpec := positional[0]
+	// Fail-closed: open devices READ-ONLY unless BOTH explicit confirmation flags are set and not -dry-run.
+	openRO := dryRun || !confirm || !understandDataLoss
+	ds, sb, err := btrfs.OpenDeviceSetFull(deviceSpec, scanDir, openRO, vhdx.OpenOptions{}, part)
+	if err != nil {
+		return err
+	}
+	defer ds.Close()
+
+	rep, err := btrfs.ZeroLogDeviceSet(ds, sb, btrfs.ZeroLogOptions{
+		DryRun:             dryRun,
+		Confirm:            confirm,
+		UnderstandDataLoss: understandDataLoss,
+	})
+	if err != nil {
+		if err == btrfs.ErrConfirmationRequired {
+			fmt.Fprintf(errOut, "HIGH-RISK RESCUE WARNING: clearing log_root permanently discards uncommitted Linux fsync tree log entries and may lose recently fsync'd data!\n")
+			fmt.Fprintf(errOut, "Volume FSID:         %s\n", btrfs.FormatUUID(rep.FSID))
+			fmt.Fprintf(errOut, "Volume Label:        %q\n", rep.Label)
+			fmt.Fprintf(errOut, "Generation:          %d\n", rep.Generation)
+			fmt.Fprintf(errOut, "CsumType:            %s\n", btrfs.CsumTypeName(rep.CsumType))
+			fmt.Fprintf(errOut, "Detected log_root:   0x%x (transid=%d, level=%d)\n", rep.PreviousLogRoot, rep.PreviousLogRootTransID, rep.PreviousLogRootLevel)
+			fmt.Fprintf(errOut, "Target Devices:      %d (%d superblock mirror(s))\n", rep.TargetDevices, rep.TargetSuperblocks)
+			fmt.Fprintf(errOut, "No bytes were written. Re-run with BOTH confirmation flags to proceed:\n")
+			fmt.Fprintf(errOut, "  btrfs-win-go rescue zero-log -confirm -i-understand-data-loss %s\n", deviceSpec)
+		}
+		return err
+	}
+
+	fmt.Fprintf(out, "Volume FSID:         %s\n", btrfs.FormatUUID(rep.FSID))
+	fmt.Fprintf(out, "Volume Label:        %q\n", rep.Label)
+	fmt.Fprintf(out, "Generation:          %d\n", rep.Generation)
+	fmt.Fprintf(out, "CsumType:            %s\n", btrfs.CsumTypeName(rep.CsumType))
+	fmt.Fprintf(out, "Previous log_root:   0x%x (transid=%d, level=%d)\n", rep.PreviousLogRoot, rep.PreviousLogRootTransID, rep.PreviousLogRootLevel)
+	switch {
+	case rep.AlreadyClean:
+		fmt.Fprintln(out, "Status:              no-op (log_root is already 0; no bytes written)")
+	case rep.DryRun:
+		fmt.Fprintf(out, "Status:              dry-run (would clear log_root across %d device(s), %d superblock mirror(s); no bytes written)\n",
+			rep.TargetDevices, rep.TargetSuperblocks)
+	default:
+		fmt.Fprintf(out, "DevicesUpdated:      %d\n", rep.DevicesUpdated)
+		fmt.Fprintf(out, "SuperblocksUpdated:  %d\n", rep.SuperblocksUpdated)
+		fmt.Fprintln(out, "Status:              cleared (log_root=0, log_root_transid=0, log_root_level=0)")
+	}
+	return nil
 }
 
 func defaultWebUIStateFile() string {

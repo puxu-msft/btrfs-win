@@ -2979,6 +2979,24 @@ func (fs *FS) Verify() (VerifyReport, error) {
 				if err != nil {
 					return err
 				}
+				if fe.Type == FileExtentInline {
+					if fe.FileOffset != 0 || fe.RamBytes == 0 || fe.RamBytes > sectorSize {
+						return fmt.Errorf("btrfs: verify inline extent (ino=%d): invalid offset=%d ram_bytes=%d (sectorsize=%d)",
+							item.Key.ObjectID, fe.FileOffset, fe.RamBytes, sectorSize)
+					}
+					if fe.Compression != CompressNone {
+						plain, derr := DecompressExtent(fe.Compression, fe.InlineData, int(fe.RamBytes), int(sectorSize))
+						if derr != nil {
+							return fmt.Errorf("btrfs: verify compressed inline extent (ino=%d): %w", item.Key.ObjectID, derr)
+						}
+						if uint64(len(plain)) != fe.RamBytes {
+							return fmt.Errorf("btrfs: verify compressed inline extent (ino=%d): decoded %d != ram_bytes %d", item.Key.ObjectID, len(plain), fe.RamBytes)
+						}
+					} else if uint64(len(fe.InlineData)) != fe.RamBytes {
+						return fmt.Errorf("btrfs: verify inline extent (ino=%d): len=%d != ram_bytes=%d", item.Key.ObjectID, len(fe.InlineData), fe.RamBytes)
+					}
+					return nil
+				}
 				if fe.Type != FileExtentReg || fe.DiskBytenr == 0 {
 					return nil
 				}

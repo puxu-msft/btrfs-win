@@ -601,6 +601,7 @@ fn prepareDirtyBatchOutsideLock(
             c.compress_none
         else
             default_compress;
+        if (comp_algo != c.compress_none and df.virtual_size <= sector_size) continue;
 
         for (df.runs.items, 0..) |run, run_idx| {
             const data = run.data.items;
@@ -3541,6 +3542,13 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
             // Keep CSUM_TREE strictly consistent with INODE_NODATASUM if toggled on a non-empty regular file!
             // If an extent is shared (via reflink or snapshot), COW it to a private extent with the new csum state
             // so the other sharer's DATASUM/NODATASUM invariant is never broken!
+            if (in.isRegular() and (new_flags & (c.inode_nodatacow | c.inode_nodatasum)) != 0) {
+                if (try tryGetInlineExtentTx(t, fs_tree, target.ino) != null) {
+                    in.flags = new_flags;
+                    const promo_delta = try promoteInlineToRegularTx(t, target.subvol_id, fs_tree, target.ino, in);
+                    in.nbytes = applyNBytesDelta(in.nbytes, promo_delta);
+                }
+            }
             if (in.isRegular() and old_nodatasum != new_nodatasum) {
                 const exts = try listInodeExtentsTx(t, fs_tree, target.ino);
                 const sector_size: u64 = t.fs.sb.sectorsize;
@@ -3550,6 +3558,7 @@ pub fn chattr(fs: *FS, p: []const u8, spec: []const u8) !void {
 
                 for (exts.items) |fe| {
                     if (fe.extent_type != c.file_extent_reg or fe.disk_bytenr == 0) continue;
+                    if (fe.generation == t.gen and new_nodatasum) continue; // freshly promoted without csum above
                     const refs = try t.queryDataExtentRefs(fe.disk_bytenr, fe.disk_num_bytes);
                     const is_shared = (refs > 1) or (fe.generation <= last_snap);
                     if (is_shared) {
@@ -4092,24 +4101,27 @@ pub fn punchHoleInodeTx(
             const e: usize = @intCast(@min(hole_end, plain.len));
             if (e > s) @memset(plain[s..e], 0);
 
-            const new_fe: ondisk.FileExtent = .{
-                .file_offset = 0,
-                .generation = t.gen,
-                .ram_bytes = plain.len,
-                .compression = c.compress_none,
-                .extent_type = c.file_extent_inline,
-                .inline_data = plain,
+            const punch_algo: u8 = blk: {
+                if ((inode.flags & (c.inode_nocompress | c.inode_nodatacow)) != 0) break :blk c.compress_none;
+                if (t.fs.default_compress != c.compress_none) break :blk t.fs.default_compress;
+                break :blk fe_copy.compression;
             };
-            const mb = try new_fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, mb);
-            inode.nbytes = plain.len;
-            inode.transid = t.gen;
-            inode.sequence += 1;
-            inode.mtime = now;
-            inode.ctime = now;
-            const ib = inode.toBytes();
-            try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &ib);
-            return;
+            if (try tryBuildInlineExtentTx(t, plain, inode.flags, punch_algo)) |new_fe| {
+                const mb = try new_fe.marshal(t.allocator);
+                try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, mb);
+                inode.nbytes = plain.len;
+                inode.transid = t.gen;
+                inode.sequence += 1;
+                inode.mtime = now;
+                inode.ctime = now;
+                const ib = inode.toBytes();
+                try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &ib);
+                return;
+            }
+            const promo_delta = try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
+            inode.nbytes = applyNBytesDelta(inode.nbytes, promo_delta);
+            const ib_promo = inode.toBytes();
+            try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &ib_promo);
         }
     }
 
@@ -5435,6 +5447,62 @@ fn emitRegularExtentsTx(
     return added_nbytes;
 }
 
+fn tryBuildInlineExtentTx(
+    t: *Tx,
+    plain: []const u8,
+    inode_flags: u64,
+    compress_algo_in: u8,
+) !?ondisk.FileExtent {
+    if (plain.len == 0 or (inode_flags & c.inode_nodatacow) != 0) return null;
+    const plain_len: u64 = plain.len;
+    const max_inline = t.fs.maxInlineSize();
+    const sector_size: u64 = t.fs.sb.sectorsize;
+    const comp_algo: u8 = if ((inode_flags & c.inode_nocompress) != 0)
+        c.compress_none
+    else
+        compress_algo_in;
+
+    if (comp_algo != c.compress_none and plain.len > 1 and plain_len <= sector_size) {
+        const ct0 = metrics.monotonicNs();
+        const comp_opt = try compress.tryCompressInline(t.allocator, comp_algo, plain, @intCast(sector_size), @intCast(max_inline));
+        const cdt = metrics.elapsedNs(ct0);
+        if (cdt > 0) _ = t.fs.metrics.compress_ns.fetchAdd(cdt, .monotonic);
+        _ = t.fs.metrics.compress_attempts.fetchAdd(1, .monotonic);
+        _ = t.fs.metrics.compress_in_bytes.fetchAdd(plain.len, .monotonic);
+        if (comp_opt) |comp| {
+            _ = t.fs.metrics.compress_hits.fetchAdd(1, .monotonic);
+            _ = t.fs.metrics.compress_inline_hits.fetchAdd(1, .monotonic);
+            _ = t.fs.metrics.compress_out_bytes.fetchAdd(comp.len, .monotonic);
+            if (comp_algo == c.compress_zstd) {
+                t.setIncompatFlag(c.incompat_compress_zstd);
+            } else if (comp_algo == c.compress_lzo) {
+                t.setIncompatFlag(c.incompat_compress_lzo);
+            }
+            return .{
+                .file_offset = 0,
+                .generation = t.gen,
+                .ram_bytes = plain_len,
+                .compression = comp_algo,
+                .extent_type = c.file_extent_inline,
+                .inline_data = comp,
+            };
+        }
+        _ = t.fs.metrics.compress_misses.fetchAdd(1, .monotonic);
+    }
+
+    if (plain_len <= max_inline) {
+        return .{
+            .file_offset = 0,
+            .generation = t.gen,
+            .ram_bytes = plain_len,
+            .compression = c.compress_none,
+            .extent_type = c.file_extent_inline,
+            .inline_data = plain,
+        };
+    }
+    return null;
+}
+
 pub fn writeInodeDataTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, data: []const u8, off: u64, now: ondisk.Timespec) !void {
     return writeInodeDataTxWithOpts(t, subvol_id, ct, ino, data, off, now, .{});
 }
@@ -5461,8 +5529,9 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
     const inline_fe_opt = if (has_any_extent) try tryGetInlineExtentTx(t, ct, ino) else null;
     const has_inline = inline_fe_opt != null;
 
-    const can_inline = !is_nocow and new_size <= max_inline and (!has_any_extent or has_inline);
-    if (can_inline) {
+    const can_attempt_inline = !is_nocow and new_size > 0 and (!has_any_extent or has_inline) and
+        (new_size <= max_inline or (comp_algo != c.compress_none and new_size <= sector_size));
+    if (can_attempt_inline) {
         const buf = try t.allocator.alloc(u8, @intCast(new_size));
         @memset(buf, 0);
         if (inline_fe_opt) |ex| {
@@ -5477,26 +5546,20 @@ pub fn writeInodeDataTxWithOpts(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, 
         }
         @memcpy(buf[@intCast(off) .. @intCast(off + data.len)], data);
 
-        const inline_fe: ondisk.FileExtent = .{
-            .file_offset = 0,
-            .generation = t.gen,
-            .ram_bytes = new_size,
-            .compression = c.compress_none,
-            .extent_type = c.file_extent_inline,
-            .inline_data = buf,
-        };
-        const fe_bytes = try inline_fe.marshal(t.allocator);
-        try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, fe_bytes);
+        if (try tryBuildInlineExtentTx(t, buf, inode.flags, comp_algo)) |inline_fe| {
+            const fe_bytes = try inline_fe.marshal(t.allocator);
+            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, fe_bytes);
 
-        inode.size = new_size;
-        inode.nbytes = new_size;
-        inode.transid = t.gen;
-        inode.sequence += 1;
-        inode.mtime = now;
-        inode.ctime = now;
-        const in_bytes = inode.toBytes();
-        try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
-        return;
+            inode.size = new_size;
+            inode.nbytes = new_size;
+            inode.transid = t.gen;
+            inode.sequence += 1;
+            inode.mtime = now;
+            inode.ctime = now;
+            const in_bytes = inode.toBytes();
+            try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+            return;
+        }
     }
 
     if (has_inline) {
@@ -5654,7 +5717,13 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
     }
 
     if (try tryGetInlineExtentTx(t, ct, ino)) |ex| {
-        if (new_size <= t.fs.maxInlineSize()) {
+        const max_inline = t.fs.maxInlineSize();
+        const trunc_algo: u8 = blk: {
+            if ((inode.flags & (c.inode_nocompress | c.inode_nodatacow)) != 0) break :blk c.compress_none;
+            if (t.fs.default_compress != c.compress_none) break :blk t.fs.default_compress;
+            break :blk ex.compression;
+        };
+        if (new_size <= max_inline or (trunc_algo != c.compress_none and new_size <= sector_size)) {
             const buf = try t.allocator.alloc(u8, @intCast(new_size));
             @memset(buf, 0);
             if (ex.compression != c.compress_none) {
@@ -5665,26 +5734,20 @@ pub fn truncateInodeTx(t: *Tx, subvol_id: u64, ct: *CowTree, ino: u64, new_size:
                 const take = @min(buf.len, ex.inline_data.len);
                 @memcpy(buf[0..take], ex.inline_data[0..take]);
             }
-            const fe: ondisk.FileExtent = .{
-                .file_offset = 0,
-                .generation = t.gen,
-                .ram_bytes = new_size,
-                .compression = c.compress_none,
-                .extent_type = c.file_extent_inline,
-                .inline_data = buf,
-            };
-            const feb = try fe.marshal(t.allocator);
-            try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, feb);
+            if (try tryBuildInlineExtentTx(t, buf, inode.flags, trunc_algo)) |fe| {
+                const feb = try fe.marshal(t.allocator);
+                try ct.put(.{ .objectid = ino, .key_type = c.extent_data_key, .offset = 0 }, feb);
 
-            inode.size = new_size;
-            inode.nbytes = new_size;
-            inode.transid = t.gen;
-            inode.sequence += 1;
-            inode.mtime = now;
-            inode.ctime = now;
-            const in_bytes = inode.toBytes();
-            try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
-            return;
+                inode.size = new_size;
+                inode.nbytes = new_size;
+                inode.transid = t.gen;
+                inode.sequence += 1;
+                inode.mtime = now;
+                inode.ctime = now;
+                const in_bytes = inode.toBytes();
+                try ct.put(.{ .objectid = ino, .key_type = c.inode_item_key, .offset = 0 }, &in_bytes);
+                return;
+            }
         }
         const promo_delta = try promoteInlineToRegularTx(t, subvol_id, ct, ino, inode);
         cur_nbytes = applyNBytesDelta(cur_nbytes, promo_delta);

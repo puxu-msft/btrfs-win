@@ -370,6 +370,6 @@ Pop-Location
 ## 9. 已知限制与 Linux / WinBtrfs 互操作清单
 
 - **不支持的磁盘特性**：`RAID56`（不含只读兜底）、`zoned`、`extent-tree-v2`、传统层级 qgroup，以及加密 `send` `ENCODED_WRITE`。遇到未知 `incompat` 位拒绝打开；遇到未知 `compat_ro` 位强制只读。
-- **非空 Linux tree log（`log_root != 0`）**：`btrfs-win` 不会强行清空未回放的 Linux 事务日志，而是完整保留并强制只读挂载；需先回 Linux 正常挂载并干净卸载一次后再重新读写。
+- **非空 Linux tree log（`log_root != 0`）**：`btrfs-win` 挂载时绝不静默清空未回放的 Linux 事务日志，而是完整保留并强制只读；常规做法是先回 Linux 正常挂载并干净卸载一次后再重新读写。仅当紧急离线救援且明确接受丢失未提交 `fsync` 日志时，可使用 `rescue zero-log -dry-run <devices>` 预览，再执行 `rescue zero-log -confirm -i-understand-data-loss <devices>` 显式二次确认清零。
 - **与 WinBtrfs（`maharmstone/btrfs` v1.10）双驱动互通**：完整说明见 [`docs/vs-winbtrfs.zh.md`](vs-winbtrfs.zh.md)——重点包括 ADS 编码不同（`user.ads.<name>` vs `user.<stream>`）、WinBtrfs v1.10 拒载 `RAID_STRIPE_TREE` 与 `squota`、`btrfs-win` 拒载 `RAID56`，以及向 WinBtrfs 导出 `send` 流必须加 `-proto 1`。
 - **场景边界**：不支持 Windows 系统盘引导或物理盘原生 PnP 自动枚举；高频创建数万极小文件的本地构建缓存仍应优先使用 **ReFS Dev Drive**。

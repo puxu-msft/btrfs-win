@@ -165,7 +165,10 @@ public sealed partial class BtrfsFileSystem
             int copyLen = checked((int)Math.Min(effectiveLen, (ulong)Math.Max(0, plain.Length - (int)srcOffset)));
             if (copyLen > 0)
             {
-                WriteInodeDataTx(tx, dstSubvol, dstTree, dstIno, plain.AsSpan((int)srcOffset, copyLen), dstOffset, now);
+                byte cloneComp = srcExts[0].Compression != BtrfsConstants.CompressNone
+                    ? srcExts[0].Compression
+                    : Options.Compression;
+                WriteInodeDataTx(tx, dstSubvol, dstTree, dstIno, plain.AsSpan((int)srcOffset, copyLen), dstOffset, now, cloneComp);
             }
             else if (dstOffset + effectiveLen > dstInode.Size)
             {
@@ -1287,7 +1290,8 @@ public sealed partial class BtrfsFileSystem
                     if (exts.Count == 1 && exts[0].Type == BtrfsConstants.FileExtentInline)
                     {
                         inode.Flags = newFlags;
-                        PromoteInlineToRegularTx(tx, r.SubvolId, fsTree, r.Ino, inode);
+                        long promoDelta = PromoteInlineToRegularTx(tx, r.SubvolId, fsTree, r.Ino, inode);
+                        inode.NBytes = ApplyNBytesDelta(inode.NBytes, promoDelta);
                         exts = ListInodeExtentsTx(fsTree, r.Ino);
                     }
                     else

@@ -75,6 +75,7 @@ type Metrics struct {
 	CompressNs             atomic.Int64
 	CompressAttempts       atomic.Int64
 	CompressHits           atomic.Int64
+	CompressInlineHits     atomic.Int64
 	CompressMisses         atomic.Int64
 	CompressHeuristicSkips atomic.Int64
 	CompressInBytes        atomic.Int64
@@ -426,6 +427,7 @@ func SerializeMetricsSnapshotJSON(
 		"compress_us":                m.CompressNs.Load() / 1000,
 		"compress_attempts":          m.CompressAttempts.Load(),
 		"compress_hits":              m.CompressHits.Load(),
+		"compress_inline_hits":       m.CompressInlineHits.Load(),
 		"compress_misses":            m.CompressMisses.Load(),
 		"compress_heuristic_skips":   m.CompressHeuristicSkips.Load(),
 		"compress_in_bytes":          m.CompressInBytes.Load(),

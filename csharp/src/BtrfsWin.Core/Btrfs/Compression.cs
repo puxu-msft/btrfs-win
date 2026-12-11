@@ -133,6 +133,58 @@ public static class Compression
     }
 
     /// <summary>
+    /// Attempts to compress a small single-sector inline file payload (<c>src.Length &lt;= sectorSize</c>).
+    /// Succeeds ONLY when the compressed length is strictly smaller than <c>src.Length</c> AND fits within
+    /// <paramref name="maxInline"/> so the resulting inline leaf item (<c>21 + compLen</c>) respects leaf limits.
+    /// </summary>
+    public static bool TryCompressInline(
+        byte algo,
+        ReadOnlySpan<byte> src,
+        int sectorSize,
+        int maxInline,
+        out byte[]? compressed)
+    {
+        compressed = null;
+        if (algo == BtrfsConstants.CompressNone || src.Length <= 1 || maxInline <= 0)
+            return false;
+        if (sectorSize <= 0)
+            sectorSize = 4096;
+        if (src.Length > sectorSize)
+            return false;
+
+        int maxAllowed = Math.Min(src.Length - 1, maxInline);
+        if (maxAllowed <= 0)
+            return false;
+
+        byte[]? rented = maxAllowed > 2048 ? ArrayPool<byte>.Shared.Rent(maxAllowed) : null;
+        try
+        {
+            Span<byte> scratch = rented is not null
+                ? rented.AsSpan(0, maxAllowed)
+                : stackalloc byte[maxAllowed];
+
+            int compLen = algo switch
+            {
+                BtrfsConstants.CompressZstd => ActiveCodecBackend.TryCompressZstd(src, scratch),
+                BtrfsConstants.CompressZlib => ActiveCodecBackend.TryCompressZlib(src, scratch),
+                BtrfsConstants.CompressLzo => ActiveCodecBackend.TryCompressLzo(src, scratch, sectorSize),
+                _ => throw new BtrfsException(BtrfsErrorKind.Unsupported, $"btrfs: unsupported compression algorithm {algo}"),
+            };
+
+            if (compLen <= 0 || compLen > maxAllowed)
+                return false;
+
+            compressed = scratch[..compLen].ToArray();
+            return true;
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
+    /// <summary>
     /// Encodes a buffer into Btrfs-framed LZO1X-1 format (4B totalLen + per-sector 4B segLen + LZO1X-1 stream).
     /// Respects Btrfs's 4-byte page-boundary padding rule so Linux btrfs.ko decodes it identically.
     /// </summary>

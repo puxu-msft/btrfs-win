@@ -51,6 +51,7 @@ internal sealed class DirtyFileState : IDisposable
     public DateTime? PendingMTime { get; set; }
     public DateTime? PendingCTime { get; set; }
     public bool HasExplicitMTime { get; set; }
+    public byte? CompressionOverride { get; set; }
     public BtrfsFileInfo? CachedBaseFi { get; set; }
     public List<DirtySegment> Segments { get; } = [];
     public long DirtyBytes { get; private set; }

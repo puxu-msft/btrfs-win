@@ -12,7 +12,13 @@ public sealed partial class BtrfsFileSystem
     internal const long SmallWriteMaxFileDirtyBytes = 256 * 1024;
     internal const long SmallWriteBackpressureHeadroomBytes = 16L * 1024 * 1024;
 
-    private ulong MaxInlineSizeFor(FsSnapshot snap) => Math.Min((ulong)snap.Sb.SectorSize - 1, 2048UL);
+    private static ulong MaxInlineSizeFor(FsSnapshot snap)
+    {
+        ulong m = Math.Min((ulong)snap.Sb.SectorSize - 1, 2048UL);
+        ulong maxLeaf = (ulong)snap.Sb.NodeSize - BtrfsConstants.HeaderSize;
+        ulong half = maxLeaf / 2 - 128;
+        return Math.Min(m, half);
+    }
 
     private SpaceAllocator GetOrCreateAllocatorLocked(FsSnapshot snap)
     {
@@ -1786,7 +1792,9 @@ public sealed partial class BtrfsFileSystem
             bool withCsum = (inodeFlags & BtrfsConstants.InodeNoDataSum) == 0;
             byte compAlgo = (inodeFlags & (BtrfsConstants.InodeNoCompress | BtrfsConstants.InodeNoDataCow)) != 0
                 ? BtrfsConstants.CompressNone
-                : defaultComp;
+                : (df.CompressionOverride ?? defaultComp);
+            if (compAlgo != BtrfsConstants.CompressNone && df.LogicalSize <= sectorSize)
+                continue; // Small compressible files (<= sectorSize) may be stored as compressed inline extents.
             if (compAlgo == BtrfsConstants.CompressNone && !withCsum)
                 continue;
 
@@ -2031,10 +2039,14 @@ public sealed partial class BtrfsFileSystem
             FileExtent? inlineFeExisting = null;
             bool hasInline = hasAnyExtent && TryGetInlineExtentTx(fsTree, ino, out inlineFeExisting);
 
-            // Fast inline path for small files with any dirty segments staying within maxInline.
-            if ((inode.Flags & BtrfsConstants.InodeNoDataCow) == 0 &&
-                df.LogicalSize <= maxInline &&
-                (!hasAnyExtent || hasInline))
+            // Fast inline path for small files staying within maxInline (or <= sectorSize when compressible).
+            byte inlineCompAlgo = EffectiveCompressionFor(inode, df.CompressionOverride);
+            bool canAttemptInline = (inode.Flags & BtrfsConstants.InodeNoDataCow) == 0 &&
+                                    df.LogicalSize > 0 &&
+                                    (!hasAnyExtent || hasInline) &&
+                                    (df.LogicalSize <= maxInline ||
+                                     (inlineCompAlgo != BtrfsConstants.CompressNone && df.LogicalSize <= sectorSize));
+            if (canAttemptInline)
             {
                 var buf = new byte[checked((int)df.LogicalSize)];
                 if (hasInline && inlineFeExisting is not null)
@@ -2046,21 +2058,15 @@ public sealed partial class BtrfsFileSystem
                 }
                 foreach (var seg in df.Segments)
                     Buffer.BlockCopy(seg.Buffer, 0, buf, checked((int)seg.Offset), seg.Length);
-                var inlineFe = new FileExtent
+                if (TryBuildInlineExtentTx(tx, buf, inode.Flags, inlineCompAlgo, out var inlineFe) && inlineFe is not null)
                 {
-                    FileOffset = 0,
-                    Generation = tx.Gen,
-                    RamBytes = df.LogicalSize,
-                    Compression = BtrfsConstants.CompressNone,
-                    Type = BtrfsConstants.FileExtentInline,
-                    InlineData = buf,
-                };
-                fsTree.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), inlineFe.Marshal());
-                inode.Size = df.LogicalSize;
-                inode.NBytes = df.LogicalSize;
-                ApplyDirtyTimestamps(inode, df, tx.Gen);
-                fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
-                return;
+                    fsTree.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), inlineFe.Marshal());
+                    inode.Size = df.LogicalSize;
+                    inode.NBytes = df.LogicalSize;
+                    ApplyDirtyTimestamps(inode, df, tx.Gen);
+                    fsTree.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
+                    return;
+                }
             }
 
             if (hasInline)
@@ -3637,6 +3643,74 @@ public sealed partial class BtrfsFileSystem
         }
     }
 
+    private bool TryBuildInlineExtentTx(
+        BtrfsTransaction tx,
+        byte[] plain,
+        ulong inodeFlags,
+        byte compressAlgo,
+        out FileExtent? inlineFe)
+    {
+        inlineFe = null;
+        if (plain.Length == 0 || (inodeFlags & BtrfsConstants.InodeNoDataCow) != 0)
+            return false;
+
+        ulong plainLen = (ulong)plain.Length;
+        ulong maxInline = MaxInlineSizeFor(tx.BaseSnap);
+        ulong sectorSize = tx.BaseSnap.Sb.SectorSize;
+        if ((inodeFlags & BtrfsConstants.InodeNoCompress) != 0)
+            compressAlgo = BtrfsConstants.CompressNone;
+
+        if (compressAlgo != BtrfsConstants.CompressNone && plain.Length > 1 && plainLen <= sectorSize)
+        {
+            long cT0 = Stopwatch.GetTimestamp();
+            bool ok = Compression.TryCompressInline(compressAlgo, plain, (int)sectorSize, (int)maxInline, out byte[]? comp);
+            long cElapsed = Stopwatch.GetTimestamp() - cT0;
+
+            if (cElapsed > 0)
+                Interlocked.Add(ref Metrics.CompressTicks, cElapsed);
+            Interlocked.Increment(ref Metrics.CompressAttempts);
+            Interlocked.Add(ref Metrics.CompressInBytes, plain.Length);
+            if (ok && comp is not null)
+            {
+                Interlocked.Increment(ref Metrics.CompressHits);
+                Interlocked.Increment(ref Metrics.CompressInlineHits);
+                Interlocked.Add(ref Metrics.CompressOutBytes, comp.Length);
+
+                if (compressAlgo == BtrfsConstants.CompressZstd)
+                    tx.ExtraIncompatFlags |= BtrfsConstants.IncompatCompressZstd;
+                else if (compressAlgo == BtrfsConstants.CompressLzo)
+                    tx.ExtraIncompatFlags |= BtrfsConstants.IncompatCompressLzo;
+
+                inlineFe = new FileExtent
+                {
+                    FileOffset = 0,
+                    Generation = tx.Gen,
+                    RamBytes = plainLen,
+                    Compression = compressAlgo,
+                    Type = BtrfsConstants.FileExtentInline,
+                    InlineData = comp,
+                };
+                return true;
+            }
+            Interlocked.Increment(ref Metrics.CompressMisses);
+        }
+
+        if (plainLen <= maxInline)
+        {
+            inlineFe = new FileExtent
+            {
+                FileOffset = 0,
+                Generation = tx.Gen,
+                RamBytes = plainLen,
+                Compression = BtrfsConstants.CompressNone,
+                Type = BtrfsConstants.FileExtentInline,
+                InlineData = plain,
+            };
+            return true;
+        }
+        return false;
+    }
+
     private void WriteInodeDataTx(
         BtrfsTransaction tx,
         ulong subvolId,
@@ -3654,15 +3728,19 @@ public sealed partial class BtrfsFileSystem
         ulong maxInline = MaxInlineSizeFor(tx.BaseSnap);
         ulong sectorSize = tx.BaseSnap.Sb.SectorSize;
         byte compAlgo = EffectiveCompressionFor(inode, compressionOverride);
+        bool hasNoDataCow = (inode.Flags & BtrfsConstants.InodeNoDataCow) != 0;
         bool isNoCow = (inode.Flags & (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum)) ==
                        (BtrfsConstants.InodeNoDataCow | BtrfsConstants.InodeNoDataSum);
 
         ulong maxExistingExtentEnd = GetMaxExtentEndTx(ct, ino, out bool hasAnyExtent);
         FileExtent? inlineFeExisting = null;
         bool hasInline = hasAnyExtent && TryGetInlineExtentTx(ct, ino, out inlineFeExisting);
-        bool canInline = !isNoCow && newSize <= maxInline && (!hasAnyExtent || hasInline);
+        bool canAttemptInline = !hasNoDataCow &&
+                                newSize > 0 &&
+                                (!hasAnyExtent || hasInline) &&
+                                (newSize <= maxInline || (compAlgo != BtrfsConstants.CompressNone && newSize <= sectorSize));
 
-        if (canInline)
+        if (canAttemptInline)
         {
             var buf = new byte[checked((int)newSize)];
             if (hasInline && inlineFeExisting is not null)
@@ -3673,24 +3751,18 @@ public sealed partial class BtrfsFileSystem
                 Buffer.BlockCopy(plain, 0, buf, 0, Math.Min(plain.Length, buf.Length));
             }
             data.CopyTo(buf.AsSpan(checked((int)off), data.Length));
-            var inlineFe = new FileExtent
+            if (TryBuildInlineExtentTx(tx, buf, inode.Flags, compAlgo, out var inlineFe) && inlineFe is not null)
             {
-                FileOffset = 0,
-                Generation = tx.Gen,
-                RamBytes = newSize,
-                Compression = BtrfsConstants.CompressNone,
-                Type = BtrfsConstants.FileExtentInline,
-                InlineData = buf,
-            };
-            ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), inlineFe.Marshal());
-            inode.Size = newSize;
-            inode.NBytes = newSize;
-            inode.TransId = tx.Gen;
-            inode.Sequence++;
-            inode.MTime = now;
-            inode.CTime = now;
-            ct.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
-            return;
+                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), inlineFe.Marshal());
+                inode.Size = newSize;
+                inode.NBytes = newSize;
+                inode.TransId = tx.Gen;
+                inode.Sequence++;
+                inode.MTime = now;
+                inode.CTime = now;
+                ct.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
+                return;
+            }
         }
 
         if (hasInline)
@@ -3804,31 +3876,31 @@ public sealed partial class BtrfsFileSystem
 
         if (TryGetInlineExtentTx(ct, ino, out var inlineFeExisting) && inlineFeExisting is not null)
         {
-            if (newSize <= maxInline)
+            byte truncAlgo = Options.Compression != BtrfsConstants.CompressNone
+                ? Options.Compression
+                : inlineFeExisting.Compression;
+            if ((inode.Flags & (BtrfsConstants.InodeNoCompress | BtrfsConstants.InodeNoDataCow)) != 0)
+                truncAlgo = BtrfsConstants.CompressNone;
+
+            if (newSize <= maxInline || (truncAlgo != BtrfsConstants.CompressNone && newSize <= sectorSize))
             {
                 byte[] plain = inlineFeExisting.Compression != BtrfsConstants.CompressNone
                     ? Compression.DecompressExtent(inlineFeExisting.Compression, inlineFeExisting.InlineData, checked((int)inlineFeExisting.RamBytes), (int)sectorSize)
                     : inlineFeExisting.InlineData;
                 var buf = new byte[checked((int)newSize)];
                 Buffer.BlockCopy(plain, 0, buf, 0, Math.Min(plain.Length, buf.Length));
-                var fe = new FileExtent
+                if (TryBuildInlineExtentTx(tx, buf, inode.Flags, truncAlgo, out var fe) && fe is not null)
                 {
-                    FileOffset = 0,
-                    Generation = tx.Gen,
-                    RamBytes = newSize,
-                    Compression = BtrfsConstants.CompressNone,
-                    Type = BtrfsConstants.FileExtentInline,
-                    InlineData = buf,
-                };
-                ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), fe.Marshal());
-                inode.Size = newSize;
-                inode.NBytes = newSize;
-                inode.TransId = tx.Gen;
-                inode.Sequence++;
-                inode.MTime = now;
-                inode.CTime = now;
-                ct.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
-                return;
+                    ct.Put(new DiskKey(ino, BtrfsConstants.ExtentDataKey, 0), fe.Marshal());
+                    inode.Size = newSize;
+                    inode.NBytes = newSize;
+                    inode.TransId = tx.Gen;
+                    inode.Sequence++;
+                    inode.MTime = now;
+                    inode.CTime = now;
+                    ct.Put(new DiskKey(ino, BtrfsConstants.InodeItemKey, 0), inode.Marshal());
+                    return;
+                }
             }
             long promoDelta = PromoteInlineToRegularTx(tx, subvolId, ct, ino, inode);
             curNBytes = ApplyNBytesDelta(curNBytes, promoDelta);

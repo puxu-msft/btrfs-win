@@ -737,6 +737,37 @@ public sealed partial class BtrfsFileSystem
                         if (fe.Type == BtrfsConstants.FileExtentInline)
                         {
                             expectedNBytes += fe.RamBytes;
+                            if (fe.FileOffset != 0)
+                                report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} inline extent at non-zero offset {fe.FileOffset}");
+                            if (fe.RamBytes == 0)
+                                report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} inline extent has zero ram_bytes");
+                            else if (fe.RamBytes > snap.Sb.SectorSize)
+                                report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} inline extent ram_bytes={fe.RamBytes} exceeds sectorsize={snap.Sb.SectorSize}");
+                            if (fe.Compression == BtrfsConstants.CompressNone)
+                            {
+                                if ((ulong)fe.InlineData.Length != fe.RamBytes)
+                                    report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} uncompressed inline extent len={fe.InlineData.Length} != ram_bytes={fe.RamBytes}");
+                            }
+                            else
+                            {
+                                if (fe.Compression == BtrfsConstants.CompressZstd && (snap.Sb.IncompatFlags & BtrfsConstants.IncompatCompressZstd) == 0)
+                                    report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} zstd inline extent missing INCOMPAT_COMPRESS_ZSTD");
+                                if (fe.Compression == BtrfsConstants.CompressLzo && (snap.Sb.IncompatFlags & BtrfsConstants.IncompatCompressLzo) == 0)
+                                    report.AddFinding(7, "extent_data", $"subvol {svId} inode {ino} lzo inline extent missing INCOMPAT_COMPRESS_LZO");
+                                if (checkData && fe.RamBytes > 0 && fe.RamBytes <= snap.Sb.SectorSize)
+                                {
+                                    try
+                                    {
+                                        byte[] dec = Compression.DecompressExtent(fe.Compression, fe.InlineData, checked((int)fe.RamBytes), (int)snap.Sb.SectorSize);
+                                        if ((ulong)dec.Length != fe.RamBytes)
+                                            report.AddFinding(6, "data_csum", $"subvol {svId} inode {ino} compressed inline extent decoded {dec.Length} != ram_bytes {fe.RamBytes}");
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        report.AddFinding(6, "data_csum", $"subvol {svId} inode {ino} corrupt compressed inline extent: {ex.Message}");
+                                    }
+                                }
+                            }
                         }
                         else if ((fe.Type is BtrfsConstants.FileExtentReg or BtrfsConstants.FileExtentPrealloc) && fe.DiskBytenr != 0)
                         {

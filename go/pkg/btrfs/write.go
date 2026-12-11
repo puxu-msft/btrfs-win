@@ -400,6 +400,10 @@ func (fs *FS) prepareDirtyBatchOutsideLock(batch map[inodeKey]*dirtyFile) map[pr
 		if flags&(InodeNoCompress|InodeNoDataCow) != 0 {
 			algo = CompressNone
 		}
+		if algo != CompressNone && df.size <= sectorSize {
+			// Small compressible files (<= sectorSize) may be stored as compressed inline extents during flush.
+			continue
+		}
 		if algo == CompressNone && !withCsum {
 			continue
 		}
@@ -3107,6 +3111,67 @@ func (t *tx) promoteInlineToRegularTx(subvolID uint64, ct *cowTree, ino uint64, 
 	return nil
 }
 
+// tryBuildInlineExtent constructs a compressed (when beneficial and allowed) or uncompressed
+// FileExtentInline for plain. Returns (fe, true, nil) if the payload fits inline, or (zero, false, nil)
+// if it exceeds maxInline and fails to compress down to <= maxInline (caller must emit regular extents).
+func (t *tx) tryBuildInlineExtent(plain []byte, inodeFlags uint64, compressAlgo uint8) (FileExtent, bool, error) {
+	plainLen := uint64(len(plain))
+	if plainLen == 0 || (inodeFlags&InodeNoDataCow) != 0 {
+		return FileExtent{}, false, nil
+	}
+	maxInline := t.fs.maxInlineSize()
+	sectorSize := uint64(t.fs.sb.SectorSize)
+	if inodeFlags&InodeNoCompress != 0 {
+		compressAlgo = CompressNone
+	}
+
+	if compressAlgo != CompressNone && plainLen > 1 && plainLen <= sectorSize {
+		compT0 := time.Now()
+		comp, ok, err := CompressInline(compressAlgo, plain, int(sectorSize), int(maxInline))
+		compNs := time.Since(compT0).Nanoseconds()
+		if err != nil {
+			return FileExtent{}, false, err
+		}
+		if m := t.fs.metrics; m != nil {
+			if compNs > 0 {
+				m.CompressNs.Add(compNs)
+			}
+			m.CompressAttempts.Add(1)
+			m.CompressInBytes.Add(int64(len(plain)))
+			if ok {
+				m.CompressHits.Add(1)
+				m.CompressInlineHits.Add(1)
+				m.CompressOutBytes.Add(int64(len(comp)))
+			} else {
+				m.CompressMisses.Add(1)
+			}
+		}
+		if ok {
+			t.usedCompressMask |= 1 << compressAlgo
+			return FileExtent{
+				FileOffset:  0,
+				Generation:  t.gen,
+				RamBytes:    plainLen,
+				Compression: compressAlgo,
+				Type:        FileExtentInline,
+				InlineData:  comp,
+			}, true, nil
+		}
+	}
+
+	if plainLen <= maxInline {
+		return FileExtent{
+			FileOffset:  0,
+			Generation:  t.gen,
+			RamBytes:    plainLen,
+			Compression: CompressNone,
+			Type:        FileExtentInline,
+			InlineData:  plain,
+		}, true, nil
+	}
+	return FileExtent{}, false, nil
+}
+
 func (t *tx) writeInodeDataTx(subvolID uint64, ct *cowTree, ino uint64, data []byte, off uint64, now Timespec, compressAlgo uint8) error {
 	return t.writeInodeDataTxWithPrep(subvolID, ct, ino, data, off, now, compressAlgo, nil)
 }
@@ -3142,8 +3207,11 @@ func (t *tx) writeInodeDataTxWithPrep(subvolID uint64, ct *cowTree, ino uint64, 
 		}
 	}
 
-	// Inline fast path: fits in maxInline AND file has no regular/sparse extents (skip inline for NOCOW files).
-	if !noCOW && newSize <= maxInline && (!hasAnyExtent || firstExt != nil) {
+	// Inline fast path: fits in maxInline (or <= sectorSize when compression is enabled)
+	// AND file has no regular/sparse extents (skip inline for NOCOW files).
+	canAttemptInline := !noCOW && newSize > 0 && (!hasAnyExtent || firstExt != nil) &&
+		(newSize <= maxInline || (compressAlgo != CompressNone && newSize <= sectorSize))
+	if canAttemptInline {
 		buf := make([]byte, newSize)
 		if firstExt != nil {
 			plain := firstExt.InlineData
@@ -3156,24 +3224,22 @@ func (t *tx) writeInodeDataTxWithPrep(subvolID uint64, ct *cowTree, ino uint64, 
 			copy(buf, plain)
 		}
 		copy(buf[off:], data)
-		inlineFE := FileExtent{
-			FileOffset:  0,
-			Generation:  t.gen,
-			RamBytes:    newSize,
-			Compression: CompressNone,
-			Type:        FileExtentInline,
-			InlineData:  buf,
-		}
-		if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
+		inlineFE, inlineOK, err := t.tryBuildInlineExtent(buf, inode.Flags, compressAlgo)
+		if err != nil {
 			return err
 		}
-		inode.Size = newSize
-		inode.NBytes = newSize
-		inode.TransID = t.gen
-		inode.Sequence++
-		inode.MTime = now
-		inode.CTime = now
-		return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+		if inlineOK {
+			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(inlineFE)); err != nil {
+				return err
+			}
+			inode.Size = newSize
+			inode.NBytes = newSize
+			inode.TransID = t.gen
+			inode.Sequence++
+			inode.MTime = now
+			inode.CTime = now
+			return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+		}
 	}
 
 	if firstExt != nil && firstExt.Type == FileExtentInline {
@@ -3627,7 +3693,15 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 	if inlineFE, isInline, err := t.tryGetInlineExtentTx(ct, ino); err != nil {
 		return err
 	} else if isInline {
-		if newSize <= t.fs.maxInlineSize() {
+		truncAlgo := t.fs.defaultCompress
+		if truncAlgo == CompressNone {
+			truncAlgo = inlineFE.Compression
+		}
+		if inode.Flags&(InodeNoCompress|InodeNoDataCow) != 0 {
+			truncAlgo = CompressNone
+		}
+		maxInline := t.fs.maxInlineSize()
+		if newSize <= maxInline || (truncAlgo != CompressNone && newSize <= sectorSize) {
 			plain := inlineFE.InlineData
 			if inlineFE.Compression != CompressNone {
 				plain, err = DecompressExtent(inlineFE.Compression, inlineFE.InlineData, int(inlineFE.RamBytes), int(sectorSize))
@@ -3637,26 +3711,24 @@ func (t *tx) truncateInodeTx(subvolID uint64, ct *cowTree, ino uint64, newSize u
 			}
 			buf := make([]byte, newSize)
 			copy(buf, plain)
-			fe := FileExtent{
-				FileOffset:  0,
-				Generation:  t.gen,
-				RamBytes:    newSize,
-				Compression: CompressNone,
-				Type:        FileExtentInline,
-				InlineData:  buf,
-			}
-			if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
+			fe, inlineOK, err := t.tryBuildInlineExtent(buf, inode.Flags, truncAlgo)
+			if err != nil {
 				return err
 			}
-			inode.Size = newSize
-			inode.NBytes = newSize
-			inode.TransID = t.gen
-			inode.Sequence++
-			inode.MTime = now
-			inode.CTime = now
-			return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+			if inlineOK {
+				if err := ct.Put(DiskKey{ObjectID: ino, Type: ExtentDataKey, Offset: 0}, MarshalFileExtent(fe)); err != nil {
+					return err
+				}
+				inode.Size = newSize
+				inode.NBytes = newSize
+				inode.TransID = t.gen
+				inode.Sequence++
+				inode.MTime = now
+				inode.CTime = now
+				return ct.Put(DiskKey{ObjectID: ino, Type: InodeItemKey, Offset: 0}, MarshalInodeItem(inode))
+			}
 		}
-		// Growing beyond maxInlineSize: promote inline extent to regular first.
+		// Growing beyond inline capacity (or incompressible > maxInline): promote inline extent to regular first.
 		if err := t.promoteInlineToRegularTx(subvolID, ct, ino, &inode); err != nil {
 			return err
 		}

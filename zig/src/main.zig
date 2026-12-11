@@ -149,6 +149,8 @@ pub fn main(init: std.process.Init) !void {
             break :blk cmdVhdx(allocator, stdout, rest);
         } else if (std.mem.eql(u8, cmd, "defender")) {
             break :blk cmdDefender(allocator, io, stdout, stderr, rest);
+        } else if (std.mem.eql(u8, cmd, "rescue")) {
+            break :blk cmdRescue(allocator, io, stdout, stderr, rest);
         } else if (std.mem.eql(u8, cmd, "launcher")) {
             break :blk cmdLauncher(allocator, io, stdout, stderr, rest);
         } else if (std.mem.eql(u8, cmd, "case-sensitive")) {
@@ -169,7 +171,7 @@ pub fn main(init: std.process.Init) !void {
         if (err == error.MultipleBtrfsPartitions) {
             try stderr.writeAll("error: MultipleBtrfsPartitions: multiple Btrfs partitions found on disk; run `inspect -partitions <device>` and specify `-part N`\n");
             try stderr.flush();
-        } else if (err != error.CheckRemainingErrors) {
+        } else if (err != error.CheckRemainingErrors and err != error.RescueConfirmationRequired) {
             try stderr.print("error: {s}\n", .{@errorName(err)});
             try stderr.flush();
         }
@@ -217,6 +219,7 @@ fn printUsage(w: *Io.Writer) !void {
         \\  vhdx compact [-no-vhdx-log] <file.vhdx>              Reclaim holes and shrink physical VHDX size (journaled by default)
         \\  vhdx resize [-vhdx-log] <file.vhdx> <new_size>       Grow (or safely shrink) dynamic VHDX container capacity
         \\  defender status|add -confirm [-process] <target>|remove [-process] <target>
+        \\  rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>  [HIGH RISK] Clear superblock log_root offline
         \\  launcher validate|export-reg|register|unregister|status|run ...  Manage WinFsp.Launcher service & manifests
         \\  mount [-ro] [-degraded] [-degraded-rw] [-sync] [-discard] [-vhdx-log] [-hide-dot-files] [-case-sensitive] [-streams] [-no-streams] [-ads-layout default|winbtrfs] [-acl] [-uid N] [-gid N] [-uid-map PATH] [-unc \btrfs\share] [-subvol ID|PATH] [-part N] [-compress none|zlib|zstd|lzo] [-profile default|hdd|ssd|low-mem] [-post-sb-sync always|on-flush] [-dirty-mb N] [-backpressure-mb N] [-flush-interval-ms N] [-node-cache-nodes N] [-comp-cache-mb N] [-staged-max-ops N] [-staged-max-dirty-nodes N] [-staged-max-delayed-refs N] [-file-info-timeout-ms N|infinite] [-case-cache-dirs N] [-case-cache-entries N] [-metrics-file PATH] [-metrics-interval-sec N] [-event-log PATH] [-control-pipe NAME] [-no-live-upgrade] [-volname NAME] [-ready-file PATH] [-stop-file PATH] [-scan-dir DIR] [-debug] <devices> [mountpoint]
         \\  case-sensitive get|set [-mount Z: | -control-pipe NAME] [-part N] [-subvol ID|PATH] <devices_or_mount> <dir> [on|off]
@@ -1970,6 +1973,133 @@ fn cmdDevice(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, args: []cons
 
 fn formatOptBool(v: ?bool) []const u8 {
     return if (v) |b| (if (b) "true" else "false") else "unknown";
+}
+
+fn cmdRescue(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {
+    if (args.len < 1) {
+        try err_out.writeAll("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>\n");
+        try err_out.flush();
+        return error.InvalidArguments;
+    }
+    const sub = args[0];
+    if (!std.ascii.eqlIgnoreCase(sub, "zero-log")) {
+        try err_out.print("error: unknown rescue subcommand '{s}' (expected zero-log)\n", .{sub});
+        try err_out.flush();
+        return error.InvalidArguments;
+    }
+
+    var rest_pos: std.ArrayList([]const u8) = .empty;
+    defer rest_pos.deinit(allocator);
+    const scan_dir = try extractScanDir(allocator, args[1..], &rest_pos);
+
+    var dry_run = false;
+    var confirm = false;
+    var understand_data_loss = false;
+    var positional: std.ArrayList([]const u8) = .empty;
+    defer positional.deinit(allocator);
+
+    var end_of_flags = false;
+    for (rest_pos.items) |a| {
+        if (end_of_flags) {
+            try positional.append(allocator, a);
+            continue;
+        }
+        if (std.mem.eql(u8, a, "--")) {
+            end_of_flags = true;
+        } else if (isFlag(a, "dry-run")) {
+            dry_run = true;
+        } else if (isFlag(a, "confirm")) {
+            confirm = true;
+        } else if (isFlag(a, "i-understand-data-loss")) {
+            understand_data_loss = true;
+        } else if (a.len > 1 and a[0] == '-') {
+            try err_out.print("error: unknown rescue zero-log flag '{s}'\n", .{a});
+            try err_out.flush();
+            return error.InvalidArguments;
+        } else {
+            try positional.append(allocator, a);
+        }
+    }
+
+    if (positional.items.len != 1) {
+        try err_out.writeAll("usage: rescue zero-log [-part N] [-scan-dir DIR] [-dry-run] [-confirm] [-i-understand-data-loss] <devices>\n");
+        try err_out.flush();
+        return error.InvalidArguments;
+    }
+
+    const device_spec = positional.items[0];
+    const open_ro = dry_run or !confirm or !understand_data_loss;
+    var dev_set = try blockdev.OpenedDeviceSet.openSpecWithScanDirAndOptions(
+        allocator,
+        io,
+        device_spec,
+        scan_dir,
+        open_ro,
+        .{},
+        g_cli_part_num,
+    );
+    defer dev_set.close();
+
+    if (open_ro and !dry_run) {
+        const preview = try btrfs.rescue.zeroLog(allocator, dev_set.devices(), .{ .dry_run = true });
+        if (preview.already_clean) {
+            try printZeroLogReport(out, &preview);
+            return;
+        }
+        var fsid_buf: [36]u8 = undefined;
+        const fsid_str = btrfs.ondisk.formatUuid(preview.fsid, &fsid_buf);
+        try err_out.writeAll("HIGH-RISK RESCUE WARNING: clearing log_root permanently discards uncommitted Linux fsync tree log entries and may lose recently fsync'd data!\n");
+        try err_out.print("Volume FSID:         {s}\n", .{fsid_str});
+        try err_out.print("Volume Label:        \"{s}\"\n", .{preview.labelSlice()});
+        try err_out.print("Generation:          {d}\n", .{preview.generation});
+        try err_out.print("CsumType:            {s}\n", .{btrfs.csum.csumTypeName(preview.csum_type)});
+        try err_out.print("Detected log_root:   0x{x} (transid={d}, level={d})\n", .{
+            preview.previous_log_root,
+            preview.previous_log_root_transid,
+            preview.previous_log_root_level,
+        });
+        try err_out.print("Target Devices:      {d} ({d} superblock mirror(s))\n", .{
+            preview.target_devices,
+            preview.target_superblocks,
+        });
+        try err_out.writeAll("No bytes were written. Re-run with BOTH confirmation flags to proceed:\n");
+        try err_out.print("  btrfs-win-zig rescue zero-log -confirm -i-understand-data-loss {s}\n", .{device_spec});
+        try err_out.flush();
+        return error.RescueConfirmationRequired;
+    }
+
+    const rep = try btrfs.rescue.zeroLog(allocator, dev_set.devices(), .{
+        .dry_run = dry_run,
+        .confirm = confirm,
+        .understand_data_loss = understand_data_loss,
+    });
+    try printZeroLogReport(out, &rep);
+}
+
+fn printZeroLogReport(out: *Io.Writer, rep: *const btrfs.ZeroLogReport) !void {
+    var fsid_buf: [36]u8 = undefined;
+    const fsid_str = btrfs.ondisk.formatUuid(rep.fsid, &fsid_buf);
+    try out.print("Volume FSID:         {s}\n", .{fsid_str});
+    try out.print("Volume Label:        \"{s}\"\n", .{rep.labelSlice()});
+    try out.print("Generation:          {d}\n", .{rep.generation});
+    try out.print("CsumType:            {s}\n", .{btrfs.csum.csumTypeName(rep.csum_type)});
+    try out.print("Previous log_root:   0x{x} (transid={d}, level={d})\n", .{
+        rep.previous_log_root,
+        rep.previous_log_root_transid,
+        rep.previous_log_root_level,
+    });
+    if (rep.already_clean) {
+        try out.writeAll("Status:              no-op (log_root is already 0; no bytes written)\n");
+    } else if (rep.dry_run) {
+        try out.print("Status:              dry-run (would clear log_root across {d} device(s), {d} superblock mirror(s); no bytes written)\n", .{
+            rep.target_devices,
+            rep.target_superblocks,
+        });
+    } else {
+        try out.print("DevicesUpdated:      {d}\n", .{rep.devices_updated});
+        try out.print("SuperblocksUpdated:  {d}\n", .{rep.superblocks_updated});
+        try out.writeAll("Status:              cleared (log_root=0, log_root_transid=0, log_root_level=0)\n");
+    }
 }
 
 fn cmdDefender(allocator: std.mem.Allocator, io: Io, out: *Io.Writer, err_out: *Io.Writer, args: []const []const u8) !void {

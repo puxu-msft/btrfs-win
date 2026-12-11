@@ -128,6 +128,50 @@ pub fn tryCompressExtentInto(
     return aligned;
 }
 
+/// Attempts to compress a small single-sector inline file payload (`src.len <= sector_size`).
+/// Returns an owned compressed slice allocated from `allocator` ONLY when the compressed length
+/// is strictly smaller than `src.len` AND fits within `max_inline`.
+pub fn tryCompressInline(
+    allocator: std.mem.Allocator,
+    algo: u8,
+    src: []const u8,
+    sector_size_in: usize,
+    max_inline: usize,
+) !?[]u8 {
+    if (algo == c.compress_none or src.len <= 1 or max_inline == 0) return null;
+    const sector_size = if (sector_size_in == 0) 4096 else sector_size_in;
+    if (src.len > sector_size) return null;
+
+    const max_allowed = @min(src.len - 1, max_inline);
+    if (max_allowed == 0) return null;
+
+    if (algo == c.compress_lzo) {
+        const lzo_out = compressBtrfsLzo(CodecBackend, allocator, src, sector_size) catch |err| switch (err) {
+            CompressError.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        if (lzo_out.len == 0 or lzo_out.len > max_allowed) {
+            allocator.free(lzo_out);
+            return null;
+        }
+        return lzo_out;
+    }
+
+    var stack_buf: [2048]u8 = undefined;
+    const heap_buf: ?[]u8 = if (max_allowed > stack_buf.len) try allocator.alloc(u8, max_allowed) else null;
+    defer if (heap_buf) |hb| allocator.free(hb);
+    const dest = if (heap_buf) |hb| hb else stack_buf[0..max_allowed];
+
+    const comp_len_opt: ?usize = switch (algo) {
+        c.compress_zstd => CodecBackend.tryCompressZstdInto(null, src, dest),
+        c.compress_zlib => CodecBackend.tryCompressZlibInto(src, dest),
+        else => return null,
+    };
+    const comp_len = comp_len_opt orelse return null;
+    if (comp_len == 0 or comp_len > max_allowed) return null;
+    return try allocator.dupe(u8, dest[0..comp_len]);
+}
+
 pub const DecompressError = error{
     UnsupportedCompression,
     CorruptCompressedData,

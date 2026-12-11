@@ -1,6 +1,7 @@
 const std = @import("std");
 const blockdev = @import("../blockdev.zig");
 const c = @import("constants.zig");
+const compress = @import("compress.zig");
 const csum = @import("csum.zig");
 const ondisk = @import("ondisk.zig");
 const extent_ondisk = @import("extent_ondisk.zig");
@@ -1260,6 +1261,8 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
 
         const SvScanCtx = struct {
             alloc: std.mem.Allocator,
+            fs: *const FS,
+            check_data: bool,
             sv_id: u64,
             inodes: *std.AutoHashMapUnmanaged(u64, ondisk.InodeItem),
             flags: *std.AutoHashMapUnmanaged(u64, u64),
@@ -1341,6 +1344,39 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
                             try ctx.report.record(ctx.alloc, 7, false, "subvol {d} corrupt EXTENT_DATA ino={d} off={d}", .{ ctx.sv_id, item.key.objectid, item.key.offset });
                             return;
                         };
+                        if (fe.extent_type == c.file_extent_inline) {
+                            const ss: u64 = ctx.fs.sb.sectorsize;
+                            if (fe.file_offset != 0) {
+                                try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} inline extent at non-zero offset {d}", .{ ctx.sv_id, item.key.objectid, fe.file_offset });
+                            }
+                            if (fe.ram_bytes == 0) {
+                                try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} inline extent has zero ram_bytes", .{ ctx.sv_id, item.key.objectid });
+                            } else if (fe.ram_bytes > ss) {
+                                try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} inline extent ram_bytes={d} exceeds sectorsize={d}", .{ ctx.sv_id, item.key.objectid, fe.ram_bytes, ss });
+                            }
+                            if (fe.compression == c.compress_none) {
+                                if (fe.inline_data.len != fe.ram_bytes) {
+                                    try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} uncompressed inline extent len={d} != ram_bytes={d}", .{ ctx.sv_id, item.key.objectid, fe.inline_data.len, fe.ram_bytes });
+                                }
+                            } else {
+                                if (fe.compression == c.compress_zstd and (ctx.fs.sb.incompat_flags & c.incompat_compress_zstd) == 0) {
+                                    try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} zstd inline extent missing INCOMPAT_COMPRESS_ZSTD", .{ ctx.sv_id, item.key.objectid });
+                                }
+                                if (fe.compression == c.compress_lzo and (ctx.fs.sb.incompat_flags & c.incompat_compress_lzo) == 0) {
+                                    try ctx.report.record(ctx.alloc, 7, false, "subvol {d} ino={d} lzo inline extent missing INCOMPAT_COMPRESS_LZO", .{ ctx.sv_id, item.key.objectid });
+                                }
+                                if (ctx.check_data and fe.ram_bytes > 0 and fe.ram_bytes <= ss) {
+                                    if (compress.decompressExtent(ctx.alloc, fe.compression, fe.inline_data, @intCast(fe.ram_bytes), @intCast(ss))) |dec| {
+                                        defer ctx.alloc.free(dec);
+                                        if (dec.len != fe.ram_bytes) {
+                                            try ctx.report.record(ctx.alloc, 6, false, "subvol {d} ino={d} compressed inline extent decoded {d} != ram_bytes {d}", .{ ctx.sv_id, item.key.objectid, dec.len, fe.ram_bytes });
+                                        }
+                                    } else |err| {
+                                        try ctx.report.record(ctx.alloc, 6, false, "subvol {d} ino={d} corrupt compressed inline extent ({s})", .{ ctx.sv_id, item.key.objectid, @errorName(err) });
+                                    }
+                                }
+                            }
+                        }
                         const gop = try ctx.extents.getOrPut(ctx.alloc, item.key.objectid);
                         if (!gop.found_existing) gop.value_ptr.* = .empty;
                         try gop.value_ptr.append(ctx.alloc, .{
@@ -1358,6 +1394,8 @@ pub fn checkVolume(allocator: std.mem.Allocator, devs: []const blockdev.Device, 
 
         var sv_ctx: SvScanCtx = .{
             .alloc = allocator,
+            .fs = fs,
+            .check_data = opts.check_data,
             .sv_id = sv_id,
             .inodes = &inodes,
             .flags = &inode_flags,

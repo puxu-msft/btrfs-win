@@ -29,6 +29,7 @@ pub const sendrecv = @import("sendrecv.zig");
 pub const mkfs = @import("mkfs.zig");
 pub const check = @import("check.zig");
 pub const ads = @import("ads.zig");
+pub const rescue = @import("rescue.zig");
 
 pub const AdsLayout = ads.AdsLayout;
 pub const AdsConflictPolicy = ads.AdsConflictPolicy;
@@ -46,6 +47,9 @@ pub const DeviceRemoveReport = lifecycle.DeviceRemoveReport;
 pub const CheckOptions = check.CheckOptions;
 pub const CheckIssue = check.CheckIssue;
 pub const CheckReport = check.CheckReport;
+pub const ZeroLogOptions = rescue.ZeroLogOptions;
+pub const ZeroLogReport = rescue.ZeroLogReport;
+pub const RescueError = rescue.RescueError;
 pub const QgroupStatus = quota.QgroupStatus;
 pub const QgroupInfo = quota.QgroupInfo;
 pub const QgroupLimit = quota.QgroupLimit;
@@ -112,4 +116,5 @@ test {
     _ = @import("crash_matrix_test.zig");
     _ = @import("parity_test.zig");
     _ = lifecycle;
+    _ = @import("inline_rescue_test.zig");
 }

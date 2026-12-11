@@ -491,6 +491,7 @@ pub const BtrfsMetrics = struct {
     compress_ns: std.atomic.Value(u64) align(64) = .init(0),
     compress_attempts: std.atomic.Value(u64) = .init(0),
     compress_hits: std.atomic.Value(u64) = .init(0),
+    compress_inline_hits: std.atomic.Value(u64) = .init(0),
     compress_misses: std.atomic.Value(u64) = .init(0),
     compress_heuristic_skips: std.atomic.Value(u64) = .init(0),
     compress_in_bytes: std.atomic.Value(u64) = .init(0),
@@ -1506,7 +1507,7 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
     try w.print(
         "  \"commit\": {{\n" ++
             "    \"list_extents_us\": {d},\n    \"list_extents_calls\": {d},\n    \"list_extents_items_scanned\": {d},\n    \"append_fast_path_hits\": {d},\n" ++
-            "    \"compress_us\": {d},\n    \"compress_attempts\": {d},\n    \"compress_hits\": {d},\n    \"compress_misses\": {d},\n" ++
+            "    \"compress_us\": {d},\n    \"compress_attempts\": {d},\n    \"compress_hits\": {d},\n    \"compress_inline_hits\": {d},\n    \"compress_misses\": {d},\n" ++
             "    \"compress_heuristic_skips\": {d},\n    \"compress_in_bytes\": {d},\n    \"compress_out_bytes\": {d},\n" ++
             "    \"csum_us\": {d},\n    \"csum_bytes\": {d},\n" ++
             "    \"data_write_us\": {d},\n    \"data_write_calls\": {d},\n    \"data_write_bytes\": {d},\n" ++
@@ -1521,6 +1522,7 @@ pub fn serializeMetricsSnapshotJson(allocator: std.mem.Allocator, in: SnapshotIn
             nsToUs(m.compress_ns.load(.monotonic)),
             m.compress_attempts.load(.monotonic),
             m.compress_hits.load(.monotonic),
+            m.compress_inline_hits.load(.monotonic),
             m.compress_misses.load(.monotonic),
             m.compress_heuristic_skips.load(.monotonic),
             m.compress_in_bytes.load(.monotonic),

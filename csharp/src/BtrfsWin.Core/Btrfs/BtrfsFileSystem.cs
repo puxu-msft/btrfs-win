@@ -3621,6 +3621,22 @@ public sealed partial class BtrfsFileSystem : IDisposable
                 else if (item.Key.Type == BtrfsConstants.ExtentDataKey)
                 {
                     var fe = FileExtent.Parse(item.Key.Offset, item.Span);
+                    if (fe.Type == BtrfsConstants.FileExtentInline)
+                    {
+                        if (fe.FileOffset != 0 || fe.RamBytes == 0 || fe.RamBytes > sectorSize)
+                            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: invalid inline extent (ino={item.Key.ObjectId}, offset={fe.FileOffset}, ram_bytes={fe.RamBytes}, sectorsize={sectorSize})");
+                        if (fe.Compression != BtrfsConstants.CompressNone)
+                        {
+                            byte[] dec = Compression.DecompressExtent(fe.Compression, fe.InlineData, checked((int)fe.RamBytes), (int)sectorSize);
+                            if ((ulong)dec.Length != fe.RamBytes)
+                                throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: compressed inline extent (ino={item.Key.ObjectId}) decoded {dec.Length} != ram_bytes {fe.RamBytes}");
+                        }
+                        else if ((ulong)fe.InlineData.Length != fe.RamBytes)
+                        {
+                            throw new BtrfsException(BtrfsErrorKind.CorruptData, $"btrfs: inline extent (ino={item.Key.ObjectId}) len={fe.InlineData.Length} != ram_bytes={fe.RamBytes}");
+                        }
+                        return true;
+                    }
                     if (fe.Type != BtrfsConstants.FileExtentReg || fe.DiskBytenr == 0)
                         return true;
                     bool verifyCsum = !inodeFlags.TryGetValue(item.Key.ObjectId, out ulong fl) ||

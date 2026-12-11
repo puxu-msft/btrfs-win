@@ -1020,7 +1020,9 @@ fn cloneRangeTx(
     // Inline source extent handling (inline extents have no physical disk block to share).
     if (src_exts.items.len == 1 and src_exts.items[0].extent_type == c.file_extent_inline) {
         const ex = src_exts.items[0];
-        if (replace_entire_dst and src_off == 0 and dst_off == 0 and length == src_inode.size) {
+        if (replace_entire_dst and src_off == 0 and dst_off == 0 and length == src_inode.size and
+            (dst_inode.flags & (c.inode_nocompress | c.inode_nodatacow)) == 0)
+        {
             var copy_fe = ex;
             copy_fe.generation = t.gen;
             const feb = try copy_fe.marshal(t.allocator);
@@ -1043,7 +1045,8 @@ fn cloneRangeTx(
         const start_u: usize = @intCast(@min(src_off, plain.len));
         const end_u: usize = @intCast(@min(src_off + length, plain.len));
         if (end_u > start_u) {
-            try write.writeInodeDataTx(t, dst_subvol, dst_tree, dst_ino, plain[start_u..end_u], dst_off, now);
+            const clone_comp = if (ex.compression != c.compress_none) ex.compression else t.fs.default_compress;
+            try write.writeInodeDataTxWithOpts(t, dst_subvol, dst_tree, dst_ino, plain[start_u..end_u], dst_off, now, .{ .compress = clone_comp });
         }
         return;
     }

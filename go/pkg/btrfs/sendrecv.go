@@ -613,16 +613,21 @@ func (fs *FS) Send(subvolPath string, w io.Writer, opts SendOptions) error {
 				if uint64(len(plain)) > validLen {
 					plain = plain[:validLen]
 				}
-				if !IsAllZero(plain) {
+				for off := uint64(0); off < uint64(len(plain)); off += maxWriteChunk {
+					end := min(off+maxWriteChunk, uint64(len(plain)))
+					chunk := plain[off:end]
+					if IsAllZero(chunk) {
+						continue
+					}
 					sw.beginCmd()
 					sw.putString(sendAttrPath, sn.relPath)
-					sw.putU64(sendAttrFileOffset, fe.FileOffset)
-					sw.putData(plain)
+					sw.putU64(sendAttrFileOffset, fe.FileOffset+off)
+					sw.putData(chunk)
 					if err := sw.finishCmd(sendCmdWrite); err != nil {
 						return err
 					}
-					if fe.FileOffset+uint64(len(plain)) > writtenEnd {
-						writtenEnd = fe.FileOffset + uint64(len(plain))
+					if fe.FileOffset+end > writtenEnd {
+						writtenEnd = fe.FileOffset + end
 					}
 				}
 

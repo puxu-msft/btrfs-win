@@ -52,11 +52,11 @@ public sealed class BtrfsMetrics
     public long CompressTicks;
     public long CompressAttempts;
     public long CompressHits;
+    public long CompressInlineHits;
     public long CompressMisses;
     public long CompressHeuristicSkips;
     public long CompressInBytes;
     public long CompressOutBytes;
-    private long _padC7;
 
     public long CsumTicks;
     public long CsumBytes;
@@ -358,6 +358,7 @@ public sealed class BtrfsMetrics
             w.WriteNumber("compress_us", ToMicroseconds(Volatile.Read(ref m.CompressTicks)));
             w.WriteNumber("compress_attempts", Volatile.Read(ref m.CompressAttempts));
             w.WriteNumber("compress_hits", Volatile.Read(ref m.CompressHits));
+            w.WriteNumber("compress_inline_hits", Volatile.Read(ref m.CompressInlineHits));
             w.WriteNumber("compress_misses", Volatile.Read(ref m.CompressMisses));
             w.WriteNumber("compress_heuristic_skips", Volatile.Read(ref m.CompressHeuristicSkips));
             w.WriteNumber("compress_in_bytes", Volatile.Read(ref m.CompressInBytes));

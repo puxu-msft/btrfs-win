@@ -736,13 +736,17 @@ pub fn send(fs: *FS, subvol_path: []const u8, writer: *std.Io.Writer, opts: Send
                             else
                                 fe.inline_data;
                             const take: usize = @intCast(@min(@as(u64, plain.len), valid_len));
-                            if (take > 0 and !simd_bytes.allZero(plain[0..take])) {
+                            var off: usize = 0;
+                            while (off < take) : (off += max_write_chunk) {
+                                const end = @min(off + max_write_chunk, take);
+                                const chunk = plain[off..end];
+                                if (simd_bytes.allZero(chunk)) continue;
                                 try sw.beginCmd();
                                 try sw.putBytes(attr_path, rel);
-                                try sw.putU64(attr_file_offset, fe.file_offset);
-                                try sw.putData(plain[0..take]);
+                                try sw.putU64(attr_file_offset, fe.file_offset + off);
+                                try sw.putData(chunk);
                                 try sw.finishCmd(cmd_write);
-                                if (fe.file_offset + take > written_end) written_end = fe.file_offset + take;
+                                if (fe.file_offset + end > written_end) written_end = fe.file_offset + end;
                             }
                         },
                         c.file_extent_reg => {

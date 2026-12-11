@@ -3649,6 +3649,25 @@ pub const FS = struct {
                         },
                         c.extent_data_key => {
                             const fe = try ondisk.FileExtent.parse(item.key.offset, item.data);
+                            if (fe.extent_type == c.file_extent_inline) {
+                                if (fe.file_offset != 0 or fe.ram_bytes == 0 or fe.ram_bytes > ctx.sector_size) {
+                                    return FsError.CorruptFilesystem;
+                                }
+                                if (fe.compression != c.compress_none) {
+                                    const plain = try compress.decompressExtent(
+                                        ctx.fs.allocator,
+                                        fe.compression,
+                                        fe.inline_data,
+                                        @intCast(fe.ram_bytes),
+                                        @intCast(ctx.sector_size),
+                                    );
+                                    defer ctx.fs.allocator.free(plain);
+                                    if (plain.len != fe.ram_bytes) return FsError.CorruptFilesystem;
+                                } else if (fe.inline_data.len != fe.ram_bytes) {
+                                    return FsError.CorruptFilesystem;
+                                }
+                                return;
+                            }
                             if (fe.extent_type != c.file_extent_reg or fe.disk_bytenr == 0) return;
                             const fl = ctx.flags.get(item.key.objectid) orelse 0;
                             const verify_csum = (fl & c.inode_nodatasum) == 0;

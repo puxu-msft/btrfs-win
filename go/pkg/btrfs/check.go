@@ -925,6 +925,32 @@ func (fs *FS) Check(opts CheckOptions) (CheckReport, error) {
 					case FileExtentInline:
 						extLen = fe.RamBytes
 						actualNBytes += fe.RamBytes
+						if fe.FileOffset != 0 {
+							rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d inline extent at non-zero offset %d", svID, ino, fe.FileOffset), false)
+						}
+						if fe.RamBytes == 0 {
+							rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d inline extent has zero ram_bytes", svID, ino), false)
+						} else if fe.RamBytes > sectorSize {
+							rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d inline extent ram_bytes=%d exceeds sectorsize=%d", svID, ino, fe.RamBytes, sectorSize), false)
+						}
+						if fe.Compression == CompressNone {
+							if uint64(len(fe.InlineData)) != fe.RamBytes {
+								rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d uncompressed inline extent len=%d != ram_bytes=%d", svID, ino, len(fe.InlineData), fe.RamBytes), false)
+							}
+						} else {
+							if fe.Compression == CompressZstd && (fs.sb.IncompatFlags&IncompatCompressZstd) == 0 {
+								rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d zstd inline extent missing INCOMPAT_COMPRESS_ZSTD flag", svID, ino), false)
+							}
+							if fe.Compression == CompressLZO && (fs.sb.IncompatFlags&IncompatCompressLZO) == 0 {
+								rep.addIssue("fs", fmt.Sprintf("subvol %d ino=%d lzo inline extent missing INCOMPAT_COMPRESS_LZO flag", svID, ino), false)
+							}
+							if opts.CheckData && fe.RamBytes > 0 && fe.RamBytes <= sectorSize {
+								plain, derr := DecompressExtent(fe.Compression, fe.InlineData, int(fe.RamBytes), int(sectorSize))
+								if derr != nil || uint64(len(plain)) != fe.RamBytes {
+									rep.addIssue("csum", fmt.Sprintf("subvol %d ino=%d corrupt compressed inline extent (algo=%s, ram=%d, err=%v)", svID, ino, CompressionName(fe.Compression), fe.RamBytes, derr), false)
+								}
+							}
+						}
 					case FileExtentReg:
 						extLen = fe.NumBytes
 						if fe.DiskBytenr != 0 {

@@ -239,6 +239,47 @@ func CompressExtent(algo uint8, plain []byte, sectorSize int) ([]byte, bool, err
 	return comp, true, nil
 }
 
+// CompressInline compresses a small single-sector inline file payload (len <= sectorSize).
+// Returns (compressedBytes, true, nil) ONLY when len(compressedBytes) is strictly smaller than
+// len(plain) AND fits within maxInline (ensuring 21 + len(comp) stays well within B-tree leaf limits).
+func CompressInline(algo uint8, plain []byte, sectorSize int, maxInline int) ([]byte, bool, error) {
+	if algo == CompressNone || len(plain) <= 1 || maxInline <= 0 {
+		return nil, false, nil
+	}
+	if sectorSize <= 0 {
+		sectorSize = 4096
+	}
+	if len(plain) > sectorSize {
+		return nil, false, nil
+	}
+	maxAllowed := min(len(plain)-1, maxInline)
+	if maxAllowed <= 0 {
+		return nil, false, nil
+	}
+
+	var comp []byte
+	var err error
+	switch algo {
+	case CompressZlib:
+		comp, err = fastCompressZlib(plain)
+	case CompressZstd:
+		// Inline extents reside inside a checksummed B-tree leaf, so omit redundant frame CRC
+		// (matching Linux fs/btrfs/zstd.c).
+		comp, err = fastCompressZstdInto(plain, make([]byte, 0, len(plain)+64), false)
+	case CompressLZO:
+		comp, err = compressBtrfsLZO(plain, sectorSize)
+	default:
+		return nil, false, fmt.Errorf("btrfs: unsupported compression algorithm %d", algo)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(comp) == 0 || len(comp) > maxAllowed {
+		return nil, false, nil
+	}
+	return comp, true, nil
+}
+
 // CompressExtentPooled compresses plain (len <= 128 KiB) into a sector-aligned, zero-padded slice.
 // When withCsum is false (NODATASUM), zstd retains its frame CRC so data integrity stays protected.
 // When poolPtr != nil, diskData is backed by compressBufPools and the caller owns returning poolPtr

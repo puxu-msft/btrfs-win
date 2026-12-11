@@ -20,6 +20,7 @@ public enum BtrfsErrorKind
     Cancelled,
     NotRunning,
     AccessDenied,
+    ConfirmationRequired,
 }
 
 public sealed class BtrfsException : Exception
